@@ -22,7 +22,6 @@ use crate::services::setup;
 mod access;
 mod fixes;
 mod inspect;
-mod legacy_claude_telemetry;
 mod managed_telemetry;
 mod render;
 pub(crate) mod types;
@@ -64,7 +63,6 @@ struct DoctorDependencies<'a, G, S, C, P> {
     probe_codex_hook_policy: &'a P,
     managed_telemetry: ManagedTelemetryHealth,
     access: DoctorAccess,
-    claude_settings: legacy_claude_telemetry::ClaudeSettingsLocations,
 }
 
 struct DoctorExecution {
@@ -137,7 +135,6 @@ async fn execute_doctor_with_context(
             )
             .await,
             access,
-            claude_settings: legacy_claude_telemetry::ClaudeSettingsLocations::from_environment(),
         },
         mutation_scope_seam,
         reconcile_seam,
@@ -182,10 +179,6 @@ async fn execute_doctor_with_lifecycle_providers(
         .map(|entry| DoctorProblem::from(entry.problem.clone()))
         .chain(access.login_problem())
         .chain(managed_telemetry::problem(managed_telemetry))
-        .chain(legacy_claude_telemetry::problem(
-            dependencies.claude_settings.status(),
-            legacy_claude_telemetry::RemovalAttempt::NotAttempted,
-        ))
         .collect::<Vec<_>>();
     let initial_report = build_report_with_lifecycle_problems(
         request.mode,
@@ -208,7 +201,6 @@ async fn execute_doctor_with_lifecycle_providers(
     }
 
     let mut fix_results = fix_lifecycle_providers(context, &providers, &initial_problems).await;
-    fix_results.extend(legacy_claude_telemetry::fix(&dependencies.claude_settings));
     fix_results.extend(repair_merge_target_configs(
         repository_root,
         &policy_readiness,
@@ -221,10 +213,6 @@ async fn execute_doctor_with_lifecycle_providers(
         .map(|entry| DoctorProblem::from(entry.problem))
         .chain(access.login_problem())
         .chain(managed_telemetry::problem(managed_telemetry))
-        .chain(legacy_claude_telemetry::problem(
-            dependencies.claude_settings.status(),
-            legacy_claude_telemetry::RemovalAttempt::Attempted,
-        ))
         .collect::<Vec<_>>();
     let final_report = build_report_with_lifecycle_problems(
         request.mode,

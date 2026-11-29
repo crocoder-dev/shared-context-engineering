@@ -1,4 +1,0 @@
-{"type":"user","timestamp":"2026-11-29T01:49:10.000Z","promptId":"p1","message":{"role":"user","content":[{"type":"text","text":"scrubbed"}]}}
-{"type":"assistant","timestamp":"2026-11-29T01:49:12.000Z","requestId":"req_1","message":{"id":"msg_1","role":"assistant","model":"claude-haiku-5-5","content":[{"type":"text","text":"scrubbed"}],"usage":{"input_tokens":2,"output_tokens":347,"cache_creation_input_tokens":3747,"cache_read_input_tokens":14693}}}
-{"type":"user","timestamp":"2026-11-29T01:49:23.000Z","promptId":"p1","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}}
-{"type":"assistant","timestamp":"2026-11-29T01:49:23.470Z","message":{"id":"synthetic-1","role":"assistant","model":"<synthetic>","stop_reason":"stop_sequence","content":[{"type":"text","text":"scrubbed"}],"usage":{"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}

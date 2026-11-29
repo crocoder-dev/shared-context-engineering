@@ -237,8 +237,3 @@ than parse compact text.
 
 See also [doctor operator contract](agent-trace-hook-doctor.md) and [CLI command
 surface](../cli/cli-command-surface.md).
-
-## Legacy Claude telemetry row
-
-- A visible legacy SCE native Claude telemetry setting (helper or collector endpoint) renders as a blocking `legacy_claude_telemetry_settings` problem in the `global_state` category: `Claude telemetry is not ready: <cause>. Reconstructed Claude telemetry stays off until the legacy settings are gone.` Its remediation names `sce setup` or `sce doctor --fix` and the restart prerequisite (close every Claude process sharing the settings before resuming). Visible helper or endpoint leftovers are `auto_fixable`; unreadable, malformed, oversized, or unresolvable settings are `manual_only`.
-- `--fix` runs the exact-value removal and reports a `global_state` fix result: `fixed` (with the restart prerequisite), `manual`, or `failed`. A hook refresh or CLI upgrade alone never clears the row.

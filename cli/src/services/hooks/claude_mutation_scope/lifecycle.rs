@@ -24,9 +24,9 @@ use super::{
 
 pub(super) const ACTOR_KIND_CLAUDE_CODE: &str = "claude_code";
 
-use crate::services::hooks::claude_telemetry::gate::{CredentialSource, TelemetryRuntime};
-use crate::services::hooks::claude_telemetry::hook::observe_hook;
-use crate::services::hooks::claude_telemetry::production::production_runtime;
+use crate::services::hooks::claude_telemetry::{
+    managed_collector, observe_hook, Authorization, Collector, TelemetryError,
+};
 
 const CLAUDE_PROJECT_DIR_ENV: &str = "CLAUDE_PROJECT_DIR";
 
@@ -116,7 +116,7 @@ pub(crate) async fn run_claude_mutation_scope_from_payload<
         &resolve_git_dir_fn,
         &model_state_resolver,
         &seam_fn,
-        production_runtime().as_ref(),
+        managed_collector().as_ref(),
     )
     .await
 }
@@ -125,7 +125,7 @@ pub(crate) async fn run_claude_mutation_scope_from_payload<
 /// observation; the returned decision never depends on telemetry.
 pub(super) async fn run_claude_mutation_scope_observed<
     L: crate::services::observability::traits::Logger,
-    C: CredentialSource,
+    A: std::ops::AsyncFn(&Path) -> std::result::Result<Authorization, TelemetryError>,
 >(
     stdin_payload: &str,
     logger: Option<&L>,
@@ -133,7 +133,7 @@ pub(super) async fn run_claude_mutation_scope_observed<
     resolve_git_dir: &impl std::ops::AsyncFn(&str) -> Result<PathBuf>,
     model_state_resolver: &impl std::ops::AsyncFn(&Path, &ClaudeModelEvidence) -> Result<Option<String>>,
     seam: &impl std::ops::AsyncFn(&Path, &str, Option<&L>) -> Result<String>,
-    telemetry: Option<&TelemetryRuntime<C>>,
+    telemetry: Option<&Collector<A>>,
 ) -> Result<String> {
     let result = run_claude_mutation_scope_from_payload_with_resolver(
         stdin_payload,
@@ -144,8 +144,8 @@ pub(super) async fn run_claude_mutation_scope_observed<
         seam,
     )
     .await;
-    if let Some(runtime) = telemetry {
-        observe_hook(runtime, stdin_payload, project_dir, logger).await;
+    if let Some(collector) = telemetry {
+        observe_hook(collector, stdin_payload, project_dir, logger).await;
     }
     result
 }

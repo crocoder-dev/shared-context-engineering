@@ -1,24 +1,23 @@
-# ADR: SCE owns Claude telemetry export; native OpenTelemetry install is retired
+# ADR: The SCE CLI collects raw Claude observations; the backend interprets them
 
 Date: 2026-11-29
 Status: Accepted
 Plan: `context/plans/claude-sce-owned-telemetry.md`
-Task: `T05`
 Supersedes: [2026-10-21-claude-telemetry-removal-on-global-withdrawal](2026-10-21-claude-telemetry-removal-on-global-withdrawal.md)
 
 ## Decision
 
-- `sce setup` no longer writes Claude's native OpenTelemetry `env` block or `otelHeadersHelper`, and `sce auth telemetry-headers` is removed. The SCE CLI reconstructs Claude telemetry from hook payloads and transcripts and exports it through the pinned, bearer-authenticated managed OTLP path.
-- Every Claude-target setup and `sce doctor --fix` removes SCE-owned native entries by exact-value ownership regardless of consent. This replaces removal only on global withdrawal. Consent now gates the SCE-owned export through the access policy and the authorization fingerprint, not the contents of Claude settings.
-- Migration is a stopped-process cutover. A running Claude keeps its native exporter and any token it holds, so users close every Claude process before upgrading or changing settings, then run setup or `doctor --fix`, then resume. A shared read-only legacy-settings preflight blocks reconstructed export while visible legacy settings remain.
-- Generated hook commands carry `SCE_CLAUDE_TELEMETRY_HOOK=1`; unmarked commands keep the original mutation-scope behavior and never export.
+- SCE no longer configures Claude Code's native OpenTelemetry export. `sce setup` writes no `env` OTEL block and no `otelHeadersHelper`, and `sce auth telemetry-headers` is removed. Nothing migrates, cleans up, checks, or repairs settings written by earlier versions. SCE is in beta, so users start from clean Claude settings and rerun `sce setup`.
+- The `claude-mutation-scope` hook collects observations: one lifecycle record per observed hook, and one model usage record per transcript record that carries usage. It exports them as OTLP log records through the existing pinned managed logs exporter.
+- The CLI does no pricing, cost estimation, token aggregation, deduplication, turn, tool, or subagent reconstruction, trace building, or active-time calculation. The backend derives those values.
+- Local state is limited to the authorization binding, a not-before timestamp, and per-transcript byte offsets. Offsets advance only after the collector accepts the request. Usage records carry stable identities, so the backend can deduplicate retransmissions.
 
 ## Why
 
-The native path could not pin its destination, depended on a helper subprocess that cannot see Claude's effective exporter configuration, and left a live exporter running after settings edits. Hook-driven export keeps one executable, one pinned endpoint, and one credential path.
+Reconstructing Claude's execution model in the CLI cost about 3,000 lines of production code. That covered price tables, span trees, interval merging, semantic deduplication, migration, and preflight machinery, and every Claude behavior change would have needed a CLI release. Raw observations keep the client small and auditable for privacy, and they let the backend change its interpretation without touching installed clients.
 
 ## Consequences
 
-- Delivery is at most once and best effort; measurements can be lost but are never duplicated.
-- Warehouse migration and production release coordination are separate from this decision.
-- Details: [Claude telemetry](../cli/claude-telemetry.md).
+- Delivery is at least once for usage records and at most once for lifecycle records. Records flushed after a session's last hook are not collected.
+- The backend has to ingest, deduplicate, and derive totals before any Claude usage reaches the warehouse. See [Claude telemetry backend requirements](../cli/claude-telemetry-backend-requirements.md).
+- Details: [Claude telemetry collection](../cli/claude-telemetry.md).

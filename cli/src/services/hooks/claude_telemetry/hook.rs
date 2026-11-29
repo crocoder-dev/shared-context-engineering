@@ -1,161 +1,319 @@
-//! Fail-open hook entry point for reconstructed Claude telemetry.
-
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use opentelemetry::logs::AnyValue;
+use opentelemetry::Key;
 use serde_json::{Map, Value};
 
+use crate::services::auth_command::authorized_repository_credential_with;
+use crate::services::config::resolver::resolve_observability_runtime_config;
+use crate::services::default_paths::{enclosing_repository_root, resolve_state_data_root};
+use crate::services::hooks::claude_model_resolver::claude_subagent_transcript_path;
+use crate::services::managed_telemetry::repository::repository_id_for;
+use crate::services::managed_telemetry::trace_export::pinned_http_client;
+use crate::services::managed_telemetry::{
+    auth_db_present, select_mode, ManagedBearerToken, ManagedTelemetryMode,
+    MANAGED_OTLP_LOGS_ENDPOINT,
+};
 use crate::services::observability::traits::Logger;
+use crate::services::telemetry_credential_storage::load_repository_telemetry_credential;
 
+use super::checkpoint::{Binding, CollectionState, SessionFiles, LOCK_TIMEOUT};
 use super::error::TelemetryError;
-use super::gate::{CredentialSource, TelemetryRuntime};
-use super::observe::{observe, Context, HookEvent, ToolEnd, ToolStart};
-use super::pricing::detect_billing_mode;
-use super::sender::OtlpSender;
-use super::state::StateStore;
+use super::export::{export, identifier, Observation};
+use super::transcript::{read_usage, Source};
 
-const SKILL_TOOL_NAME: &str = "Skill";
-const TELEMETRY_DEBUG_EVENT_ID: &str = "sce.claude_telemetry.skipped";
+pub(super) const LIFECYCLE_EVENT: &str = "claude_code.hook";
+pub(super) const MAX_RECORDS_PER_EXPORT: usize = 512;
+const SKIPPED_EVENT_ID: &str = "sce.claude_telemetry.skipped";
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct HookInput {
-    pub session_id: String,
-    pub transcript_path: Option<PathBuf>,
-    pub event: Option<HookEvent>,
+const OBSERVED_EVENTS: [&str; 9] = [
+    "UserPromptSubmit",
+    "PreToolUse",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "SubagentStart",
+    "SubagentStop",
+    "Stop",
+    "StopFailure",
+    "SessionEnd",
+];
+const SESSION_END: &str = "SessionEnd";
+const LIFECYCLE_FIELDS: [(&str, &str); 4] = [
+    ("tool_name", "claude_code.tool.name"),
+    ("tool_use_id", "claude_code.tool.use_id"),
+    ("agent_id", "claude_code.agent.id"),
+    ("agent_type", "claude_code.agent.type"),
+];
+
+pub(crate) struct Authorization {
+    pub(crate) binding: Binding,
+    pub(crate) bearer: ManagedBearerToken,
 }
 
-impl HookInput {
-    pub fn parse(payload: &str) -> Result<Self, TelemetryError> {
-        let value: Value = serde_json::from_str(payload)
-            .map_err(|_| TelemetryError::InvalidPayload("not valid JSON"))?;
-        let object = value
-            .as_object()
-            .ok_or(TelemetryError::InvalidPayload("not a JSON object"))?;
-        let name = string_field(object, "hook_event_name")
-            .ok_or(TelemetryError::InvalidPayload("missing hook_event_name"))?;
-        let session_id = string_field(object, "session_id")
-            .ok_or(TelemetryError::InvalidPayload("missing session_id"))?;
-        Ok(Self {
-            session_id,
-            transcript_path: string_field(object, "transcript_path").map(PathBuf::from),
-            event: map_event(&name, object),
-        })
+pub(crate) struct Collector<A> {
+    pub(crate) client: reqwest::Client,
+    pub(crate) state_root: PathBuf,
+    pub(crate) logs_endpoint: &'static str,
+    pub(crate) authorize: A,
+}
+
+/// The production collector: SCE state root, the pinned managed logs
+/// endpoint, and the existing consent, repository, and credential services.
+pub(crate) fn managed_collector(
+) -> Option<Collector<impl AsyncFn(&Path) -> Result<Authorization, TelemetryError>>> {
+    Some(Collector {
+        client: pinned_http_client().ok()?,
+        state_root: resolve_state_data_root().ok()?,
+        logs_endpoint: MANAGED_OTLP_LOGS_ENDPOINT,
+        authorize: authorize_repository,
+    })
+}
+
+async fn authorize_repository(project_root: &Path) -> Result<Authorization, TelemetryError> {
+    let config = resolve_observability_runtime_config(project_root)
+        .map_err(|_| TelemetryError::PolicyUnavailable)?;
+    if !config.validation_errors.is_empty() {
+        return Err(TelemetryError::PolicyUnavailable);
+    }
+    if !config.access_policy.telemetry_enabled() {
+        return Err(TelemetryError::TelemetryDisabled);
+    }
+    let repository_id =
+        repository_id_for(project_root).ok_or(TelemetryError::RepositoryUnidentified)?;
+    let bound_repository_id = repository_id.clone();
+    let credential = authorized_repository_credential_with(
+        project_root.to_path_buf(),
+        auth_db_present,
+        move |_: &Path| Some(bound_repository_id),
+        load_repository_telemetry_credential,
+    )
+    .await
+    .ok_or(TelemetryError::CredentialUnavailable)?;
+    let binding = Binding {
+        repository: repository_id,
+        workspace: credential.identity.workspace_id.clone(),
+        user: credential.identity.user_id.clone(),
+    };
+    match select_mode(Some(credential), unix_seconds()) {
+        ManagedTelemetryMode::Managed { bearer, .. } => Ok(Authorization { binding, bearer }),
+        ManagedTelemetryMode::Noop => Err(TelemetryError::CredentialUnavailable),
     }
 }
 
-fn string_field(object: &Map<String, Value>, field: &str) -> Option<String> {
-    object
-        .get(field)
-        .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .map(str::to_owned)
-}
-
-fn map_event(name: &str, object: &Map<String, Value>) -> Option<HookEvent> {
-    match name {
-        "UserPromptSubmit" => Some(HookEvent::UserPromptSubmit),
-        "PreToolUse" => {
-            let tool_name = string_field(object, "tool_name")?;
-            let skill_name = (tool_name == SKILL_TOOL_NAME)
-                .then(|| {
-                    object
-                        .get("tool_input")
-                        .and_then(Value::as_object)
-                        .and_then(|input| string_field(input, "skill"))
-                })
-                .flatten();
-            Some(HookEvent::ToolStart(ToolStart {
-                tool_use_id: string_field(object, "tool_use_id")?,
-                tool_name,
-                agent_id: string_field(object, "agent_id"),
-                skill_name,
-            }))
-        }
-        "PostToolUse" | "PostToolUseFailure" => Some(HookEvent::ToolEnd(ToolEnd {
-            tool_use_id: string_field(object, "tool_use_id")?,
-            tool_name: string_field(object, "tool_name")?,
-            agent_id: string_field(object, "agent_id"),
-            failed: name == "PostToolUseFailure",
-        })),
-        "SubagentStart" => Some(HookEvent::SubagentStart {
-            agent_id: string_field(object, "agent_id")?,
-            agent_type: string_field(object, "agent_type").unwrap_or_default(),
-        }),
-        "SubagentStop" => Some(HookEvent::SubagentStop {
-            agent_id: string_field(object, "agent_id")?,
-        }),
-        "Stop" => Some(HookEvent::Stop),
-        "StopFailure" => Some(HookEvent::StopFailure),
-        "SessionEnd" => Some(HookEvent::SessionEnd),
-        _ => None,
-    }
-}
-
-pub async fn observe_hook<C: CredentialSource, L: Logger>(
-    runtime: &TelemetryRuntime<C>,
+/// Collects and exports observations for one hook invocation. It never fails:
+/// every error is logged at debug level and the hook result is unaffected.
+pub(crate) async fn observe_hook<A, L>(
+    collector: &Collector<A>,
     payload: &str,
     project_dir: Option<&str>,
     logger: Option<&L>,
-) {
-    if let Err(error) = observe_hook_inner(runtime, payload, project_dir).await {
+) where
+    A: AsyncFn(&Path) -> Result<Authorization, TelemetryError>,
+    L: Logger,
+{
+    if let Err(error) = observe(collector, payload, project_dir).await {
         if let Some(logger) = logger {
-            logger.debug(TELEMETRY_DEBUG_EVENT_ID, &error.to_string(), &[], None);
+            logger.debug(SKIPPED_EVENT_ID, &error.to_string(), &[], None);
         }
     }
 }
 
-async fn observe_hook_inner<C: CredentialSource>(
-    runtime: &TelemetryRuntime<C>,
+struct HookInput {
+    event: &'static str,
+    session_id: String,
+    transcript_path: Option<PathBuf>,
+    agent_id: Option<String>,
+    payload: Map<String, Value>,
+}
+
+impl HookInput {
+    fn parse(payload: &str) -> Result<Option<Self>, TelemetryError> {
+        let Ok(Value::Object(payload)) = serde_json::from_str(payload) else {
+            return Err(TelemetryError::InvalidPayload("not a JSON object"));
+        };
+        let text = |field: &str| {
+            payload
+                .get(field)
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        };
+        let Some(event) = text("hook_event_name")
+            .and_then(|name| OBSERVED_EVENTS.into_iter().find(|known| *known == name))
+        else {
+            return Ok(None);
+        };
+        let session_id =
+            text("session_id").ok_or(TelemetryError::InvalidPayload("missing session_id"))?;
+        Ok(Some(Self {
+            event,
+            session_id,
+            transcript_path: text("transcript_path").map(PathBuf::from),
+            agent_id: text("agent_id"),
+            payload,
+        }))
+    }
+
+    fn lifecycle_observation(&self) -> Observation {
+        let mut attributes = vec![
+            (
+                Key::from_static_str("sce.observation.id"),
+                AnyValue::from(uuid::Uuid::now_v7().to_string()),
+            ),
+            (
+                Key::from_static_str("claude_code.hook.event"),
+                AnyValue::from(self.event),
+            ),
+        ];
+        for (field, key) in LIFECYCLE_FIELDS {
+            if let Some(value) = self
+                .payload
+                .get(field)
+                .and_then(Value::as_str)
+                .and_then(identifier)
+            {
+                attributes.push((Key::from_static_str(key), value));
+            }
+        }
+        Observation {
+            event_name: LIFECYCLE_EVENT,
+            time: Some(SystemTime::now()),
+            attributes,
+        }
+    }
+}
+
+async fn observe<A>(
+    collector: &Collector<A>,
     payload: &str,
     project_dir: Option<&str>,
-) -> Result<(), TelemetryError> {
-    let input = HookInput::parse(payload)?;
-    let Some(event) = input.event.as_ref() else {
+) -> Result<(), TelemetryError>
+where
+    A: AsyncFn(&Path) -> Result<Authorization, TelemetryError>,
+{
+    let Some(input) = HookInput::parse(payload)? else {
         return Ok(());
     };
-    let store = StateStore::new(&runtime.state_root);
-
-    let authorization = match runtime.authorize(project_dir).await {
+    let files = SessionFiles::new(&collector.state_root, &input.session_id)?;
+    let authorization = match project_dir.and_then(|dir| enclosing_repository_root(Path::new(dir)))
+    {
+        Some(project_root) => (collector.authorize)(project_root).await,
+        None => Err(TelemetryError::NoRepository),
+    };
+    let authorization = match authorization {
         Ok(authorization) => authorization,
         Err(error) => {
-            discard_session_state(&store, &input.session_id);
+            files.forget();
             return Err(error);
         }
     };
-    let transcript_path = input
-        .transcript_path
-        .as_deref()
-        .ok_or(TelemetryError::MissingTranscriptPath)?;
-    let context = Context {
-        session_id: &input.session_id,
-        transcript_path,
-        repository_id: &authorization.repository_id,
-        fingerprint: &authorization.fingerprint,
-        billing_mode: detect_billing_mode(|key| std::env::var(key).ok()),
-        now_ns: now_ns(),
+
+    let mut observations = vec![input.lifecycle_observation()];
+    let lock = files.lock(LOCK_TIMEOUT);
+    let checkpoint = match (&lock, input.transcript_path.as_deref()) {
+        (Ok(lock), Some(transcript)) => {
+            let loaded = lock
+                .load()
+                .filter(|state| state.binding == authorization.binding);
+            let session_end = input.event == SESSION_END;
+            if loaded.is_none() && session_end {
+                None
+            } else {
+                let mut state = loaded.unwrap_or_else(|| baseline(&authorization, transcript));
+                if let Some(agent_id) = input.agent_id.as_deref() {
+                    state.track_subagent(agent_id);
+                }
+                let advanced = collect(&state, &input.session_id, transcript, &mut observations);
+                Some((state, advanced))
+            }
+        }
+        _ => None,
     };
-    let observation = observe(&store, &context, event)?;
-    if observation.is_empty() {
-        return Ok(());
+
+    let identity = [
+        (
+            Key::from_static_str("session.id"),
+            AnyValue::from(input.session_id.clone()),
+        ),
+        (
+            Key::from_static_str("sce.repository.id"),
+            AnyValue::from(authorization.binding.repository.clone()),
+        ),
+    ];
+    let exported = export(
+        collector.client.clone(),
+        collector.logs_endpoint,
+        &authorization.bearer,
+        &identity,
+        &observations,
+    )
+    .await;
+
+    if input.event == SESSION_END {
+        files.forget();
+    } else if let (Ok(lock), Some((state, advanced))) = (lock, checkpoint) {
+        lock.save(if exported.is_ok() { &advanced } else { &state })?;
     }
-    let bearer = runtime.recheck(&authorization).await?;
-    let sender = OtlpSender::new(runtime.client.clone(), runtime.endpoints.clone(), &bearer)?;
-    sender
-        .send(observation.traces.as_ref(), observation.metrics.as_ref())
-        .await?;
-    Ok(())
+    exported.map_err(TelemetryError::from)
 }
 
-fn discard_session_state(store: &StateStore, session_id: &str) {
-    if let Ok(Some(handle)) = store.open_session(session_id, false) {
-        handle.delete();
+fn baseline(authorization: &Authorization, transcript: &Path) -> CollectionState {
+    CollectionState {
+        binding: authorization.binding.clone(),
+        not_before_unix_ms: unix_millis(),
+        main_offset: std::fs::metadata(transcript).map_or(0, |metadata| metadata.len()),
+        subagent_offsets: std::collections::BTreeMap::new(),
     }
 }
 
-fn now_ns() -> u64 {
+/// Reads every tracked transcript from its checkpoint. A transcript that
+/// cannot be read keeps its checkpoint and is retried by a later hook.
+fn collect(
+    state: &CollectionState,
+    session_id: &str,
+    transcript: &Path,
+    observations: &mut Vec<Observation>,
+) -> CollectionState {
+    let mut advanced = state.clone();
+    let mut read = |path: &Path, agent_id: Option<&str>, offset: u64| {
+        let remaining = MAX_RECORDS_PER_EXPORT.saturating_sub(observations.len() - 1);
+        let source = Source {
+            path,
+            session_id,
+            agent_id,
+            offset,
+            not_before_unix_ms: state.not_before_unix_ms,
+        };
+        match read_usage(&source, remaining) {
+            Ok(window) => {
+                observations.extend(window.observations);
+                window.next_offset
+            }
+            Err(_) => offset,
+        }
+    };
+
+    advanced.main_offset = read(transcript, None, state.main_offset);
+    for (agent_id, offset) in &state.subagent_offsets {
+        if let Some(path) = claude_subagent_transcript_path(transcript, session_id, agent_id) {
+            let next = read(&path, Some(agent_id), *offset);
+            advanced.subagent_offsets.insert(agent_id.clone(), next);
+        }
+    }
+    advanced
+}
+
+fn unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+fn unix_millis() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
-        .and_then(|elapsed| u64::try_from(elapsed.as_nanos()).ok())
+        .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
         .unwrap_or(0)
 }

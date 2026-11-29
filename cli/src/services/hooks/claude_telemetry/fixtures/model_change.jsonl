@@ -1,4 +1,0 @@
-{"type":"user","message":{"role":"user","content":"first"}}
-{"type":"assistant","message":{"id":"msg_1","role":"assistant","model":"claude-haiku-4-5","content":[{"type":"text","text":"a"}],"usage":{"input_tokens":10,"output_tokens":5,"cache_creation_input_tokens":100,"cache_read_input_tokens":1000}}}
-{"type":"user","message":{"role":"user","content":"second, after /model"}}
-{"type":"assistant","message":{"id":"msg_2","role":"assistant","model":"claude-opus-4-5","content":[{"type":"text","text":"b"}],"usage":{"input_tokens":20,"output_tokens":7,"cache_creation_input_tokens":200,"cache_read_input_tokens":2000}}}

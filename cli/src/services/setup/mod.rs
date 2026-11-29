@@ -13,9 +13,6 @@ use crate::services::{default_paths, default_paths::RepoPaths};
 
 pub(crate) mod access_preferences;
 mod atomic_write;
-pub(crate) mod claude_telemetry;
-#[cfg(test)]
-mod claude_telemetry_migration;
 pub mod command;
 mod config_file_write;
 pub(crate) mod config_merge;

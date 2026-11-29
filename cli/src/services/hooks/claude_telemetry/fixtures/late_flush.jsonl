@@ -1,5 +1,0 @@
-{"type":"user","message":{"role":"user","content":"first prompt"},"timestamp":"2026-07-17T12:00:00.000Z"}
-{"type":"assistant","message":{"id":"msg_first","role":"assistant","model":"claude-opus-4-5","content":[{"type":"text","text":"a"}],"usage":{"input_tokens":1,"output_tokens":10,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}},"timestamp":"2026-07-17T12:00:05.000Z"}
-{"type":"user","message":{"role":"user","content":"second prompt"},"timestamp":"2026-07-17T12:01:00.000Z"}
-{"type":"assistant","message":{"id":"msg_late","role":"assistant","model":"claude-opus-4-5","content":[{"type":"text","text":"b"}],"usage":{"input_tokens":3,"output_tokens":30,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}},"timestamp":"2026-07-17T12:00:59.000Z"}
-{"type":"assistant","message":{"id":"msg_second","role":"assistant","model":"claude-opus-4-5","content":[{"type":"text","text":"c"}],"usage":{"input_tokens":5,"output_tokens":50,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}},"timestamp":"2026-07-17T12:01:05.000Z"}

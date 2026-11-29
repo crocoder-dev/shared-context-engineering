@@ -845,20 +845,6 @@ mod tests {
     }
 
     #[test]
-    fn removed_telemetry_headers_command_is_not_an_auth_subcommand() {
-        let args = ["sce", "auth", "telemetry-headers"].map(str::to_string);
-        assert!(
-            !matches!(
-                parse_runtime_command(args, None),
-                Ok(RuntimeCommand::Auth(_))
-            ),
-            "telemetry-headers must not resolve to an auth subcommand"
-        );
-        assert!(!cli_schema::auth_help_text().contains("telemetry-headers"));
-        assert!(!services::help::help_text().contains("telemetry-headers"));
-    }
-
-    #[test]
     fn removed_auth_renew_command_routes_to_auth_help() {
         assert_eq!(
             help_payload(parse(&["sce", "auth", "renew"])),

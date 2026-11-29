@@ -14,7 +14,6 @@ mod runtime;
 pub mod claude_bridge_session;
 pub mod claude_model_state;
 pub mod claude_mutation_scope;
-#[allow(dead_code)]
 pub(crate) mod claude_telemetry;
 pub mod claude_transcript;
 pub mod codex;

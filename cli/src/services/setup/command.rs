@@ -74,8 +74,6 @@ impl SetupCommand {
             } => (dispatch, interactive_access),
         };
 
-        let claude_telemetry_selected = dispatch_targets_claude(setup_dispatch.as_ref());
-
         let context_message = setup::bootstrap_context_baseline(context.fs(), &repository_root)
             .map_err(unexpected_failure)?;
         sections.push(context_message);
@@ -125,10 +123,6 @@ impl SetupCommand {
             )
             .map_err(unexpected_failure)?;
             sections.push(setup_message);
-
-            if claude_telemetry_selected {
-                sections.push(claude_telemetry_migration_report());
-            }
 
             if let Some((access_save, auth_db_present)) = &interactive_access {
                 let (access_section, policy) = setup_access_report(
@@ -562,23 +556,6 @@ fn format_policy_source(source: ValueSource) -> String {
 fn auth_locked_by_line(file: AuthPolicyConfigFile) -> &'static str {
     let message = UserError::AuthDisabledByConfig(file).message();
     message.lines().next().unwrap_or(message)
-}
-
-fn dispatch_targets_claude(dispatch: Option<&setup::SetupDispatch>) -> bool {
-    matches!(
-        dispatch,
-        Some(setup::SetupDispatch::Proceed { targets, .. })
-            if targets.contains(&setup::ConcreteSetupTarget::Claude)
-    )
-}
-
-fn claude_telemetry_migration_report() -> String {
-    setup::claude_telemetry::format_claude_telemetry_migration_report(
-        &setup::claude_telemetry::migrate_claude_telemetry(
-            setup::claude_telemetry::resolve_claude_settings_path().as_deref(),
-            &setup::claude_telemetry::managed_claude_settings_path(),
-        ),
-    )
 }
 
 struct SetupRepository {

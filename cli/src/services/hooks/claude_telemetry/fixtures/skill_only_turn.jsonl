@@ -1,4 +1,0 @@
-{"type":"user","message":{"role":"user","content":"/endpoint-test"}}
-{"type":"assistant","requestId":"req_001","message":{"role":"assistant","model":"claude-opus-4-5","content":[{"type":"tool_use","name":"Skill","input":{"skill":"endpoint-test"}}],"usage":{"input_tokens":2,"output_tokens":87,"cache_creation_input_tokens":10513,"cache_read_input_tokens":20977}}}
-{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu1","content":"Launching skill: endpoint-test"}]}}
-{"type":"user","isMeta":true,"message":{"role":"user","content":"Skill /endpoint-test is already loaded above; instructions unchanged."}}

@@ -487,11 +487,10 @@ mod telemetry_golden {
 
     use super::super::run_claude_mutation_scope_observed;
     use crate::services::hooks::claude_model_resolver::ClaudeModelEvidence;
-    use crate::services::hooks::claude_telemetry::gate::TelemetryRuntime;
-    use crate::services::hooks::claude_telemetry::hook_support::{
-        Fixture, FixtureCredentials, Receiver, Reply,
+    use crate::services::hooks::claude_telemetry::tests::{
+        authorization_for, loopback_client, Receiver, Reply,
     };
-    use crate::services::hooks::claude_telemetry::sender::ExportEndpoints;
+    use crate::services::hooks::claude_telemetry::{Authorization, Collector, TelemetryError};
     use crate::services::mutation_trace::runtime::resolve_git_dir;
     use crate::services::observability::traits::NoopLogger;
 
@@ -501,11 +500,10 @@ mod telemetry_golden {
         seam_calls: Vec<(String, Option<String>)>,
     }
 
-    async fn drive(
-        fixture: &Fixture,
-        telemetry: Option<&TelemetryRuntime<FixtureCredentials>>,
-        payloads: &[Value],
-    ) -> Observed {
+    async fn drive<A>(project_dir: &str, telemetry: Option<&Collector<A>>) -> Observed
+    where
+        A: AsyncFn(&Path) -> std::result::Result<Authorization, TelemetryError>,
+    {
         let calls: Mutex<Vec<(String, Option<String>)>> = Mutex::new(Vec::new());
         let resolver = async |dir: &str| resolve_git_dir(Path::new(dir)).await;
         let model_state = async |_: &Path, _: &ClaudeModelEvidence| Ok(None);
@@ -517,12 +515,31 @@ mod telemetry_golden {
             ));
             Ok(String::new())
         };
+        let base = |event: &str| {
+            json!({"hook_event_name": event, "session_id": "s", "cwd": project_dir,
+                   "transcript_path": format!("{project_dir}/missing.jsonl")})
+        };
+        let tool = |event: &str| {
+            let mut value = base(event);
+            value["tool_name"] = json!("Write");
+            value["tool_use_id"] = json!("tu_1");
+            value["tool_input"] = json!({});
+            value
+        };
+        let payloads = [
+            base("UserPromptSubmit"),
+            tool("PreToolUse"),
+            tool("PostToolUse"),
+            json!({"hook_event_name": "PreToolUse", "session_id": "s"}),
+            base("Stop"),
+            base("SessionEnd"),
+        ];
         let mut outputs = Vec::new();
         for payload in payloads {
             let result = run_claude_mutation_scope_observed(
                 &payload.to_string(),
                 None::<&NoopLogger>,
-                Some(&fixture.project_dir()),
+                Some(project_dir),
                 &resolver,
                 &model_state,
                 &seam,
@@ -540,74 +557,51 @@ mod telemetry_golden {
         }
     }
 
-    fn payloads(fixture: &Fixture) -> Vec<Value> {
-        let base = |event: &str| -> Value {
-            serde_json::from_str(&fixture.payload(event, &json!({}))).unwrap()
-        };
-        let tool = |event: &str| -> Value {
-            let mut value = base(event);
-            value["tool_name"] = json!("Write");
-            value["tool_use_id"] = json!("tu_1");
-            value["tool_input"] = json!({});
-            value
-        };
-        vec![
-            base("UserPromptSubmit"),
-            tool("PreToolUse"),
-            tool("PostToolUse"),
-            json!({"hook_event_name": "PreToolUse", "session_id": "s"}),
-            base("Stop"),
-            base("SessionEnd"),
-        ]
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn hook_outputs_and_seam_effects_are_identical_with_telemetry_off_on_and_failing() {
-        let ok_receiver = Receiver::start(Reply::Ok).await;
-        let failing_receiver = Receiver::start(Reply::Status500).await;
+    async fn hook_outputs_and_seam_effects_do_not_depend_on_telemetry() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = |name: &str| {
+            let path = dir.path().join(name);
+            std::process::Command::new("git")
+                .args(["init", "--quiet"])
+                .arg(&path)
+                .status()
+                .unwrap();
+            path.to_str().unwrap().to_string()
+        };
+        let ok = Receiver::start(Reply::Ok).await;
+        let failing = Receiver::start(Reply::Status500).await;
+        let collector = |endpoint: &'static str, authorized: bool| Collector {
+            client: loopback_client(),
+            state_root: dir.path().join(endpoint.replace(['/', ':'], "_")),
+            logs_endpoint: endpoint,
+            authorize: async move |_: &Path| {
+                if authorized {
+                    Ok(authorization_for("repository-a"))
+                } else {
+                    Err(TelemetryError::CredentialUnavailable)
+                }
+            },
+        };
+        let on = collector(ok.endpoint, true);
+        let denied = collector(ok.endpoint, false);
+        let rejected = collector(failing.endpoint, true);
+        let unreachable = collector("http://127.0.0.1:9/v1/logs", true);
 
-        let off_fixture = Fixture::new();
-        let off = drive(&off_fixture, None, &payloads(&off_fixture)).await;
+        let off = drive(&project("off"), Some(&on).filter(|_| false)).await;
+        let exported = drive(&project("on"), Some(&on)).await;
+        let exported_requests = ok.records().len();
+        let not_authorized = drive(&project("denied"), Some(&denied)).await;
+        let failed = drive(&project("rejected"), Some(&rejected)).await;
+        let offline = drive(&project("offline"), Some(&unreachable)).await;
 
-        let on_fixture = Fixture::new();
-        let on_runtime = on_fixture.runtime(&ok_receiver, Some("1"));
-        let on = drive(&on_fixture, Some(&on_runtime), &payloads(&on_fixture)).await;
-
-        let failing_fixture = Fixture::new();
-        let mut failing_runtime = failing_fixture.runtime(&failing_receiver, Some("1"));
-        let stalled = Receiver::start(Reply::Stall).await;
-        failing_runtime.endpoints = ExportEndpoints::at_base(&stalled.base());
-        *failing_runtime.credentials.credential.lock().unwrap() = None;
-        let failing = drive(
-            &failing_fixture,
-            Some(&failing_runtime),
-            &payloads(&failing_fixture),
-        )
-        .await;
-
-        let unmarked_fixture = Fixture::new();
-        let unmarked_runtime = unmarked_fixture.runtime(&ok_receiver, None);
-        let before = ok_receiver.requests().len();
-        let unmarked = drive(
-            &unmarked_fixture,
-            Some(&unmarked_runtime),
-            &payloads(&unmarked_fixture),
-        )
-        .await;
-
-        assert_eq!(off.outputs, on.outputs);
-        assert_eq!(off.outputs, failing.outputs);
-        assert_eq!(off.outputs, unmarked.outputs);
-        assert_eq!(off.seam_calls, on.seam_calls);
-        assert_eq!(off.seam_calls, failing.seam_calls);
-        assert_eq!(off.seam_calls, unmarked.seam_calls);
+        assert_eq!(off, exported);
+        assert_eq!(off, not_authorized);
+        assert_eq!(off, failed);
+        assert_eq!(off, offline);
+        assert_eq!(exported_requests, 6);
+        assert_eq!(ok.records().len(), exported_requests);
+        assert!(!failing.requests().is_empty());
         assert!(off.outputs.iter().any(|output| output.starts_with("err:")));
-        assert_eq!(
-            ok_receiver.requests().len(),
-            before,
-            "an unmarked invocation must not export"
-        );
-        assert!(failing_receiver.requests().is_empty());
-        assert!(stalled.requests().is_empty());
     }
 }

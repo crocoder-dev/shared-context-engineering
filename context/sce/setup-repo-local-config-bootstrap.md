@@ -70,7 +70,7 @@ Setup saves `auth.mode` and `telemetry.enabled` only to the repository's committ
 
 ## Setup login
 
-Interactive setup runs login after the `SCE access` section and before the Claude telemetry migration stage. Claude-target setup removes legacy native telemetry entries regardless of consent (see [legacy removal](telemetry-credential.md#legacy-native-claude-telemetry-removal)). Login never runs for non-interactive, hooks-only, or context-only setup; non-interactive and target-flag runs print a [login reminder](#non-interactive-login-reminder) instead. The login action is decided by `setup_login_action` (`cli/src/services/setup/command.rs`) from the same re-resolved effective policy the `SCE access` section reports, plus the dispatch's `SetupLoginIntent`, not from the prompt answer alone:
+Interactive setup runs login after the `SCE access` section. Login never runs for non-interactive, hooks-only, or context-only setup; non-interactive and target-flag runs print a [login reminder](#non-interactive-login-reminder) instead. The login action is decided by `setup_login_action` (`cli/src/services/setup/command.rs`) from the same re-resolved effective policy the `SCE access` section reports, plus the dispatch's `SetupLoginIntent`, not from the prompt answer alone:
 
 | Effective `auth.mode` | Login intent | Action |
 |---|---|---|
@@ -87,7 +87,6 @@ Interactive setup runs login after the `SCE access` section and before the Claud
   - success: the `sce auth login` text report.
   - optional failure: `SCE login: failed: <fixed UserError message>`, then `Run 'sce auth login' to retry.` Setup still succeeds. An uncatalogued login failure renders the `UnexpectedFailure` message.
 - **Mandatory failure:** setup exits with `UserError::SetupLoginRequired` (`auth.setup_login_required`, `SCE-ERR-RUNTIME`, exit code 4) and keeps the login error as the source. The fixed message says local setup completed and tells the user to run `sce auth login`, then rerun `sce setup`. Installed assets and saved answers are not rolled back.
-- **Claude telemetry migration stage:** with the Claude target selected, setup removes the SCE-owned legacy native entries from user-level Claude settings and then runs the shared preflight. The report is `Claude telemetry: ready; ...` when no visible legacy settings remain, or `Claude telemetry: not ready; ...` with the cause and remediation. Both add the restart prerequisite when entries were removed or the profile is not ready. It never opens `auth.db`, never installs native telemetry, never modifies managed settings, and leaves modified, malformed, symlinked, and read-only files byte-identical. Cleanup failure does not fail setup. Repository authorization is no longer checked during setup. See [Claude telemetry](../cli/claude-telemetry.md).
 
 ### Non-interactive login reminder
 

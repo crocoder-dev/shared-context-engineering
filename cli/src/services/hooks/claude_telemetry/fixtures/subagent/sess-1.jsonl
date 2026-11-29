@@ -1,2 +1,0 @@
-{"type":"user","message":{"role":"user","content":"delegate"}}
-{"type":"assistant","message":{"id":"msg_main","role":"assistant","model":"claude-opus-4-5","content":[{"type":"tool_use","name":"Task"}],"usage":{"input_tokens":10,"output_tokens":20}}}

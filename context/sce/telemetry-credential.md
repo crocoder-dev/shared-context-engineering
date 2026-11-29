@@ -73,11 +73,10 @@ flowchart LR
 
 ## Claude hook export
 
-Claude telemetry is collected and exported by the SCE CLI, not by Claude Code. `sce setup` installs no native OpenTelemetry settings and no `otelHeadersHelper`, and `sce auth telemetry-headers` no longer exists (an unknown `auth` subcommand fails with empty stdout).
+Claude telemetry is collected and exported by the SCE CLI, not by Claude Code. `sce setup` installs no native OpenTelemetry settings and no `otelHeadersHelper`, and `sce auth telemetry-headers` does not exist.
 
-- The generated Claude mutation-scope hook commands carry `SCE_CLAUDE_TELEMETRY_HOOK=1`. After the unchanged mutation-scope decision is fixed, `claude_telemetry::production::production_runtime` builds a runtime for the pinned managed endpoints and the observation runs fail open.
-- The credential is the repository-bound telemetry credential resolved through `auth_command::authorized_repository_credential_with` within `CREDENTIAL_LOOKUP_DEADLINE`, and it is re-resolved immediately before send. The bearer goes only on the pinned client (redirects disabled) and never into settings, state, or logs.
-- Consent, authorization fingerprint, legacy-settings preflight, accounting, and failure semantics: [claude-telemetry.md](../cli/claude-telemetry.md).
+- The `claude-mutation-scope` hook authorizes each observed event with `auth_command::authorized_repository_credential_with` and `load_repository_telemetry_credential` within `CREDENTIAL_LOOKUP_DEADLINE`, and checks expiry with `select_mode`. The bearer goes only on the pinned logs exporter (redirects disabled) and never into settings, state, or logs.
+- The collection state is bound to the repository, workspace, and user of the credential. A different binding discards it. Collection and delivery semantics: [claude-telemetry.md](../cli/claude-telemetry.md).
 
 ## Security boundaries
 
@@ -86,14 +85,3 @@ Claude telemetry is collected and exported by the SCE CLI, not by Claude Code. `
 - Trust boundary: the local OS account. Any process running as the user can read the auth DB key and obtain the token. The token's scope stays telemetry-only, non-renewable, 90-day; local deletion does not revoke it.
 - Token and accessor never appear in errors, logs, or `Debug` output; `TelemetryCredential` and the issuance response redact them, client and storage errors use fixed messages, and auth login's best-effort provisioning warning contains no credential or raw server-response data. The bearer is never written to Claude settings or state.
 - Encryption reuses the auth DB key handling described in [auth-db.md](auth-db.md).
-
-## Legacy native Claude telemetry removal
-
-Earlier setups wrote Claude's native OpenTelemetry `env` block and `otelHeadersHelper = "sce auth telemetry-headers"` into user-level Claude settings. Every Claude-target setup (`--claude`, `--all`, interactive Claude/All) and `sce doctor --fix` now removes those SCE-owned entries regardless of consent.
-
-- Ownership is exact-value matching anchored on `otelHeadersHelper == "sce auth telemetry-headers"`: entries are removed only when every telemetry key present equals the value SCE wrote. The `env` block is dropped only when this removal emptied it.
-- A modified SCE value, an added endpoint, header, or per-signal key beside the anchor, malformed JSON, a symlink, or a read-only file leaves the file byte-identical with a fixed line naming the path and a manual remediation. Files with no SCE entries are never rewritten. Managed settings are never written. Cleanup failure is reported as not ready and does not fail setup.
-- Setup and doctor share the read-only legacy-settings preflight with the runtime gate, and both report the restart prerequisite: close every Claude process that shares the settings before resuming, because a running Claude keeps its native exporter and any token it already holds. A hook refresh or CLI upgrade alone is not a safe migration.
-- Supersedes the global-withdrawal-only removal in [the earlier ADR](../decisions/2026-10-21-claude-telemetry-removal-on-global-withdrawal.md); see [the superseding ADR](../decisions/2026-11-29-claude-telemetry-sce-owned-export.md).
-
-See also: [auth-db.md](auth-db.md), [cli-observability-contract.md](cli-observability-contract.md), [../context-map.md](../context-map.md)

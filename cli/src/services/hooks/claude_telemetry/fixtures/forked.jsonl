@@ -1,4 +1,0 @@
-{"type":"user","message":{"role":"user","content":"parent prompt"}}
-{"type":"assistant","message":{"id":"msg_parent","role":"assistant","model":"claude-opus-4-5","content":[{"type":"text","text":"parent"}],"usage":{"input_tokens":100,"output_tokens":1000}}}
-{"type":"user","message":{"role":"user","content":"FORK-POINT first prompt in the fork"}}
-{"type":"assistant","message":{"id":"msg_fork","role":"assistant","model":"claude-opus-4-5","content":[{"type":"text","text":"fork"}],"usage":{"input_tokens":5,"output_tokens":50}}}

@@ -68,7 +68,6 @@ pub enum HealthProblemKind {
     MutationScopeHealthBlocked,
     MutationScopeHealthInvalid,
     ManagedTelemetryUnavailable,
-    LegacyClaudeTelemetrySettings,
     SceLoginRequired,
     SceLoginUnavailable,
 }

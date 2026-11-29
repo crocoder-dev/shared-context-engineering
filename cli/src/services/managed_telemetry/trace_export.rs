@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt;
 use std::future::Future;
 use std::time::Duration;
 
@@ -7,14 +8,16 @@ use opentelemetry::propagation::TextMapPropagator as _;
 use opentelemetry::trace::{TraceContextExt as _, TracerProvider as _};
 use opentelemetry::{Context, KeyValue};
 use opentelemetry_http::{Bytes, HttpClient, HttpError, Request, Response};
-use opentelemetry_otlp::{LogExporter, SpanExporter, WithExportConfig, WithHttpConfig};
+use opentelemetry_otlp::{
+    ExporterBuildError, LogExporter, SpanExporter, WithExportConfig, WithHttpConfig,
+};
 use opentelemetry_sdk::logs::{
     BatchConfigBuilder as LogBatchConfigBuilder, BatchLogProcessor, SdkLoggerProvider,
 };
 use opentelemetry_sdk::propagation::TraceContextPropagator;
 use opentelemetry_sdk::trace::{BatchConfigBuilder, BatchSpanProcessor, SdkTracerProvider};
 use opentelemetry_sdk::Resource;
-use reqwest::header::{HeaderValue, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::header::{HeaderValue, InvalidHeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use tracing::instrument::WithSubscriber;
 use tracing::{field, Dispatch, Instrument, Span};
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
@@ -161,11 +164,8 @@ impl ManagedTraceTelemetry {
         runtime: tokio::runtime::Handle,
         span_kind: ManagedSpanKind,
     ) -> anyhow::Result<Self> {
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(REQUEST_TIMEOUT)
-            .build()?;
-        let mut telemetry = Self::with_client(bearer, endpoints, runtime, client, span_kind)?;
+        let mut telemetry =
+            Self::with_client(bearer, endpoints, runtime, pinned_http_client()?, span_kind)?;
         if span_kind == ManagedSpanKind::ClaudeHook {
             telemetry.parent_context = extract_parent_context(
                 std::env::var(TRACEPARENT_ENV).ok(),
@@ -182,19 +182,12 @@ impl ManagedTraceTelemetry {
         client: reqwest::Client,
         span_kind: ManagedSpanKind,
     ) -> anyhow::Result<Self> {
-        let mut authorization = HeaderValue::from_str(&bearer.authorization_header_value())?;
-        authorization.set_sensitive(true);
+        let authorization = bearer_authorization(bearer)?;
         let http_client = PinnedBearerClient {
             client: client.clone(),
             runtime: runtime.clone(),
             endpoint: endpoints.traces_endpoint,
             authorization: authorization.clone(),
-        };
-        let log_http_client = PinnedBearerClient {
-            client,
-            runtime,
-            endpoint: endpoints.logs_endpoint,
-            authorization,
         };
         let exporter = SpanExporter::builder()
             .with_http()
@@ -221,12 +214,7 @@ impl ManagedTraceTelemetry {
             .with_resource(resource)
             .with_span_processor(processor)
             .build();
-        let log_exporter = LogExporter::builder()
-            .with_http()
-            .with_http_client(log_http_client)
-            .with_endpoint(endpoints.logs_endpoint)
-            .with_timeout(EXPORT_TIMEOUT)
-            .build()?;
+        let log_exporter = log_exporter(client, runtime, endpoints.logs_endpoint, authorization)?;
         let log_batch_config = LogBatchConfigBuilder::default()
             .with_max_queue_size(BATCH_QUEUE_SIZE)
             .with_max_export_batch_size(BATCH_EXPORT_SIZE)
@@ -337,6 +325,74 @@ impl Telemetry for ManagedTraceTelemetry {
         drop(span);
         result
     }
+}
+
+#[derive(Debug)]
+pub(crate) enum PinnedExporterError {
+    Authorization(InvalidHeaderValue),
+    Build(ExporterBuildError),
+}
+
+impl fmt::Display for PinnedExporterError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Authorization(_) => write!(f, "bearer token is not a valid header value"),
+            Self::Build(error) => write!(f, "OTLP log exporter could not be built: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for PinnedExporterError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Authorization(error) => Some(error),
+            Self::Build(error) => Some(error),
+        }
+    }
+}
+
+/// Builds an OTLP logs exporter bound to one pinned endpoint with a sensitive
+/// bearer header and redirects disabled.
+pub(crate) fn pinned_log_exporter(
+    client: reqwest::Client,
+    bearer: &ManagedBearerToken,
+    endpoint: &'static str,
+    runtime: tokio::runtime::Handle,
+) -> Result<LogExporter, PinnedExporterError> {
+    let authorization = bearer_authorization(bearer).map_err(PinnedExporterError::Authorization)?;
+    log_exporter(client, runtime, endpoint, authorization).map_err(PinnedExporterError::Build)
+}
+
+pub(crate) fn pinned_http_client() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+}
+
+fn bearer_authorization(bearer: &ManagedBearerToken) -> Result<HeaderValue, InvalidHeaderValue> {
+    let mut authorization = HeaderValue::from_str(&bearer.authorization_header_value())?;
+    authorization.set_sensitive(true);
+    Ok(authorization)
+}
+
+fn log_exporter(
+    client: reqwest::Client,
+    runtime: tokio::runtime::Handle,
+    endpoint: &'static str,
+    authorization: HeaderValue,
+) -> Result<LogExporter, ExporterBuildError> {
+    LogExporter::builder()
+        .with_http()
+        .with_http_client(PinnedBearerClient {
+            client,
+            runtime,
+            endpoint,
+            authorization,
+        })
+        .with_endpoint(endpoint)
+        .with_timeout(EXPORT_TIMEOUT)
+        .build()
 }
 
 fn extract_parent_context(

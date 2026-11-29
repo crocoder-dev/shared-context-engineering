@@ -1,4 +1,0 @@
-{"type":"user","promptId":"p0","message":{"role":"user","content":"<command-name>/writing:unslop</command-name>"}}
-{"type":"user","isMeta":true,"promptId":"p0","message":{"role":"user","content":[{"type":"text","text":"Base directory for this skill: /home/u/.claude/skills/unslop\n\n# Unslop"}]}}
-{"type":"assistant","message":{"id":"msg_1","role":"assistant","model":"claude-opus-4-5","content":[{"type":"text","text":"done"}],"usage":{"input_tokens":1,"output_tokens":2}}}
-{"type":"user","isMeta":true,"promptId":"w1","message":{"role":"user","content":"check CI"}}

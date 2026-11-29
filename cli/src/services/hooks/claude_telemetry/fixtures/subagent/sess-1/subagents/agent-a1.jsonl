@@ -1,4 +1,0 @@
-{"type":"user","message":{"role":"user","content":"subagent task"}}
-{"type":"assistant","message":{"id":"msg_sub1","role":"assistant","model":"claude-haiku-4-5","content":[{"type":"tool_use","name":"Read"}],"usage":{"input_tokens":15,"output_tokens":30,"cache_creation_input_tokens":60,"cache_read_input_tokens":200}}}
-{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":"x"}]}}
-{"type":"assistant","message":{"id":"msg_sub2","role":"assistant","model":"claude-haiku-4-5","content":[{"type":"text","text":"done"}],"usage":{"input_tokens":25,"output_tokens":60,"cache_creation_input_tokens":0,"cache_read_input_tokens":300}}}
