@@ -358,7 +358,7 @@ Persist this field in every plan; this is durable plan state, not chat state:
     - `claude_telemetry::attribution` and `fail_open` belong to T03.
   - Context synchronization: synced
 
-- [ ] T03: `Integrate authenticated export and hook observation` (status:todo)
+- [x] T03: `Integrate authenticated export and hook observation` (status:done)
   - Task ID: T03
   - Scope:
     - In:
@@ -371,7 +371,38 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Dependencies: T02
   - Done when: AC1, AC6, and AC7 pass, and no test touches the production endpoint.
   - Verify: `... test --manifest-path cli/Cargo.toml claude_telemetry::gating`; `... claude_telemetry::attribution`; `... claude_telemetry::fail_open`; `... claude_mutation_scope`.
-  - Context synchronization: pending
+  - Completed: 2026-11-29
+  - Files changed:
+    - `cli/Cargo.toml`
+    - `cli/Cargo.lock`
+    - `cli/src/services/hooks/claude_telemetry/mod.rs`
+    - `cli/src/services/hooks/claude_telemetry/{error,gate,hook,preflight,sender}.rs`
+    - `cli/src/services/hooks/claude_telemetry/{gating,attribution,fail_open,hook_support}.rs` (test only)
+    - `cli/src/services/hooks/claude_mutation_scope/lifecycle.rs`
+    - `cli/src/services/hooks/claude_mutation_scope/lifecycle_tests.rs`
+    - `context/plans/claude-sce-owned-telemetry.md`
+  - Result:
+    - `preflight` classifies the user and managed Claude settings read-only and bounded (256 KiB). A visible `sce auth telemetry-headers` helper, or an `env` OTLP endpoint whose host is the collector host, blocks. An unresolvable user path, or an unreadable, malformed, non-object, or oversized file, also blocks. Absent files and unrelated user-owned settings are clean.
+    - `gate::TelemetryRuntime::authorize` runs in this order: activation marker (`SCE_CLAUDE_TELEMETRY_HOOK=1`), `CLAUDE_PROJECT_DIR` Git root, preflight, effective access policy (`telemetry_enabled`, no validation errors), `repository_id_for`, and the repository-bound credential through a `CredentialSource`. It derives the authorization fingerprint from the repository identity, the credential's user and workspace binding, and each loaded config file's path, length, and mtime. `recheck` re-resolves the credential just before send.
+    - `sender::OtlpSender` posts prebuilt protobuf traces and metrics with a sensitive bearer header, redirects disabled, connect (1 s) and request (2 s) timeouts, a 3 s total budget, and a 4 MiB per-request cap. Endpoints are injected; `ExportEndpoints::managed()` exists but no code path constructs a production runtime.
+    - `hook::observe_hook` maps the raw hook payload to `observe::HookEvent`. On any gate failure it deletes the session state and sends nothing. Every error is logged at debug level through the supplied logger and swallowed.
+    - `claude_mutation_scope::lifecycle::run_claude_mutation_scope_observed` runs the unchanged mutation-scope decision first, then the observation, and returns the decision's result. The production entry point passes `None`, so production export stays off.
+    - `error::TelemetryError` is the typed error for every gate, observe, and send failure.
+  - Verify outcomes:
+    - `claude_telemetry::gating`: passed (10 tests).
+    - `claude_telemetry::attribution`: passed (6 tests).
+    - `claude_telemetry::fail_open`: passed (7 tests).
+    - `claude_mutation_scope`: passed (40 tests), including the golden test that compares hook outputs and seam calls with telemetry off, on, failing, and unmarked.
+    - `claude_telemetry::` (123 tests), `clippy --all-targets -- -D warnings`, and `cargo fmt --check`: clean.
+  - Context impact: minor. New internal gate, sender, and hook-observation modules exist and are inactive in production; `context/cli/claude-telemetry.md` is created later per the plan's Context sync list.
+  - Deviations and assumptions:
+    - `prost = "0.14"` is a new direct dependency. It was already in `Cargo.lock` at 0.14.4, and `opentelemetry-proto` does not re-export it, so it is required to encode the planned `opentelemetry-proto` messages.
+    - The test-only injection seam is the `TelemetryRuntime` struct, which carries the endpoints, state root, activation marker, settings paths, global config path, HTTP client, and `CredentialSource`. No environment variable can redirect export.
+    - `hook` parses the raw payload itself because the mutation-scope parser drops `transcript_path` and subagent fields. `PermissionDenied`, `WorktreeRemove`, and `SessionStart` are not observed and do not touch state.
+    - Preflight inspects only the user and managed settings files through the existing path resolution; project-level and environment layers are out of scope, per the plan.
+    - Skill name for tool spans comes from `tool_input.skill` on the `Skill` tool.
+    - The runtime telemetry call takes the lock inside `observe` (bounded to 1.5 s) and sends after it is released.
+  - Context synchronization: synced
 
 - [ ] T04: `Validate real Claude telemetry parity` (status:todo)
   - Task ID: T04

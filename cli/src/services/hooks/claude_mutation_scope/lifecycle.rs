@@ -24,6 +24,11 @@ use super::{
 
 pub(super) const ACTOR_KIND_CLAUDE_CODE: &str = "claude_code";
 
+use crate::services::hooks::claude_telemetry::gate::{
+    AuthDbCredentials, CredentialSource, TelemetryRuntime,
+};
+use crate::services::hooks::claude_telemetry::hook::observe_hook;
+
 const CLAUDE_PROJECT_DIR_ENV: &str = "CLAUDE_PROJECT_DIR";
 
 pub(super) const FAIL_CLOSED_DENY_REASON: &str =
@@ -105,15 +110,45 @@ pub(crate) async fn run_claude_mutation_scope_from_payload<
 
     let project_dir = std::env::var(CLAUDE_PROJECT_DIR_ENV).ok();
 
-    run_claude_mutation_scope_from_payload_with_resolver(
+    run_claude_mutation_scope_observed(
         stdin_payload,
         logger,
         project_dir.as_deref(),
         &resolve_git_dir_fn,
         &model_state_resolver,
         &seam_fn,
+        None::<&TelemetryRuntime<AuthDbCredentials>>,
     )
     .await
+}
+
+/// Runs the mutation-scope decision first, then the fail-open telemetry
+/// observation; the returned decision never depends on telemetry.
+pub(super) async fn run_claude_mutation_scope_observed<
+    L: crate::services::observability::traits::Logger,
+    C: CredentialSource,
+>(
+    stdin_payload: &str,
+    logger: Option<&L>,
+    project_dir: Option<&str>,
+    resolve_git_dir: &impl std::ops::AsyncFn(&str) -> Result<PathBuf>,
+    model_state_resolver: &impl std::ops::AsyncFn(&Path, &ClaudeModelEvidence) -> Result<Option<String>>,
+    seam: &impl std::ops::AsyncFn(&Path, &str, Option<&L>) -> Result<String>,
+    telemetry: Option<&TelemetryRuntime<C>>,
+) -> Result<String> {
+    let result = run_claude_mutation_scope_from_payload_with_resolver(
+        stdin_payload,
+        logger,
+        project_dir,
+        resolve_git_dir,
+        model_state_resolver,
+        seam,
+    )
+    .await;
+    if let Some(runtime) = telemetry {
+        observe_hook(runtime, stdin_payload, project_dir, logger).await;
+    }
+    result
 }
 
 pub(super) async fn run_claude_mutation_scope_from_payload_with_resolver<

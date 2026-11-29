@@ -1,10 +1,10 @@
 # Claude telemetry reconstruction
 
-The `claude-sce-owned-telemetry` plan replaces Claude Code's native OpenTelemetry export with telemetry that the SCE CLI reconstructs from hook payloads and transcripts. This file records the parts that exist today. Later tasks of the plan extend it with export, gating, and the cutover record.
+The `claude-sce-owned-telemetry` plan replaces Claude Code's native OpenTelemetry export with telemetry that the SCE CLI reconstructs from hook payloads and transcripts. This file records the parts that exist today. Later tasks of the plan extend it with the parity record, the cutover record, and production activation.
 
 ## Current state
 
-The module `cli/src/services/hooks/claude_telemetry/` holds the pure core of the reconstruction. It has no callers, sends nothing, and performs no authorization. It is registered with `#[allow(dead_code)]` until the gate, sender, and hook wiring tasks consume it.
+The module `cli/src/services/hooks/claude_telemetry/` holds the reconstruction core, the authorization gate, the sender, and the hook entry point. The hook call exists in `sce hooks claude-mutation-scope`, but production never builds a `TelemetryRuntime`, so nothing is exported outside tests. The module is registered with `#[allow(dead_code)]` until production activation.
 
 | Module | Owns |
 |---|---|
@@ -13,6 +13,11 @@ The module `cli/src/services/hooks/claude_telemetry/` holds the pure core of the
 | `state` | Per-session accounting state, its lock, and its file modes |
 | `otlp` | Deterministic span and metric request builders and the attribute allowlist |
 | `observe` | Applying one hook event to state and returning the requests to send |
+| `preflight` | Read-only check for visible legacy SCE native telemetry settings |
+| `gate` | Activation marker, consent and authorization gate, and the authorization fingerprint |
+| `sender` | Bearer-authenticated OTLP posting with fixed timeouts and size cap |
+| `hook` | Payload parsing and the fail-open `observe_hook` entry point |
+| `error` | `TelemetryError`, the typed error for every gate, observe, and send failure |
 
 ```mermaid
 flowchart LR
@@ -24,6 +29,36 @@ flowchart LR
   Otlp --> Out[Observation: traces + metrics]
   Observe -->|save checkpoint| State
 ```
+
+## Gate, sender, and hook entry
+
+`observe_hook` runs after the mutation-scope decision and its output are fixed. It returns nothing, logs every error at debug level through the existing logger, and never changes the hook result. `run_claude_mutation_scope_observed` composes the two steps. The production entry point passes no `TelemetryRuntime`, so it observes nothing.
+
+`TelemetryRuntime` carries every input the gate and sender need: endpoints, state root, activation marker, settings paths, global config path, HTTP client, and a `CredentialSource`. Tests inject all of them. No environment variable redirects export.
+
+The gate runs in this order. Any failure deletes the session state, sends nothing, and stops the event.
+
+1. The activation marker `SCE_CLAUDE_TELEMETRY_HOOK` must equal `1`. An unmarked invocation observes nothing.
+2. The `CLAUDE_PROJECT_DIR` Git root must exist. Identity never comes from the event `cwd`.
+3. The legacy-settings preflight must be clean.
+4. The effective access policy must enable telemetry and have no validation errors.
+5. `repository_id_for` must resolve the repository identity.
+6. The repository-bound credential must resolve within the credential lookup deadline.
+
+The authorization fingerprint hashes the repository identity, the credential's user and workspace binding, and the path, length, and mtime of each loaded config file. A mismatch deletes the state, and the session baselines at the next `UserPromptSubmit`. The credential is resolved again just before send. A failure there drops the measurement.
+
+The preflight reads the user and managed Claude settings files, at most 256 KiB each. These cases block:
+
+- A visible `sce auth telemetry-headers` helper.
+- An `env` OTLP endpoint on the collector host.
+- An unresolvable user settings path.
+- An unreadable, malformed, non-object, or oversized file.
+
+Absent files and unrelated user-owned settings do not block.
+
+`OtlpSender` posts protobuf with a sensitive `Authorization: Bearer` header. It disables redirects, uses a 1 s connect timeout and a 2 s request timeout, and enforces a 3 s total budget and a 4 MiB cap per request. It never retries. Traces and metrics travel in separate requests.
+
+`hook` reads `transcript_path`, `agent_id`, `agent_type`, and `tool_input.skill` from the raw payload, because the mutation-scope parser drops them. It observes `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `SubagentStart`, `SubagentStop`, `Stop`, `StopFailure`, and `SessionEnd`. Other events touch no state.
 
 ## Session state (`state`)
 
@@ -97,4 +132,4 @@ The transcript rules, billing-mode precedence, and test fixtures are ported from
 ## Related context
 
 - [Claude model resolver](../sce/claude-model-resolver.md) owns the transcript bounds and subagent path derivation that `usage` reuses.
-- [Claude mutation-scope integration](claude-mutation-scope-integration.md) owns the hook command that later tasks extend with observation.
+- [Claude mutation-scope integration](claude-mutation-scope-integration.md) owns the hook command that calls `observe_hook` after its decision.

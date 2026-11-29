@@ -3623,6 +3623,7 @@ dependencies = [
  "opentelemetry-proto",
  "opentelemetry_sdk",
  "owo-colors 4.3.0",
+ "prost",
  "quint-connect",
  "rand 0.8.6",
  "reqwest",
