@@ -1,15 +1,61 @@
 # Claude telemetry reconstruction
 
-The `claude-sce-owned-telemetry` plan replaces Claude Code's native OpenTelemetry export with telemetry that the SCE CLI reconstructs from hook payloads and transcripts. This file records the parts that exist today. Later tasks of the plan extend it with state, spans, export, gating, and the cutover record.
+The `claude-sce-owned-telemetry` plan replaces Claude Code's native OpenTelemetry export with telemetry that the SCE CLI reconstructs from hook payloads and transcripts. This file records the parts that exist today. Later tasks of the plan extend it with export, gating, and the cutover record.
 
 ## Current state
 
-Only two pure building blocks exist. They have no callers, send nothing, and read no state. The module `cli/src/services/hooks/claude_telemetry/` is registered with `#[allow(dead_code)]` until the next task consumes it.
+The module `cli/src/services/hooks/claude_telemetry/` holds the pure core of the reconstruction. It has no callers, sends nothing, and performs no authorization. It is registered with `#[allow(dead_code)]` until the gate, sender, and hook wiring tasks consume it.
 
 | Module | Owns |
 |---|---|
 | `usage` | Reading token usage from a Claude transcript window |
 | `pricing` | List-price cost estimates and billing-mode detection |
+| `state` | Per-session accounting state, its lock, and its file modes |
+| `otlp` | Deterministic span and metric request builders and the attribute allowlist |
+| `observe` | Applying one hook event to state and returning the requests to send |
+
+```mermaid
+flowchart LR
+  Event[HookEvent + Context] --> Observe[observe]
+  Observe -->|lock + load| State[state]
+  Observe --> Usage[usage window]
+  Usage --> Pricing[pricing]
+  Observe --> Otlp[otlp builders]
+  Otlp --> Out[Observation: traces + metrics]
+  Observe -->|save checkpoint| State
+```
+
+## Session state (`state`)
+
+State lives at `<state_root>/sce/claude-telemetry/<session_id>/state.json`. Directories have mode `0700` and files have mode `0600`.
+
+- A session id must match `[A-Za-z0-9_-]{1,128}`. Any other id is rejected before any path is built.
+- Every read-modify-write holds an advisory file lock with a bounded wait. A lock timeout skips the event.
+- A write goes to a temporary file in the same directory and replaces the state file by rename.
+- State larger than 1 MiB, malformed state, and state with another schema version are deleted and reported as discarded.
+- State holds the authorization fingerprint, the baseline time, the main-transcript checkpoint (offset and last record time), the bounded counted-key set, the open turn, open tool entries, open subagent entries with their own checkpoints, and covered active intervals. Caps bound each collection.
+- State older than seven days is expired. A `UserPromptSubmit` removes expired state of other sessions.
+
+## Observation (`observe`)
+
+`observe` takes a typed `HookEvent`, a `Context` with the session id, transcript path, repository identity, fingerprint, billing mode, and an injected clock, and a `StateStore`. It returns an `Observation` with an optional trace request and an optional metrics request.
+
+- `UserPromptSubmit` with no valid state creates a baseline at the transcript end and opens a turn. With an open turn, it first closes that turn up to its last counted record, then opens the next turn.
+- `Stop`, `StopFailure`, and `SessionEnd` read the window from the checkpoint, advance the checkpoint, and close the open turn. `SessionEnd` then deletes the state. Events without state never create files.
+- `SubagentStart` records a subagent only when session state exists. Its baseline is the current end of its transcript, and it records the parent trace and span. `SubagentStop` accounts the subagent from its own checkpoint. A subagent without an observed start is not accounted.
+- A fingerprint mismatch or expired state deletes the state. At `UserPromptSubmit` the session then baselines at once. Other events export nothing.
+- An empty window emits no metric points. Tool spans wait in state until the next completion of their turn or subagent.
+- An offset beyond the transcript end deletes the state. A missing transcript leaves the state unchanged.
+
+## OTLP shape (`otlp`)
+
+- Span and trace ids derive from SHA-256 over the session id, turn sequence, tool use id, and agent id. The same state yields the same requests.
+- Each turn is one trace. Spans are a `claude_code.turn` root, `chat <model>` children that alone carry token attributes and have zero duration, `execute_tool <name>` spans with `Error` status on failure, and `invoke_agent <type>` subagent spans.
+- Metrics are delta, monotonic sums: `claude_code.token.usage` (`tokens`, `type` is `input`, `output`, `cacheRead`, or `cacheCreation`, plus `model`), `claude_code.cost.usage` (`USD`, with `sce.cost.basis` and `sce.cost.coverage`), and `claude_code.active_time.total` (`s`, `type=cli` only).
+- Point `start_time` is the previous checkpoint record time or the baseline time. Point `time` is the last counted record time.
+- Active time is the union of closed turn and subagent intervals. An interval already covered is not counted twice.
+- Every attribute passes through one allowlist. Keys outside it are dropped. No prompt, response, tool input, tool output, or path content is exported or stored.
+- The plan does not emit line, commit, edit-decision, or `type=user` metrics.
 
 ## Usage window (`usage`)
 

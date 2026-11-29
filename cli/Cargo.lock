@@ -3620,6 +3620,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-http",
  "opentelemetry-otlp",
+ "opentelemetry-proto",
  "opentelemetry_sdk",
  "owo-colors 4.3.0",
  "quint-connect",

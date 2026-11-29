@@ -297,7 +297,7 @@ Persist this field in every plan; this is durable plan state, not chat state:
     - Prices for models other than `claude-haiku-4-5` and `claude-opus-5` come from published list prices and are not independently verified against a real span; unlisted models are `incomplete`.
   - Context synchronization: synced
 
-- [ ] T02: `Correlate Claude events and construct telemetry` (status:todo)
+- [x] T02: `Correlate Claude events and construct telemetry` (status:done)
   - Task ID: T02
   - Scope:
     - In:
@@ -316,7 +316,47 @@ Persist this field in every plan; this is durable plan state, not chat state:
     - Path-traversal session IDs are rejected.
     - File modes are asserted.
   - Verify: `... test --manifest-path cli/Cargo.toml claude_telemetry::accounting`; `... claude_telemetry::spans`; `... claude_telemetry::metrics`; `... claude_telemetry::privacy`.
-  - Context synchronization: pending
+  - Completed: 2026-11-29
+  - Files changed:
+    - `cli/Cargo.toml`
+    - `cli/Cargo.lock`
+    - `cli/src/services/hooks/claude_telemetry/mod.rs`
+    - `cli/src/services/hooks/claude_telemetry/state.rs`
+    - `cli/src/services/hooks/claude_telemetry/otlp.rs`
+    - `cli/src/services/hooks/claude_telemetry/observe.rs`
+    - `cli/src/services/hooks/claude_telemetry/test_support.rs` (test only)
+    - `cli/src/services/hooks/claude_telemetry/{accounting,spans,metrics,privacy}.rs` (test only)
+    - `context/plans/claude-sce-owned-telemetry.md`
+  - Result:
+    - `state` keeps per-session JSON state under `<state_root>/sce/claude-telemetry/<session_id>/`, with directories `0700` and files `0600`.
+      - Access goes through a bounded-wait advisory file lock, and writes use an atomic tmp-and-rename.
+      - Session IDs are restricted to `[A-Za-z0-9_-]{1,128}`.
+      - Corrupt, oversized, or wrong-version state is deleted and reported as `Discarded`.
+      - A TTL sweep of other sessions' expired state runs on `UserPromptSubmit`.
+    - `otlp` builds `opentelemetry-proto` trace and metrics requests with SHA-256-derived deterministic trace and span IDs and one attribute allowlist.
+      - Metrics are `claude_code.token.usage` (`tokens`), `claude_code.cost.usage` (`USD`, with `sce.cost.basis` and `sce.cost.coverage`), and `claude_code.active_time.total` (`type=cli`, `s`).
+      - All are delta, monotonic sums.
+    - `observe` applies a typed `HookEvent` to state and returns `Observation { traces, metrics }`.
+      - It covers baseline, completion on `Stop`, `StopFailure`, `SessionEnd`, and interrupted-turn close on the next `UserPromptSubmit`.
+      - It also covers subagent start and stop with their own checkpoints, tool spans, the fingerprint and TTL checks, and active-interval union accounting.
+    - `opentelemetry-proto =0.33.1` is now a direct dependency with `gen-tonic-messages`, `trace`, and `metrics`.
+  - Verify outcomes:
+    - `claude_telemetry::accounting`: passed (21 tests).
+    - `claude_telemetry::spans`: passed (6 tests).
+    - `claude_telemetry::metrics`: passed (12 tests).
+    - `claude_telemetry::privacy`: passed (4 tests).
+    - `claude_telemetry::usage` (31) and `claude_telemetry::pricing` (17): still passed.
+    - `clippy --all-targets -- -D warnings` and `cargo fmt --check`: clean.
+  - Context impact: minor. New internal, unwired modules; `context/cli/claude-telemetry.md` is created later per the Context sync list.
+  - Deviations and assumptions:
+    - `observe` takes its own `HookEvent` enum because the existing mutation-scope parser drops `transcript_path` and subagent fields. T03 maps parsed hooks onto it.
+    - Tool spans are recorded in state and emitted at the next completion. Tools delegated to a subagent are emitted at that subagent's `SubagentStop`.
+    - A fingerprint mismatch or expiry observed at `UserPromptSubmit` baselines immediately. A corrupt or discarded state at `UserPromptSubmit` exports nothing and baselines at the following one, per the failure table.
+    - A syntax error in a transcript leaves the checkpoint before the broken record, so later windows stay empty (accepted undercount).
+    - The test-helper `point_id` / `record_hash` formula follows the plan's description of the transformer. The `control-plane` transformer source was not read, per the scope boundary, so exact hash parity is unverified.
+    - Chat spans use the last counted record timestamp for both start and end, so they have zero duration.
+    - `claude_telemetry::attribution` and `fail_open` belong to T03.
+  - Context synchronization: synced
 
 - [ ] T03: `Integrate authenticated export and hook observation` (status:todo)
   - Task ID: T03
