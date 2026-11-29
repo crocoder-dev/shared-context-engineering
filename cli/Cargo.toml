@@ -30,7 +30,8 @@ anyhow = "1"
 base64 = "=0.22.1"
 chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
-turso = { version = "0.8.1" }
+# Turso's default `fts` feature (Tantivy) is unused; `mimalloc` stays because Turso installs it as the global allocator.
+turso = { version = "0.8.1", default-features = false, features = ["mimalloc"] }
 clap_complete = "4"
 dirs = "6"
 hmac = "0.13"
@@ -42,7 +43,8 @@ owo-colors = { version = "4", features = ["supports-colors"] }
 rand = { version = "0.8", default-features = false, features = ["std", "std_rng"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "form", "rustls"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# `raw_value` matches the feature set the `quint-connect` dev-dependency enables, so build and test share one dependency graph.
+serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.11"
 tokio = { version = "1", default-features = false, features = ["rt", "io-util", "sync", "time", "macros", "rt-multi-thread", "process", "fs"] }
 toml = "0.9"
@@ -89,3 +91,10 @@ pedantic = { level = "deny" }
 
 [workspace.lints.rust]
 warnings = "deny"
+
+[profile.dev]
+debug = "line-tables-only"
+incremental = true
+
+[profile.dev.package."*"]
+debug = false
