@@ -29,7 +29,14 @@ if [ ! -x "${producer}" ]; then
   exit 1
 fi
 
-tmp_root="$(mktemp -d "${TMPDIR:-/tmp}/sce-cli-generated-input.XXXXXX")"
+# Cargo fingerprints the handoff path and file mtimes through build.rs, so the
+# handoff lives at a stable path and is only replaced when its content changes;
+# a fresh path per run would recompile and relink the CLI on every invocation.
+handoff_parent="${repo_root}/cli/target"
+handoff_root="${handoff_parent}/sce-generated-input"
+mkdir -p "${handoff_parent}"
+
+tmp_root="$(mktemp -d "${handoff_parent}/.sce-generated-input.XXXXXX")"
 cleanup() {
   rm -rf "${tmp_root}"
 }
@@ -41,8 +48,14 @@ trap 'exit 143' TERM
 generated_input_root="${tmp_root}/generated-input"
 "${producer}" "${repo_root}" "${generated_input_root}"
 
-printf 'Prepared temporary CLI generated-input handoff at %s\n' "${generated_input_root}"
+if diff -r -q "${generated_input_root}" "${handoff_root}" >/dev/null 2>&1; then
+  printf 'Reusing unchanged CLI generated-input handoff at %s\n' "${handoff_root}"
+else
+  rm -rf "${handoff_root}"
+  mv "${generated_input_root}" "${handoff_root}"
+  printf 'Prepared CLI generated-input handoff at %s\n' "${handoff_root}"
+fi
 (
   cd "${repo_root}"
-  SCE_CLI_GENERATED_INPUT_DIR="${generated_input_root}" cargo "$@"
+  SCE_CLI_GENERATED_INPUT_DIR="${handoff_root}" cargo "$@"
 )
