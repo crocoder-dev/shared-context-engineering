@@ -20,8 +20,8 @@ use crate::services::managed_telemetry::{select_mode, ManagedTelemetryMode};
 use crate::services::observability::traits::NoopLogger;
 use crate::services::telemetry_credential_storage::{TelemetryCredential, TelemetryIdentity};
 
-use super::checkpoint::{Binding, CollectionState, Cursor, SessionFiles, StoredState};
-use super::export::{Scope, MAX_REQUEST_BYTES};
+use super::checkpoint::{Binding, CollectionState, Cursor, SessionFiles};
+use super::export::{encoded_size, request_budget, Scope, MAX_REQUEST_BYTES};
 use super::hook::{
     observe_hook, Authorization, Collector, LIFECYCLE_EVENT, MAX_RECORDS_PER_EXPORT,
 };
@@ -277,15 +277,8 @@ impl Session {
             .join(format!("{SESSION}.json"))
     }
 
-    fn stored(&self) -> Option<StoredState> {
-        serde_json::from_slice(&fs::read(self.state_file()).ok()?).ok()
-    }
-
     fn state(&self) -> Option<CollectionState> {
-        match self.stored()? {
-            StoredState::Collecting(state) => Some(state),
-            StoredState::Invalidated { .. } => None,
-        }
+        serde_json::from_slice(&fs::read(self.state_file()).ok()?).ok()
     }
 
     fn files(&self) -> SessionFiles {
@@ -481,10 +474,7 @@ async fn unauthorized_hooks_export_nothing_and_invalidate_under_the_kept_lock() 
         .hook(&session.denied(&receiver), "Stop", &json!({}))
         .await;
     assert_eq!(receiver.requests().len(), exported);
-    assert!(matches!(
-        session.stored(),
-        Some(StoredState::Invalidated { .. })
-    ));
+    assert!(!session.state_file().exists());
 
     session
         .hook(
@@ -501,14 +491,56 @@ async fn unauthorized_hooks_export_nothing_and_invalidate_under_the_kept_lock() 
     session
         .hook(&session.collector(&receiver), "SessionEnd", &json!({}))
         .await;
-    assert!(session.stored().is_none());
+    assert!(session.state().is_none());
     assert!(lock.exists());
     #[cfg(unix)]
     assert_eq!(inode(), lock_inode, "the lock file is never unlinked");
 }
 
+fn spawn_denied(session: &Arc<Session>, receiver: &Receiver) -> tokio::task::JoinHandle<()> {
+    let session = Arc::clone(session);
+    let endpoint = receiver.endpoint;
+    tokio::spawn(async move {
+        let collector = Collector {
+            client: loopback_client(),
+            state_root: session.state_root.clone(),
+            logs_endpoint: endpoint,
+            authorize: async |_: &Path| Err(TelemetryError::TelemetryDisabled),
+        };
+        session.hook(&collector, "PreToolUse", &json!({})).await;
+    })
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn invalidation_waits_for_an_in_flight_collection_and_blocks_older_authorizations() {
+async fn a_denial_racing_the_first_checkpoint_waits_for_it_and_removes_it() {
+    let receiver = Receiver::start(Reply::Ok).await;
+    let session = Arc::new(Session::new());
+    let files = session.files();
+    let creating = files.lock(Duration::from_secs(1)).unwrap();
+
+    let denied = spawn_denied(&session, &receiver);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !denied.is_finished(),
+        "a denial never skips a checkpoint that is being created"
+    );
+    creating
+        .save(&CollectionState {
+            binding: binding(REPOSITORY, "workspace-1", "user-1"),
+            not_before_unix_ms: 0,
+            main: Cursor::default(),
+            subagents: BTreeMap::new(),
+        })
+        .unwrap();
+    drop(creating);
+    denied.await.unwrap();
+
+    assert!(session.state().is_none());
+    assert!(receiver.requests().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn authorization_is_serialized_with_denials_under_the_session_lock() {
     let receiver = Receiver::start(Reply::Ok).await;
     let session = Arc::new(Session::new());
     session
@@ -520,51 +552,52 @@ async fn invalidation_waits_for_an_in_flight_collection_and_blocks_older_authori
         .await;
     append(&session.transcript, &assistant("msg_1", 1, 1));
 
-    let files = session.files();
-    let held = files.lock(Duration::from_secs(1)).unwrap();
-    let in_flight = held.load();
-    let denied = {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let authorized = {
         let session = Arc::clone(&session);
         let endpoint = receiver.endpoint;
+        let (entered, release) = (Arc::clone(&entered), Arc::clone(&release));
         tokio::spawn(async move {
             let collector = Collector {
                 client: loopback_client(),
                 state_root: session.state_root.clone(),
                 logs_endpoint: endpoint,
-                authorize: async |_: &Path| Err(TelemetryError::TelemetryDisabled),
+                authorize: async move |_: &Path| {
+                    entered.notify_one();
+                    release.notified().await;
+                    Ok(authorization_for(REPOSITORY))
+                },
             };
-            session.hook(&collector, "PreToolUse", &json!({})).await;
+            session.hook(&collector, "Stop", &json!({})).await;
         })
     };
+    entered.notified().await;
+    let denied = spawn_denied(&session, &receiver);
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(!denied.is_finished(), "invalidation waits for the lock");
-    held.save(&in_flight.unwrap()).unwrap();
-    drop(held);
+    assert!(
+        !denied.is_finished(),
+        "a denial cannot interleave with an authorization in progress"
+    );
+    release.notify_one();
+    authorized.await.unwrap();
     denied.await.unwrap();
     assert!(
-        matches!(session.stored(), Some(StoredState::Invalidated { .. })),
-        "an in-flight save cannot restore invalidated state"
+        session.state().is_none(),
+        "an older authorization cannot restore state after a denial"
     );
 
-    let future = chrono::Utc::now().timestamp_millis() + 60_000;
-    files
-        .lock(Duration::from_secs(1))
-        .unwrap()
-        .save(&StoredState::Invalidated { at_unix_ms: future })
-        .unwrap();
-    let before = receiver.requests().len();
-    session
-        .hook(&session.collector(&receiver), "Stop", &json!({}))
-        .await;
-    assert_eq!(
-        receiver.requests().len(),
-        before,
-        "an authorization older than the invalidation exports nothing"
-    );
-    assert_eq!(
-        session.stored(),
-        Some(StoredState::Invalidated { at_unix_ms: future })
-    );
+    append(&session.transcript, &assistant("msg_2", 1, 1));
+    let collector = session.collector(&receiver);
+    session.hook(&collector, "Stop", &json!({})).await;
+    append(&session.transcript, &assistant("msg_3", 1, 1));
+    session.hook(&collector, "Stop", &json!({})).await;
+    let messages: Vec<_> = receiver
+        .events(USAGE_EVENT)
+        .iter()
+        .filter_map(|record| text(record, "claude_code.message.id"))
+        .collect();
+    assert_eq!(messages, ["msg_1", "msg_3"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -585,7 +618,7 @@ async fn session_end_waits_for_the_lock_before_removing_state() {
     );
     drop(held);
     session.hook(&collector, "SessionEnd", &json!({})).await;
-    assert!(session.stored().is_none());
+    assert!(session.state().is_none());
     assert!(session.state_file().with_extension("lock").exists());
 }
 
@@ -709,6 +742,7 @@ fn read_with(path: &Path, binding: &Binding, cursor: Cursor) -> (Vec<LogRecord>,
         read_bytes: u64::MAX,
         records: usize::MAX,
         request_bytes: usize::MAX,
+        record_bytes: usize::MAX,
     };
     let mut records = Vec::new();
     let source = Source {
@@ -1304,6 +1338,59 @@ async fn requests_stay_within_the_size_and_record_limits_without_skipping_record
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_that_cannot_fit_beside_the_lifecycle_never_blocks_later_records() {
+    let receiver = Receiver::start(Reply::Ok).await;
+    let session = Session::new();
+    let collector = session.collector(&receiver);
+    session
+        .hook(&collector, "UserPromptSubmit", &json!({}))
+        .await;
+
+    let iteration = json!({"type": "message", "input_tokens": 1, "output_tokens": 1});
+    let oversized = |count: usize, model_len: usize| {
+        json!({"type": "assistant", "timestamp": now_rfc3339(),
+               "message": {"id": "msg_oversized", "model": "m".repeat(model_len),
+                           "usage": {"input_tokens": 1, "iterations": vec![iteration.clone(); count]}}})
+        .to_string()
+    };
+    let probe = session.transcript.with_extension("probe");
+    let measure = |line: &str| {
+        fs::write(&probe, format!("{line}\n")).unwrap();
+        read_all(&probe).0.first().map_or(usize::MAX, encoded_size)
+    };
+    let (mut count, mut above) = (1, request_budget() / 16);
+    while above - count > 1 {
+        let middle = count.midpoint(above);
+        if measure(&oversized(middle, 1)) <= request_budget() - 130 {
+            count = middle;
+        } else {
+            above = middle;
+        }
+    }
+    let line = oversized(count, request_budget() - 60 - measure(&oversized(count, 1)));
+    let size = measure(&line);
+    assert!(
+        size <= request_budget() && size > request_budget() - 100,
+        "fits an empty request but not beside a lifecycle record: {size}"
+    );
+
+    append(&session.transcript, &line);
+    append(&session.transcript, &assistant("msg_after", 1, 1));
+    session.hook(&collector, "Stop", &json!({})).await;
+
+    let messages: Vec<_> = receiver
+        .events(USAGE_EVENT)
+        .iter()
+        .filter_map(|record| text(record, "claude_code.message.id"))
+        .collect();
+    assert_eq!(messages, ["msg_after"]);
+    assert_eq!(
+        session.state().unwrap().main.offset,
+        fs::metadata(&session.transcript).unwrap().len()
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_hooks_keep_state_valid_and_lose_no_records() {
     let receiver = Receiver::start(Reply::Ok).await;
@@ -1363,7 +1450,7 @@ async fn concurrent_hooks_keep_state_valid_and_lose_no_records() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_held_lock_still_exports_the_lifecycle_observation() {
+async fn a_held_lock_drops_lifecycle_and_collecting_observations() {
     let receiver = Receiver::start(Reply::Ok).await;
     let session = Session::new();
     let collector = session.collector(&receiver);
@@ -1375,11 +1462,11 @@ async fn a_held_lock_still_exports_the_lifecycle_observation() {
 
     let files = session.files();
     let held = files.lock(Duration::from_secs(1)).unwrap();
+    session.hook(&collector, "PreToolUse", &json!({})).await;
     session.hook(&collector, "Stop", &json!({})).await;
     drop(held);
 
-    assert_eq!(receiver.records().len(), 2);
-    assert!(receiver.events(USAGE_EVENT).is_empty());
+    assert_eq!(receiver.records().len(), 1);
     assert_eq!(session.state().unwrap(), before);
 }
 
@@ -1397,8 +1484,8 @@ async fn session_end_removes_state_and_unobserved_events_send_nothing() {
         .hook(&collector, "UserPromptSubmit", &json!({}))
         .await;
     session.hook(&collector, "SessionEnd", &json!({})).await;
-    assert!(session.stored().is_none());
+    assert!(session.state().is_none());
     session.hook(&collector, "SessionEnd", &json!({})).await;
-    assert!(session.stored().is_none());
+    assert!(session.state().is_none());
     assert_eq!(receiver.records().len(), 3);
 }

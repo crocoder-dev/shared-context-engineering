@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use opentelemetry_proto::tonic::logs::v1::LogRecord;
 use serde_json::{Map, Value};
@@ -18,17 +18,15 @@ use crate::services::managed_telemetry::{
 use crate::services::observability::traits::Logger;
 use crate::services::telemetry_credential_storage::load_repository_telemetry_credential;
 
-use super::checkpoint::{Binding, CollectionState, SessionFiles, StoredState, LOCK_TIMEOUT};
+use super::checkpoint::{Binding, CollectionState, SessionFiles, LOCK_TIMEOUT};
 use super::error::TelemetryError;
 use super::export::{
     encoded_size, export, name_field, request_budget, text, token_field, FieldRule, Scope,
-    EXPORT_BUDGET,
 };
 use super::transcript::{end_cursor, read_source, Budget, Source, MAX_READ_BYTES};
 
 pub(super) const LIFECYCLE_EVENT: &str = "claude_code.hook";
 pub(super) const MAX_RECORDS_PER_EXPORT: usize = 512;
-const INVALIDATION_LOCK_TIMEOUT: Duration = EXPORT_BUDGET.saturating_add(LOCK_TIMEOUT);
 const SKIPPED_EVENT_ID: &str = "sce.claude_telemetry.skipped";
 const SKILL_TOOL: &str = "Skill";
 
@@ -206,16 +204,23 @@ where
         return Ok(());
     };
     let files = SessionFiles::new(&collector.state_root, &input.session_id)?;
-    let authorization_started = unix_millis();
-    let authorization = match project_dir.and_then(|dir| enclosing_repository_root(Path::new(dir)))
-    {
+    let project_root = project_dir.and_then(|dir| enclosing_repository_root(Path::new(dir)));
+    let authorize = async || match project_root {
         Some(project_root) => (collector.authorize)(project_root).await,
         None => Err(TelemetryError::NoRepository),
     };
-    let authorization = match authorization {
+    if !files.has_lock() {
+        if let Err(error) = authorize().await {
+            if !files.has_lock() {
+                return Err(error);
+            }
+        }
+    }
+    let lock = files.lock(LOCK_TIMEOUT)?;
+    let authorization = match authorize().await {
         Ok(authorization) => authorization,
         Err(error) => {
-            invalidate(&files)?;
+            lock.remove()?;
             return Err(error);
         }
     };
@@ -225,10 +230,12 @@ where
         binding: &authorization.binding,
     };
     let lifecycle = input.lifecycle_record(&scope);
+    let request_bytes = request_budget().saturating_sub(encoded_size(&lifecycle));
     let mut budget = Budget {
         read_bytes: MAX_READ_BYTES,
         records: MAX_RECORDS_PER_EXPORT - 1,
-        request_bytes: request_budget().saturating_sub(encoded_size(&lifecycle)),
+        request_bytes,
+        record_bytes: request_bytes,
     };
     let mut records = vec![lifecycle];
     let send = async |records: Vec<LogRecord>| {
@@ -243,25 +250,17 @@ where
     };
 
     let drains = DRAIN_EVENTS.contains(&input.event);
-    let collection = match input.transcript_path.as_deref() {
-        Some(transcript) if drains || input.agent_id.is_some() => {
-            files.lock(LOCK_TIMEOUT).ok().map(|lock| (lock, transcript))
+    let transcript = match input.transcript_path.as_deref() {
+        Some(transcript) if drains || input.agent_id.is_some() => transcript,
+        _ => {
+            drop(lock);
+            return send(records).await;
         }
-        _ => None,
-    };
-    let Some((lock, transcript)) = collection else {
-        return send(records).await;
     };
 
-    let current = match lock.load() {
-        Some(StoredState::Invalidated { at_unix_ms }) if at_unix_ms >= authorization_started => {
-            return Err(TelemetryError::Invalidated);
-        }
-        Some(StoredState::Collecting(state)) if state.binding == authorization.binding => {
-            Some(state)
-        }
-        _ => None,
-    };
+    let current = lock
+        .load()
+        .filter(|state| state.binding == authorization.binding);
     let session_end = input.event == SESSION_END;
     if session_end && current.is_none() {
         lock.remove()?;
@@ -276,7 +275,7 @@ where
 
     if !drains {
         if fresh || tracked {
-            lock.save(&StoredState::Collecting(state))?;
+            lock.save(&state)?;
         }
         drop(lock);
         return send(records).await;
@@ -287,24 +286,9 @@ where
     if session_end {
         lock.remove()?;
     } else {
-        lock.save(&StoredState::Collecting(if exported.is_ok() {
-            advanced
-        } else {
-            state
-        }))?;
+        lock.save(if exported.is_ok() { &advanced } else { &state })?;
     }
     exported
-}
-
-fn invalidate(files: &SessionFiles) -> Result<(), TelemetryError> {
-    if !files.has_state() {
-        return Ok(());
-    }
-    let lock = files.lock(INVALIDATION_LOCK_TIMEOUT)?;
-    lock.save(&StoredState::Invalidated {
-        at_unix_ms: unix_millis(),
-    })?;
-    Ok(())
 }
 
 fn baseline(binding: &Binding, transcript: &Path) -> CollectionState {

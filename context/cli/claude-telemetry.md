@@ -12,9 +12,9 @@ Earlier SCE versions configured Claude Code's native OpenTelemetry export (`env`
 
 | File | Owns |
 |---|---|
-| `hook.rs` | Payload parsing, the lifecycle observation, the authorization gate, invalidation, the `Collector`, and the fail-open `observe_hook` entry point |
+| `hook.rs` | Payload parsing, the lifecycle observation, the lock-serialized authorization gate, the `Collector`, and the fail-open `observe_hook` entry point |
 | `transcript.rs` | Bounded reading of appended transcript records into observations, cursors, and baselines |
-| `checkpoint.rs` | Per-session state (collecting or invalidated), its advisory lock, and atomic replace |
+| `checkpoint.rs` | Per-session collection state, its advisory lock, and atomic replace |
 | `export.rs` | Field validators, deterministic observation ids, OTLP record building, and the single OTLP/HTTP protobuf request |
 | `error.rs` | Typed errors |
 
@@ -25,24 +25,25 @@ Earlier SCE versions configured Claude Code's native OpenTelemetry export (`env`
 Observed events: `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `SubagentStart`, `SubagentStop`, `Stop`, `StopFailure`, `SessionEnd`. Others (`PermissionDenied`, `WorktreeRemove`, `SessionStart`) are ignored.
 
 1. Resolve the `CLAUDE_PROJECT_DIR` Git root. Identity never comes from the event `cwd` or any payload field.
-2. Record the authorization start time, then authorize with existing services: `resolve_observability_runtime_config` (no validation errors, telemetry enabled), `repository_id_for`, `authorized_repository_credential_with` with `load_repository_telemetry_credential` under `CREDENTIAL_LOOKUP_DEADLINE`, then `select_mode` for expiry.
-3. On failure, if the session has state, take the session lock (waiting up to export budget plus lock timeout, 4 s) and replace the state with an `invalidated` tombstone carrying the current time. Nothing is sent.
-4. Build one lifecycle observation from allowlisted payload fields.
-5. Lifecycle-only hooks (`PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `SubagentStart`) never read transcripts. If the payload names a subagent that is not yet tracked, or the session has no baseline yet, they take the lock and save the updated state without reading anything.
-6. Drain hooks (`UserPromptSubmit`, `Stop`, `StopFailure`, `SubagentStop`, `SessionEnd`) take the lock, load state, and read new complete records from the main transcript and every tracked subagent transcript within the invocation budget.
-7. Send all observations of the invocation in one OTLP/HTTP protobuf request to the pinned managed logs endpoint.
-8. Under the same lock: on full acceptance save the advanced cursors, otherwise save the previous cursors. `SessionEnd` removes the state file.
+2. Take the session lock (1 s timeout). If it cannot be taken, the hook is dropped: nothing is authorized, sent, or saved.
+3. Under the lock, authorize with existing services: `resolve_observability_runtime_config` (no validation errors, telemetry enabled), `repository_id_for`, `authorized_repository_credential_with` with `load_repository_telemetry_credential` under `CREDENTIAL_LOOKUP_DEADLINE`, then `select_mode` for expiry.
+4. On failure, remove the state file while still holding the lock. Nothing is sent.
+5. Build one lifecycle observation from allowlisted payload fields.
+6. Lifecycle-only hooks (`PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `SubagentStart`) never read transcripts. If the payload names a subagent that is not yet tracked, or the session has no baseline yet, they save the updated state without reading anything. They release the lock before sending.
+7. Drain hooks (`UserPromptSubmit`, `Stop`, `StopFailure`, `SubagentStop`, `SessionEnd`) load state and read new complete records from the main transcript and every tracked subagent transcript within the invocation budget.
+8. Send all observations of the invocation in one OTLP/HTTP protobuf request to the pinned managed logs endpoint.
+9. Drain hooks, still under the lock: on full acceptance save the advanced cursors, otherwise save the previous cursors. `SessionEnd` removes the state file.
 
 Drain events are where Claude finishes writing a unit of work. Tool hooks fire mid-turn, and any records they could have read are read by the next `Stop`, `SubagentStop`, or `UserPromptSubmit` anyway. `SubagentStart` is kept for lifecycle and subagent tracking only.
 
 ## Locking and invalidation
 
-- Every state load, save, invalidation, and removal runs under `<session_id>.lock` (`File::try_lock`, 10 ms polling). The lock file is never unlinked, so all processes of a session contend on the same inode.
-- An authorized drain hook holds the lock across reading, export, and checkpoint save. Another authorized hook that cannot get the lock within 1 s exports its lifecycle record only.
-- An unauthorized hook waits for an in-flight collection to finish, then writes the tombstone, so an in-flight save cannot restore invalidated state.
-- An authorized hook that loads a tombstone written at or after its own authorization start exports nothing and keeps the tombstone. An older tombstone is replaced by a new baseline.
+- Every authorization whose result can export, create, advance, or remove state runs under `<session_id>.lock` (`File::try_lock`, 10 ms polling), together with the load, save, or removal that follows it. Authorizations and invalidations of a session are therefore totally ordered, and no hook acts on an authorization that a later denial has superseded. The lock file is never unlinked, so all processes of a session contend on the same inode.
+- Invalidation removes the state file. The next authorized hook starts a new baseline, so records written before it are never exported. There is no tombstone.
+- An authorized drain hook holds the lock across reading, export, and checkpoint save. A lifecycle-only hook holds it only for authorization and state tracking.
+- A hook that cannot get the lock within 1 s is dropped, including its lifecycle record. A dropped hook has not sampled consent, so it neither exports nor invalidates. This intentionally gives up lifecycle delivery under contention in exchange for never exporting on a superseded authorization.
+- While no lock file exists, a hook first authorizes without the lock. A denial then returns without touching the disk, unless a lock file appeared meanwhile, in which case it takes the lock and invalidates as above. An approval creates the lock file and authorizes again under it. Repositories without telemetry consent therefore never get lock or state files, and the first authorized hook of a session authorizes twice.
 - `SessionEnd` removes state only while holding the lock. If the lock is busy, the state stays and the next hook of the session continues from it.
-- An unauthorized hook for a session without state writes nothing, so repositories without telemetry consent never get state files.
 
 ## Observation contract
 
@@ -110,7 +111,7 @@ Field validators (`export.rs`): UUID (canonical hyphenated form); token `[A-Za-z
 
 ## Privacy guarantees
 
-Filtering happens on the client by explicit field extraction. Attribute keys are compile-time constants. The CLI never exports prompt or response content, tool inputs (except the Skill tool's `skill` name), tool results, source code, paths, environment values, credentials, or any other transcript field. Workspace and user identity come only from the stored credential; they are hashed into observation ids but never exported as attributes. Collection state holds the binding (repository id, workspace id, user id), a millisecond timestamp, and per-source offsets with 64-bit fingerprints of the 64 bytes before each offset, or only a tombstone timestamp. It lives at `<state_root>/sce/claude-telemetry/<session_id>.json` (mode `0600`, directory `0700`), next to `<session_id>.lock`. Session ids must match `[A-Za-z0-9_-]{1,128}`.
+Filtering happens on the client by explicit field extraction. Attribute keys are compile-time constants. The CLI never exports prompt or response content, tool inputs (except the Skill tool's `skill` name), tool results, source code, paths, environment values, credentials, or any other transcript field. Workspace and user identity come only from the stored credential; they are hashed into observation ids but never exported as attributes. Collection state holds the binding (repository id, workspace id, user id), a millisecond timestamp, and per-source offsets with 64-bit fingerprints of the 64 bytes before each offset. It lives at `<state_root>/sce/claude-telemetry/<session_id>.json` (mode `0600`, directory `0700`), next to `<session_id>.lock`. Session ids must match `[A-Za-z0-9_-]{1,128}`.
 
 ## Collection semantics
 
@@ -118,7 +119,7 @@ Filtering happens on the client by explicit field extraction. Attribute keys are
 - **Authorization boundary:** a transcript observation is exported only if its `timestamp` parses and is not earlier than `not_before`. Records without a timestamp are never exported. The rule applies to subagent transcripts (read from offset 0), transcripts restarted after truncation or replacement, and history copied into resumed or forked sessions.
 - **Binding:** state is bound to repository, workspace, and user. A different binding starts a new baseline.
 - **Cursors:** a cursor advances only past complete, newline-terminated records whose observations were in an accepted request, or that produce no observation. A trailing partial record waits for a later hook. If a cursor is beyond the file end, or the 64 bytes before it no longer match its fingerprint (transcript truncated, replaced, rewritten, or `transcript_path` changed), that source restarts at 0. A complete line that is not JSON or exceeds 1 MiB is skipped. An unterminated line already over 1 MiB is passed over in parts, so a huge record cannot stall a source.
-- **Budget per invocation:** 8 MiB of transcript bytes across all sources, 512 records including the lifecycle record, and 1 MiB of request bytes measured exactly from protobuf encoded lengths minus a 1 KiB envelope reserve. One request with a 3 s budget. Reading stops when any budget runs out, and later sources are not opened. A valid observation that does not fit stays before the cursor and is sent first by the next drain hook. An observation that alone exceeds the request limit is skipped.
+- **Budget per invocation:** 8 MiB of transcript bytes across all sources, 512 records including the lifecycle record, and 1 MiB of request bytes measured exactly from protobuf encoded lengths minus a 1 KiB envelope reserve. One request with a 3 s budget. Reading stops when any budget runs out, and later sources are not opened. A valid observation that does not fit beside the observations already collected stays before the cursor and is sent first by the next drain hook. An observation that cannot fit even in a request holding only this hook's lifecycle record is skipped, so it can never block the cursor.
 - **Failed export:** cursors stay where they were. New baselines and newly tracked subagents are kept. The next drain hook resends the same transcript observations with the same ids. The lifecycle record is lost.
 - **Late transcript writes:** Claude often flushes the final records of a turn or subagent after the corresponding hook. They are collected by the next drain hook of the session. The real-session replay test feeds each hook exactly the transcript lengths Claude had written at that point, and every recorded session's usage is fully exported by its last hook with drains limited to drain events.
 - **Subagents:** any payload with a valid `agent_id` starts tracking that subagent's transcript (path from `claude_subagent_transcript_path`), up to 128 per session, until `SessionEnd`.
@@ -132,14 +133,14 @@ Delivery is neither exactly once nor guaranteed at least once. Retransmission is
 - A failed final export loses the remaining observations.
 - State and lock files of sessions that never send `SessionEnd`, or whose `SessionEnd` could not get the lock, stay on disk. There is no garbage collection.
 - Consent is evaluated per hook. Records written while consent was off are collected later only if no hook ran while it was off and the timestamps are after `not_before`.
-- If an unauthorized hook cannot get the lock within 4 s, the state is not invalidated and the hook returns a lock timeout.
+- Hooks that cannot get the session lock within 1 s are dropped. A drain hook stalled on export holds the lock for up to 3 s, so concurrent hooks of the same session wait 1 s and lose their lifecycle records.
 - If a source is rewritten so that the 64 bytes before the cursor are unchanged, records before the cursor in the new content are not read.
 - Model ids that contain `/` (for example Bedrock ARNs) are not exported.
 - A transcript that keeps filling the budget can delay subagent sources until it catches up.
 
 ## Test evidence
 
-`cli/src/services/hooks/claude_telemetry/tests.rs` drives `observe_hook` against a loopback OTLP receiver (no production endpoint) and covers drain-only reading, identity attributes and headers, invalidation under the kept lock (inode unchanged), invalidation waiting for an in-flight collection, tombstones blocking older authorizations, `SessionEnd` waiting for the lock, rebinding, a sentinel privacy scan of request bodies, headers, and state with field validation, missing-versus-zero and 64-bit token values, observation identity across rereads, streamed records, replaced records, and other bindings, partial and malformed records, transcript replacement and truncation, baselines at a partial record, replay of the eight real Claude 2.1.329 sessions with correlation checks (subagents, skills, tool results, prompts, interrupts), failed, partially rejected, and stalled exports, request byte and record limits with an oversized observation, concurrent hooks, a held lock, and `SessionEnd`.
+`cli/src/services/hooks/claude_telemetry/tests.rs` drives `observe_hook` against a loopback OTLP receiver (no production endpoint) and covers drain-only reading, identity attributes and headers, invalidation under the kept lock (inode unchanged), a denial racing the first checkpoint, authorization serialized with a denial, `SessionEnd` waiting for the lock, rebinding, a sentinel privacy scan of request bodies, headers, and state with field validation, missing-versus-zero and 64-bit token values, observation identity across rereads, streamed records, replaced records, and other bindings, partial and malformed records, transcript replacement and truncation, baselines at a partial record, replay of the eight real Claude 2.1.329 sessions with correlation checks (subagents, skills, tool results, prompts, interrupts), failed, partially rejected, and stalled exports, request byte and record limits with an oversized observation, an observation that fits a request but not beside the lifecycle record, concurrent hooks, a held lock dropping the hook, and `SessionEnd`.
 
 `claude_mutation_scope::lifecycle::tests::hook_outputs_and_seam_effects_do_not_depend_on_telemetry` checks that hook outputs and seam effects are identical with telemetry off, exporting, unauthorized, rejected, and unreachable.
 

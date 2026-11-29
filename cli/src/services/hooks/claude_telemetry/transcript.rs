@@ -15,8 +15,8 @@ use crate::services::hooks::claude_transcript::{
 
 use super::checkpoint::Cursor;
 use super::export::{
-    boolean, encoded_size, int, int_value, key_value, list, name_field, request_budget, text,
-    token_field, uuid_field, FieldRule, Scope,
+    boolean, encoded_size, int, int_value, key_value, list, name_field, text, token_field,
+    uuid_field, FieldRule, Scope,
 };
 
 pub(super) const USAGE_EVENT: &str = "claude_code.model_usage";
@@ -61,6 +61,7 @@ pub(super) struct Budget {
     pub(super) read_bytes: u64,
     pub(super) records: usize,
     pub(super) request_bytes: usize,
+    pub(super) record_bytes: usize,
 }
 
 impl Budget {
@@ -117,7 +118,7 @@ pub(super) fn read_source(
             .and_then(|value| observation(&value, source, scope, offset))
         {
             let size = encoded_size(&record);
-            if size <= request_budget() {
+            if size <= budget.record_bytes {
                 if size > budget.request_bytes {
                     budget.records = 0;
                     break;

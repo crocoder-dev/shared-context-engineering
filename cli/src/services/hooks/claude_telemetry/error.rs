@@ -12,7 +12,6 @@ pub(crate) enum TelemetryError {
     TelemetryDisabled,
     RepositoryUnidentified,
     CredentialUnavailable,
-    Invalidated,
     Checkpoint(CheckpointError),
     Export(ExportError),
 }
@@ -45,10 +44,6 @@ impl fmt::Display for TelemetryError {
             Self::CredentialUnavailable => {
                 write!(f, "no repository-bound telemetry credential is available")
             }
-            Self::Invalidated => write!(
-                f,
-                "collection was invalidated by a concurrent unauthorized hook"
-            ),
             Self::Checkpoint(error) => write!(f, "{error}"),
             Self::Export(error) => write!(f, "{error}"),
         }

@@ -23,13 +23,6 @@ pub(crate) struct Binding {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub(super) enum StoredState {
-    Collecting(CollectionState),
-    Invalidated { at_unix_ms: i64 },
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(super) struct CollectionState {
     pub(super) binding: Binding,
     pub(super) not_before_unix_ms: i64,
@@ -74,8 +67,8 @@ impl SessionFiles {
         })
     }
 
-    pub(super) fn has_state(&self) -> bool {
-        self.state.exists()
+    pub(super) fn has_lock(&self) -> bool {
+        self.lock.exists()
     }
 
     pub(super) fn lock(&self, timeout: Duration) -> Result<SessionLock<'_>, CheckpointError> {
@@ -111,7 +104,7 @@ pub(super) struct SessionLock<'a> {
 }
 
 impl SessionLock<'_> {
-    pub(super) fn load(&self) -> Option<StoredState> {
+    pub(super) fn load(&self) -> Option<CollectionState> {
         let file = File::open(&self.files.state).ok()?;
         let mut bytes = Vec::new();
         file.take(STATE_MAX_BYTES + 1)
@@ -123,7 +116,7 @@ impl SessionLock<'_> {
         serde_json::from_slice(&bytes).ok()
     }
 
-    pub(super) fn save(&self, state: &StoredState) -> Result<(), CheckpointError> {
+    pub(super) fn save(&self, state: &CollectionState) -> Result<(), CheckpointError> {
         let bytes = serde_json::to_vec(state).map_err(|source| CheckpointError::Io {
             path: self.files.state.clone(),
             source: io::Error::new(io::ErrorKind::InvalidData, source),
