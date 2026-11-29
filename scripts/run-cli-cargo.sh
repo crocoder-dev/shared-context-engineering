@@ -39,7 +39,9 @@ mkdir -p "${handoff_parent}"
 # Concurrent invocations share the handoff, so one lock covers generation,
 # comparison, replacement, and the Cargo run that consumes the handoff. The lock
 # is a symlink whose target is the owner PID: creation is atomic on Linux and
-# macOS, and a lock whose owner process no longer exists is stale.
+# macOS. A lock whose owner process no longer exists must be removed manually:
+# checking the owner and then removing the lock is not atomic and could delete a
+# lock another invocation has just acquired.
 lock_path="${handoff_parent}/sce-generated-input.lock"
 lock_timeout_seconds=600
 tmp_root=""
@@ -56,20 +58,50 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+fail_lock_not_symlink() {
+  printf 'CLI generated-input lock path %s exists but is not a lock symlink.\n' \
+    "${lock_path}" >&2
+  printf 'Remove it manually if it is not in use: rm -r %s\n' "${lock_path}" >&2
+  exit 1
+}
+
+# ln would create the link inside an existing directory and report success.
+if [ -e "${lock_path}" ] && [ ! -L "${lock_path}" ]; then
+  fail_lock_not_symlink
+fi
+
 waited_seconds=0
-until ln -s "$$" "${lock_path}" 2>/dev/null; do
-  owner="$(readlink "${lock_path}" 2>/dev/null)" || continue
-  owner_alive=false
-  case "${owner}" in
-    ''|*[!0-9]*) ;;
-    *) if kill -0 "${owner}" 2>/dev/null; then owner_alive=true; fi ;;
-  esac
-  if [ "${owner_alive}" = false ]; then
-    if [ "$(readlink "${lock_path}" 2>/dev/null)" = "${owner}" ]; then
-      printf 'Removing stale CLI generated-input lock from PID %s\n' "${owner}" >&2
-      rm -f "${lock_path}"
+lock_missing_after_failure=false
+until lock_error="$(ln -s -n "$$" "${lock_path}" 2>&1)"; do
+  if owner="$(readlink "${lock_path}" 2>/dev/null)"; then
+    lock_missing_after_failure=false
+    case "${owner}" in
+      ''|*[!0-9]*)
+        printf 'CLI generated-input lock %s has unexpected target %s.\n' \
+          "${lock_path}" "'${owner}'" >&2
+        printf 'If no CLI Cargo wrapper invocation is running, remove it manually: rm %s\n' \
+          "${lock_path}" >&2
+        exit 1
+        ;;
+    esac
+    if ! kill -0 "${owner}" 2>/dev/null; then
+      printf 'CLI generated-input lock %s is held by PID %s, which is no longer running.\n' \
+        "${lock_path}" "${owner}" >&2
+      printf 'If no CLI Cargo wrapper invocation is running, remove it manually: rm %s\n' \
+        "${lock_path}" >&2
+      exit 1
     fi
-    continue
+  elif [ -e "${lock_path}" ]; then
+    fail_lock_not_symlink
+  elif [ "${lock_missing_after_failure}" = true ]; then
+    # Two consecutive failures with no lock present rule out a lock released
+    # between the attempt and the check, so the cause is not contention.
+    printf 'Failed to create CLI generated-input lock %s: %s\n' \
+      "${lock_path}" "${lock_error}" >&2
+    exit 1
+  else
+    lock_missing_after_failure=true
+    owner="(released)"
   fi
   if [ "${waited_seconds}" -ge "${lock_timeout_seconds}" ]; then
     printf 'Timed out after %ss waiting for CLI generated-input lock %s held by PID %s.\n' \
@@ -77,7 +109,7 @@ until ln -s "$$" "${lock_path}" 2>/dev/null; do
     printf 'Remove the lock only if that process is not a CLI Cargo wrapper invocation.\n' >&2
     exit 1
   fi
-  if [ "${waited_seconds}" -eq 0 ]; then
+  if [ "${waited_seconds}" -eq 0 ] && [ "${lock_missing_after_failure}" = false ]; then
     printf 'Waiting for CLI generated-input lock held by PID %s\n' "${owner}" >&2
   fi
   sleep 1
