@@ -1,8 +1,8 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use opentelemetry::logs::AnyValue;
-use opentelemetry::Key;
+use opentelemetry_proto::tonic::logs::v1::LogRecord;
 use serde_json::{Map, Value};
 
 use crate::services::auth_command::authorized_repository_credential_with;
@@ -18,14 +18,19 @@ use crate::services::managed_telemetry::{
 use crate::services::observability::traits::Logger;
 use crate::services::telemetry_credential_storage::load_repository_telemetry_credential;
 
-use super::checkpoint::{Binding, CollectionState, SessionFiles, LOCK_TIMEOUT};
+use super::checkpoint::{Binding, CollectionState, SessionFiles, StoredState, LOCK_TIMEOUT};
 use super::error::TelemetryError;
-use super::export::{export, identifier, Observation};
-use super::transcript::{read_usage, Source};
+use super::export::{
+    encoded_size, export, name_field, request_budget, text, token_field, FieldRule, Scope,
+    EXPORT_BUDGET,
+};
+use super::transcript::{end_cursor, read_source, Budget, Source, MAX_READ_BYTES};
 
 pub(super) const LIFECYCLE_EVENT: &str = "claude_code.hook";
 pub(super) const MAX_RECORDS_PER_EXPORT: usize = 512;
+const INVALIDATION_LOCK_TIMEOUT: Duration = EXPORT_BUDGET.saturating_add(LOCK_TIMEOUT);
 const SKIPPED_EVENT_ID: &str = "sce.claude_telemetry.skipped";
+const SKILL_TOOL: &str = "Skill";
 
 const OBSERVED_EVENTS: [&str; 9] = [
     "UserPromptSubmit",
@@ -38,12 +43,19 @@ const OBSERVED_EVENTS: [&str; 9] = [
     "StopFailure",
     "SessionEnd",
 ];
+const DRAIN_EVENTS: [&str; 5] = [
+    "UserPromptSubmit",
+    "SubagentStop",
+    "Stop",
+    "StopFailure",
+    "SessionEnd",
+];
 const SESSION_END: &str = "SessionEnd";
-const LIFECYCLE_FIELDS: [(&str, &str); 4] = [
-    ("tool_name", "claude_code.tool.name"),
-    ("tool_use_id", "claude_code.tool.use_id"),
-    ("agent_id", "claude_code.agent.id"),
-    ("agent_type", "claude_code.agent.type"),
+const LIFECYCLE_FIELDS: [(&str, &str, FieldRule); 4] = [
+    ("tool_name", "claude_code.tool.name", name_field),
+    ("tool_use_id", "claude_code.tool.use_id", token_field),
+    ("agent_id", "claude_code.agent.id", token_field),
+    ("agent_type", "claude_code.agent.type", name_field),
 ];
 
 pub(crate) struct Authorization {
@@ -58,8 +70,6 @@ pub(crate) struct Collector<A> {
     pub(crate) authorize: A,
 }
 
-/// The production collector: SCE state root, the pinned managed logs
-/// endpoint, and the existing consent, repository, and credential services.
 pub(crate) fn managed_collector(
 ) -> Option<Collector<impl AsyncFn(&Path) -> Result<Authorization, TelemetryError>>> {
     Some(Collector {
@@ -101,8 +111,6 @@ async fn authorize_repository(project_root: &Path) -> Result<Authorization, Tele
     }
 }
 
-/// Collects and exports observations for one hook invocation. It never fails:
-/// every error is logged at debug level and the hook result is unaffected.
 pub(crate) async fn observe_hook<A, L>(
     collector: &Collector<A>,
     payload: &str,
@@ -150,37 +158,39 @@ impl HookInput {
             event,
             session_id,
             transcript_path: text("transcript_path").map(PathBuf::from),
-            agent_id: text("agent_id"),
+            agent_id: text("agent_id").and_then(|id| token_field(&id)),
             payload,
         }))
     }
 
-    fn lifecycle_observation(&self) -> Observation {
-        let mut attributes = vec![
-            (
-                Key::from_static_str("sce.observation.id"),
-                AnyValue::from(uuid::Uuid::now_v7().to_string()),
-            ),
-            (
-                Key::from_static_str("claude_code.hook.event"),
-                AnyValue::from(self.event),
-            ),
-        ];
-        for (field, key) in LIFECYCLE_FIELDS {
-            if let Some(value) = self
-                .payload
-                .get(field)
-                .and_then(Value::as_str)
-                .and_then(identifier)
-            {
-                attributes.push((Key::from_static_str(key), value));
+    fn field(&self, name: &str) -> Option<&str> {
+        self.payload.get(name).and_then(Value::as_str)
+    }
+
+    fn lifecycle_record(&self, scope: &Scope<'_>) -> LogRecord {
+        let mut attributes = vec![text("claude_code.hook.event", self.event.to_string())];
+        for (field, key, parse) in LIFECYCLE_FIELDS {
+            if let Some(value) = self.field(field).and_then(parse) {
+                attributes.push(text(key, value));
             }
         }
-        Observation {
-            event_name: LIFECYCLE_EVENT,
-            time: Some(SystemTime::now()),
-            attributes,
+        if self.field("tool_name") == Some(SKILL_TOOL) {
+            if let Some(skill) = self
+                .payload
+                .get("tool_input")
+                .and_then(|input| input.get("skill"))
+                .and_then(Value::as_str)
+                .and_then(name_field)
+            {
+                attributes.push(text("claude_code.skill.name", skill));
+            }
         }
+        scope.record(
+            LIFECYCLE_EVENT,
+            SystemTime::now(),
+            uuid::Uuid::now_v7().to_string(),
+            attributes,
+        )
     }
 }
 
@@ -196,6 +206,7 @@ where
         return Ok(());
     };
     let files = SessionFiles::new(&collector.state_root, &input.session_id)?;
+    let authorization_started = unix_millis();
     let authorization = match project_dir.and_then(|dir| enclosing_repository_root(Path::new(dir)))
     {
         Some(project_root) => (collector.authorize)(project_root).await,
@@ -204,101 +215,134 @@ where
     let authorization = match authorization {
         Ok(authorization) => authorization,
         Err(error) => {
-            files.forget();
+            invalidate(&files)?;
             return Err(error);
         }
     };
 
-    let mut observations = vec![input.lifecycle_observation()];
-    let lock = files.lock(LOCK_TIMEOUT);
-    let checkpoint = match (&lock, input.transcript_path.as_deref()) {
-        (Ok(lock), Some(transcript)) => {
-            let loaded = lock
-                .load()
-                .filter(|state| state.binding == authorization.binding);
-            let session_end = input.event == SESSION_END;
-            if loaded.is_none() && session_end {
-                None
-            } else {
-                let mut state = loaded.unwrap_or_else(|| baseline(&authorization, transcript));
-                if let Some(agent_id) = input.agent_id.as_deref() {
-                    state.track_subagent(agent_id);
-                }
-                let advanced = collect(&state, &input.session_id, transcript, &mut observations);
-                Some((state, advanced))
-            }
+    let scope = Scope {
+        session_id: &input.session_id,
+        binding: &authorization.binding,
+    };
+    let lifecycle = input.lifecycle_record(&scope);
+    let mut budget = Budget {
+        read_bytes: MAX_READ_BYTES,
+        records: MAX_RECORDS_PER_EXPORT - 1,
+        request_bytes: request_budget().saturating_sub(encoded_size(&lifecycle)),
+    };
+    let mut records = vec![lifecycle];
+    let send = async |records: Vec<LogRecord>| {
+        export(
+            &collector.client,
+            collector.logs_endpoint,
+            &authorization.bearer,
+            records,
+        )
+        .await
+        .map_err(TelemetryError::from)
+    };
+
+    let drains = DRAIN_EVENTS.contains(&input.event);
+    let collection = match input.transcript_path.as_deref() {
+        Some(transcript) if drains || input.agent_id.is_some() => {
+            files.lock(LOCK_TIMEOUT).ok().map(|lock| (lock, transcript))
         }
         _ => None,
     };
-
-    let identity = [
-        (
-            Key::from_static_str("session.id"),
-            AnyValue::from(input.session_id.clone()),
-        ),
-        (
-            Key::from_static_str("sce.repository.id"),
-            AnyValue::from(authorization.binding.repository.clone()),
-        ),
-    ];
-    let exported = export(
-        collector.client.clone(),
-        collector.logs_endpoint,
-        &authorization.bearer,
-        &identity,
-        &observations,
-    )
-    .await;
-
-    if input.event == SESSION_END {
-        files.forget();
-    } else if let (Ok(lock), Some((state, advanced))) = (lock, checkpoint) {
-        lock.save(if exported.is_ok() { &advanced } else { &state })?;
-    }
-    exported.map_err(TelemetryError::from)
-}
-
-fn baseline(authorization: &Authorization, transcript: &Path) -> CollectionState {
-    CollectionState {
-        binding: authorization.binding.clone(),
-        not_before_unix_ms: unix_millis(),
-        main_offset: std::fs::metadata(transcript).map_or(0, |metadata| metadata.len()),
-        subagent_offsets: std::collections::BTreeMap::new(),
-    }
-}
-
-/// Reads every tracked transcript from its checkpoint. A transcript that
-/// cannot be read keeps its checkpoint and is retried by a later hook.
-fn collect(
-    state: &CollectionState,
-    session_id: &str,
-    transcript: &Path,
-    observations: &mut Vec<Observation>,
-) -> CollectionState {
-    let mut advanced = state.clone();
-    let mut read = |path: &Path, agent_id: Option<&str>, offset: u64| {
-        let remaining = MAX_RECORDS_PER_EXPORT.saturating_sub(observations.len() - 1);
-        let source = Source {
-            path,
-            session_id,
-            agent_id,
-            offset,
-            not_before_unix_ms: state.not_before_unix_ms,
-        };
-        match read_usage(&source, remaining) {
-            Ok(window) => {
-                observations.extend(window.observations);
-                window.next_offset
-            }
-            Err(_) => offset,
-        }
+    let Some((lock, transcript)) = collection else {
+        return send(records).await;
     };
 
-    advanced.main_offset = read(transcript, None, state.main_offset);
-    for (agent_id, offset) in &state.subagent_offsets {
-        if let Some(path) = claude_subagent_transcript_path(transcript, session_id, agent_id) {
-            let next = read(&path, Some(agent_id), *offset);
-            advanced.subagent_offsets.insert(agent_id.clone(), next);
+    let current = match lock.load() {
+        Some(StoredState::Invalidated { at_unix_ms }) if at_unix_ms >= authorization_started => {
+            return Err(TelemetryError::Invalidated);
+        }
+        Some(StoredState::Collecting(state)) if state.binding == authorization.binding => {
+            Some(state)
+        }
+        _ => None,
+    };
+    let session_end = input.event == SESSION_END;
+    if session_end && current.is_none() {
+        lock.remove()?;
+        return send(records).await;
+    }
+    let fresh = current.is_none();
+    let mut state = current.unwrap_or_else(|| baseline(&authorization.binding, transcript));
+    let tracked = input
+        .agent_id
+        .as_deref()
+        .is_some_and(|agent_id| state.track_subagent(agent_id));
+
+    if !drains {
+        if fresh || tracked {
+            lock.save(&StoredState::Collecting(state))?;
+        }
+        drop(lock);
+        return send(records).await;
+    }
+
+    let advanced = collect(&state, &scope, transcript, &mut budget, &mut records);
+    let exported = send(records).await;
+    if session_end {
+        lock.remove()?;
+    } else {
+        lock.save(&StoredState::Collecting(if exported.is_ok() {
+            advanced
+        } else {
+            state
+        }))?;
+    }
+    exported
+}
+
+fn invalidate(files: &SessionFiles) -> Result<(), TelemetryError> {
+    if !files.has_state() {
+        return Ok(());
+    }
+    let lock = files.lock(INVALIDATION_LOCK_TIMEOUT)?;
+    lock.save(&StoredState::Invalidated {
+        at_unix_ms: unix_millis(),
+    })?;
+    Ok(())
+}
+
+fn baseline(binding: &Binding, transcript: &Path) -> CollectionState {
+    CollectionState {
+        binding: binding.clone(),
+        not_before_unix_ms: unix_millis(),
+        main: end_cursor(transcript),
+        subagents: BTreeMap::new(),
+    }
+}
+
+fn collect(
+    state: &CollectionState,
+    scope: &Scope<'_>,
+    transcript: &Path,
+    budget: &mut Budget,
+    records: &mut Vec<LogRecord>,
+) -> CollectionState {
+    let mut advanced = state.clone();
+    let mut read = |path: &Path, agent_id: Option<&str>, cursor| {
+        if budget.exhausted() {
+            return cursor;
+        }
+        let source = Source {
+            path,
+            agent_id,
+            cursor,
+            not_before_unix_ms: state.not_before_unix_ms,
+        };
+        read_source(&source, scope, budget, records).unwrap_or(cursor)
+    };
+
+    advanced.main = read(transcript, None, state.main);
+    for (agent_id, cursor) in &state.subagents {
+        if let Some(path) = claude_subagent_transcript_path(transcript, scope.session_id, agent_id)
+        {
+            let next = read(&path, Some(agent_id), *cursor);
+            advanced.subagents.insert(agent_id.clone(), next);
         }
     }
     advanced

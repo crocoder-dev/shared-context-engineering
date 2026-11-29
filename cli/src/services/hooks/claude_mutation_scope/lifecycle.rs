@@ -121,8 +121,6 @@ pub(crate) async fn run_claude_mutation_scope_from_payload<
     .await
 }
 
-/// Runs the mutation-scope decision first, then the fail-open telemetry
-/// observation; the returned decision never depends on telemetry.
 pub(super) async fn run_claude_mutation_scope_observed<
     L: crate::services::observability::traits::Logger,
     A: std::ops::AsyncFn(&Path) -> std::result::Result<Authorization, TelemetryError>,
@@ -667,8 +665,6 @@ pub(super) async fn handle_pre_tool_use<L: crate::services::observability::trait
     }
 }
 
-/// Resolves the Git directory from the canonical worktree root rather than the tool's working
-/// directory, so the persisted root and Git directory always describe the same checkout.
 async fn resolve_checkout_git_dir(
     repository_root: &Path,
     resolve_git_dir: &impl std::ops::AsyncFn(&str) -> Result<PathBuf>,

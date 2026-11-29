@@ -876,9 +876,6 @@ pub(crate) mod tests {
     const CHILD_KILL_AFTER: Duration = Duration::from_secs(30);
     const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-    // Only bounds the child's lifetime by `CHILD_KILL_AFTER`; tight timing assertions belong
-    // inside the child via `assert_finishes_within`, because process spawn and test-harness
-    // startup are not bounded on a loaded machine.
     pub(crate) fn run_fault_child(test_name: &str) {
         let started = std::time::Instant::now();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())

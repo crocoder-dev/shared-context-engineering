@@ -2,9 +2,7 @@ use std::fmt;
 use std::io;
 use std::path::PathBuf;
 
-use opentelemetry_sdk::error::OTelSdkError;
-
-use crate::services::managed_telemetry::trace_export::PinnedExporterError;
+use reqwest::header::InvalidHeaderValue;
 
 #[derive(Debug)]
 pub(crate) enum TelemetryError {
@@ -14,6 +12,7 @@ pub(crate) enum TelemetryError {
     TelemetryDisabled,
     RepositoryUnidentified,
     CredentialUnavailable,
+    Invalidated,
     Checkpoint(CheckpointError),
     Export(ExportError),
 }
@@ -27,8 +26,11 @@ pub(crate) enum CheckpointError {
 
 #[derive(Debug)]
 pub(crate) enum ExportError {
-    Exporter(PinnedExporterError),
-    Rejected(OTelSdkError),
+    Authorization(InvalidHeaderValue),
+    Transport(reqwest::Error),
+    Status(u16),
+    InvalidResponse(prost::DecodeError),
+    PartiallyRejected(i64),
     TimedOut,
 }
 
@@ -43,6 +45,10 @@ impl fmt::Display for TelemetryError {
             Self::CredentialUnavailable => {
                 write!(f, "no repository-bound telemetry credential is available")
             }
+            Self::Invalidated => write!(
+                f,
+                "collection was invalidated by a concurrent unauthorized hook"
+            ),
             Self::Checkpoint(error) => write!(f, "{error}"),
             Self::Export(error) => write!(f, "{error}"),
         }
@@ -66,8 +72,13 @@ impl fmt::Display for CheckpointError {
 impl fmt::Display for ExportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Exporter(error) => write!(f, "{error}"),
-            Self::Rejected(error) => write!(f, "observation export failed: {error}"),
+            Self::Authorization(_) => write!(f, "bearer token is not a valid header value"),
+            Self::Transport(error) => write!(f, "observation export failed: {error}"),
+            Self::Status(status) => write!(f, "observation export returned HTTP {status}"),
+            Self::InvalidResponse(_) => write!(f, "observation export response is not OTLP"),
+            Self::PartiallyRejected(count) => {
+                write!(f, "collector rejected {count} observation(s)")
+            }
             Self::TimedOut => write!(f, "observation export exceeded its time budget"),
         }
     }
@@ -95,9 +106,10 @@ impl std::error::Error for CheckpointError {
 impl std::error::Error for ExportError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Exporter(error) => Some(error),
-            Self::Rejected(error) => Some(error),
-            Self::TimedOut => None,
+            Self::Authorization(error) => Some(error),
+            Self::Transport(error) => Some(error),
+            Self::InvalidResponse(error) => Some(error),
+            Self::Status(_) | Self::PartiallyRejected(_) | Self::TimedOut => None,
         }
     }
 }

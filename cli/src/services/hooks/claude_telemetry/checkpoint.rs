@@ -1,6 +1,3 @@
-//! Per-session collection state: the authorization binding, the time before
-//! which nothing is collected, and one read offset per transcript.
-
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
@@ -26,20 +23,34 @@ pub(crate) struct Binding {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub(super) enum StoredState {
+    Collecting(CollectionState),
+    Invalidated { at_unix_ms: i64 },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(super) struct CollectionState {
     pub(super) binding: Binding,
     pub(super) not_before_unix_ms: i64,
-    pub(super) main_offset: u64,
-    pub(super) subagent_offsets: BTreeMap<String, u64>,
+    pub(super) main: Cursor,
+    pub(super) subagents: BTreeMap<String, Cursor>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub(super) struct Cursor {
+    pub(super) offset: u64,
+    pub(super) tail: u64,
 }
 
 impl CollectionState {
-    pub(super) fn track_subagent(&mut self, agent_id: &str) {
-        if self.subagent_offsets.len() < MAX_SUBAGENTS {
-            self.subagent_offsets
-                .entry(agent_id.to_string())
-                .or_insert(0);
+    pub(super) fn track_subagent(&mut self, agent_id: &str) -> bool {
+        if self.subagents.len() >= MAX_SUBAGENTS || self.subagents.contains_key(agent_id) {
+            return false;
         }
+        self.subagents
+            .insert(agent_id.to_string(), Cursor::default());
+        true
     }
 }
 
@@ -63,11 +74,8 @@ impl SessionFiles {
         })
     }
 
-    /// Removes the session's state so the next authorized hook starts a new
-    /// baseline.
-    pub(super) fn forget(&self) {
-        let _ = fs::remove_file(&self.state);
-        let _ = fs::remove_file(&self.lock);
+    pub(super) fn has_state(&self) -> bool {
+        self.state.exists()
     }
 
     pub(super) fn lock(&self, timeout: Duration) -> Result<SessionLock<'_>, CheckpointError> {
@@ -103,9 +111,7 @@ pub(super) struct SessionLock<'a> {
 }
 
 impl SessionLock<'_> {
-    /// Returns `None` for missing, oversized, or unreadable state; the caller
-    /// then starts a new baseline.
-    pub(super) fn load(&self) -> Option<CollectionState> {
+    pub(super) fn load(&self) -> Option<StoredState> {
         let file = File::open(&self.files.state).ok()?;
         let mut bytes = Vec::new();
         file.take(STATE_MAX_BYTES + 1)
@@ -117,7 +123,7 @@ impl SessionLock<'_> {
         serde_json::from_slice(&bytes).ok()
     }
 
-    pub(super) fn save(&self, state: &CollectionState) -> Result<(), CheckpointError> {
+    pub(super) fn save(&self, state: &StoredState) -> Result<(), CheckpointError> {
         let bytes = serde_json::to_vec(state).map_err(|source| CheckpointError::Io {
             path: self.files.state.clone(),
             source: io::Error::new(io::ErrorKind::InvalidData, source),
@@ -134,6 +140,16 @@ impl SessionLock<'_> {
             path: self.files.state.clone(),
             source,
         })
+    }
+
+    pub(super) fn remove(&self) -> Result<(), CheckpointError> {
+        match fs::remove_file(&self.files.state) {
+            Err(source) if source.kind() != io::ErrorKind::NotFound => Err(CheckpointError::Io {
+                path: self.files.state.clone(),
+                source,
+            }),
+            _ => Ok(()),
+        }
     }
 }
 

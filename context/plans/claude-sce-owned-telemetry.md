@@ -37,9 +37,9 @@ Current contract: [Claude telemetry collection](../cli/claude-telemetry.md). Bac
 - [ ] AC5: Replaying the eight real Claude sessions with hook-time transcript lengths exports every usage record exactly once, including late flushes and both parallel subagents. The reference backend reduction equals the native token totals.
   - Validate: `... claude_telemetry::tests::real_sessions`.
 - [ ] AC6: Rejected or stalled exports keep checkpoints, and the next hook retransmits the same identities. Concurrent hooks keep state valid and lose no records. A held lock still exports the lifecycle record.
-  - Validate: `... claude_telemetry::tests::failed_exports`, `... claude_telemetry::tests::concurrent`, `... claude_telemetry::tests::a_held_lock`.
+  - Validate: `... claude_telemetry::tests::failed_or_partially_accepted`, `... claude_telemetry::tests::concurrent`, `... claude_telemetry::tests::a_held_lock`.
 - [ ] AC7: Mutation-scope outputs and seam effects are identical with telemetry off, exporting, unauthorized, rejected, and unreachable.
-  - Validate: `... claude_mutation_scope::lifecycle::tests::telemetry_golden`.
+  - Validate: `... claude_mutation_scope::lifecycle::tests::hook_outputs_and_seam_effects`.
 - [ ] AC8: No legacy integration remains. `grep -rn 'telemetry-headers\|otelHeadersHelper\|SCE_CLAUDE_TELEMETRY_HOOK' cli/src config` returns nothing. Generated assets match their sources, and `SubagentStart` is registered on the mutation-scope command.
   - Validate: the grep; `nix run .#pkl-check-generated`.
 
@@ -73,6 +73,25 @@ Current contract: [Claude telemetry collection](../cli/claude-telemetry.md). Bac
   - Deviations and assumptions:
     - No real Claude session against a local receiver was run in this task. Late-write handling was validated by replaying the recorded T04 hook-time transcript lengths.
     - Backend ingestion of the log records is not verified.
+  - Context synchronization: synced
+
+- [x] T07: `Correctness and simplification pass` (status:done)
+  - Task ID: T07
+  - Completed: 2026-11-29
+  - Result:
+    - Locking: the lock file is never unlinked. Load, save, invalidation, and removal all run under it. Unauthorized hooks write an `invalidated` tombstone under the lock, and authorized hooks whose authorization started before the tombstone collect nothing.
+    - Identity: transcript observation ids are UUIDv8 digests of the trusted binding, session, source, record uuid or offset, and sanitized attributes.
+    - Correlation: added `parent_uuid`, `stop_reason`, `tool_uses` (id, name, Skill `skill`), lifecycle `skill.name`, and the `claude_code.user_record` event (prompt id, uuids, meta flag, tool result ids).
+    - Draining runs only on `UserPromptSubmit`, `Stop`, `StopFailure`, `SubagentStop`, and `SessionEnd`. Tool and `SubagentStart` hooks only track subagents.
+    - Budgets per invocation: 8 MiB read across sources, 512 records, 1 MiB exact protobuf request. Export posts the protobuf request directly and treats OTLP partial success as failure. `trace_export::pinned_log_exporter` and `PinnedExporterError` were removed. `opentelemetry-proto` and `prost` are runtime dependencies again (already in the lock through `opentelemetry-otlp`).
+    - Cursors carry a fingerprint of the 64 bytes before the offset to detect replaced or rewritten transcripts. Baselines start after the last complete record. Oversized unterminated lines cannot stall a source.
+    - Field-specific validators (UUID, token, name) replace the generic identifier filter.
+    - Removed all ordinary and doc comments from touched Rust files, except the fixture license attribution.
+    - Backend findings and the rollout dependency are recorded in the backend requirements file.
+  - Verify outcomes: `cargo test` 921 passed. `clippy --all-targets -D warnings` and `cargo fmt --check` are clean. `nix run .#pkl-check-generated` and `nix flake check` (x86_64-linux) passed.
+  - Deviations and assumptions:
+    - No live Claude session was run against a local receiver, because the endpoint is pinned and authorization needs an enrolled credential.
+    - The real fixtures carry no record uuids, so uuid-anchored identity is covered by synthetic records.
   - Context synchronization: synced
 
 ## Open questions

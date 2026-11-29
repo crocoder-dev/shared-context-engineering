@@ -1,12 +1,13 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use opentelemetry::logs::AnyValue;
-use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+use opentelemetry_proto::tonic::collector::logs::v1::{
+    ExportLogsPartialSuccess, ExportLogsServiceRequest, ExportLogsServiceResponse,
+};
 use opentelemetry_proto::tonic::common::v1::any_value::Value as ProtoValue;
 use opentelemetry_proto::tonic::common::v1::AnyValue as ProtoAnyValue;
 use opentelemetry_proto::tonic::logs::v1::LogRecord;
@@ -19,9 +20,12 @@ use crate::services::managed_telemetry::{select_mode, ManagedTelemetryMode};
 use crate::services::observability::traits::NoopLogger;
 use crate::services::telemetry_credential_storage::{TelemetryCredential, TelemetryIdentity};
 
-use super::checkpoint::{Binding, CollectionState, SessionFiles};
-use super::hook::{observe_hook, Authorization, Collector, LIFECYCLE_EVENT};
-use super::transcript::{read_usage, Source, USAGE_EVENT};
+use super::checkpoint::{Binding, CollectionState, Cursor, SessionFiles, StoredState};
+use super::export::{Scope, MAX_REQUEST_BYTES};
+use super::hook::{
+    observe_hook, Authorization, Collector, LIFECYCLE_EVENT, MAX_RECORDS_PER_EXPORT,
+};
+use super::transcript::{read_source, Budget, Source, USAGE_EVENT, USER_EVENT};
 use super::TelemetryError;
 
 const SESSION: &str = "sess-hook";
@@ -38,6 +42,14 @@ pub(crate) fn loopback_client() -> reqwest::Client {
         .unwrap()
 }
 
+fn binding(repository: &str, workspace: &str, user: &str) -> Binding {
+    Binding {
+        repository: repository.to_string(),
+        workspace: workspace.to_string(),
+        user: user.to_string(),
+    }
+}
+
 pub(crate) fn authorization_for(repository: &str) -> Authorization {
     let credential = TelemetryCredential {
         token: BEARER.to_string(),
@@ -52,11 +64,7 @@ pub(crate) fn authorization_for(repository: &str) -> Authorization {
         panic!("credential must be usable");
     };
     Authorization {
-        binding: Binding {
-            repository: repository.to_string(),
-            workspace: "workspace-1".to_string(),
-            user: "user-1".to_string(),
-        },
+        binding: binding(repository, "workspace-1", "user-1"),
         bearer,
     }
 }
@@ -65,6 +73,7 @@ pub(crate) fn authorization_for(repository: &str) -> Authorization {
 pub(crate) enum Reply {
     Ok,
     Status500,
+    PartialReject,
     Stall,
 }
 
@@ -110,17 +119,30 @@ impl Receiver {
                         sink.lock()
                             .unwrap()
                             .push((head, buffer[end + 4..end + 4 + length].to_vec()));
-                        let response = match reply {
-                            Reply::Ok => "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n",
-                            Reply::Status500 => {
-                                "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n"
+                        let body = match reply {
+                            Reply::PartialReject => ExportLogsServiceResponse {
+                                partial_success: Some(ExportLogsPartialSuccess {
+                                    rejected_log_records: 1,
+                                    error_message: "rejected".to_string(),
+                                }),
                             }
+                            .encode_to_vec(),
+                            _ => Vec::new(),
+                        };
+                        let status = match reply {
+                            Reply::Ok | Reply::PartialReject => "200 OK",
+                            Reply::Status500 => "500 Internal Server Error",
                             Reply::Stall => {
                                 tokio::time::sleep(Duration::from_secs(30)).await;
                                 return;
                             }
                         };
-                        let _ = stream.write_all(response.as_bytes()).await;
+                        let head = format!(
+                            "HTTP/1.1 {status}\r\nconnection: close\r\ncontent-type: application/x-protobuf\r\ncontent-length: {}\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes()).await;
+                        let _ = stream.write_all(&body).await;
                         return;
                     }
                 });
@@ -148,6 +170,13 @@ impl Receiver {
             .flat_map(|scope| scope.log_records)
             .collect()
     }
+
+    fn events(&self, event: &str) -> Vec<LogRecord> {
+        self.records()
+            .into_iter()
+            .filter(|record| record.event_name == event)
+            .collect()
+    }
 }
 
 fn attribute<'a>(record: &'a LogRecord, key: &str) -> Option<&'a ProtoValue> {
@@ -171,6 +200,45 @@ fn number(record: &LogRecord, key: &str) -> Option<u64> {
         Some(ProtoValue::IntValue(value)) => u64::try_from(*value).ok(),
         _ => None,
     }
+}
+
+fn entries<'a>(record: &'a LogRecord, key: &str) -> Vec<&'a ProtoAnyValue> {
+    match attribute(record, key) {
+        Some(ProtoValue::ArrayValue(list)) => list.values.iter().collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn entry<'a>(value: &'a ProtoAnyValue, key: &str) -> Option<&'a ProtoValue> {
+    let Some(ProtoValue::KvlistValue(map)) = &value.value else {
+        return None;
+    };
+    map.values
+        .iter()
+        .find(|entry| entry.key == key)
+        .and_then(|entry| entry.value.as_ref())
+        .and_then(|value| value.value.as_ref())
+}
+
+fn entry_text(value: &ProtoAnyValue, key: &str) -> Option<String> {
+    match entry(value, key) {
+        Some(ProtoValue::StringValue(text)) => Some(text.clone()),
+        _ => None,
+    }
+}
+
+fn entry_number(value: &ProtoAnyValue, key: &str) -> u64 {
+    match entry(value, key) {
+        Some(ProtoValue::IntValue(number)) => u64::try_from(*number).unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn ids(records: &[LogRecord]) -> HashSet<String> {
+    records
+        .iter()
+        .map(|record| text(record, "sce.observation.id").unwrap())
+        .collect()
 }
 
 struct Session {
@@ -209,8 +277,19 @@ impl Session {
             .join(format!("{SESSION}.json"))
     }
 
-    fn state(&self) -> Option<CollectionState> {
+    fn stored(&self) -> Option<StoredState> {
         serde_json::from_slice(&fs::read(self.state_file()).ok()?).ok()
+    }
+
+    fn state(&self) -> Option<CollectionState> {
+        match self.stored()? {
+            StoredState::Collecting(state) => Some(state),
+            StoredState::Invalidated { .. } => None,
+        }
+    }
+
+    fn files(&self) -> SessionFiles {
+        SessionFiles::new(&self.state_root, SESSION).unwrap()
     }
 
     fn collector(
@@ -222,6 +301,18 @@ impl Session {
             state_root: self.state_root.clone(),
             logs_endpoint: receiver.endpoint,
             authorize: async |_: &Path| Ok(authorization_for(REPOSITORY)),
+        }
+    }
+
+    fn denied(
+        &self,
+        receiver: &Receiver,
+    ) -> Collector<impl AsyncFn(&Path) -> Result<Authorization, TelemetryError>> {
+        Collector {
+            client: loopback_client(),
+            state_root: self.state_root.clone(),
+            logs_endpoint: receiver.endpoint,
+            authorize: async |_: &Path| Err(TelemetryError::TelemetryDisabled),
         }
     }
 
@@ -269,9 +360,9 @@ fn now_rfc3339() -> String {
 fn assistant(message_id: &str, input: u64, output: u64) -> String {
     json!({
         "type": "assistant",
-        "uuid": format!("uuid-{message_id}-{output}"),
+        "uuid": uuid::Uuid::new_v4().to_string(),
         "timestamp": now_rfc3339(),
-        "requestId": format!("req-{message_id}"),
+        "requestId": format!("req_{message_id}"),
         "message": {
             "id": message_id,
             "role": "assistant",
@@ -283,16 +374,20 @@ fn assistant(message_id: &str, input: u64, output: u64) -> String {
     .to_string()
 }
 
-fn usage_records(receiver: &Receiver) -> Vec<LogRecord> {
-    receiver
-        .records()
-        .into_iter()
-        .filter(|record| record.event_name == USAGE_EVENT)
-        .collect()
+fn with_iterations(message_id: &str, count: usize) -> String {
+    let iteration = json!({"type": "message", "input_tokens": 1, "output_tokens": 1,
+                           "cache_read_input_tokens": 1, "cache_creation_input_tokens": 1});
+    json!({
+        "type": "assistant",
+        "timestamp": now_rfc3339(),
+        "message": {"id": message_id, "model": "claude-test-1",
+                    "usage": {"input_tokens": 1, "iterations": vec![iteration; count]}}
+    })
+    .to_string()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn authorized_hooks_export_lifecycle_and_new_usage_with_identity() {
+async fn authorized_hooks_export_lifecycle_and_drain_only_at_drain_events() {
     let receiver = Receiver::start(Reply::Ok).await;
     let session = Session::new();
     let collector = session.collector(&receiver);
@@ -309,27 +404,28 @@ async fn authorized_hooks_export_lifecycle_and_new_usage_with_identity() {
             &json!({"tool_name": "Bash", "tool_use_id": "toolu_1", "tool_input": {"command": SENTINEL}}),
         )
         .await;
+    assert!(
+        receiver.events(USAGE_EVENT).is_empty(),
+        "tool hooks never read transcripts"
+    );
+    session.hook(&collector, "Stop", &json!({})).await;
 
-    let records = receiver.records();
-    let lifecycle: Vec<_> = records
-        .iter()
-        .filter(|record| record.event_name == LIFECYCLE_EVENT)
-        .collect();
-    assert_eq!(lifecycle.len(), 2);
+    let lifecycle = receiver.events(LIFECYCLE_EVENT);
+    assert_eq!(lifecycle.len(), 3);
     assert_eq!(
-        text(lifecycle[1], "claude_code.hook.event").as_deref(),
+        text(&lifecycle[1], "claude_code.hook.event").as_deref(),
         Some("PreToolUse")
     );
     assert_eq!(
-        text(lifecycle[1], "claude_code.tool.name").as_deref(),
+        text(&lifecycle[1], "claude_code.tool.name").as_deref(),
         Some("Bash")
     );
     assert_eq!(
-        text(lifecycle[1], "claude_code.tool.use_id").as_deref(),
+        text(&lifecycle[1], "claude_code.tool.use_id").as_deref(),
         Some("toolu_1")
     );
 
-    let usage = usage_records(&receiver);
+    let usage = receiver.events(USAGE_EVENT);
     assert_eq!(
         usage.len(),
         1,
@@ -343,22 +439,23 @@ async fn authorized_hooks_export_lifecycle_and_new_usage_with_identity() {
         number(&usage[0], "claude_code.usage.output_tokens"),
         Some(4)
     );
-    for record in &records {
-        assert_eq!(text(record, "session.id").as_deref(), Some(SESSION));
+    for record in receiver.records() {
+        assert_eq!(text(&record, "session.id").as_deref(), Some(SESSION));
         assert_eq!(
-            text(record, "sce.repository.id").as_deref(),
+            text(&record, "sce.repository.id").as_deref(),
             Some(REPOSITORY)
         );
-        assert!(text(record, "sce.observation.id").is_some());
+        assert!(uuid::Uuid::try_parse(&text(&record, "sce.observation.id").unwrap()).is_ok());
     }
     for (head, _) in receiver.requests() {
         assert!(head.starts_with("post /v1/logs "));
         assert!(head.contains(&format!("authorization: bearer {BEARER}")));
+        assert!(head.contains("content-type: application/x-protobuf"));
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn unauthorized_hooks_export_nothing_and_forget_collection_state() {
+async fn unauthorized_hooks_export_nothing_and_invalidate_under_the_kept_lock() {
     let receiver = Receiver::start(Reply::Ok).await;
     let session = Session::new();
     session
@@ -369,19 +466,25 @@ async fn unauthorized_hooks_export_nothing_and_forget_collection_state() {
         )
         .await;
     assert!(session.state().is_some());
+    let lock = session.state_file().with_extension("lock");
+    #[cfg(unix)]
+    let inode = || {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(&lock).unwrap().ino()
+    };
+    #[cfg(unix)]
+    let lock_inode = inode();
     let exported = receiver.requests().len();
 
-    let denied = Collector {
-        client: loopback_client(),
-        state_root: session.state_root.clone(),
-        logs_endpoint: receiver.endpoint,
-        authorize: async |_: &Path| Err(TelemetryError::TelemetryDisabled),
-    };
     append(&session.transcript, &assistant("msg_denied", 1, 1));
-    session.hook(&denied, "Stop", &json!({})).await;
-
+    session
+        .hook(&session.denied(&receiver), "Stop", &json!({}))
+        .await;
     assert_eq!(receiver.requests().len(), exported);
-    assert!(session.state().is_none());
+    assert!(matches!(
+        session.stored(),
+        Some(StoredState::Invalidated { .. })
+    ));
 
     session
         .hook(
@@ -391,9 +494,99 @@ async fn unauthorized_hooks_export_nothing_and_forget_collection_state() {
         )
         .await;
     assert!(
-        usage_records(&receiver).is_empty(),
+        receiver.events(USAGE_EVENT).is_empty(),
         "usage written while unauthorized is never exported"
     );
+    assert!(session.state().is_some());
+    session
+        .hook(&session.collector(&receiver), "SessionEnd", &json!({}))
+        .await;
+    assert!(session.stored().is_none());
+    assert!(lock.exists());
+    #[cfg(unix)]
+    assert_eq!(inode(), lock_inode, "the lock file is never unlinked");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalidation_waits_for_an_in_flight_collection_and_blocks_older_authorizations() {
+    let receiver = Receiver::start(Reply::Ok).await;
+    let session = Arc::new(Session::new());
+    session
+        .hook(
+            &session.collector(&receiver),
+            "UserPromptSubmit",
+            &json!({}),
+        )
+        .await;
+    append(&session.transcript, &assistant("msg_1", 1, 1));
+
+    let files = session.files();
+    let held = files.lock(Duration::from_secs(1)).unwrap();
+    let in_flight = held.load();
+    let denied = {
+        let session = Arc::clone(&session);
+        let endpoint = receiver.endpoint;
+        tokio::spawn(async move {
+            let collector = Collector {
+                client: loopback_client(),
+                state_root: session.state_root.clone(),
+                logs_endpoint: endpoint,
+                authorize: async |_: &Path| Err(TelemetryError::TelemetryDisabled),
+            };
+            session.hook(&collector, "PreToolUse", &json!({})).await;
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!denied.is_finished(), "invalidation waits for the lock");
+    held.save(&in_flight.unwrap()).unwrap();
+    drop(held);
+    denied.await.unwrap();
+    assert!(
+        matches!(session.stored(), Some(StoredState::Invalidated { .. })),
+        "an in-flight save cannot restore invalidated state"
+    );
+
+    let future = chrono::Utc::now().timestamp_millis() + 60_000;
+    files
+        .lock(Duration::from_secs(1))
+        .unwrap()
+        .save(&StoredState::Invalidated { at_unix_ms: future })
+        .unwrap();
+    let before = receiver.requests().len();
+    session
+        .hook(&session.collector(&receiver), "Stop", &json!({}))
+        .await;
+    assert_eq!(
+        receiver.requests().len(),
+        before,
+        "an authorization older than the invalidation exports nothing"
+    );
+    assert_eq!(
+        session.stored(),
+        Some(StoredState::Invalidated { at_unix_ms: future })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_end_waits_for_the_lock_before_removing_state() {
+    let receiver = Receiver::start(Reply::Ok).await;
+    let session = Session::new();
+    let collector = session.collector(&receiver);
+    session
+        .hook(&collector, "UserPromptSubmit", &json!({}))
+        .await;
+
+    let files = session.files();
+    let held = files.lock(Duration::from_secs(1)).unwrap();
+    session.hook(&collector, "SessionEnd", &json!({})).await;
+    assert!(
+        session.state().is_some(),
+        "state is never removed while another hook holds the lock"
+    );
+    drop(held);
+    session.hook(&collector, "SessionEnd", &json!({})).await;
+    assert!(session.stored().is_none());
+    assert!(session.state_file().with_extension("lock").exists());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -417,11 +610,8 @@ async fn a_different_repository_or_identity_starts_a_new_baseline() {
     };
     session.hook(&other, "Stop", &json!({})).await;
 
-    assert!(usage_records(&receiver).is_empty());
-    assert_eq!(
-        session.state().unwrap().binding.repository,
-        "repository-b".to_string()
-    );
+    assert!(receiver.events(USAGE_EVENT).is_empty());
+    assert_eq!(session.state().unwrap().binding.repository, "repository-b");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -435,10 +625,20 @@ async fn sensitive_content_never_leaves_the_client_or_reaches_state() {
     append(
         &session.transcript,
         &json!({"type": "user", "timestamp": now_rfc3339(), "cwd": format!("/home/{SENTINEL}"),
-                "message": {"role": "user", "content": SENTINEL}})
+                "promptId": format!("{SENTINEL}-prompt"),
+                "message": {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": SENTINEL, "is_error": true}]}})
         .to_string(),
     );
-    append(&session.transcript, &assistant("msg_1", 1, 2));
+    append(
+        &session.transcript,
+        &json!({"type": "assistant", "timestamp": now_rfc3339(), "requestId": "req.1",
+                "message": {"id": "msg_1", "model": "claude-opus-4-6[1m]", "stop_reason": "tool_use",
+                            "content": [{"type": "tool_use", "id": "toolu_2", "name": "Bash",
+                                         "input": {"command": SENTINEL, "skill": SENTINEL}}],
+                            "usage": {"input_tokens": 1}}})
+        .to_string(),
+    );
     append(
         &session.transcript,
         &json!({"type": "assistant", "timestamp": now_rfc3339(),
@@ -455,8 +655,20 @@ async fn sensitive_content_never_leaves_the_client_or_reaches_state() {
                     "error": SENTINEL, "agent_type": format!("/tmp/{SENTINEL}")}),
         )
         .await;
+    session.hook(&collector, "Stop", &json!({})).await;
 
-    assert_eq!(usage_records(&receiver).len(), 2);
+    let usage = receiver.events(USAGE_EVENT);
+    assert_eq!(usage.len(), 2);
+    assert_eq!(
+        text(&usage[0], "claude_code.model").as_deref(),
+        Some("claude-opus-4-6[1m]")
+    );
+    assert_eq!(text(&usage[0], "claude_code.request.id"), None);
+    assert_eq!(text(&usage[1], "claude_code.model"), None);
+    assert_eq!(text(&usage[1], "claude_code.message.id"), None);
+    let user = receiver.events(USER_EVENT);
+    assert_eq!(user.len(), 1);
+    assert_eq!(text(&user[0], "claude_code.prompt.id"), None);
     for (head, body) in receiver.requests() {
         for needle in [
             SENTINEL.as_bytes(),
@@ -472,6 +684,7 @@ async fn sensitive_content_never_leaves_the_client_or_reaches_state() {
     let state = fs::read_to_string(session.state_file()).unwrap();
     assert!(!state.contains(SENTINEL));
     assert!(!state.contains(BEARER));
+    assert!(!state.contains("transcripts"));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -487,22 +700,39 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
-fn read_all(path: &Path) -> super::transcript::Window {
-    read_usage(
-        &Source {
-            path,
-            session_id: SESSION,
-            agent_id: None,
-            offset: 0,
-            not_before_unix_ms: i64::MIN,
-        },
-        usize::MAX,
-    )
-    .unwrap()
+fn read_with(path: &Path, binding: &Binding, cursor: Cursor) -> (Vec<LogRecord>, Cursor) {
+    let scope = Scope {
+        session_id: SESSION,
+        binding,
+    };
+    let mut budget = Budget {
+        read_bytes: u64::MAX,
+        records: usize::MAX,
+        request_bytes: usize::MAX,
+    };
+    let mut records = Vec::new();
+    let source = Source {
+        path,
+        agent_id: None,
+        cursor,
+        not_before_unix_ms: i64::MIN,
+    };
+    let cursor = read_source(&source, &scope, &mut budget, &mut records).unwrap();
+    let usage = records
+        .into_iter()
+        .filter(|record| record.event_name == USAGE_EVENT)
+        .collect();
+    (usage, cursor)
 }
 
-/// Copies a fixture, giving every complete record a timestamp, and keeps a
-/// trailing partial record unchanged.
+fn read_all(path: &Path) -> (Vec<LogRecord>, Cursor) {
+    read_with(
+        path,
+        &binding(REPOSITORY, "workspace-1", "user-1"),
+        Cursor::default(),
+    )
+}
+
 fn stamped(name: &str) -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(name);
@@ -525,105 +755,233 @@ fn stamped(name: &str) -> (tempfile::TempDir, PathBuf) {
 #[test]
 fn token_fields_keep_missing_values_absent_and_preserve_iterations() {
     assert!(
-        read_all(&fixture("partial_usage.jsonl"))
-            .observations
-            .is_empty(),
+        read_all(&fixture("partial_usage.jsonl")).0.is_empty(),
         "records without a timestamp are never exported"
     );
 
     let (_dir, path) = stamped("partial_usage.jsonl");
-    let partial = read_all(&path).observations;
+    let partial = read_all(&path).0;
     assert_eq!(partial.len(), 1);
     assert_eq!(
-        partial[0].attribute("claude_code.usage.input_tokens"),
-        Some(&AnyValue::Int(100))
+        number(&partial[0], "claude_code.usage.input_tokens"),
+        Some(100)
     );
     assert_eq!(
-        partial[0].attribute("claude_code.usage.cache_read_input_tokens"),
+        number(&partial[0], "claude_code.usage.cache_read_input_tokens"),
         None
     );
     assert_eq!(
-        partial[0].attribute("claude_code.usage.cache_creation_input_tokens"),
+        number(&partial[0], "claude_code.usage.cache_creation_input_tokens"),
         None
     );
-    assert_eq!(partial[0].attribute("claude_code.message.id"), None);
+    assert_eq!(text(&partial[0], "claude_code.message.id"), None);
     assert_eq!(
-        partial[0].attribute("claude_code.request.id"),
-        Some(&AnyValue::from("req_001".to_string()))
+        text(&partial[0], "claude_code.request.id").as_deref(),
+        Some("req_001")
     );
 
     let (_dir, path) = stamped("fallback_iterations.jsonl");
-    let fallback = read_all(&path).observations;
+    let fallback = read_all(&path).0;
     assert_eq!(
         fallback.len(),
         2,
         "every streamed record is its own observation"
     );
     assert_eq!(
-        fallback[1].attribute("claude_code.usage.cache_creation.ephemeral_5m_input_tokens"),
-        Some(&AnyValue::Int(0))
+        number(
+            &fallback[1],
+            "claude_code.usage.cache_creation.ephemeral_5m_input_tokens"
+        ),
+        Some(0)
     );
     assert_eq!(
-        fallback[1].attribute("claude_code.usage.cache_creation.ephemeral_1h_input_tokens"),
-        Some(&AnyValue::Int(100))
+        number(
+            &fallback[1],
+            "claude_code.usage.cache_creation.ephemeral_1h_input_tokens"
+        ),
+        Some(100)
     );
-    let Some(AnyValue::ListAny(iterations)) = fallback[1].attribute("claude_code.usage.iterations")
-    else {
-        panic!("iterations must be exported");
-    };
-    assert_eq!(iterations.len(), 2);
+    assert_eq!(
+        entries(&fallback[1], "claude_code.usage.iterations").len(),
+        2
+    );
 
+    let big = u64::from(u32::MAX) * 1000 + 7;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("big.jsonl");
+    append(
+        &path,
+        &json!({"type": "assistant", "timestamp": now_rfc3339(),
+                "message": {"usage": {"input_tokens": big}}})
+        .to_string(),
+    );
+    assert_eq!(
+        number(&read_all(&path).0[0], "claude_code.usage.input_tokens"),
+        Some(big),
+        "integer token values keep their precision"
+    );
+}
+
+#[test]
+fn observation_identity_is_stable_and_never_collides_across_records_or_boundaries() {
     let (_dir, path) = stamped("streamed_duplicates.jsonl");
-    let streamed = read_all(&path).observations;
-    let ids: std::collections::HashSet<_> = streamed
-        .iter()
-        .map(|observation| format!("{:?}", observation.attribute("sce.observation.id")))
-        .collect();
+    let streamed = read_all(&path).0;
     assert_eq!(streamed.len(), 6, "deduplication belongs to the backend");
     assert_eq!(
-        ids.len(),
+        ids(&streamed).len(),
         6,
-        "each source record has its own stable identity"
+        "streamed records sharing a request or message id keep distinct identities"
+    );
+    assert_eq!(
+        ids(&read_all(&path).0),
+        ids(&streamed),
+        "rereading is stable"
+    );
+
+    let other_scopes = [
+        binding("repository-b", "workspace-1", "user-1"),
+        binding(REPOSITORY, "workspace-2", "user-1"),
+        binding(REPOSITORY, "workspace-1", "user-2"),
+    ];
+    for other in &other_scopes {
+        assert!(ids(&read_with(&path, other, Cursor::default()).0).is_disjoint(&ids(&streamed)));
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("replaced.jsonl");
+    let uuid = uuid::Uuid::new_v4().to_string();
+    let record = |tokens: u64| {
+        json!({"type": "assistant", "uuid": uuid, "timestamp": "2026-11-29T00:00:00.000Z",
+               "message": {"id": "msg_1", "usage": {"input_tokens": tokens}}})
+        .to_string()
+    };
+    fs::write(&path, format!("{}\n", record(1))).unwrap();
+    let first = read_all(&path).0;
+    fs::write(&path, format!("{}\n", record(2))).unwrap();
+    let revised = read_all(&path).0;
+    assert_ne!(
+        ids(&first),
+        ids(&revised),
+        "a different record at the same offset or a revised record has its own identity"
+    );
+    fs::write(
+        &path,
+        format!("{}\n{}\n", assistant("msg_0", 1, 1), record(1)),
+    )
+    .unwrap();
+    assert!(
+        ids(&read_all(&path).0).is_superset(&ids(&first)),
+        "a record with a uuid keeps its identity at another offset"
     );
 }
 
 #[test]
 fn partial_and_malformed_records_are_handled_without_losing_later_records() {
     let (_dir, path) = stamped("torn_final_entry.jsonl");
-    let torn = read_all(&path);
+    let (torn, cursor) = read_all(&path);
     let complete_bytes: u64 = fs::read_to_string(&path)
         .unwrap()
         .split_inclusive('\n')
         .filter(|line| line.ends_with('\n'))
         .map(|line| line.len() as u64)
         .sum();
-    assert_eq!(torn.observations.len(), 1);
+    assert_eq!(torn.len(), 1);
     assert_eq!(
-        torn.next_offset, complete_bytes,
+        cursor.offset, complete_bytes,
         "a trailing partial record is not consumed"
     );
 
     let (_dir, path) = stamped("torn_mid_file.jsonl");
     let models: Vec<_> = read_all(&path)
-        .observations
+        .0
         .iter()
-        .map(|observation| observation.attribute("claude_code.model").cloned())
+        .map(|record| text(record, "claude_code.model"))
         .collect();
     assert_eq!(
         models,
         [
-            Some(AnyValue::from("first-model".to_string())),
-            Some(AnyValue::from("later-model".to_string()))
+            Some("first-model".to_string()),
+            Some("later-model".to_string())
         ]
     );
 
     let (_dir, path) = stamped("type_mismatch.jsonl");
-    let mismatch = read_all(&path).observations;
+    let mismatch = read_all(&path).0;
     assert_eq!(mismatch.len(), 1);
     assert_eq!(
-        mismatch[0].attribute("claude_code.usage.input_tokens"),
-        Some(&AnyValue::Int(7))
+        number(&mismatch[0], "claude_code.usage.input_tokens"),
+        Some(7)
     );
+}
+
+#[test]
+fn replaced_or_truncated_transcripts_restart_without_parsing_fragments() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.jsonl");
+    append(&path, &assistant("msg_a", 1, 1));
+    append(&path, &assistant("msg_b", 1, 1));
+    let scope_binding = binding(REPOSITORY, "workspace-1", "user-1");
+    let (_, cursor) = read_all(&path);
+
+    fs::write(&path, "").unwrap();
+    append(&path, &assistant("msg_longer_replacement_record_c", 1, 1));
+    append(&path, &assistant("msg_longer_replacement_record_d", 1, 1));
+    let (records, next) = read_with(&path, &scope_binding, cursor);
+    assert_eq!(
+        records
+            .iter()
+            .filter_map(|record| text(record, "claude_code.message.id"))
+            .collect::<Vec<_>>(),
+        [
+            "msg_longer_replacement_record_c",
+            "msg_longer_replacement_record_d"
+        ],
+        "a rewritten transcript is reread from its start"
+    );
+
+    fs::write(&path, "").unwrap();
+    append(&path, &assistant("msg_e", 1, 1));
+    let (records, _) = read_with(&path, &scope_binding, next);
+    assert_eq!(
+        records.len(),
+        1,
+        "a truncated transcript is reread from its start"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_baseline_never_starts_inside_a_partial_record() {
+    let receiver = Receiver::start(Reply::Ok).await;
+    let session = Session::new();
+    let collector = session.collector(&receiver);
+    append(&session.transcript, &assistant("msg_old", 1, 1));
+    let complete = fs::metadata(&session.transcript).unwrap().len();
+    let mut late = serde_json::from_str::<Value>(&assistant("msg_partial", 2, 2)).unwrap();
+    late["timestamp"] = json!((chrono::Utc::now() + chrono::Duration::hours(1))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+    let late = late.to_string();
+    let (head, rest) = late.split_at(late.len() / 2);
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&session.transcript)
+        .unwrap()
+        .write_all(head.as_bytes())
+        .unwrap();
+
+    session
+        .hook(&collector, "UserPromptSubmit", &json!({}))
+        .await;
+    assert_eq!(session.state().unwrap().main.offset, complete);
+
+    append(&session.transcript, rest);
+    append(&session.transcript, &assistant("msg_next", 3, 3));
+    session.hook(&collector, "Stop", &json!({})).await;
+    let messages: Vec<_> = receiver
+        .events(USAGE_EVENT)
+        .iter()
+        .filter_map(|record| text(record, "claude_code.message.id"))
+        .collect();
+    assert_eq!(messages, ["msg_partial", "msg_next"]);
 }
 
 #[derive(serde::Deserialize)]
@@ -633,8 +991,6 @@ struct FixtureEvent {
     payload: Value,
 }
 
-/// Replays a recorded session: before each hook, the transcripts hold
-/// exactly the records Claude had flushed when that hook ran.
 async fn replay(scenario: &str) -> (Receiver, Value) {
     let receiver = Receiver::start(Reply::Ok).await;
     let session = Session::new();
@@ -700,8 +1056,6 @@ async fn replay(scenario: &str) -> (Receiver, Value) {
     (receiver, expected)
 }
 
-/// A reference reduction the backend could apply: the last streamed record
-/// per message wins, and multi-iteration usage sums its iterations.
 fn backend_totals(records: &[LogRecord]) -> BTreeMap<String, BTreeMap<&'static str, u64>> {
     let mut calls: BTreeMap<(String, String), &LogRecord> = BTreeMap::new();
     for record in records {
@@ -725,10 +1079,7 @@ fn backend_totals(records: &[LogRecord]) -> BTreeMap<String, BTreeMap<&'static s
         if model == "<synthetic>" {
             continue;
         }
-        let iterations = match attribute(record, "claude_code.usage.iterations") {
-            Some(ProtoValue::ArrayValue(list)) if list.values.len() > 1 => Some(&list.values),
-            _ => None,
-        };
+        let iterations = entries(record, "claude_code.usage.iterations");
         let entry = totals.entry(model).or_default();
         for (name, field) in [
             ("input", "input_tokens"),
@@ -736,33 +1087,22 @@ fn backend_totals(records: &[LogRecord]) -> BTreeMap<String, BTreeMap<&'static s
             ("cacheRead", "cache_read_input_tokens"),
             ("cacheCreation", "cache_creation_input_tokens"),
         ] {
-            let value = iterations.map_or_else(
-                || number(record, &format!("claude_code.usage.{field}")).unwrap_or(0),
-                |iterations| iterations.iter().map(|item| map_number(item, field)).sum(),
-            );
+            let value = if iterations.len() > 1 {
+                iterations
+                    .iter()
+                    .map(|item| entry_number(item, field))
+                    .sum()
+            } else {
+                number(record, &format!("claude_code.usage.{field}")).unwrap_or(0)
+            };
             *entry.entry(name).or_default() += value;
         }
     }
     totals
 }
 
-fn map_number(value: &ProtoAnyValue, key: &str) -> u64 {
-    let Some(ProtoValue::KvlistValue(map)) = &value.value else {
-        return 0;
-    };
-    map.values
-        .iter()
-        .find(|entry| entry.key == key)
-        .and_then(|entry| entry.value.as_ref())
-        .and_then(|value| match value.value {
-            Some(ProtoValue::IntValue(number)) => u64::try_from(number).ok(),
-            _ => None,
-        })
-        .unwrap_or(0)
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn real_sessions_export_every_usage_record_including_late_flushes_and_subagents() {
+async fn real_sessions_export_every_record_with_correlation_including_late_flushes() {
     for scenario in [
         "simple_prompt",
         "tools_multi_turn",
@@ -774,14 +1114,12 @@ async fn real_sessions_export_every_usage_record_including_late_flushes_and_suba
         "linked_worktree",
     ] {
         let (receiver, expected) = replay(scenario).await;
-        let usage = usage_records(&receiver);
-        let ids: std::collections::HashSet<_> = usage
-            .iter()
-            .map(|record| text(record, "sce.observation.id").unwrap())
-            .collect();
+        let usage = receiver.events(USAGE_EVENT);
+        let user = receiver.events(USER_EVENT);
+        let all: Vec<_> = usage.iter().chain(&user).cloned().collect();
         assert_eq!(
-            ids.len(),
-            usage.len(),
+            ids(&all).len(),
+            all.len(),
             "{scenario}: no record is exported twice"
         );
 
@@ -795,20 +1133,73 @@ async fn real_sessions_export_every_usage_record_including_late_flushes_and_suba
             }
         }
         assert_eq!(backend_totals(&usage), native, "{scenario}");
-
-        if scenario == "parallel_subagents" {
-            let agents: std::collections::HashSet<_> = usage
+        assert!(
+            user.iter()
+                .all(|record| text(record, "claude_code.prompt.id").is_some()),
+            "{scenario}: user records carry their prompt id"
+        );
+        assert!(
+            usage
                 .iter()
-                .filter_map(|record| text(record, "claude_code.agent.id"))
-                .collect();
-            assert_eq!(agents.len(), 2);
+                .all(|record| text(record, "claude_code.request.id").is_some()
+                    || text(record, "claude_code.model").as_deref() == Some("<synthetic>")),
+            "{scenario}: model calls carry their request id"
+        );
+
+        match scenario {
+            "parallel_subagents" => {
+                let agents: HashSet<_> = usage
+                    .iter()
+                    .filter_map(|record| text(record, "claude_code.agent.id"))
+                    .collect();
+                assert_eq!(agents.len(), 2);
+                let types: HashSet<_> = receiver
+                    .events(LIFECYCLE_EVENT)
+                    .iter()
+                    .filter_map(|record| text(record, "claude_code.agent.type"))
+                    .collect();
+                assert_eq!(types, HashSet::from(["general-purpose".to_string()]));
+            }
+            "skill_routes" => {
+                let skills: Vec<_> = usage
+                    .iter()
+                    .flat_map(|record| entries(record, "claude_code.tool_uses"))
+                    .filter_map(|tool| entry_text(tool, "skill"))
+                    .collect();
+                assert_eq!(skills, ["greet"]);
+                let lifecycle_skills: Vec<_> = receiver
+                    .events(LIFECYCLE_EVENT)
+                    .iter()
+                    .filter_map(|record| text(record, "claude_code.skill.name"))
+                    .collect();
+                assert_eq!(lifecycle_skills, ["greet", "greet"]);
+                let results: Vec<_> = user
+                    .iter()
+                    .flat_map(|record| entries(record, "claude_code.tool_results"))
+                    .filter_map(|result| entry_text(result, "tool_use_id"))
+                    .collect();
+                assert_eq!(results, ["toolu_01B9NqKcq1hFgtD3Pxtt6qDc"]);
+                let prompts: HashSet<_> = user
+                    .iter()
+                    .filter_map(|record| text(record, "claude_code.prompt.id"))
+                    .collect();
+                assert_eq!(prompts.len(), 2, "two turns are distinguishable");
+            }
+            "interrupted_turn" => {
+                assert!(usage
+                    .iter()
+                    .any(|record| text(record, "claude_code.model").as_deref()
+                        == Some("<synthetic>")));
+            }
+            _ => {}
         }
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn failed_exports_keep_the_checkpoint_and_retransmit_with_stable_identities() {
+async fn failed_or_partially_accepted_exports_keep_the_checkpoint_with_stable_identities() {
     let failing = Receiver::start(Reply::Status500).await;
+    let partial = Receiver::start(Reply::PartialReject).await;
     let stalled = Receiver::start(Reply::Stall).await;
     let receiver = Receiver::start(Reply::Ok).await;
     let session = Session::new();
@@ -825,8 +1216,18 @@ async fn failed_exports_keep_the_checkpoint_and_retransmit_with_stable_identitie
     session
         .hook(&session.collector(&failing), "Stop", &json!({}))
         .await;
-    assert_eq!(usage_records(&failing).len(), 1);
+    assert_eq!(failing.events(USAGE_EVENT).len(), 1);
     assert_eq!(session.state().unwrap(), baseline);
+
+    session
+        .hook(&session.collector(&partial), "Stop", &json!({}))
+        .await;
+    assert_eq!(partial.events(USAGE_EVENT).len(), 1);
+    assert_eq!(
+        session.state().unwrap(),
+        baseline,
+        "partial acceptance is not acceptance"
+    );
 
     let started = std::time::Instant::now();
     session
@@ -838,13 +1239,69 @@ async fn failed_exports_keep_the_checkpoint_and_retransmit_with_stable_identitie
     session
         .hook(&session.collector(&receiver), "Stop", &json!({}))
         .await;
-    let delivered = usage_records(&receiver);
+    let delivered = receiver.events(USAGE_EVENT);
     assert_eq!(delivered.len(), 1);
-    assert_eq!(
-        text(&delivered[0], "sce.observation.id"),
-        text(&usage_records(&failing)[0], "sce.observation.id")
+    assert_eq!(ids(&delivered), ids(&failing.events(USAGE_EVENT)));
+    assert_eq!(ids(&delivered), ids(&partial.events(USAGE_EVENT)));
+    assert!(session.state().unwrap().main.offset > baseline.main.offset);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn requests_stay_within_the_size_and_record_limits_without_skipping_records() {
+    let receiver = Receiver::start(Reply::Ok).await;
+    let session = Session::new();
+    let collector = session.collector(&receiver);
+    session
+        .hook(&collector, "UserPromptSubmit", &json!({}))
+        .await;
+    append(
+        &session.transcript,
+        &with_iterations("msg_oversized", 9_500),
     );
-    assert!(session.state().unwrap().main_offset > baseline.main_offset);
+    for index in 0..10 {
+        append(
+            &session.transcript,
+            &with_iterations(&format!("msg_{index}"), 1_500),
+        );
+    }
+    for index in 0..MAX_RECORDS_PER_EXPORT {
+        append(
+            &session.transcript,
+            &assistant(&format!("small_{index}"), 1, 1),
+        );
+    }
+
+    for _ in 0..6 {
+        session.hook(&collector, "Stop", &json!({})).await;
+    }
+    for (_, body) in receiver.requests() {
+        assert!(body.len() <= MAX_REQUEST_BYTES, "{} bytes", body.len());
+        let request = ExportLogsServiceRequest::decode(body.as_slice()).unwrap();
+        assert!(request.resource_logs[0].scope_logs[0].log_records.len() <= MAX_RECORDS_PER_EXPORT);
+    }
+    let usage = receiver.events(USAGE_EVENT);
+    let messages: Vec<_> = usage
+        .iter()
+        .filter_map(|record| text(record, "claude_code.message.id"))
+        .collect();
+    assert!(
+        !messages.contains(&"msg_oversized".to_string()),
+        "a record that can never fit a request is skipped"
+    );
+    assert_eq!(
+        usage.len(),
+        10 + MAX_RECORDS_PER_EXPORT,
+        "no valid record is lost"
+    );
+    assert_eq!(ids(&usage).len(), usage.len());
+    assert!(
+        receiver.requests().len() > 3,
+        "large windows span several hooks"
+    );
+    assert_eq!(
+        session.state().unwrap().main.offset,
+        fs::metadata(&session.transcript).unwrap().len()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -880,10 +1337,11 @@ async fn concurrent_hooks_keep_state_valid_and_lose_no_records() {
                 logs_endpoint: endpoint,
                 authorize: async |_: &Path| Ok(authorization_for(REPOSITORY)),
             };
+            let event = if index % 2 == 0 { "PreToolUse" } else { "SubagentStop" };
             session
                 .hook(
                     &collector,
-                    "PreToolUse",
+                    event,
                     &json!({"tool_name": "Read", "tool_use_id": format!("toolu_{index}"), "agent_id": "agent_a"}),
                 )
                 .await;
@@ -898,14 +1356,10 @@ async fn concurrent_hooks_keep_state_valid_and_lose_no_records() {
 
     let state = session.state().expect("state stays valid JSON");
     assert_eq!(
-        state.main_offset,
+        state.main.offset,
         fs::metadata(&session.transcript).unwrap().len()
     );
-    let ids: std::collections::HashSet<_> = usage_records(&receiver)
-        .iter()
-        .map(|record| text(record, "sce.observation.id").unwrap())
-        .collect();
-    assert_eq!(ids.len(), 16);
+    assert_eq!(ids(&receiver.events(USAGE_EVENT)).len(), 16);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -919,13 +1373,13 @@ async fn a_held_lock_still_exports_the_lifecycle_observation() {
     append(&session.transcript, &assistant("msg_1", 1, 1));
     let before = session.state().unwrap();
 
-    let files = SessionFiles::new(&session.state_root, SESSION).unwrap();
+    let files = session.files();
     let held = files.lock(Duration::from_secs(1)).unwrap();
     session.hook(&collector, "Stop", &json!({})).await;
     drop(held);
 
     assert_eq!(receiver.records().len(), 2);
-    assert!(usage_records(&receiver).is_empty());
+    assert!(receiver.events(USAGE_EVENT).is_empty());
     assert_eq!(session.state().unwrap(), before);
 }
 
@@ -943,9 +1397,8 @@ async fn session_end_removes_state_and_unobserved_events_send_nothing() {
         .hook(&collector, "UserPromptSubmit", &json!({}))
         .await;
     session.hook(&collector, "SessionEnd", &json!({})).await;
-    assert!(session.state().is_none());
+    assert!(session.stored().is_none());
     session.hook(&collector, "SessionEnd", &json!({})).await;
-    assert!(session.state().is_none());
-    assert!(!session.state_file().with_extension("lock").exists());
+    assert!(session.stored().is_none());
     assert_eq!(receiver.records().len(), 3);
 }
