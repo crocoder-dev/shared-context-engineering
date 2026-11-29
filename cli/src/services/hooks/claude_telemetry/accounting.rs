@@ -429,3 +429,55 @@ fn an_incomplete_transcript_error_leaves_state_unchanged_for_retry() {
     h.append_main(&simple_call(12, "req_1", MODEL, (7, 3, 0, 0)));
     assert_eq!(input_total(&h.observe(&HookEvent::Stop, 13)), 7.0);
 }
+
+#[test]
+fn subagent_usage_flushed_after_its_stop_is_counted_once_at_the_next_completion() {
+    let h = Harness::new();
+    h.observe(&HookEvent::UserPromptSubmit, 10);
+    prompt(&h, 11, "p1");
+    h.observe(
+        &HookEvent::SubagentStart {
+            agent_id: "a1".to_string(),
+            agent_type: "Explore".to_string(),
+        },
+        12,
+    );
+    let stop = h.observe(
+        &HookEvent::SubagentStop {
+            agent_id: "a1".to_string(),
+        },
+        14,
+    );
+    assert!(stop.metrics.is_none(), "nothing flushed yet");
+
+    h.append_subagent("a1", &simple_call(15, "req_late", MODEL, (13, 2, 0, 0)));
+    let parent = h.observe(&HookEvent::Stop, 16);
+    assert_eq!(
+        totals(&parent)[&(MODEL.to_string(), "input".to_string())],
+        13.0
+    );
+    assert_eq!(
+        spans_named(parent.traces.as_ref().expect("traces"), "chat").len(),
+        1
+    );
+
+    let repeated = h.observe(&HookEvent::SessionEnd, 17);
+    assert!(repeated.metrics.is_none(), "the call is counted once");
+}
+
+#[test]
+fn main_usage_flushed_after_stop_still_yields_a_chat_span_under_the_closed_turn() {
+    let h = Harness::new();
+    h.observe(&HookEvent::UserPromptSubmit, 10);
+    prompt(&h, 11, "p1");
+    let stop = h.observe(&HookEvent::Stop, 12);
+    let turn = spans_named(stop.traces.as_ref().expect("traces"), "claude_code.turn")[0].clone();
+    assert!(spans_named(stop.traces.as_ref().expect("traces"), "chat").is_empty());
+
+    h.append_main(&simple_call(13, "req_late", MODEL, (7, 3, 0, 0)));
+    let end = h.observe(&HookEvent::SessionEnd, 14);
+    let chat = spans_named(end.traces.as_ref().expect("traces"), "chat");
+    assert_eq!(chat.len(), 1);
+    assert_eq!(chat[0].parent_span_id, turn.span_id);
+    assert_eq!(chat[0].trace_id, turn.trace_id);
+}

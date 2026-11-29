@@ -1,0 +1,12 @@
+{
+   "claude_version" : "2.1.329",
+   "description" : "Two parallel subagents through the Agent tool.",
+   "native_tokens" : {
+      "claude-haiku-5-5" : {
+         "cacheCreation" : 26246,
+         "cacheRead" : 52189,
+         "input" : 10,
+         "output" : 286
+      }
+   }
+}

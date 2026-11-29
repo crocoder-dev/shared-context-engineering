@@ -1,0 +1,12 @@
+{
+   "claude_version" : "2.1.329",
+   "description" : "Slash-command skill turn and a Skill tool turn.",
+   "native_tokens" : {
+      "claude-haiku-5-5" : {
+         "cacheCreation" : 4280,
+         "cacheRead" : 51340,
+         "input" : 6,
+         "output" : 369
+      }
+   }
+}

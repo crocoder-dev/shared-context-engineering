@@ -1,0 +1,9 @@
+{"agent_lines":{},"main_lines":0,"payload":{"hook_event_name":"UserPromptSubmit","session_id":"sess-hook"}}
+{"agent_lines":{},"main_lines":1,"payload":{"hook_event_name":"PreToolUse","session_id":"sess-hook","tool_name":"Read","tool_use_id":"toolu_01H6XvbavBaS7yuzjjueBN5C"}}
+{"agent_lines":{},"main_lines":1,"payload":{"hook_event_name":"PostToolUse","session_id":"sess-hook","tool_name":"Read","tool_use_id":"toolu_01H6XvbavBaS7yuzjjueBN5C"}}
+{"agent_lines":{},"main_lines":1,"payload":{"hook_event_name":"PreToolUse","session_id":"sess-hook","tool_name":"Bash","tool_use_id":"toolu_01F2SPYdgZjA99ESfKJnSUqJ"}}
+{"agent_lines":{},"main_lines":5,"payload":{"hook_event_name":"PostToolUseFailure","session_id":"sess-hook","tool_name":"Bash","tool_use_id":"toolu_01F2SPYdgZjA99ESfKJnSUqJ"}}
+{"agent_lines":{},"main_lines":6,"payload":{"hook_event_name":"Stop","session_id":"sess-hook"}}
+{"agent_lines":{},"main_lines":7,"payload":{"hook_event_name":"UserPromptSubmit","session_id":"sess-hook"}}
+{"agent_lines":{},"main_lines":8,"payload":{"hook_event_name":"Stop","session_id":"sess-hook"}}
+{"agent_lines":{},"main_lines":9,"payload":{"hook_event_name":"SessionEnd","session_id":"sess-hook"}}

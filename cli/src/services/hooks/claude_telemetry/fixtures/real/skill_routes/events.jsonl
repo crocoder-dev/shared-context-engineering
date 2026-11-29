@@ -1,0 +1,7 @@
+{"agent_lines":{},"main_lines":0,"payload":{"hook_event_name":"UserPromptSubmit","session_id":"sess-hook"}}
+{"agent_lines":{},"main_lines":2,"payload":{"hook_event_name":"Stop","session_id":"sess-hook"}}
+{"agent_lines":{},"main_lines":4,"payload":{"hook_event_name":"UserPromptSubmit","session_id":"sess-hook"}}
+{"agent_lines":{},"main_lines":5,"payload":{"hook_event_name":"PreToolUse","session_id":"sess-hook","tool_input":{"skill":"greet"},"tool_name":"Skill","tool_use_id":"toolu_01B9NqKcq1hFgtD3Pxtt6qDc"}}
+{"agent_lines":{},"main_lines":6,"payload":{"hook_event_name":"PostToolUse","session_id":"sess-hook","tool_input":{"skill":"greet"},"tool_name":"Skill","tool_use_id":"toolu_01B9NqKcq1hFgtD3Pxtt6qDc"}}
+{"agent_lines":{},"main_lines":8,"payload":{"hook_event_name":"Stop","session_id":"sess-hook"}}
+{"agent_lines":{},"main_lines":10,"payload":{"hook_event_name":"SessionEnd","session_id":"sess-hook"}}

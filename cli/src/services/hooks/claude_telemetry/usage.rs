@@ -21,6 +21,7 @@ use crate::services::hooks::claude_transcript::read_capped_line;
 
 pub const USAGE_WINDOW_MAX_BYTES: u64 = 32 * 1024 * 1024;
 pub const UNKNOWN_MODEL: &str = "unknown";
+const SYNTHETIC_MODEL: &str = "<synthetic>";
 
 const COMMAND_NAME_OPEN: &str = "<command-name>";
 const COMMAND_NAME_CLOSE: &str = "</command-name>";
@@ -395,6 +396,10 @@ impl WindowScan {
             return;
         };
 
+        if message.model.as_deref() == Some(SYNTHETIC_MODEL) {
+            return;
+        }
+
         let key = message
             .id
             .clone()
@@ -740,6 +745,23 @@ mod tests {
         let totals = window.totals_by_model();
         assert_eq!(totals["claude-future-9"], measurement(5, 6, 7, 8));
         assert_eq!(totals[UNKNOWN_MODEL], measurement(1, 2, 3, 4));
+    }
+
+    #[test]
+    fn synthetic_interrupt_messages_are_not_counted() {
+        let path = fixture("real/synthetic_interrupt.jsonl");
+        let window = read_usage_window(&path, 0, &HashSet::new()).expect("window");
+        let totals = window.totals_by_model();
+        assert_eq!(totals.len(), 1);
+        assert_eq!(
+            totals["claude-haiku-5-5"],
+            measurement(2, 347, 14_693, 3_747)
+        );
+        assert_eq!(window.counted_keys, vec!["msg_1"]);
+        assert_eq!(
+            window.last_record_timestamp.as_deref(),
+            Some("2026-11-29T01:49:12.000Z")
+        );
     }
 
     #[test]

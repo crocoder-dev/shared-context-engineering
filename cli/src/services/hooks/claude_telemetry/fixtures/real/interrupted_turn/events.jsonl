@@ -1,0 +1,4 @@
+{"agent_lines":{},"main_lines":0,"payload":{"hook_event_name":"UserPromptSubmit","session_id":"sess-hook"}}
+{"agent_lines":{},"main_lines":1,"payload":{"hook_event_name":"UserPromptSubmit","session_id":"sess-hook"}}
+{"agent_lines":{},"main_lines":3,"payload":{"hook_event_name":"Stop","session_id":"sess-hook"}}
+{"agent_lines":{},"main_lines":4,"payload":{"hook_event_name":"SessionEnd","session_id":"sess-hook"}}

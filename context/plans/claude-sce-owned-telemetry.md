@@ -404,7 +404,7 @@ Persist this field in every plan; this is durable plan state, not chat state:
     - The runtime telemetry call takes the lock inside `observe` (bounded to 1.5 s) and sends after it is released.
   - Context synchronization: synced
 
-- [ ] T04: `Validate real Claude telemetry parity` (status:todo)
+- [x] T04: `Validate real Claude telemetry parity` (status:done)
   - Task ID: T04
   - Scope:
     - In:
@@ -426,7 +426,36 @@ Persist this field in every plan; this is durable plan state, not chat state:
     - AC8 and AC10 pass.
     - The negative live-edit evidence and successful stopped-process scenarios are recorded. If AC8 or revised AC10 cannot be met, T04 remains incomplete and T05 is marked `blocked` with the evidence, required action, and retry condition. Absence of native `OTEL_*` variables is expected and is not itself a blocker.
   - Verify: `... test --manifest-path cli/Cargo.toml claude_telemetry::parity`; `... claude_telemetry::cutover`; inspection of the parity and cutover records.
-  - Context synchronization: pending
+  - Completed: 2026-11-29
+  - Files changed:
+    - `cli/src/services/hooks/claude_telemetry/mod.rs`
+    - `cli/src/services/hooks/claude_telemetry/usage.rs`
+    - `cli/src/services/hooks/claude_telemetry/observe.rs`
+    - `cli/src/services/hooks/claude_telemetry/state.rs`
+    - `cli/src/services/hooks/claude_telemetry/accounting.rs`
+    - `cli/src/services/hooks/claude_telemetry/{parity,cutover,real_process_shim}.rs` (test only)
+    - `cli/src/services/hooks/claude_telemetry/fixtures/real/` (8 scrubbed real sessions and `synthetic_interrupt.jsonl`)
+    - `cli/src/services/hooks/claude_telemetry/fixtures/real_cutover/` (`c2_resume`, `observations.json`)
+    - `context/cli/claude-telemetry.md`
+    - `context/plans/claude-sce-owned-telemetry.md`
+  - Result:
+    - Eight real Claude 2.1.329 sessions (simple prompt, tools and failing tool across two turns, slash and Skill-tool skills, parallel subagents, MCP tool, resume with a model change, interrupted turn, linked worktree) ran with native telemetry to one loopback receiver and reconstructed telemetry to another. Token, cache, and model totals equal the native receiver in every scenario. They replay as scrubbed fixtures through `claude_telemetry::parity`.
+    - The stopped-process cutover ran against real processes: legacy settings with old and marked hooks sent no reconstructed telemetry; after cleanup and marked hooks, the resumed session exported exactly the usage after the new baseline (equal to the transcript after that offset); recreated legacy settings blocked export again; user-owned native telemetry to a separate host did not block or veto export. The negative live-edit experiment is recorded. `claude_telemetry::cutover` replays these cases.
+    - Real runs exposed and fixed three discrepancies: `<synthetic>` interrupt records were counted as a model; a subagent's usage flushed after `SubagentStop` was never counted (a stopped subagent now stays in state and is drained at the next three completions); and usage flushed after `Stop` produced no `chat` span (it now attaches to the last closed turn).
+    - The parity and cutover records are in `context/cli/claude-telemetry.md`. The hook shim and receiver for real runs are `#[ignore]` test functions in `real_process_shim.rs`; the harness scripts stay in scratch.
+  - Verify outcomes:
+    - `claude_telemetry::parity`: passed (6 tests).
+    - `claude_telemetry::cutover`: passed (8 tests).
+    - `claude_transcript`: passed (11 tests).
+    - Also run: `claude_telemetry::` (140 tests) and `claude_mutation_scope` (40 tests) passed; `clippy --all-targets -- -D warnings` and `cargo fmt --check`: clean.
+  - Context impact: minor. The parity and cutover records were added to `context/cli/claude-telemetry.md`; the stopped-subagent drain and the late-usage chat span change `observe` behavior described there.
+  - Deviations and assumptions:
+    - Native cost cannot be compared: the real models are absent from the price table, so SCE emits `incomplete` markers as specified. Active time is 0.4 to 0.9 s lower than native, accepted as an approximation.
+    - The real-process cleanup used an exact-value removal equivalent to `remove_claude_telemetry`, because that path matches the production endpoint value and no run could use it. The real install and removal code is exercised on a production-shaped file by a test.
+    - Preflight compares the collector host without the port, so the experiment put user-owned native telemetry on `localhost` while the SCE stand-in used `127.0.0.1`.
+    - The hook shim is a test binary invoked by Claude hook commands, because production never builds a `TelemetryRuntime`. A stale harness run once overlapped another, and the first subagent loss was only explained after the recorded hook-time transcript lengths reproduced it in replay.
+    - Remediation reporting for blocked profiles and the `sce setup` and `sce doctor --fix` cleanup runs belong to T05; they were not exercised here. The live-edit run recorded one native request after the edit and none before it.
+  - Context synchronization: synced
 
 - [ ] T05: `Retire native telemetry and complete cutover` (status:todo)
   - Task ID: T05

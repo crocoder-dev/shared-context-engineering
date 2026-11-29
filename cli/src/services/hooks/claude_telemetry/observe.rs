@@ -24,7 +24,7 @@ use super::otlp::{
 use super::pricing::{estimate_costs, BillingMode};
 use super::state::{
     Checkpoint, LoadedState, OpenTurn, SessionHandle, SessionState, StateError, StateStore,
-    SubagentEntry, ToolEntry, OPEN_SUBAGENTS_CAP, OPEN_TOOLS_CAP,
+    SubagentEntry, ToolEntry, OPEN_SUBAGENTS_CAP, OPEN_TOOLS_CAP, STOPPED_SUBAGENT_DRAINS,
 };
 use super::usage::{read_subagent_usage_window, read_usage_window, UsageReadError, UsageWindow};
 
@@ -328,6 +328,7 @@ fn record_subagent_start(
                 last_ns: context.now_ns,
             },
             counted_keys: Vec::new(),
+            stopped_drains: None,
         },
     );
 }
@@ -486,6 +487,16 @@ fn complete_main(
             trace,
             turn_span,
         ));
+    } else if state.turn_seq > 0 {
+        spans.extend(chat_spans(
+            &identity,
+            &window,
+            "main",
+            state.main.last_ns,
+            time_ns,
+            trace_id(context.session_id, state.turn_seq),
+            turn_span_id(context.session_id, state.turn_seq),
+        ));
     }
 
     let (own, delegated): (Vec<ToolEntry>, Vec<ToolEntry>) = std::mem::take(&mut state.tools)
@@ -511,6 +522,9 @@ fn complete_main(
     }
     state.main.offset = window.next_offset;
     state.remember_counted_keys(&window.counted_keys);
+    let drained = drain_stopped_subagents(context, state, &identity);
+    spans.extend(drained.spans);
+    windows.extend(drained.windows);
 
     Ok(Collected { spans, windows }.into_observation(&identity))
 }
@@ -523,6 +537,9 @@ fn complete_subagent(
     let Some(entry) = state.subagents.get(agent_id).cloned() else {
         return Ok(Observation::default());
     };
+    if entry.stopped_drains.is_some() {
+        return Ok(Observation::default());
+    }
     let counted: HashSet<String> = entry.counted_keys.iter().cloned().collect();
     let window = match read_subagent_usage_window(
         context.transcript_path,
@@ -547,14 +564,22 @@ fn complete_subagent(
         },
         Err(error) => return Err(error.into()),
     };
-    state.subagents.remove(agent_id);
-
     let identity = Identity {
         session_id: context.session_id,
         repository_id: context.repository_id,
         billing_mode: context.billing_mode,
     };
     let time_ns = window_time_ns(&window, context.now_ns);
+    if let Some(stored) = state.subagents.get_mut(agent_id) {
+        stored.stopped_drains = Some(0);
+        stored.checkpoint.offset = window.next_offset;
+        if !window.turns.is_empty() {
+            stored.checkpoint.last_ns = time_ns.max(stored.checkpoint.last_ns);
+        }
+        stored
+            .counted_keys
+            .extend(window.counted_keys.iter().cloned());
+    }
     let end_ns = context.now_ns.max(entry.start_ns);
     let active_nanos = state.cover_interval(entry.start_ns, end_ns);
     let span_id = subagent_span_id(context.session_id, agent_id);
@@ -595,4 +620,67 @@ fn complete_subagent(
         .into_iter()
         .collect();
     Ok(Collected { spans, windows }.into_observation(&identity))
+}
+
+fn drain_stopped_subagents(
+    context: &Context<'_>,
+    state: &mut SessionState,
+    identity: &Identity<'_>,
+) -> Collected {
+    let mut collected = Collected {
+        spans: Vec::new(),
+        windows: Vec::new(),
+    };
+    let agent_ids: Vec<String> = state
+        .subagents
+        .iter()
+        .filter(|(_, entry)| entry.stopped_drains.is_some())
+        .map(|(agent_id, _)| agent_id.clone())
+        .collect();
+    for agent_id in agent_ids {
+        let Some(entry) = state.subagents.get(&agent_id).cloned() else {
+            continue;
+        };
+        let counted: HashSet<String> = entry.counted_keys.iter().cloned().collect();
+        let window = read_subagent_usage_window(
+            context.transcript_path,
+            context.session_id,
+            &agent_id,
+            entry.checkpoint.offset,
+            &counted,
+        )
+        .ok();
+        let drains = entry.stopped_drains.unwrap_or(0).saturating_add(1);
+        if drains >= STOPPED_SUBAGENT_DRAINS {
+            state.subagents.remove(&agent_id);
+        } else if let Some(stored) = state.subagents.get_mut(&agent_id) {
+            stored.stopped_drains = Some(drains);
+        }
+        let Some(window) = window else {
+            continue;
+        };
+        let time_ns = window_time_ns(&window, context.now_ns);
+        if let Some(stored) = state.subagents.get_mut(&agent_id) {
+            stored.checkpoint.offset = window.next_offset;
+            if !window.turns.is_empty() {
+                stored.checkpoint.last_ns = time_ns.max(stored.checkpoint.last_ns);
+            }
+            stored
+                .counted_keys
+                .extend(window.counted_keys.iter().cloned());
+        }
+        collected.spans.extend(chat_spans(
+            identity,
+            &window,
+            &agent_id,
+            entry.checkpoint.last_ns,
+            time_ns,
+            entry.trace_id,
+            subagent_span_id(context.session_id, &agent_id),
+        ));
+        collected
+            .windows
+            .extend(metric_window(&window, &entry.checkpoint, time_ns, 0));
+    }
+    collected
 }

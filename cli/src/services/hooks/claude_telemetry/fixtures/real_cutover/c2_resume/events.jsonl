@@ -1,0 +1,17 @@
+{"agent_lines":{},"main_lines":0,"payload":{"hook_event_name":"UserPromptSubmit","session_id":"sess-hook"}}
+{"agent_lines":{},"main_lines":1,"payload":{"hook_event_name":"Stop","session_id":"sess-hook"}}
+{"agent_lines":{},"main_lines":2,"payload":{"hook_event_name":"SessionEnd","session_id":"sess-hook"}}
+{"agent_lines":{},"main_lines":2,"payload":{"hook_event_name":"UserPromptSubmit","session_id":"sess-hook"}}
+{"agent_lines":{},"main_lines":3,"payload":{"hook_event_name":"PreToolUse","session_id":"sess-hook","tool_name":"Bash","tool_use_id":"toolu_01R1vgQh2CAT1Jb2VernHYox"}}
+{"agent_lines":{},"main_lines":4,"payload":{"hook_event_name":"PostToolUse","session_id":"sess-hook","tool_name":"Bash","tool_use_id":"toolu_01R1vgQh2CAT1Jb2VernHYox"}}
+{"agent_lines":{},"main_lines":5,"payload":{"hook_event_name":"Stop","session_id":"sess-hook"}}
+{"agent_lines":{},"main_lines":6,"payload":{"hook_event_name":"UserPromptSubmit","session_id":"sess-hook"}}
+{"agent_lines":{},"main_lines":7,"payload":{"hook_event_name":"PreToolUse","session_id":"sess-hook","tool_name":"Agent","tool_use_id":"toolu_016asQKVkjaGyPntn6gRANgg"}}
+{"agent_lines":{},"main_lines":8,"payload":{"agent_id":"aa972073f06637b4b","agent_type":"general-purpose","hook_event_name":"SubagentStart","session_id":"sess-hook"}}
+{"agent_lines":{"aa972073f06637b4b":1},"main_lines":8,"payload":{"agent_id":"aa972073f06637b4b","agent_type":"general-purpose","hook_event_name":"SubagentStop","session_id":"sess-hook"}}
+{"agent_lines":{"aa972073f06637b4b":2},"main_lines":8,"payload":{"hook_event_name":"PostToolUse","session_id":"sess-hook","tool_name":"Agent","tool_use_id":"toolu_016asQKVkjaGyPntn6gRANgg"}}
+{"agent_lines":{"aa972073f06637b4b":2},"main_lines":9,"payload":{"hook_event_name":"Stop","session_id":"sess-hook"}}
+{"agent_lines":{"aa972073f06637b4b":2},"main_lines":10,"payload":{"hook_event_name":"SessionEnd","session_id":"sess-hook"}}
+{"agent_lines":{"aa972073f06637b4b":2},"main_lines":10,"payload":{"hook_event_name":"UserPromptSubmit","session_id":"sess-hook"}}
+{"agent_lines":{"aa972073f06637b4b":2},"main_lines":11,"payload":{"hook_event_name":"Stop","session_id":"sess-hook"}}
+{"agent_lines":{"aa972073f06637b4b":2},"main_lines":12,"payload":{"hook_event_name":"SessionEnd","session_id":"sess-hook"}}

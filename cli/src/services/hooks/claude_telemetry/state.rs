@@ -21,6 +21,7 @@ pub const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_millis(1500);
 pub const COUNTED_KEYS_CAP: usize = 4096;
 pub const OPEN_TOOLS_CAP: usize = 256;
 pub const OPEN_SUBAGENTS_CAP: usize = 64;
+pub const STOPPED_SUBAGENT_DRAINS: u8 = 3;
 pub const COVERED_INTERVALS_CAP: usize = 64;
 
 const SESSION_ID_MAX_LEN: usize = 128;
@@ -106,6 +107,8 @@ pub struct SubagentEntry {
     pub parent_span_id: Option<[u8; 8]>,
     pub checkpoint: Checkpoint,
     pub counted_keys: Vec<String>,
+    #[serde(default)]
+    pub stopped_drains: Option<u8>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

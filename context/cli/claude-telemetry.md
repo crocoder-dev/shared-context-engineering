@@ -77,8 +77,9 @@ State lives at `<state_root>/sce/claude-telemetry/<session_id>/state.json`. Dire
 
 - `UserPromptSubmit` with no valid state creates a baseline at the transcript end and opens a turn. With an open turn, it first closes that turn up to its last counted record, then opens the next turn.
 - `Stop`, `StopFailure`, and `SessionEnd` read the window from the checkpoint, advance the checkpoint, and close the open turn. `SessionEnd` then deletes the state. Events without state never create files.
-- `SubagentStart` records a subagent only when session state exists. Its baseline is the current end of its transcript, and it records the parent trace and span. `SubagentStop` accounts the subagent from its own checkpoint. A subagent without an observed start is not accounted.
+- `SubagentStart` records a subagent only when session state exists. Its baseline is the current end of its transcript, and it records the parent trace and span. `SubagentStop` accounts the subagent from its own checkpoint, emits its `invoke_agent` span, and keeps the entry as stopped. The next three main completions (`Stop`, `StopFailure`, `SessionEnd`, or an interrupted-turn close) read the stopped entry's transcript again, because Claude can write the final records after the hook runs. They count each call once and then drop the entry. A repeated `SubagentStop` emits nothing. A subagent without an observed start is not accounted.
 - A fingerprint mismatch or expired state deletes the state. At `UserPromptSubmit` the session then baselines at once. Other events export nothing.
+- A main window with usage but no open turn, because the usage was written after `Stop`, emits its `chat` span under the last closed turn. The turn span is not emitted again.
 - An empty window emits no metric points. Tool spans wait in state until the next completion of their turn or subagent.
 - An offset beyond the transcript end deletes the state. A missing transcript leaves the state unchanged.
 
@@ -124,6 +125,62 @@ Cost is a list-price estimate, not billed cost. `PRICE_TABLE` in `pricing.rs` is
 - Cache reads cost 0.1 times the input rate. Cache writes cost 1.25 times the input rate for 5 minutes and 2 times for 1 hour. Cache-creation tokens without a breakdown are priced at the 5-minute rate, which under-estimates cost when 1-hour caching was used.
 - Cost is computed once per model in integer microdollars and rounded half up.
 - `detect_billing_mode` follows Claude Code's authentication precedence using environment presence only and never reads a secret value. It returns `api`, `metered_external`, or `unknown`. Plan-backed credentials return `unknown`, because the account file is not read.
+
+## Parity record (T04)
+
+Eight real Claude Code 2.1.329 sessions ran in an isolated `CLAUDE_CONFIG_DIR` with `claude-haiku-5-5` (and `claude-sonnet-5-5` for the resume run). Native telemetry went to one loopback OTLP receiver and reconstructed telemetry, through the test-only hook shim, to another. The transcript is the independent token reference. No run configured or contacted the production collector.
+
+The scrubbed sessions replay as `fixtures/real/<scenario>` through `claude_telemetry::parity`. `real_process_shim.rs` holds the `#[ignore]` test functions that act as the hook command, a loopback receiver, and a capture summarizer for such real runs. The shim builds its `TelemetryRuntime` from `SCE_T04_*` variables that only a test harness sets, because production never builds one. Each fixture keeps the hook events with the transcript length visible at each hook, so a replay reproduces what the hook saw.
+
+| Scenario | Fixture | Token, cache, and model totals vs native receiver | Notes |
+|---|---|---|---|
+| Simple prompt | `simple_prompt` | equal | |
+| Read, failing Bash, two turns | `tools_multi_turn` | equal | `execute_tool Bash` has `Error` status |
+| Slash-command skill and Skill tool | `skill_routes` | equal | |
+| Two parallel subagents | `parallel_subagents` | equal | two `invoke_agent` spans parented to the turn |
+| MCP tool | `mcp_tool` | equal | tool span `mcp__t04mcp__echo` |
+| Resume with a model change | `resumed_model_change` | equal per model | the second process baselines at the transcript end |
+| Interrupted turn, then resume | `interrupted_turn` | equal | the next prompt closes the open turn |
+| Linked worktree | `linked_worktree` | equal | the repository identity equals the main checkout's |
+
+Every span and point carries the session id and the same repository identity. Every metric matches the warehouse contract names, units, dimensions, and delta temporality. No two replayed points share a `point_id`.
+
+Agreement and discrepancies by measurement:
+
+- **Tokens, cache, model:** equal in every scenario after the fixes below.
+- **Cost:** not comparable. Native reports a cost; SCE emits an `incomplete` marker with value `0` because `claude-haiku-5-5` and `claude-sonnet-5-5` are not in the price table. This is the specified behavior. It is reconstructable only by adding verified prices in an SCE release. Native costs were 0.0009 to 0.0186 USD per run.
+- **Active time (`type=cli`):** SCE is 0.4 to 0.9 s lower than native in every run (for example 3.23 s against 3.72 s for the simple prompt). SCE sums the union of prompt-to-stop intervals and does not see Claude's internal processing outside them. This is the accepted approximation, not reconstructable from hooks.
+- **Tool and subagent counts:** tool spans equal `PreToolUse` events, and subagent spans equal `SubagentStop` events. Native metrics carry no tool or subagent counts to compare.
+- **Not emitted by design:** user active time, line, commit, and edit-decision metrics.
+
+Discrepancies the real runs exposed, each fixed with a regression test:
+
+1. **Interrupted turns.** Claude writes a `<synthetic>` assistant record with zero usage. It produced zero-valued token points, an `incomplete` cost point, and a `chat <synthetic>` span. `usage` now skips it (`fixtures/real/synthetic_interrupt.jsonl`).
+2. **Transcript flush lag.** Hooks run before Claude finishes writing the transcript. At `Stop` the main transcript often held only the user record, and at `SubagentStop` the subagent transcript held only its first record, so the final window arrived later. Two consequences, both fixed: a subagent's usage written after its `SubagentStop` was never counted (one real run lost it), and usage counted after `Stop` produced no `chat` span. A stopped subagent now stays in state and is drained at the next three completions, and late main usage gets a `chat` span under the last closed turn. Both are covered by `accounting` tests and by `parity` replays of the recorded hook-time transcript lengths.
+
+Residual risk: the drain is bounded to three later completions. Usage that Claude flushes after that is lost, which the plan accepts as an undercount. No run lost usage after the fix.
+
+## Cutover record (T04)
+
+The same Claude 2.1.329 setup ran the stopped-process cutover against loopback receivers, with a local receiver standing in for the SCE destination and a stub `sce` on `PATH` for the legacy helper. Request counts are in `fixtures/real_cutover/observations.json`. `claude_telemetry::cutover` replays them. The `c2_resume` fixture is the scrubbed resumed session.
+
+| Case | Native requests | Reconstructed requests |
+|---|---|---|
+| Legacy native settings, old unmarked hook | arrive at the SCE-destination receiver | 0, no state |
+| Legacy native settings, marked hook (preflight blocks) | arrive | 0, no state |
+| Process 1: legacy settings, unmarked hooks | 2 | 0 |
+| Claude exits; legacy entries removed; marked hooks installed; same session resumed (process 2: a Bash call and a subagent) | 0 | 6 |
+| Legacy entries recreated, marked hooks, process 3 | 2 | 0, state deleted |
+| Fresh profile, no native telemetry | none | exported |
+| User-owned native telemetry to a different loopback host, `CLAUDE_CODE_ENABLE_TELEMETRY=1`, marked hooks | 4 at the user receiver | exported |
+
+Process 2 exported exactly the usage written after its first `UserPromptSubmit` baseline: 10 input, 254 output, 70334 cache-read, and 16053 cache-creation tokens, equal to the transcript after that offset. The history before the baseline (2 input, 5 output, 14420 cache-read, and 3893 cache-creation tokens) was never exported.
+
+The real cleanup used an exact-value removal equivalent to `remove_claude_telemetry`, because the existing removal path matches the production endpoint value and the experiment used a loopback endpoint. `cutover::the_existing_install_and_removal_paths_agree_with_the_runtime_preflight` runs the real install and removal code on a production-shaped file and checks the preflight before and after.
+
+**Negative live-edit experiment.** Claude was started with the legacy settings and unmarked hooks, so reconstructed export was off. A hook subprocess saw `CLAUDE_CODE_ENABLE_TELEMETRY=1` and no `OTEL_*` variable, in every event. About 25 s into the session the settings file was edited to remove the helper and every legacy entry. A native request still reached the SCE-destination receiver afterwards, so removing the entries from disk does not stop a running exporter. Live migration is therefore unsupported; the supported path is the stopped-process sequence. The run recorded one native request after the edit and none before it, so it is weak but unambiguous evidence that the exporter outlives the settings it was started with.
+
+Not exercised against a real process: the `sce setup` and `sce doctor --fix` cleanup runs, and the regenerated hook commands, which belong to T05.
 
 ## Attribution
 

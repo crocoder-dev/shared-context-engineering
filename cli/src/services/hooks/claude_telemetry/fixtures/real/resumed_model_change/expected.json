@@ -1,0 +1,18 @@
+{
+   "claude_version" : "2.1.329",
+   "description" : "Resumed session; the second process uses a different model.",
+   "native_tokens" : {
+      "claude-haiku-5-5" : {
+         "cacheCreation" : 3897,
+         "cacheRead" : 14420,
+         "input" : 2,
+         "output" : 4
+      },
+      "claude-sonnet-5-5" : {
+         "cacheCreation" : 4044,
+         "cacheRead" : 14420,
+         "input" : 2,
+         "output" : 5
+      }
+   }
+}

@@ -22,6 +22,8 @@ mod accounting;
 #[cfg(test)]
 mod attribution;
 #[cfg(test)]
+mod cutover;
+#[cfg(test)]
 mod fail_open;
 #[cfg(test)]
 mod gating;
@@ -30,7 +32,11 @@ pub(crate) mod hook_support;
 #[cfg(test)]
 mod metrics;
 #[cfg(test)]
+mod parity;
+#[cfg(test)]
 mod privacy;
+#[cfg(test)]
+mod real_process_shim;
 #[cfg(test)]
 mod spans;
 #[cfg(test)]

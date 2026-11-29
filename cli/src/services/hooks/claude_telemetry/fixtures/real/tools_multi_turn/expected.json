@@ -1,0 +1,12 @@
+{
+   "claude_version" : "2.1.329",
+   "description" : "Read tool, failing Bash tool, two turns in one process.",
+   "native_tokens" : {
+      "claude-haiku-5-5" : {
+         "cacheCreation" : 4553,
+         "cacheRead" : 51596,
+         "input" : 6,
+         "output" : 390
+      }
+   }
+}

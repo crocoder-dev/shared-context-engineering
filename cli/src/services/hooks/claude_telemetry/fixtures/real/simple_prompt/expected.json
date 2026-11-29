@@ -1,0 +1,12 @@
+{
+   "claude_version" : "2.1.329",
+   "description" : "One haiku prompt, no tools.",
+   "native_tokens" : {
+      "claude-haiku-5-5" : {
+         "cacheCreation" : 3891,
+         "cacheRead" : 14420,
+         "input" : 2,
+         "output" : 89
+      }
+   }
+}
