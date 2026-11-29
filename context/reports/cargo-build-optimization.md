@@ -68,7 +68,8 @@ So only two of the 32 large SCE executables are current: the application binary 
 - Fixed generated-input handoff produced once with `scripts/produce-cli-generated-input.sh` and passed through `SCE_CLI_GENERATED_INPUT_DIR`. This isolates Cargo behaviour from the wrapper; the wrapper is measured separately in Experiment D.
 - A dedicated `CARGO_TARGET_DIR` in a scratch directory, deleted before each clean phase. Only one experimental target directory existed at a time. The historical `cli/target` was left untouched for evidence (clippy validation through the wrapper used it).
 - Phases per configuration, in order: clean `cargo build`; no-op build; 3× implementation edit + `build`; target wiped, clean `cargo test --no-run`; 3× unit-test edit + `test --no-run`; 3× implementation edit + `test --no-run`; no-op `test --no-run`; full `cargo test`; `cargo clippy --all-targets`; size snapshot. Optional `switch` phase: wiped target, `build`, `test --no-run`, `build`.
-- Repeatable edits: the implementation edit rewrites the error-context string literal in `render_version` (`cli/src/services/version/mod.rs`) to a per-iteration value. The test edit rewrites the literal in the `error_text_is_plain_when_color_disabled` unit test (`cli/src/services/style.rs`). Both are restored via `git checkout` before the full test run and on exit.
+- Repeatable edits: the implementation edit rewrites the error-context string literal in `render_version` (`cli/src/services/version/mod.rs`) to a per-iteration value. The test edit rewrites the literal in the `error_text_is_plain_when_color_disabled` unit test (`cli/src/services/style.rs`). The script refuses to start if either file has staged or unstaged changes, copies both before editing, and restores those copies before the full test run and on exit, failure or interruption. Each edit must change the file, and each edit phase must recompile SCE, otherwise the run aborts.
+- Safety (added in review): `BENCH_TARGET_DIR` must be an absolute path outside the repository with no symlinked components, and must either not exist or contain the script's `.sce-cargo-bench-target` marker. The script refuses `/`, `$HOME`, the repository root and its ancestors, `cli/target` and any other in-tree directory, symlinks, and existing directories it did not create. The first failing measured command stops the run, prints the last 40 log lines and keeps the full log. Memory figures that could not be collected are written as `NA` instead of 0, and missing GNU `time` output aborts the run.
 - One variable per experiment. Each experiment ran on top of the previously accepted configuration (A → B/E → F), as noted per row.
 
 Reproduce (repository root, inside `nix develop`):
@@ -196,10 +197,10 @@ Measured cost per no-op wrapper invocation (3 runs each, identical results):
 
 Fix (`scripts/run-cli-cargo.sh`): the producer still generates into a fresh private staging directory, now under `cli/target/`. The result is compared with `cli/target/sce-generated-input` using `diff -r -q`. If identical, the existing handoff is reused untouched; otherwise it is replaced by `mv` (same filesystem). Cargo then always sees the same path and unchanged mtimes. `build.rs` still validates payload integrity and input freshness on every rerun, so stale or tampered handoffs still fail. Release metadata is untouched: Nix builds use their own store-path handoff and `SCE_GIT_COMMIT`.
 
-Consequences to review:
+Consequences (both resolved in review; see "Review fixes"):
 
-- The handoff now persists in the ignored `cli/target/sce-generated-input` (≈ 1 MB) after Cargo exits, instead of being deleted. `context/overview.md`, `context/glossary.md` and `context/patterns.md` still describe deletion after Cargo exits and need updating if this is adopted.
-- Two wrapper runs started at the same moment could race on replacing the handoff when its content changed. Previously each run had a private directory.
+- The handoff now persists in the ignored `cli/target/sce-generated-input` (≈ 1 MB) after Cargo exits, instead of being deleted. `cargo clean` removes it. The context docs now describe the persistent handoff.
+- Two wrapper runs started at the same moment could race on replacing the handoff when its content changed. Previously each run had a private directory. The wrapper now holds a lock from generation until Cargo exits.
 - `build.rs` copies staged files unconditionally when it does rerun. This was not changed: any rerun already changes the build-script fingerprint, which recompiles the crate regardless.
 
 ## Experiment E: dependency features
@@ -326,7 +327,7 @@ Result: **≈ 36 GB** (5 + 0.4 + 25 + 3.6 + 0.2 + 2.3). It could be somewhat low
 - `shellcheck scripts/run-cli-cargo.sh` (via `nix run nixpkgs#shellcheck`): pass.
 - `nix flake check`: pass (details in "Validation results").
 - Release build: `[profile.release]` is unchanged and `profile.dev` settings do not apply to release builds. E1/E2 do change the release binary's compiled dependency set (no Tantivy; `serde_json` gains the unused `RawValue` type), without changing runtime behaviour: the global allocator (mimalloc) is preserved, and FTS was unused. The release binary is 10% smaller (details in "Validation results").
-- Platform: the changes are platform-independent manifest features plus a POSIX shell change (`diff -r -q`, `mv`), and target-gated keyring dependencies are untouched. macOS was not built on this host.
+- Platform: the changes are platform-independent manifest features plus a POSIX shell change (`diff -r -q`, `mv`, and for the lock `ln -s`, `readlink`, `kill -0`), and target-gated keyring dependencies are untouched. macOS was not built on this host; see "Review fixes" for the macOS limitation.
 
 ## Rejected or deferred optimizations
 
@@ -347,14 +348,15 @@ Result: **≈ 36 GB** (5 + 0.4 + 25 + 3.6 + 0.2 + 2.3). It could be somewhat low
 1. `cli/Cargo.toml`: add `[profile.dev] debug = "line-tables-only"`, `incremental = true` and `[profile.dev.package."*"] debug = false` (A).
 2. `cli/Cargo.toml`: `turso = { version = "0.8.1", default-features = false, features = ["mimalloc"] }` (E1), with the regenerated `Cargo.lock`.
 3. `cli/Cargo.toml`: `serde_json = { version = "1", features = ["raw_value"] }` in `[dependencies]` (E2).
-4. `scripts/run-cli-cargo.sh`: stable, content-compared generated-input handoff (D). Update the context docs that describe handoff deletion if adopted.
-5. Operational, outside this patch: clean the existing 72 GB `cli/target` once (`cargo clean --manifest-path cli/Cargo.toml`). It consists almost entirely of stale generations, and the new profile cannot shrink artifacts that already exist.
+4. `scripts/run-cli-cargo.sh`: stable, content-compared, locked generated-input handoff (D), with the context docs updated to match.
+5. `nix/flatpak/cargo-sources.nix` and `packaging/flatpak/cargo-sources.json`: Flatpak vendored sources regenerated for the E1 lockfile.
+6. Operational, outside this patch: clean the existing 72 GB `cli/target` once (`cargo clean --manifest-path cli/Cargo.toml`). It consists almost entirely of stale generations, and the new profile cannot shrink artifacts that already exist.
 
 Optional follow-up: mold in the Linux dev shell (Experiment F).
 
 ## Validation results
 
-- `nix flake check -L` on the combined branch state: `all checks passed!` (x86_64-linux; Darwin and aarch64 systems are omitted by the flake check on this host). This includes the Crane-backed `cli-tests`, `cli-clippy` and `cli-fmt` checks.
+- `nix flake check -L` on the combined branch state: `all checks passed!` (x86_64-linux; Darwin and aarch64 systems are omitted by the flake check on this host). This includes the Crane-backed `cli-tests`, `cli-clippy` and `cli-fmt` checks. **Correction:** this local pass was a false positive. The E1 lockfile change also changes the Flatpak `sce-flatpak-cargo-sources` fixed-output derivation. Locally, Nix reused the old store path for the unchanged declared hash, while PR CI (`Nix CI (ubuntu-latest)`) failed with a hash mismatch. Fixed in "Review fixes".
 - Nix release package `nix build .#sce`, branch vs `main` (same flake inputs):
 
   | | `main` | branch |
@@ -363,4 +365,78 @@ Optional follow-up: mold in the Linux dev shell (Experiment F).
   | `sce version` | `shared-context-engineering 0.4.0-pre-alpha-v14 (unknown)` | identical |
   | mimalloc present | yes | yes |
 
-  The release profile and the release metadata path (`SCE_VERSION` from `.version`, `SCE_GIT_COMMIT` from the Nix environment) are unchanged. `.#ci-checks` (static musl release build plus portability audit) was not run.
+  The release profile and the release metadata path (`SCE_VERSION` from `.version`, `SCE_GIT_COMMIT` from the Nix environment) are unchanged. `.#ci-checks` (static musl release build plus portability audit) was not run initially; it passes after the review fixes (below).
+
+## Review fixes
+
+Follow-up to the PR review. The accepted Cargo changes (A, D, E1, E2) are unchanged; incremental compilation stays on and mold is still not used.
+
+### Locked generated-input handoff (`scripts/run-cli-cargo.sh`)
+
+- **Lock:** `cli/target/sce-generated-input.lock`, a symlink whose target is the owner's PID, created with `ln -s`. Symlink creation is atomic on Linux and macOS and needs no `flock` (which macOS lacks). The lock sits beside the replaced handoff directory, not inside it.
+- **Scope:** the lock is taken before staging and generation, and held through the comparison, any replacement and the whole Cargo run. Another invocation therefore cannot replace the handoff while Cargo reads it. Concurrent invocations serialize. Cargo already serializes on its own build-directory lock, so the only added wait is the ~2 s producer run.
+- **Release:** the `EXIT` trap removes the staging directory and removes the lock only when it still points at this PID. The existing `HUP`/`INT`/`TERM` traps (exit 129/130/143) still feed into that trap, and Cargo's exit status is unchanged.
+- **Stale locks:** a waiter checks the owner with `kill -0`. If that process no longer exists (e.g. it was `SIGKILL`ed), the waiter removes the lock and retries. Waiting on a live owner is capped at 600 s, after which the wrapper fails and names the lock and the PID.
+- **Comparison:** a missing handoff is prepared. `diff -r -q` exit 0 reuses the handoff untouched (timestamps and inodes are kept), exit 1 replaces it, and any other status (I/O or permission error) fails the wrapper instead of counting as unchanged.
+
+### Benchmark script safety
+
+See "Methodology". Source restoration no longer uses `git checkout`, and the script no longer runs `rm -rf` on an unvalidated path.
+
+### Flatpak cargo sources
+
+`packaging/flatpak/cargo-sources.json` was regenerated with `nix run .#regenerate-cargo-sources`, and the fixed-output hash in `nix/flatpak/cargo-sources.nix` was updated to the value CI reported. The diff only removes entries, namely the crates E1 removed from `Cargo.lock`. This is the same metadata sync that earlier dependency changes made (e.g. `5222de4f`).
+
+### Targeted re-measurement
+
+Same host and method as above. Wrapper rows: warm `cli/target`, GNU `time`, 3 runs each, through `./scripts/run-cli-cargo.sh … --manifest-path cli/Cargo.toml`. They include the ~2.1 s producer run and the lock. The benchmark row is the fixed script (`clean-build impl-build noop-build`) on a fresh dedicated target.
+
+| Measurement | Report (before fixes) | After fixes (runs) | Mean |
+|---|---|---|---|
+| No-op wrapper `build` | 2.30 s / 3 MB | 2.30, 2.30, 2.28 s / 2 MB each | 2.29 s / 2 MB |
+| No-op wrapper `test --no-run` | 2.34 s / 2 MB | 2.28, 2.27, 2.30 s / 2 MB each | 2.28 s / 2 MB |
+| Impl edit + wrapper `build` | 5.21 s (Experiment D, step 5) | 5.04, 5.00, 4.96 s / 322 MB each | 5.00 s / 322 MB |
+| Impl edit + `cargo build` (benchmark, fixed handoff) | 3.02 s / 319 MB | 2.93, 2.99, 2.96 s / 319 MB each | 2.96 s / 319 MB |
+| Clean `cargo build` (benchmark) | 43.4 s / 2833 MB | 42.36 s / 2850 MB | |
+| No-op `cargo build` (benchmark) | 0.21 s / 0 MB | 0.20 s / 0 MB | |
+
+The no-op wrapper runs logged no `Compiling` line, and every edit run recompiled `shared-context-engineering`. Locking and the safety changes did not cost any measurable time.
+
+### Behaviour verification
+
+All checks pass on Linux (x86_64, NixOS):
+
+| Check | Result |
+|---|---|
+| Two concurrent no-op invocations (`build` + `test --no-run`) | both exit 0; one printed `Waiting for CLI generated-input lock`; handoff timestamps unchanged |
+| Two concurrent invocations after a real generator-input change (comment appended to `config/lib/pi-plugin/sce-pi-extension.ts`) | both exit 0; exactly one `Prepared`, one `Reusing`; SCE recompiled; handoff contains new content |
+| Revert of that change, two concurrent invocations | both exit 0; SCE recompiled exactly once; old content restored |
+| Unchanged handoff keeps timestamps | `find -printf '%P %T@ %i'` identical before and after no-op runs |
+| Repeated no-op builds | no `Compiling` in `build` or `test --no-run`; `debug/sce` mtime and inode unchanged |
+| Cargo failure (`--manifest-path` to a missing file) | exit 101 propagated; lock released |
+| `SIGINT` to the process group during `rustc` | exit 130 (same as the original wrapper); lock and staging removed |
+| `SIGTERM` to the wrapper | exit 143; lock released; next invocation succeeds |
+| Stale lock pointing at a `SIGKILL`ed PID | removed with a message; invocation succeeds |
+| Unreadable handoff (`diff` exit 2) | wrapper fails with `Failed to compare…`; lock released |
+| Benchmark: unsafe `BENCH_TARGET_DIR` (relative, `/`, `$HOME`, repository root, repository parent, `cli/target`, `..` path, symlink, symlinked parent, existing directory without marker) | each refused before any deletion; no results file created; unowned directories untouched |
+| Benchmark: staged or unstaged change to `style.rs` | refused |
+| Benchmark: measured command fails (missing generated input) | stops at `impl-build` iteration 1 with status 101; build-script error printed; full log kept; no later phase ran; edited source restored |
+| Benchmark: `SIGINT` mid-phase | exit 130; edited source restored |
+| Benchmark: edit pattern that no longer matches | aborts with `source edit did not apply` |
+
+### Validation after fixes
+
+- `./scripts/run-cli-cargo.sh clippy --manifest-path cli/Cargo.toml --all-targets`: pass, zero warnings.
+- `./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml`: 936 unit + 2 + 1 integration tests passed.
+- `cargo fmt --check`: covered by the `cli-fmt` flake check. The repository's agent bash policy blocks a direct `cargo fmt --check` in favour of `nix flake check`. No Rust sources changed in the fixes.
+- ShellCheck (`nix run nixpkgs#shellcheck`) on `scripts/run-cli-cargo.sh` and `context/reports/cargo-build-optimization-bench.sh`: pass. The single `SC2016` notice (intentional single-quoted inner script) is disabled inline.
+- `nix flake check -L`: `all checks passed!` (x86_64-linux). After the Flatpak update, `sce-flatpak-cargo-sources` was rebuilt under the new hash, and `cargo-sources-parity`, `flatpak-static-validation` and `flatpak-manifest-parity` pass.
+- `nix build .#sce`: pass; `bin/sce` 51,774,264 B; `sce version` → `shared-context-engineering 0.4.0-pre-alpha-v14 (unknown)`, the same as before.
+- `nix build .#ci-checks --fallback --print-build-logs` (the invocation used by `pr-ci.yml`): pass; the musl `sce-release` is `static-pie linked` and the native portability audit passed.
+
+### Remaining limitations
+
+- **macOS not validated for the wrapper.** No macOS machine was available. PR CI runs `nix flake check` and `.#ci-checks` on `macos-latest`, but neither runs `scripts/run-cli-cargo.sh`, so the wrapper's locking has been exercised only on Linux. It uses only POSIX utilities that exist on macOS (`ln -s`, `readlink` without flags, `kill -0`, `diff -r -q`, `mktemp -d` with a template, `sleep 1`). The benchmark script is Linux-only by design (`systemd-run`, cgroup v2, GNU `sed -i`/`find -printf`).
+- **Stale-lock detection relies on the PID.** If the PID of a killed owner is reused by an unrelated process, waiters time out after 600 s with a message naming the lock, instead of breaking it. If two waiters detect the same stale lock at exactly the same moment, one could remove the other's freshly created lock. This needs a `SIGKILL`ed owner plus two simultaneous waiters; the normal exit, failure and signal paths always release the lock.
+- **Long-running wrapper commands hold the lock.** `./scripts/run-cli-cargo.sh run …` holds it while the program runs, so other wrapper invocations wait for it (up to 600 s) during that time.
+- The rest of the earlier limitations still apply: no automatic artifact pruning, and existing stale generations need a one-time `cargo clean`.

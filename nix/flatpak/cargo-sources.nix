@@ -33,7 +33,7 @@ let
 
     outputHashMode = "flat";
     outputHashAlgo = "sha256";
-    outputHash = "sha256-kt/cMwaeB3+MHssAy/J1B7S6qsDDxZTyhX9fwIDQ3NQ=";
+    outputHash = "sha256-H6p8B57mIwGMzDG7vQTLoyPvbAAUYGbE0Bhnwk1LSAI=";
   };
 
   regenerateApp = pkgs.writeShellApplication {
