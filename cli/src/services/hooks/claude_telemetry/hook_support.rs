@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use crate::services::managed_telemetry::claude_helper::repository_id_for;
+use crate::services::managed_telemetry::repository::repository_id_for;
 use crate::services::observability::traits::NoopLogger;
 use crate::services::telemetry_credential_storage::{TelemetryCredential, TelemetryIdentity};
 

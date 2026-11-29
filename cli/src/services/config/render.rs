@@ -12,8 +12,7 @@ use super::types::{
 };
 use super::{ConfigPathSource, ReportFormat, ResolvedOptionalValue, ResolvedValue, ValueSource};
 
-const TELEMETRY_DISABLED_CLAUDE_SETTINGS_NOTE: &str = "Claude Code telemetry settings written by sce setup are removed by the next sce setup run after the global SCE config sets telemetry.enabled to false or auth.mode to disabled; repository-level opt-outs leave them in place.";
-const TELEMETRY_NOT_ENABLED_NOTE: &str = "Set telemetry.enabled: true in the repository SCE config to enable SCE telemetry for this repository. Claude Code telemetry settings written by sce setup are removed by the next sce setup run after the global SCE config sets telemetry.enabled to false or auth.mode to disabled; repository-level opt-outs leave them in place.";
+const TELEMETRY_NOT_ENABLED_NOTE: &str = "Set telemetry.enabled: true in the repository SCE config to enable SCE telemetry for this repository.";
 
 #[allow(clippy::too_many_lines)]
 pub(super) fn format_show_output(runtime: &RuntimeConfig, report_format: ReportFormat) -> String {
@@ -181,10 +180,8 @@ fn telemetry_policy_note(policy: &ResolvedAccessPolicy) -> Option<&'static str> 
     policy
         .telemetry
         .disabled_reason()
-        .map(|reason| match reason {
-            TelemetryDisabledReason::NotEnabled => TELEMETRY_NOT_ENABLED_NOTE,
-            _ => TELEMETRY_DISABLED_CLAUDE_SETTINGS_NOTE,
-        })
+        .filter(|reason| *reason == TelemetryDisabledReason::NotEnabled)
+        .map(|_| TELEMETRY_NOT_ENABLED_NOTE)
 }
 
 fn otel_fields(runtime: &RuntimeConfig) -> [(&'static str, &ResolvedValue<String>); 5] {
@@ -703,15 +700,12 @@ mod tests {
     }
 
     #[test]
-    fn telemetry_note_keeps_claude_settings_note_for_opt_outs_and_is_absent_when_enabled() {
+    fn telemetry_note_is_absent_for_opt_outs_and_when_enabled() {
         let opted_out = policy_with(TelemetryPolicyState::Disabled(
             TelemetryDisabledReason::RepositoryOptOut,
         ));
 
-        assert_eq!(
-            telemetry_policy_note(&opted_out),
-            Some(TELEMETRY_DISABLED_CLAUDE_SETTINGS_NOTE)
-        );
+        assert_eq!(telemetry_policy_note(&opted_out), None);
         assert_eq!(
             telemetry_policy_note(&policy_with(TelemetryPolicyState::Enabled)),
             None

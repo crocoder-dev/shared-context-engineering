@@ -24,10 +24,9 @@ use super::{
 
 pub(super) const ACTOR_KIND_CLAUDE_CODE: &str = "claude_code";
 
-use crate::services::hooks::claude_telemetry::gate::{
-    AuthDbCredentials, CredentialSource, TelemetryRuntime,
-};
+use crate::services::hooks::claude_telemetry::gate::{CredentialSource, TelemetryRuntime};
 use crate::services::hooks::claude_telemetry::hook::observe_hook;
+use crate::services::hooks::claude_telemetry::production::production_runtime;
 
 const CLAUDE_PROJECT_DIR_ENV: &str = "CLAUDE_PROJECT_DIR";
 
@@ -117,7 +116,7 @@ pub(crate) async fn run_claude_mutation_scope_from_payload<
         &resolve_git_dir_fn,
         &model_state_resolver,
         &seam_fn,
-        None::<&TelemetryRuntime<AuthDbCredentials>>,
+        production_runtime().as_ref(),
     )
     .await
 }

@@ -17,6 +17,8 @@ local claudeSceHookScriptPath = "$CLAUDE_PROJECT_DIR/.claude/hooks/run-sce-or-sh
 
 local function sceHookCommand(arguments: String): String = "bash \\\"\(claudeSceHookScriptPath)\\\" \(arguments)"
 
+local function sceMutationScopeHookCommand(): String = "SCE_CLAUDE_TELEMETRY_HOOK=1 \(sceHookCommand("sce hooks claude-mutation-scope"))"
+
 settings = new common.RenderedTextFile {
   slug = "settings"
   rendered = """
@@ -57,7 +59,7 @@ settings = new common.RenderedTextFile {
         "hooks": [
           {
             "type": "command",
-            "command": "\(sceHookCommand("sce hooks claude-mutation-scope"))"
+            "command": "\(sceMutationScopeHookCommand())"
           }
         ]
       }
@@ -84,7 +86,7 @@ settings = new common.RenderedTextFile {
         "hooks": [
           {
             "type": "command",
-            "command": "\(sceHookCommand("sce hooks claude-mutation-scope"))"
+            "command": "\(sceMutationScopeHookCommand())"
           }
         ]
       }
@@ -94,7 +96,7 @@ settings = new common.RenderedTextFile {
         "hooks": [
           {
             "type": "command",
-            "command": "\(sceHookCommand("sce hooks claude-mutation-scope"))"
+            "command": "\(sceMutationScopeHookCommand())"
           }
         ]
       }
@@ -104,7 +106,7 @@ settings = new common.RenderedTextFile {
         "hooks": [
           {
             "type": "command",
-            "command": "\(sceHookCommand("sce hooks claude-mutation-scope"))"
+            "command": "\(sceMutationScopeHookCommand())"
           }
         ]
       }
@@ -122,7 +124,7 @@ settings = new common.RenderedTextFile {
         "hooks": [
           {
             "type": "command",
-            "command": "\(sceHookCommand("sce hooks claude-mutation-scope"))"
+            "command": "\(sceMutationScopeHookCommand())"
           }
         ]
       }
@@ -140,7 +142,7 @@ settings = new common.RenderedTextFile {
         "hooks": [
           {
             "type": "command",
-            "command": "\(sceHookCommand("sce hooks claude-mutation-scope"))"
+            "command": "\(sceMutationScopeHookCommand())"
           }
         ]
       }
@@ -150,7 +152,17 @@ settings = new common.RenderedTextFile {
         "hooks": [
           {
             "type": "command",
-            "command": "\(sceHookCommand("sce hooks claude-mutation-scope"))"
+            "command": "\(sceMutationScopeHookCommand())"
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\(sceMutationScopeHookCommand())"
           }
         ]
       }
@@ -160,7 +172,7 @@ settings = new common.RenderedTextFile {
         "hooks": [
           {
             "type": "command",
-            "command": "\(sceHookCommand("sce hooks claude-mutation-scope"))"
+            "command": "\(sceMutationScopeHookCommand())"
           }
         ]
       }
@@ -170,7 +182,7 @@ settings = new common.RenderedTextFile {
         "hooks": [
           {
             "type": "command",
-            "command": "\(sceHookCommand("sce hooks claude-mutation-scope"))"
+            "command": "\(sceMutationScopeHookCommand())"
           }
         ]
       }
@@ -180,7 +192,7 @@ settings = new common.RenderedTextFile {
         "hooks": [
           {
             "type": "command",
-            "command": "\(sceHookCommand("sce hooks claude-mutation-scope"))"
+            "command": "\(sceMutationScopeHookCommand())"
           }
         ]
       }

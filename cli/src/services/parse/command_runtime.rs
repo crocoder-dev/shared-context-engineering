@@ -398,9 +398,6 @@ fn convert_auth_subcommand(
         cli_schema::AuthSubcommand::Whoami { format } => {
             services::auth_command::AuthSubcommand::Whoami { format }
         }
-        cli_schema::AuthSubcommand::TelemetryHeaders => {
-            services::auth_command::AuthSubcommand::TelemetryHeaders
-        }
     };
 
     Ok(RuntimeCommand::Auth(
@@ -848,17 +845,15 @@ mod tests {
     }
 
     #[test]
-    fn telemetry_headers_parses_and_is_hidden_from_help() {
-        let command = parse(&["sce", "auth", "telemetry-headers"]);
-
-        let RuntimeCommand::Auth(command) = command else {
-            panic!("expected auth command");
-        };
-        assert_eq!(
-            command.request.subcommand,
-            services::auth_command::AuthSubcommand::TelemetryHeaders
+    fn removed_telemetry_headers_command_is_not_an_auth_subcommand() {
+        let args = ["sce", "auth", "telemetry-headers"].map(str::to_string);
+        assert!(
+            !matches!(
+                parse_runtime_command(args, None),
+                Ok(RuntimeCommand::Auth(_))
+            ),
+            "telemetry-headers must not resolve to an auth subcommand"
         );
-
         assert!(!cli_schema::auth_help_text().contains("telemetry-headers"));
         assert!(!services::help::help_text().contains("telemetry-headers"));
     }

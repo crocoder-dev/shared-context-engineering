@@ -14,11 +14,9 @@ use crate::services::lifecycle::{
     lifecycle_providers, RequiredHookInstallStatus, RequiredHooksInstallOutcome,
 };
 use crate::services::setup::access_preferences::{
-    persist_repository_access_preferences, read_global_access_preferences,
-    read_repository_access_preferences, AccessPreferences, AccessWriteOutcome,
+    persist_repository_access_preferences, read_repository_access_preferences, AccessWriteOutcome,
     RepositoryAccessPreferencesError,
 };
-use crate::services::setup::claude_telemetry::CLAUDE_TELEMETRY_DISABLED_BY_CONFIG_LINE;
 use crate::services::setup::schema_upgrade::{
     CanonicalSchemaUpgrades, SchemaUpgradeOutcome, SchemaUpgradeReport, SchemaUpgradeSkip,
 };
@@ -77,7 +75,6 @@ impl SetupCommand {
         };
 
         let claude_telemetry_selected = dispatch_targets_claude(setup_dispatch.as_ref());
-        let authorization_check = RepositoryAuthorizationCheck::for_mode(self.request.config_mode);
 
         let context_message = setup::bootstrap_context_baseline(context.fs(), &repository_root)
             .map_err(unexpected_failure)?;
@@ -129,19 +126,11 @@ impl SetupCommand {
             .map_err(unexpected_failure)?;
             sections.push(setup_message);
 
-            let render_claude_telemetry = async |action| {
-                claude_telemetry_report(
-                    &repository_root,
-                    action,
-                    claude_telemetry_selected,
-                    authorization_check,
-                )
-                .await
-            };
+            if claude_telemetry_selected {
+                sections.push(claude_telemetry_migration_report());
+            }
 
-            let deferred_telemetry_action = if let Some((access_save, auth_db_present)) =
-                &interactive_access
-            {
+            if let Some((access_save, auth_db_present)) = &interactive_access {
                 let (access_section, policy) = setup_access_report(
                     &repository_root,
                     access_save,
@@ -150,27 +139,18 @@ impl SetupCommand {
                 )?;
                 sections.push(access_section);
 
-                let (removal_action, deferred_action) =
-                    split_pre_login_removal(claude_telemetry_action(
-                        default_global_preferences(),
-                        policy.telemetry_enabled(),
-                        claude_telemetry_selected,
-                        true,
-                    ));
-                sections.extend(render_claude_telemetry(removal_action).await);
-
                 let login_status =
                     run_setup_login_step(setup_login_action(&policy, login_intent), || {
                         auth_command::run_login_in(&repository_root, AuthFormat::Text)
                     })
                     .await?;
                 sections.push(render_setup_login_section(&login_status));
-                deferred_action
             } else {
-                non_interactive_followup(&repository_root, claude_telemetry_selected, &mut sections)
-            };
-
-            sections.extend(render_claude_telemetry(deferred_telemetry_action).await);
+                sections.extend(
+                    non_interactive_login_reminder(&repository_root, resolve_access_policy)
+                        .map(str::to_string),
+                );
+            }
         }
 
         Ok(sections.join("\n\n"))
@@ -592,205 +572,13 @@ fn dispatch_targets_claude(dispatch: Option<&setup::SetupDispatch>) -> bool {
     )
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RepositoryAuthorizationCheck {
-    Verify,
-    Skip,
-}
-
-impl RepositoryAuthorizationCheck {
-    fn for_mode(config_mode: Option<setup::SetupMode>) -> Self {
-        match config_mode {
-            Some(setup::SetupMode::Interactive) => Self::Verify,
-            Some(setup::SetupMode::NonInteractive(_)) | None => Self::Skip,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ClaudeTelemetryAction {
-    Install,
-    Remove,
-    SkipDisabled,
-}
-
-fn global_consent_withdrawn(global: AccessPreferences) -> bool {
-    matches!(
-        global,
-        AccessPreferences::Valid {
-            telemetry_enabled: Some(false),
-            ..
-        } | AccessPreferences::Valid {
-            auth_mode: Some(AuthMode::Disabled),
-            ..
-        }
-    )
-}
-
-fn claude_telemetry_action(
-    global: AccessPreferences,
-    effective_enabled: bool,
-    claude_selected: bool,
-    interactive: bool,
-) -> Option<ClaudeTelemetryAction> {
-    if global_consent_withdrawn(global) && (interactive || claude_selected) {
-        return Some(ClaudeTelemetryAction::Remove);
-    }
-    if !claude_selected {
-        return None;
-    }
-    if effective_enabled {
-        Some(ClaudeTelemetryAction::Install)
-    } else {
-        Some(ClaudeTelemetryAction::SkipDisabled)
-    }
-}
-
-fn split_pre_login_removal(
-    action: Option<ClaudeTelemetryAction>,
-) -> (Option<ClaudeTelemetryAction>, Option<ClaudeTelemetryAction>) {
-    match action {
-        Some(ClaudeTelemetryAction::Remove) => (action, None),
-        _ => (None, action),
-    }
-}
-
-fn non_interactive_followup(
-    repository_root: &Path,
-    claude_selected: bool,
-    sections: &mut Vec<String>,
-) -> Option<ClaudeTelemetryAction> {
-    sections.extend(
-        non_interactive_login_reminder(repository_root, resolve_access_policy).map(str::to_string),
-    );
-    non_interactive_claude_telemetry_action(repository_root, claude_selected)
-}
-
-fn non_interactive_claude_telemetry_action(
-    repository_root: &Path,
-    claude_selected: bool,
-) -> Option<ClaudeTelemetryAction> {
-    if !claude_selected {
-        return None;
-    }
-    claude_telemetry_action(
-        default_global_preferences(),
-        effective_telemetry_enabled(repository_root),
-        claude_selected,
-        false,
-    )
-}
-
-fn default_global_preferences() -> AccessPreferences {
-    config::resolver::resolve_default_global_config_path()
-        .map_or(AccessPreferences::Invalid, |path| {
-            read_global_preferences(&path)
-        })
-}
-
-fn read_global_preferences(global_config_path: &Path) -> AccessPreferences {
-    read_global_access_preferences(global_config_path).unwrap_or(AccessPreferences::Invalid)
-}
-
-fn effective_telemetry_enabled(repository_root: &Path) -> bool {
-    config::resolve_auth_runtime_config(repository_root)
-        .is_ok_and(|config| config.access_policy.telemetry_enabled())
-}
-
-async fn claude_telemetry_report(
-    repository_root: &std::path::Path,
-    action: Option<ClaudeTelemetryAction>,
-    claude_selected: bool,
-    authorization_check: RepositoryAuthorizationCheck,
-) -> Option<String> {
-    render_claude_telemetry_action(
-        action?,
-        claude_selected,
-        setup::claude_telemetry::resolve_claude_settings_path().as_deref(),
-        &setup::claude_telemetry::managed_claude_settings_path(),
-        authorization_check,
-        || auth_command::repository_telemetry_authorized(repository_root),
-    )
-    .await
-}
-
-async fn render_claude_telemetry_action<A, AF>(
-    action: ClaudeTelemetryAction,
-    claude_selected: bool,
-    settings_path: Option<&std::path::Path>,
-    managed_settings_path: &std::path::Path,
-    authorization_check: RepositoryAuthorizationCheck,
-    repository_authorized: A,
-) -> Option<String>
-where
-    A: FnOnce() -> AF,
-    AF: Future<Output = bool>,
-{
-    use setup::claude_telemetry::{
-        format_claude_telemetry_removal_report, remove_claude_telemetry,
-    };
-
-    match action {
-        ClaudeTelemetryAction::Remove => match settings_path {
-            Some(settings_path) => format_claude_telemetry_removal_report(
-                &remove_claude_telemetry(settings_path, managed_settings_path),
-                claude_selected,
-            ),
-            None => claude_selected.then(|| CLAUDE_TELEMETRY_DISABLED_BY_CONFIG_LINE.to_string()),
-        },
-        ClaudeTelemetryAction::Install | ClaudeTelemetryAction::SkipDisabled => Some(
-            render_claude_telemetry_section(
-                action == ClaudeTelemetryAction::Install,
-                settings_path,
-                managed_settings_path,
-                authorization_check,
-                repository_authorized,
-            )
-            .await,
+fn claude_telemetry_migration_report() -> String {
+    setup::claude_telemetry::format_claude_telemetry_migration_report(
+        &setup::claude_telemetry::migrate_claude_telemetry(
+            setup::claude_telemetry::resolve_claude_settings_path().as_deref(),
+            &setup::claude_telemetry::managed_claude_settings_path(),
         ),
-    }
-}
-
-async fn render_claude_telemetry_section<A, AF>(
-    telemetry_enabled: bool,
-    settings_path: Option<&std::path::Path>,
-    managed_settings_path: &std::path::Path,
-    authorization_check: RepositoryAuthorizationCheck,
-    repository_authorized: A,
-) -> String
-where
-    A: FnOnce() -> AF,
-    AF: Future<Output = bool>,
-{
-    use setup::claude_telemetry::{
-        format_claude_telemetry_report, install_claude_telemetry, ClaudeTelemetryInstallOutcome,
-        RepositoryAuthorization,
-    };
-
-    if !telemetry_enabled {
-        return CLAUDE_TELEMETRY_DISABLED_BY_CONFIG_LINE.to_string();
-    }
-
-    let installed = match settings_path {
-        Some(settings_path) => install_claude_telemetry(settings_path, managed_settings_path),
-        None => ClaudeTelemetryInstallOutcome::SettingsPathUnavailable,
-    };
-    let authorization = match (&installed, authorization_check) {
-        (
-            ClaudeTelemetryInstallOutcome::Configured
-            | ClaudeTelemetryInstallOutcome::AlreadyCurrent,
-            RepositoryAuthorizationCheck::Verify,
-        ) => {
-            if repository_authorized().await {
-                RepositoryAuthorization::Authorized
-            } else {
-                RepositoryAuthorization::Unauthorized
-            }
-        }
-        _ => RepositoryAuthorization::NotChecked,
-    };
-
-    format_claude_telemetry_report(&installed, authorization)
+    )
 }
 
 struct SetupRepository {
@@ -909,11 +697,7 @@ mod tests {
     use crate::services::config::schema_declaration::SchemaVersion;
 
     use crate::services::config::AuthMode;
-    use crate::services::setup::{
-        resolve_setup_dispatch, resolve_setup_request, ConcreteSetupTarget,
-        PersistedSetupConfirmations, SetupAccessGate, SetupCliOptions, SetupDispatch, SetupMode,
-        SetupTarget, SetupTargetPrompter,
-    };
+    use crate::services::setup::{ConcreteSetupTarget, SetupAccessGate, SetupTargetPrompter};
 
     struct FakePrompter {
         targets: Option<Vec<ConcreteSetupTarget>>,
@@ -982,460 +766,6 @@ mod tests {
         fn prompt_login(&self) -> Result<Option<bool>> {
             self.asked.borrow_mut().push("login".to_string());
             Ok(Some(false))
-        }
-    }
-
-    fn dispatch_for(mode: SetupMode, prompted: Option<Vec<ConcreteSetupTarget>>) -> SetupDispatch {
-        resolve_setup_dispatch(
-            mode,
-            &FakePrompter::with_targets(prompted),
-            &[],
-            &[],
-            PersistedSetupConfirmations::default(),
-            SetupAccessGate::default(),
-            false,
-        )
-        .expect("dispatch should resolve")
-    }
-
-    fn render_claude_telemetry(
-        telemetry_enabled: bool,
-        settings_path: &Path,
-        managed_settings_path: &Path,
-        authorization_check: RepositoryAuthorizationCheck,
-        repository_authorized: Option<bool>,
-    ) -> (String, bool) {
-        let looked_up = std::cell::Cell::new(false);
-        let report = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap()
-            .block_on(render_claude_telemetry_section(
-                telemetry_enabled,
-                Some(settings_path),
-                managed_settings_path,
-                authorization_check,
-                || {
-                    looked_up.set(true);
-                    async move {
-                        repository_authorized.expect("repository authorization lookup must not run")
-                    }
-                },
-            ));
-        (report, looked_up.get())
-    }
-
-    fn run_claude_telemetry_stage(
-        request_mode: Option<SetupMode>,
-        dispatch: Option<&SetupDispatch>,
-        telemetry_enabled: bool,
-        root: &Path,
-    ) -> Option<String> {
-        let authorization_check = RepositoryAuthorizationCheck::for_mode(request_mode);
-        let authorized =
-            (authorization_check == RepositoryAuthorizationCheck::Verify).then_some(false);
-        dispatch_targets_claude(dispatch).then(|| {
-            render_claude_telemetry(
-                telemetry_enabled,
-                &root.join("settings.json"),
-                &root.join("managed.json"),
-                authorization_check,
-                authorized,
-            )
-            .0
-        })
-    }
-
-    const CLAUDE_CONFIGURED_LINE: &str =
-        "Claude telemetry: configured in user-level Claude settings for native OpenTelemetry export.";
-
-    const CLAUDE_NOT_READY_LINE: &str = "Claude telemetry: not ready for this repository; no valid SCE telemetry credential is authorized for it, so Claude will not export. Run 'sce auth login' in this repository with the SCE account it is enrolled under.";
-    const CLAUDE_NOT_CHECKED_LINE: &str = "Claude telemetry: configured; repository authorization was not checked during non-interactive setup.";
-
-    #[test]
-    fn setup_claude_telemetry_reports_install_failures_without_authorization_lookup() {
-        for (case, expected) in [
-            ("read", "Claude telemetry: failed to read Claude settings. Check settings files and directory permissions, then rerun 'sce setup'."),
-            ("write", "Claude telemetry: failed to write Claude settings. Check directory permissions and available disk space, then rerun 'sce setup'."),
-            ("invalid", "Claude telemetry: skipped; existing Claude settings contain invalid JSON or an invalid structure and were left unchanged. Fix the settings, then rerun 'sce setup'."),
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            let settings = dir.path().join("settings.json");
-            match case {
-                "read" => fs::create_dir(&settings).unwrap(),
-                "write" => fs::create_dir(settings.with_extension("json.sce-tmp")).unwrap(),
-                "invalid" => fs::write(&settings, b"{fixture-secret-token").unwrap(),
-                _ => unreachable!(),
-            }
-            let (report, looked_up) = render_claude_telemetry(
-                true, &settings, &dir.path().join("managed.json"),
-                RepositoryAuthorizationCheck::Verify, None,
-            );
-            assert_eq!(report, expected, "{case}");
-            assert!(!looked_up, "{case}");
-        }
-    }
-
-    fn assert_installed(root: &Path) {
-        let parsed: Value =
-            serde_json::from_slice(&fs::read(root.join("settings.json")).unwrap()).unwrap();
-        assert_eq!(parsed["otelHeadersHelper"], "sce auth telemetry-headers");
-        assert!(parsed["env"].is_object());
-    }
-
-    fn assert_untouched(root: &Path) {
-        assert!(!root.join("settings.json").exists());
-    }
-
-    #[test]
-    fn setup_claude_telemetry_installs_when_claude_is_selected() {
-        let interactive = dispatch_for(
-            SetupMode::Interactive,
-            Some(vec![ConcreteSetupTarget::Claude]),
-        );
-        let configured_not_ready = format!("{CLAUDE_CONFIGURED_LINE}\n{CLAUDE_NOT_READY_LINE}");
-        for (mode, dispatch, expected) in [
-            (
-                SetupMode::NonInteractive(SetupTarget::Claude),
-                dispatch_for(SetupMode::NonInteractive(SetupTarget::Claude), None),
-                CLAUDE_NOT_CHECKED_LINE,
-            ),
-            (
-                SetupMode::NonInteractive(SetupTarget::All),
-                dispatch_for(SetupMode::NonInteractive(SetupTarget::All), None),
-                CLAUDE_NOT_CHECKED_LINE,
-            ),
-            (
-                SetupMode::Interactive,
-                interactive,
-                configured_not_ready.as_str(),
-            ),
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-
-            assert_eq!(
-                run_claude_telemetry_stage(Some(mode), Some(&dispatch), true, dir.path())
-                    .as_deref(),
-                Some(expected),
-                "{mode:?}"
-            );
-            assert_installed(dir.path());
-        }
-    }
-
-    #[test]
-    fn setup_claude_telemetry_leaves_settings_untouched_when_claude_is_not_installed() {
-        let hooks_only = resolve_setup_request(SetupCliOptions {
-            hooks: true,
-            ..SetupCliOptions::default()
-        })
-        .unwrap();
-        let bootstrap = resolve_setup_request(SetupCliOptions {
-            bootstrap_context: true,
-            ..SetupCliOptions::default()
-        })
-        .unwrap();
-        assert_eq!(hooks_only.config_mode, None);
-        assert!(bootstrap.context_only);
-
-        let opencode = SetupMode::NonInteractive(SetupTarget::OpenCode);
-        let dispatches = [
-            (Some(opencode), Some(dispatch_for(opencode, None))),
-            (
-                Some(SetupMode::Interactive),
-                Some(dispatch_for(SetupMode::Interactive, None)),
-            ),
-            (hooks_only.config_mode, None),
-            (bootstrap.config_mode, None),
-        ];
-        for (mode, dispatch) in &dispatches {
-            let dir = tempfile::tempdir().unwrap();
-
-            assert!(
-                run_claude_telemetry_stage(*mode, dispatch.as_ref(), true, dir.path()).is_none()
-            );
-            assert_untouched(dir.path());
-        }
-    }
-
-    const SCE_GLOBAL_CONSENT: &str = r#"{"telemetry":{"enabled":true}}"#;
-    const SCE_GLOBAL_WITHDRAWAL: &str = r#"{"telemetry":{"enabled":false}}"#;
-    const SCE_GLOBAL_AUTH_DISABLED: &str = r#"{"auth":{"mode":"disabled"}}"#;
-    const UNRELATED_CLAUDE_SETTINGS: &str = r#"{"env":{"FOO":"bar"},"model":"opus"}"#;
-
-    fn removed_line(settings: &Path) -> String {
-        format!(
-            "Claude telemetry: removed SCE-managed telemetry settings from user-level Claude settings '{}' because the global SCE config disables telemetry.",
-            settings.display()
-        )
-    }
-
-    fn authorization_must_not_run() -> std::future::Ready<bool> {
-        panic!("repository authorization must not run");
-    }
-
-    fn run_claude_telemetry_action(
-        action: ClaudeTelemetryAction,
-        claude_selected: bool,
-        settings: &Path,
-        authorization_check: RepositoryAuthorizationCheck,
-    ) -> Option<String> {
-        tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap()
-            .block_on(render_claude_telemetry_action(
-                action,
-                claude_selected,
-                Some(settings),
-                &settings.with_file_name("managed.json"),
-                authorization_check,
-                authorization_must_not_run,
-            ))
-    }
-
-    fn install_sce_claude_settings(settings: &Path) -> Vec<u8> {
-        fs::write(settings, UNRELATED_CLAUDE_SETTINGS).unwrap();
-        run_claude_telemetry_action(
-            ClaudeTelemetryAction::Install,
-            true,
-            settings,
-            RepositoryAuthorizationCheck::Skip,
-        );
-        assert_installed(settings.parent().unwrap());
-        fs::read(settings).unwrap()
-    }
-
-    #[test]
-    fn claude_telemetry_action_follows_global_withdrawal_only() {
-        use ClaudeTelemetryAction::{Install, Remove, SkipDisabled};
-
-        let valid = |auth_mode, telemetry_enabled| AccessPreferences::Valid {
-            auth_mode,
-            telemetry_enabled,
-        };
-        let withdrawn = [
-            valid(None, Some(false)),
-            valid(Some(AuthMode::Disabled), None),
-            valid(Some(AuthMode::Disabled), Some(true)),
-            valid(Some(AuthMode::Optional), Some(false)),
-        ];
-        let not_withdrawn = [
-            valid(None, Some(true)),
-            valid(Some(AuthMode::Optional), Some(true)),
-            valid(Some(AuthMode::Mandatory), None),
-            valid(None, None),
-            AccessPreferences::Missing,
-            AccessPreferences::Invalid,
-        ];
-        let modes = [(true, true), (true, false), (false, true), (false, false)];
-
-        for global in withdrawn {
-            for (claude_selected, interactive) in modes {
-                assert_eq!(
-                    claude_telemetry_action(global, false, claude_selected, interactive),
-                    (claude_selected || interactive).then_some(Remove),
-                    "{global:?} claude_selected={claude_selected} interactive={interactive}"
-                );
-            }
-        }
-        for global in not_withdrawn {
-            for repository_opt_out in [false, true] {
-                for (claude_selected, interactive) in modes {
-                    let expected = match (claude_selected, repository_opt_out) {
-                        (false, _) => None,
-                        (true, false) => Some(Install),
-                        (true, true) => Some(SkipDisabled),
-                    };
-                    assert_eq!(
-                        claude_telemetry_action(
-                            global,
-                            !repository_opt_out,
-                            claude_selected,
-                            interactive
-                        ),
-                        expected,
-                        "{global:?} repository_opt_out={repository_opt_out} claude_selected={claude_selected} interactive={interactive}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn setup_claude_telemetry_consent_cycle_is_idempotent() {
-        let fixture = AccessFixture::new();
-        let settings = fixture.global.with_file_name("settings.json");
-        fs::write(&settings, UNRELATED_CLAUDE_SETTINGS).unwrap();
-        let run = |global_json: &str, interactive: bool| {
-            fs::write(&fixture.global, global_json).unwrap();
-            let action = claude_telemetry_action(
-                read_global_preferences(&fixture.global),
-                fixture.policy().telemetry_enabled(),
-                true,
-                interactive,
-            )
-            .unwrap();
-            run_claude_telemetry_action(
-                action,
-                true,
-                &settings,
-                RepositoryAuthorizationCheck::for_mode(Some(if interactive {
-                    SetupMode::Interactive
-                } else {
-                    SetupMode::NonInteractive(SetupTarget::Claude)
-                })),
-            )
-            .unwrap()
-        };
-        let modified = || fs::metadata(&settings).unwrap().modified().unwrap();
-
-        assert_eq!(run(SCE_GLOBAL_CONSENT, false), CLAUDE_NOT_CHECKED_LINE);
-        let installed = fs::read(&settings).unwrap();
-
-        assert_eq!(run(SCE_GLOBAL_WITHDRAWAL, true), removed_line(&settings));
-        let removed = fs::read(&settings).unwrap();
-        let parsed: Value = serde_json::from_slice(&removed).unwrap();
-        assert_eq!(
-            parsed,
-            serde_json::from_str::<Value>(UNRELATED_CLAUDE_SETTINGS).unwrap()
-        );
-        let removed_at = modified();
-
-        assert_eq!(
-            run(SCE_GLOBAL_WITHDRAWAL, false),
-            CLAUDE_TELEMETRY_DISABLED_BY_CONFIG_LINE
-        );
-        assert_eq!(fs::read(&settings).unwrap(), removed);
-        assert_eq!(modified(), removed_at);
-
-        assert_eq!(run(SCE_GLOBAL_CONSENT, false), CLAUDE_NOT_CHECKED_LINE);
-        assert_eq!(fs::read(&settings).unwrap(), installed);
-
-        assert_eq!(
-            run(SCE_GLOBAL_AUTH_DISABLED, false),
-            removed_line(&settings)
-        );
-        assert_eq!(fs::read(&settings).unwrap(), removed);
-    }
-
-    #[test]
-    fn setup_claude_telemetry_repository_opt_out_preserves_user_settings() {
-        let fixture = AccessFixture::new();
-        fs::write(&fixture.global, SCE_GLOBAL_CONSENT).unwrap();
-        let settings = fixture.global.with_file_name("settings.json");
-        let installed = install_sce_claude_settings(&settings);
-        let explicit = fixture.global.with_file_name("explicit.json");
-        fs::write(&explicit, SCE_GLOBAL_WITHDRAWAL).unwrap();
-        let explicit_policy = |root: &Path| {
-            config::resolver::resolve_auth_runtime_config_with(
-                root,
-                |key| (key == "SCE_CONFIG_FILE").then(|| explicit.display().to_string()),
-                |path| fs::read_to_string(path).map_err(anyhow::Error::from),
-                Path::exists,
-                || Ok(fixture.global.clone()),
-            )
-            .unwrap()
-            .access_policy
-        };
-
-        let cases = [
-            (
-                "repository A telemetry opt-out",
-                Some(SCE_GLOBAL_WITHDRAWAL),
-                false,
-            ),
-            (
-                "repository A auth disabled",
-                Some(SCE_GLOBAL_AUTH_DISABLED),
-                false,
-            ),
-            ("explicit layer telemetry opt-out", None, true),
-            ("repository B without opt-out", None, false),
-        ];
-        for (name, repository_json, explicit_layer) in cases {
-            match repository_json {
-                Some(json) => fixture.write_repo_config(json),
-                None => {
-                    let _ = fs::remove_file(fixture.repo.join(".sce").join("config.json"));
-                }
-            }
-            let policy = if explicit_layer {
-                explicit_policy(&fixture.repo)
-            } else {
-                fixture.policy()
-            };
-            let opted_out = repository_json.is_some() || explicit_layer;
-            assert_eq!(!policy.telemetry_enabled(), opted_out, "{name}");
-
-            for (claude_selected, interactive) in
-                [(true, true), (true, false), (false, true), (false, false)]
-            {
-                let action = claude_telemetry_action(
-                    read_global_preferences(&fixture.global),
-                    policy.telemetry_enabled(),
-                    claude_selected,
-                    interactive,
-                );
-                let expected = claude_selected.then_some(if opted_out {
-                    ClaudeTelemetryAction::SkipDisabled
-                } else {
-                    ClaudeTelemetryAction::Install
-                });
-                assert_eq!(action, expected, "{name}");
-                if let Some(action) = action {
-                    let report = run_claude_telemetry_action(
-                        action,
-                        claude_selected,
-                        &settings,
-                        RepositoryAuthorizationCheck::Skip,
-                    );
-                    if opted_out {
-                        assert_eq!(
-                            report.as_deref(),
-                            Some(CLAUDE_TELEMETRY_DISABLED_BY_CONFIG_LINE),
-                            "{name}"
-                        );
-                    }
-                }
-                assert_eq!(fs::read(&settings).unwrap(), installed, "{name}");
-            }
-        }
-    }
-
-    #[test]
-    fn setup_claude_telemetry_removal_never_checks_authorization() {
-        for (mode, claude_selected) in [
-            (SetupMode::Interactive, true),
-            (SetupMode::Interactive, false),
-            (SetupMode::NonInteractive(SetupTarget::Claude), true),
-            (SetupMode::NonInteractive(SetupTarget::All), true),
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            let settings = dir.path().join("settings.json");
-            install_sce_claude_settings(&settings);
-
-            let action = claude_telemetry_action(
-                AccessPreferences::Valid {
-                    auth_mode: None,
-                    telemetry_enabled: Some(false),
-                },
-                false,
-                claude_selected,
-                mode == SetupMode::Interactive,
-            );
-            assert_eq!(action, Some(ClaudeTelemetryAction::Remove), "{mode:?}");
-
-            let report = run_claude_telemetry_action(
-                ClaudeTelemetryAction::Remove,
-                claude_selected,
-                &settings,
-                RepositoryAuthorizationCheck::for_mode(Some(mode)),
-            );
-            assert_eq!(report, Some(removed_line(&settings)), "{mode:?}");
-            assert_eq!(
-                fs::read_to_string(&settings).unwrap(),
-                "{\n  \"env\": {\n    \"FOO\": \"bar\"\n  },\n  \"model\": \"opus\"\n}\n",
-                "{mode:?}"
-            );
         }
     }
 

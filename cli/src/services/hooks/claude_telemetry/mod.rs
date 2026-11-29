@@ -13,6 +13,7 @@ pub mod observe;
 pub mod otlp;
 pub mod preflight;
 pub mod pricing;
+pub mod production;
 pub mod sender;
 pub mod state;
 pub mod usage;

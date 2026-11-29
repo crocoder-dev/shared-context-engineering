@@ -37,7 +37,7 @@ fn real_process_shim() {
     ) else {
         return;
     };
-    let repository = crate::services::managed_telemetry::claude_helper::repository_id_for(
+    let repository = crate::services::managed_telemetry::repository::repository_id_for(
         std::path::Path::new(&repository),
     )
     .expect("repository id");

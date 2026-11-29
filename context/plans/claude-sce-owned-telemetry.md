@@ -457,7 +457,7 @@ Persist this field in every plan; this is durable plan state, not chat state:
     - Remediation reporting for blocked profiles and the `sce setup` and `sce doctor --fix` cleanup runs belong to T05; they were not exercised here. The live-edit run recorded one native request after the edit and none before it.
   - Context synchronization: synced
 
-- [ ] T05: `Retire native telemetry and complete cutover` (status:todo)
+- [x] T05: `Retire native telemetry and complete cutover` (status:done)
   - Task ID: T05
   - Scope:
     - In:
@@ -479,7 +479,27 @@ Persist this field in every plan; this is durable plan state, not chat state:
     - AC7 and AC10 still pass with production wiring.
     - Generated assets are in parity.
   - Verify: `... test --manifest-path cli/Cargo.toml claude_telemetry_migration`; `... setup`; `... doctor`; `... auth_command`; `... claude_mutation_scope`; `... claude_telemetry::cutover`; `nix run .#pkl-check-generated`; clippy with `-D warnings`.
-  - Context synchronization: pending
+  - Completed: 2026-11-29
+  - Files changed (relative to `HEAD`, covering the interrupted session's kept work and this session's completion):
+    - Code: `cli/src/app.rs`, `cli/src/cli_schema.rs`, `cli/src/services/{auth_command/mod.rs,lifecycle.rs,managed_telemetry.rs,telemetry_credential_storage.rs}`, `cli/src/services/managed_telemetry/{claude_helper.rs (deleted),repository.rs (new)}`, `cli/src/services/config/render.rs`, `cli/src/services/parse/command_runtime.rs`, `cli/src/services/doctor/{mod.rs,types.rs,legacy_claude_telemetry.rs (new)}`, `cli/src/services/setup/{access_preferences,claude_telemetry,command,config_merge,mod}.rs`, `cli/src/services/setup/claude_telemetry_migration.rs` (new), `cli/src/services/hooks/claude_mutation_scope/lifecycle.rs`, `cli/src/services/hooks/claude_telemetry/{mod,gate,hook_support,real_process_shim,cutover}.rs`, `cli/src/services/hooks/claude_telemetry/production.rs` (new)
+    - Generated assets: `config/pkl/renderers/claude-content.pkl`, `.claude/settings.json`
+    - Context: `context/{overview,architecture,context-map}.md`, `context/cli/{access-policy,claude-mutation-scope-integration,claude-telemetry,cli-command-surface,config-precedence-contract,execution-glossary}.md`, `context/sce/{agent-trace-hook-doctor,auth-db,cli-observability-contract,doctor-human-text-contract,setup-repo-local-config-bootstrap,telemetry-credential}.md`, `context/decisions/2026-11-29-claude-telemetry-sce-owned-export.md` (new),
+    - `context/plans/claude-sce-owned-telemetry.md`
+  - Result:
+    - Setup no longer installs native telemetry. Every Claude-target setup and `sce doctor --fix` run the exact-value removal and the shared read-only legacy-settings preflight, report `ready` or `not ready` with remediation and the restart prerequisite, and preserve modified, malformed, symlinked, and read-only settings byte-identically. Doctor has a `legacy_claude_telemetry_settings` readiness row.
+    - `AuthSubcommand::TelemetryHeaders`, its handler, the helper-specific `managed_span_kind` bypass, the `claude_helper.rs` destination-conflict code (`repository_id_for` now lives in `managed_telemetry/repository.rs`), the native install and merge code, and the legacy `telemetry.note` Claude-settings caveat are removed. Exact-value removal fingerprints remain.
+    - `claude-content.pkl` registers `SubagentStart` and prefixes every mutation-scope command with `SCE_CLAUDE_TELEMETRY_HOOK=1`; generated assets are in parity.
+    - `claude_telemetry::production::production_runtime` wires export to the pinned managed endpoints for marked hook commands; `lifecycle.rs` now passes it to the observed run.
+    - A new superseding decision record, the user cutover procedure, the scope boundary, and the Context sync files are written.
+  - Verify outcomes:
+    - `claude_telemetry_migration`: passed (12 tests). `setup`: passed (98). `doctor`: passed (52). `auth_command`: passed (5). `claude_mutation_scope`: passed (40). `claude_telemetry::` (includes `cutover`, `gating`, `fail_open`): passed (143, 3 ignored real-process shims). Full `cargo test`: passed (1063 tests).
+    - `nix run .#pkl-check-generated`: passed. `clippy --all-targets -- -D warnings` and `cargo fmt --check`: clean.
+  - Context impact: significant. Setup, doctor, auth, hook activation, and the telemetry decision changed; the listed context files were updated in this task.
+  - Deviations and assumptions:
+    - The cutover re-run through `sce setup` and `sce doctor --fix` is a replay and configuration test against local receivers, not a new real Claude process run; the real-process evidence stays the T04 record. The marker is plain shell assignment syntax on the generated command and was verified as a generated asset, not by launching Claude.
+    - `#[allow(dead_code)]` stays on `claude_telemetry` because some helpers are test-only.
+    - `grep -rn 'telemetry-headers\|otelHeadersHelper' cli/src` now returns only migration, preflight, removal-fingerprint, and associated test matches.
+  - Context synchronization: synced
 
 ## Open questions
 

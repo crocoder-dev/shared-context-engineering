@@ -7,10 +7,11 @@ use anyhow::{Context, Result};
 
 use super::atomic_write::write_atomically;
 use super::config_merge::{
-    merge_claude_telemetry_settings, remove_claude_telemetry_settings,
-    settings_configure_claude_telemetry, ClaudeTelemetryMergeOutcome, ClaudeTelemetryRemovalMerge,
-    ClaudeTelemetrySkipReason,
+    remove_claude_telemetry_settings, settings_configure_claude_telemetry,
+    ClaudeTelemetryRemovalMerge, ClaudeTelemetrySkipReason,
 };
+use crate::services::hooks::claude_telemetry::preflight::LegacySettingsStatus;
+use crate::services::hooks::claude_telemetry::production::production_legacy_settings_status;
 
 const CLAUDE_CONFIG_DIR_ENV: &str = "CLAUDE_CONFIG_DIR";
 const CLAUDE_SETTINGS_FILE_NAME: &str = "settings.json";
@@ -19,48 +20,12 @@ const LINUX_MANAGED_SETTINGS_PATH: &str = "/etc/claude-code/managed-settings.jso
 const MACOS_MANAGED_SETTINGS_PATH: &str =
     "/Library/Application Support/ClaudeCode/managed-settings.json";
 
-const CONFIGURED_LINE: &str =
-    "Claude telemetry: configured in user-level Claude settings for native OpenTelemetry export.";
-const NOT_READY_LINE: &str =
-    "Claude telemetry: not ready for this repository; no valid SCE telemetry credential is authorized for it, so Claude will not export. Run 'sce auth login' in this repository with the SCE account it is enrolled under.";
-const NOT_CHECKED_LINE: &str =
-    "Claude telemetry: configured; repository authorization was not checked during non-interactive setup.";
-const SKIPPED_HELPER_LINE: &str =
-    "Claude telemetry: skipped; existing Claude settings define a different otelHeadersHelper.";
-const SKIPPED_DISABLED_LINE: &str =
-    "Claude telemetry: skipped; existing Claude settings explicitly disable telemetry or tracing.";
-const SKIPPED_PRIVACY_LINE: &str =
-    "Claude telemetry: skipped; existing Claude settings explicitly opt out of repository attributes or tool details.";
-const SKIPPED_ENDPOINT_LINE: &str =
-    "Claude telemetry: skipped; existing Claude settings define a different OTLP endpoint.";
-const SKIPPED_HEADERS_LINE: &str =
-    "Claude telemetry: skipped; existing Claude settings define OTLP headers.";
-const SKIPPED_PROTOCOL_LINE: &str =
-    "Claude telemetry: skipped; existing Claude settings define a different OTLP protocol.";
-const SKIPPED_EXPORTER_LINE: &str =
-    "Claude telemetry: skipped; existing Claude settings define a different telemetry exporter.";
-const SKIPPED_HELPER_SETTING_LINE: &str =
-    "Claude telemetry: skipped; existing Claude settings define a different headers helper refresh interval.";
-const SKIPPED_MANAGED_LINE: &str =
-    "Claude telemetry: skipped; managed Claude settings own the telemetry configuration.";
-const SKIPPED_INVALID_LINE: &str =
-    "Claude telemetry: skipped; existing Claude settings contain invalid JSON or an invalid structure and were left unchanged. Fix the settings, then rerun 'sce setup'.";
-const SKIPPED_SYMLINK_LINE: &str =
-    "Claude telemetry: skipped; settings.json is symlink-managed and was left unchanged. Update the telemetry settings at their source (for example Nix or Home Manager), then rerun 'sce setup'.";
-const INSTALL_READ_FAILED_LINE: &str =
-    "Claude telemetry: failed to read Claude settings. Check settings files and directory permissions, then rerun 'sce setup'.";
-const INSTALL_WRITE_FAILED_LINE: &str =
-    "Claude telemetry: failed to write Claude settings. Check directory permissions and available disk space, then rerun 'sce setup'.";
-const SETTINGS_PATH_UNAVAILABLE_LINE: &str =
-    "Claude telemetry: could not resolve the Claude settings path. Set CLAUDE_CONFIG_DIR, then rerun 'sce setup'.";
-pub(crate) const CLAUDE_TELEMETRY_DISABLED_BY_CONFIG_LINE: &str =
-    "Claude telemetry: skipped; SCE telemetry is disabled by config.";
-
-const REMOVAL_LINE_PREFIX: &str = "Claude telemetry:";
-const REMOVED_TEXT: &str = "removed SCE-managed telemetry settings from user-level Claude settings";
-const REMOVED_REASON_TEXT: &str = "because the global SCE config disables telemetry.";
+const LINE_PREFIX: &str = "Claude telemetry:";
+const REMOVED_TEXT: &str =
+    "removed SCE-managed native telemetry settings from user-level Claude settings";
 const PRESERVED_TEXT: &str = "left user-level Claude settings";
-const PRESERVED_MODIFIED_TEXT: &str = "unchanged; SCE-managed telemetry settings were modified";
+const PRESERVED_MODIFIED_TEXT: &str =
+    "unchanged; SCE-managed native telemetry settings were modified";
 const PRESERVED_HELPER_MISSING_TEXT: &str =
     "unchanged; they set the SCE OTLP endpoint without the SCE headers helper.";
 const PRESERVED_INVALID_TEXT: &str =
@@ -70,28 +35,16 @@ const PRESERVED_SYMLINK_TEXT: &str =
 const PRESERVED_READ_ONLY_TEXT: &str =
     "unchanged; the file is read-only. Remove the SCE telemetry entries manually.";
 const MANUAL_REMOVAL_TEXT: &str = "Remove the SCE telemetry entries manually.";
-const STAYS_DISABLED_TEXT: &str = "SCE telemetry stays disabled by config.";
 const FAILED_TEXT: &str =
-    "did not remove SCE-managed telemetry settings from user-level Claude settings";
-const CONSENT_WITHDRAWN_TEXT: &str = "SCE telemetry consent remains withdrawn.";
-const CONCURRENT_MODIFICATION_TEXT: &str =
+    "did not remove SCE-managed native telemetry settings from user-level Claude settings";
+pub(super) const CONCURRENT_MODIFICATION_TEXT: &str =
     "the file changed while setup was updating it; rerun 'sce setup'";
 const READ_FAILED_TEXT: &str = "the file could not be read";
 const WRITE_FAILED_TEXT: &str = "the file could not be replaced";
 const MANAGED_NOTE_LINE: &str =
     "Claude telemetry: managed Claude settings also configure telemetry; SCE does not change them.";
-
-#[derive(Debug, Eq, PartialEq)]
-pub(crate) enum ClaudeTelemetryInstallOutcome {
-    Configured,
-    AlreadyCurrent,
-    SkippedConflict(ClaudeTelemetrySkipReason),
-    SkippedInvalid,
-    SkippedSymlink,
-    ReadFailed,
-    WriteFailed,
-    SettingsPathUnavailable,
-}
+pub(crate) const RESTART_PREREQUISITE_TEXT: &str = "Close every Claude process that shares these settings (including IDE, headless, and background sessions, and each CLAUDE_CONFIG_DIR profile) before resuming: a running Claude keeps its native exporter and any token it already holds until it exits.";
+const READY_TEXT: &str = "ready; Claude hooks report SCE telemetry directly, and no SCE native telemetry settings remain.";
 
 pub(crate) fn resolve_claude_settings_path() -> Option<PathBuf> {
     if let Some(dir) = env::var_os(CLAUDE_CONFIG_DIR_ENV).filter(|value| !value.is_empty()) {
@@ -111,98 +64,85 @@ pub(crate) fn managed_claude_settings_path() -> PathBuf {
     }
 }
 
-pub(crate) fn install_claude_telemetry(
-    settings_path: &Path,
+pub(crate) fn legacy_settings_summary(status: LegacySettingsStatus) -> &'static str {
+    match status {
+        LegacySettingsStatus::Clean => "no visible legacy SCE native telemetry settings",
+        LegacySettingsStatus::VisibleHelper => {
+            "Claude settings still configure 'sce auth telemetry-headers' as otelHeadersHelper"
+        }
+        LegacySettingsStatus::VisibleCollectorEndpoint => {
+            "Claude settings still point an OTLP endpoint at the SCE collector"
+        }
+        LegacySettingsStatus::PathUnavailable => "the Claude settings path could not be resolved",
+        LegacySettingsStatus::Unreadable => "Claude settings could not be read",
+        LegacySettingsStatus::Malformed => "Claude settings could not be parsed",
+        LegacySettingsStatus::Oversized => "Claude settings are larger than the supported size",
+    }
+}
+
+pub(crate) fn legacy_settings_remediation(status: LegacySettingsStatus) -> &'static str {
+    match status {
+        LegacySettingsStatus::Clean => "No action is required.",
+        LegacySettingsStatus::VisibleHelper | LegacySettingsStatus::VisibleCollectorEndpoint => {
+            "Close all Claude processes, run 'sce setup' (or 'sce doctor --fix') for this profile, and remove any remaining entries manually at their source. Managed settings are never modified."
+        }
+        LegacySettingsStatus::PathUnavailable => {
+            "Set CLAUDE_CONFIG_DIR or HOME, then rerun 'sce setup'."
+        }
+        LegacySettingsStatus::Unreadable
+        | LegacySettingsStatus::Malformed
+        | LegacySettingsStatus::Oversized => {
+            "Fix the settings file (user and managed settings are both checked), then rerun 'sce setup'."
+        }
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct ClaudeTelemetryMigration {
+    pub(crate) removal: Option<ClaudeTelemetryRemovalReport>,
+    pub(crate) status: LegacySettingsStatus,
+}
+
+pub(crate) fn migrate_claude_telemetry(
+    settings_path: Option<&Path>,
     managed_settings_path: &Path,
-) -> ClaudeTelemetryInstallOutcome {
-    let is_symlink = match fs::symlink_metadata(settings_path) {
-        Ok(metadata) => metadata.file_type().is_symlink(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(_) => return ClaudeTelemetryInstallOutcome::ReadFailed,
-    };
-    let existing = match read_optional(settings_path) {
-        Ok(None) if is_symlink => return ClaudeTelemetryInstallOutcome::SkippedSymlink,
-        Ok(existing) => existing,
-        Err(_) => return ClaudeTelemetryInstallOutcome::ReadFailed,
-    };
-    let Ok(managed) = read_optional(managed_settings_path) else {
-        return ClaudeTelemetryInstallOutcome::ReadFailed;
-    };
-    let source_path = settings_path.display().to_string();
-
-    match merge_claude_telemetry_settings(existing.as_deref(), managed.as_deref(), &source_path) {
-        Err(_) => ClaudeTelemetryInstallOutcome::SkippedInvalid,
-        Ok(ClaudeTelemetryMergeOutcome::AlreadyCurrent) => {
-            ClaudeTelemetryInstallOutcome::AlreadyCurrent
-        }
-        Ok(ClaudeTelemetryMergeOutcome::Skipped(reason)) => {
-            ClaudeTelemetryInstallOutcome::SkippedConflict(reason)
-        }
-        Ok(ClaudeTelemetryMergeOutcome::Installed(bytes)) => {
-            if is_symlink {
-                return ClaudeTelemetryInstallOutcome::SkippedSymlink;
-            }
-            match fs::symlink_metadata(settings_path) {
-                Ok(metadata) if metadata.file_type().is_symlink() => {
-                    return ClaudeTelemetryInstallOutcome::SkippedSymlink;
-                }
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => return ClaudeTelemetryInstallOutcome::ReadFailed,
-            }
-            match write_atomically(settings_path, &bytes) {
-                Ok(()) => ClaudeTelemetryInstallOutcome::Configured,
-                Err(_) => ClaudeTelemetryInstallOutcome::WriteFailed,
-            }
-        }
+) -> ClaudeTelemetryMigration {
+    let removal = settings_path
+        .map(|settings_path| remove_claude_telemetry(settings_path, managed_settings_path));
+    ClaudeTelemetryMigration {
+        removal,
+        status: production_legacy_settings_status(settings_path, managed_settings_path),
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum RepositoryAuthorization {
-    Authorized,
-    Unauthorized,
-    NotChecked,
-}
-
-pub(crate) fn format_claude_telemetry_report(
-    outcome: &ClaudeTelemetryInstallOutcome,
-    authorization: RepositoryAuthorization,
+pub(crate) fn format_claude_telemetry_migration_report(
+    migration: &ClaudeTelemetryMigration,
 ) -> String {
-    match outcome {
-        ClaudeTelemetryInstallOutcome::Configured
-        | ClaudeTelemetryInstallOutcome::AlreadyCurrent => match authorization {
-            RepositoryAuthorization::Authorized => CONFIGURED_LINE.to_string(),
-            RepositoryAuthorization::Unauthorized => {
-                format!("{CONFIGURED_LINE}\n{NOT_READY_LINE}")
-            }
-            RepositoryAuthorization::NotChecked => NOT_CHECKED_LINE.to_string(),
-        },
-        ClaudeTelemetryInstallOutcome::SkippedConflict(reason) => {
-            skipped_conflict_line(*reason).to_string()
-        }
-        ClaudeTelemetryInstallOutcome::SkippedInvalid => SKIPPED_INVALID_LINE.to_string(),
-        ClaudeTelemetryInstallOutcome::SkippedSymlink => SKIPPED_SYMLINK_LINE.to_string(),
-        ClaudeTelemetryInstallOutcome::ReadFailed => INSTALL_READ_FAILED_LINE.to_string(),
-        ClaudeTelemetryInstallOutcome::WriteFailed => INSTALL_WRITE_FAILED_LINE.to_string(),
-        ClaudeTelemetryInstallOutcome::SettingsPathUnavailable => {
-            SETTINGS_PATH_UNAVAILABLE_LINE.to_string()
-        }
+    let removed = migration
+        .removal
+        .as_ref()
+        .is_some_and(|report| report.outcome == ClaudeTelemetryRemovalOutcome::Removed);
+    let mut lines = Vec::new();
+    if let Some(line) = migration
+        .removal
+        .as_ref()
+        .and_then(format_claude_telemetry_removal_report)
+    {
+        lines.push(line);
     }
-}
-
-fn skipped_conflict_line(reason: ClaudeTelemetrySkipReason) -> &'static str {
-    match reason {
-        ClaudeTelemetrySkipReason::UserHelperPresent => SKIPPED_HELPER_LINE,
-        ClaudeTelemetrySkipReason::TelemetryDisabled => SKIPPED_DISABLED_LINE,
-        ClaudeTelemetrySkipReason::PrivacySettingConflict => SKIPPED_PRIVACY_LINE,
-        ClaudeTelemetrySkipReason::ConflictingEndpoint => SKIPPED_ENDPOINT_LINE,
-        ClaudeTelemetrySkipReason::ConflictingHeaders => SKIPPED_HEADERS_LINE,
-        ClaudeTelemetrySkipReason::ConflictingProtocol => SKIPPED_PROTOCOL_LINE,
-        ClaudeTelemetrySkipReason::ConflictingExporter => SKIPPED_EXPORTER_LINE,
-        ClaudeTelemetrySkipReason::ConflictingHelperSetting => SKIPPED_HELPER_SETTING_LINE,
-        ClaudeTelemetrySkipReason::ManagedSettingsConflict => SKIPPED_MANAGED_LINE,
+    if migration.status.is_clean() {
+        lines.push(format!("{LINE_PREFIX} {READY_TEXT}"));
+        if removed {
+            lines.push(format!("{LINE_PREFIX} {RESTART_PREREQUISITE_TEXT}"));
+        }
+    } else {
+        lines.push(format!(
+            "{LINE_PREFIX} not ready; {}, so reconstructed telemetry stays off. {} {RESTART_PREREQUISITE_TEXT}",
+            legacy_settings_summary(migration.status),
+            legacy_settings_remediation(migration.status),
+        ));
     }
+    lines.join("\n")
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -231,7 +171,7 @@ pub(crate) fn remove_claude_telemetry(
     remove_claude_telemetry_with(settings_path, managed_settings_path, |path| fs::read(path))
 }
 
-fn remove_claude_telemetry_with<R>(
+pub(super) fn remove_claude_telemetry_with<R>(
     settings_path: &Path,
     managed_settings_path: &Path,
     reread: R,
@@ -324,35 +264,31 @@ fn is_read_only(metadata: &fs::Metadata) -> bool {
 
 pub(crate) fn format_claude_telemetry_removal_report(
     report: &ClaudeTelemetryRemovalReport,
-    claude_selected: bool,
 ) -> Option<String> {
     let path = report.settings_path.display();
     let line = match &report.outcome {
         ClaudeTelemetryRemovalOutcome::Removed => {
-            format!("{REMOVAL_LINE_PREFIX} {REMOVED_TEXT} '{path}' {REMOVED_REASON_TEXT}")
-        }
-        ClaudeTelemetryRemovalOutcome::NotInstalled if claude_selected => {
-            CLAUDE_TELEMETRY_DISABLED_BY_CONFIG_LINE.to_string()
+            format!("{LINE_PREFIX} {REMOVED_TEXT} '{path}'.")
         }
         ClaudeTelemetryRemovalOutcome::NotInstalled => return None,
         ClaudeTelemetryRemovalOutcome::PreservedModified(reason) => format!(
-            "{REMOVAL_LINE_PREFIX} {PRESERVED_TEXT} '{path}' {PRESERVED_MODIFIED_TEXT} ({}). {MANUAL_REMOVAL_TEXT} {STAYS_DISABLED_TEXT}",
+            "{LINE_PREFIX} {PRESERVED_TEXT} '{path}' {PRESERVED_MODIFIED_TEXT} ({}). {MANUAL_REMOVAL_TEXT}",
             modified_reason_text(*reason)
         ),
         ClaudeTelemetryRemovalOutcome::PreservedHelperMissing => format!(
-            "{REMOVAL_LINE_PREFIX} {PRESERVED_TEXT} '{path}' {PRESERVED_HELPER_MISSING_TEXT} {MANUAL_REMOVAL_TEXT} {STAYS_DISABLED_TEXT}"
+            "{LINE_PREFIX} {PRESERVED_TEXT} '{path}' {PRESERVED_HELPER_MISSING_TEXT} {MANUAL_REMOVAL_TEXT}"
         ),
         ClaudeTelemetryRemovalOutcome::PreservedInvalid => format!(
-            "{REMOVAL_LINE_PREFIX} {PRESERVED_TEXT} '{path}' {PRESERVED_INVALID_TEXT} {STAYS_DISABLED_TEXT}"
+            "{LINE_PREFIX} {PRESERVED_TEXT} '{path}' {PRESERVED_INVALID_TEXT}"
         ),
         ClaudeTelemetryRemovalOutcome::PreservedSymlink => format!(
-            "{REMOVAL_LINE_PREFIX} {PRESERVED_TEXT} '{path}' {PRESERVED_SYMLINK_TEXT} {STAYS_DISABLED_TEXT}"
+            "{LINE_PREFIX} {PRESERVED_TEXT} '{path}' {PRESERVED_SYMLINK_TEXT}"
         ),
         ClaudeTelemetryRemovalOutcome::PreservedReadOnly => format!(
-            "{REMOVAL_LINE_PREFIX} {PRESERVED_TEXT} '{path}' {PRESERVED_READ_ONLY_TEXT} {STAYS_DISABLED_TEXT}"
+            "{LINE_PREFIX} {PRESERVED_TEXT} '{path}' {PRESERVED_READ_ONLY_TEXT}"
         ),
         ClaudeTelemetryRemovalOutcome::Failed(detail) => format!(
-            "{REMOVAL_LINE_PREFIX} {FAILED_TEXT} '{path}'; {detail}. {MANUAL_REMOVAL_TEXT} {CONSENT_WITHDRAWN_TEXT}"
+            "{LINE_PREFIX} {FAILED_TEXT} '{path}'; {detail}. {MANUAL_REMOVAL_TEXT}"
         ),
     };
     if report.managed_configures_telemetry {
@@ -376,7 +312,6 @@ fn modified_reason_text(reason: ClaudeTelemetrySkipReason) -> &'static str {
         ClaudeTelemetrySkipReason::ConflictingHelperSetting => {
             "different headers helper refresh interval"
         }
-        ClaudeTelemetrySkipReason::ManagedSettingsConflict => "managed settings conflict",
     }
 }
 
@@ -385,245 +320,5 @@ fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
         Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).with_context(|| format!("Failed to read '{}'", path.display())),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::{json, Value};
-
-    const FIXTURE_TOKEN: &str = "fixture-secret-token";
-
-    fn read_json(path: &Path) -> Value {
-        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn claude_telemetry_install_preserves_symlinks_and_their_targets() {
-        use std::os::unix::fs::{symlink, MetadataExt};
-
-        for case in ["needs_changes", "dangling", "already_current"] {
-            let dir = tempfile::tempdir().unwrap();
-            let settings = dir.path().join("settings.json");
-            let target = dir.path().join("source.json");
-            let managed = dir.path().join("managed.json");
-            if case == "already_current" {
-                assert_eq!(
-                    install_claude_telemetry(&target, &managed),
-                    ClaudeTelemetryInstallOutcome::Configured
-                );
-            } else if case == "needs_changes" {
-                fs::write(&target, b"{\"env\":{\"KEEP\":\"me\"}}\n").unwrap();
-            }
-            symlink(&target, &settings).unwrap();
-            let snapshot = |path: &Path| {
-                fs::symlink_metadata(path).ok().map(|metadata| {
-                    (
-                        metadata.ino(),
-                        metadata.mode(),
-                        metadata.mtime(),
-                        metadata.mtime_nsec(),
-                        metadata.ctime(),
-                        metadata.ctime_nsec(),
-                    )
-                })
-            };
-            let link_before = snapshot(&settings);
-            let target_before = snapshot(&target);
-            let bytes_before = fs::read(&target).ok();
-
-            let outcome = install_claude_telemetry(&settings, &managed);
-
-            assert_eq!(
-                outcome,
-                if case == "already_current" {
-                    ClaudeTelemetryInstallOutcome::AlreadyCurrent
-                } else {
-                    ClaudeTelemetryInstallOutcome::SkippedSymlink
-                },
-                "{case}"
-            );
-            assert_eq!(fs::read_link(&settings).unwrap(), target);
-            assert_eq!(snapshot(&settings), link_before, "{case}");
-            assert_eq!(snapshot(&target), target_before, "{case}");
-            assert_eq!(fs::read(&target).ok(), bytes_before, "{case}");
-            assert!(!settings.with_extension("json.sce-tmp").exists());
-        }
-    }
-
-    #[test]
-    fn claude_telemetry_install_classifies_filesystem_failures() {
-        for case in ["user_read", "managed_read", "write"] {
-            let dir = tempfile::tempdir().unwrap();
-            let settings = dir.path().join("settings.json");
-            let managed = dir.path().join("managed.json");
-            if case == "user_read" {
-                fs::create_dir(&settings).unwrap();
-            } else {
-                fs::write(&settings, b"{}").unwrap();
-                if case == "managed_read" {
-                    fs::create_dir(&managed).unwrap();
-                } else {
-                    fs::create_dir(settings.with_extension("json.sce-tmp")).unwrap();
-                }
-            }
-            let outcome = install_claude_telemetry(&settings, &managed);
-            assert_eq!(
-                outcome,
-                if case == "write" {
-                    ClaudeTelemetryInstallOutcome::WriteFailed
-                } else {
-                    ClaudeTelemetryInstallOutcome::ReadFailed
-                },
-                "{case}"
-            );
-            if case == "user_read" {
-                assert!(settings.is_dir());
-            } else {
-                assert_eq!(fs::read(&settings).unwrap(), b"{}");
-            }
-        }
-    }
-
-    #[test]
-    fn claude_telemetry_install_writes_env_and_helper_idempotently() {
-        let dir = tempfile::tempdir().unwrap();
-        let settings = dir.path().join("claude").join("settings.json");
-        let managed = dir.path().join("managed.json");
-
-        let outcome = install_claude_telemetry(&settings, &managed);
-        assert_eq!(outcome, ClaudeTelemetryInstallOutcome::Configured);
-        let first = fs::read(&settings).unwrap();
-        let parsed: Value = serde_json::from_slice(&first).unwrap();
-        assert_eq!(parsed["otelHeadersHelper"], "sce auth telemetry-headers");
-        assert_eq!(parsed["env"]["CLAUDE_CODE_ENABLE_TELEMETRY"], "1");
-        assert!(!String::from_utf8(first.clone())
-            .unwrap()
-            .contains(FIXTURE_TOKEN));
-
-        assert_eq!(
-            install_claude_telemetry(&settings, &managed),
-            ClaudeTelemetryInstallOutcome::AlreadyCurrent
-        );
-        assert_eq!(fs::read(&settings).unwrap(), first);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn claude_telemetry_install_preserves_unrelated_settings_and_mode() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempfile::tempdir().unwrap();
-        let settings = dir.path().join("settings.json");
-        let managed = dir.path().join("managed.json");
-        fs::write(
-            &settings,
-            serde_json::to_vec(&json!({
-                "permissions": {"allow": ["Bash(ls)"]},
-                "env": {"KEEP": "me"}
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        fs::set_permissions(&settings, fs::Permissions::from_mode(0o640)).unwrap();
-
-        install_claude_telemetry(&settings, &managed);
-
-        let parsed = read_json(&settings);
-        assert_eq!(parsed["permissions"]["allow"][0], "Bash(ls)");
-        assert_eq!(parsed["env"]["KEEP"], "me");
-        assert_eq!(
-            fs::metadata(&settings).unwrap().permissions().mode() & 0o777,
-            0o640
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn claude_telemetry_install_creates_new_file_with_private_mode() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempfile::tempdir().unwrap();
-        let settings = dir.path().join("settings.json");
-        install_claude_telemetry(&settings, &dir.path().join("managed.json"));
-        assert_eq!(
-            fs::metadata(&settings).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-    }
-
-    #[test]
-    fn claude_telemetry_install_skips_user_owned_helper_and_leaves_file_untouched() {
-        let dir = tempfile::tempdir().unwrap();
-        let settings = dir.path().join("settings.json");
-        let original = serde_json::to_vec(&json!({"otelHeadersHelper": "my-helper"})).unwrap();
-        fs::write(&settings, &original).unwrap();
-
-        let outcome = install_claude_telemetry(&settings, &dir.path().join("managed.json"));
-
-        assert!(matches!(
-            outcome,
-            ClaudeTelemetryInstallOutcome::SkippedConflict(_)
-        ));
-        assert_eq!(fs::read(&settings).unwrap(), original);
-    }
-
-    #[test]
-    fn claude_telemetry_install_refuses_malformed_json_without_overwriting() {
-        for original in [b"{ not json".as_slice(), b"[]", b"{\"env\": []}"] {
-            let dir = tempfile::tempdir().unwrap();
-            let settings = dir.path().join("settings.json");
-            fs::write(&settings, original).unwrap();
-
-            let outcome = install_claude_telemetry(&settings, &dir.path().join("managed.json"));
-
-            assert_eq!(outcome, ClaudeTelemetryInstallOutcome::SkippedInvalid);
-            assert_eq!(fs::read(&settings).unwrap(), original);
-        }
-    }
-
-    #[test]
-    fn claude_telemetry_install_skips_on_managed_settings_conflict() {
-        let dir = tempfile::tempdir().unwrap();
-        let settings = dir.path().join("settings.json");
-        let managed = dir.path().join("managed.json");
-        fs::write(
-            &managed,
-            serde_json::to_vec(&json!({"otelHeadersHelper": "corp-helper"})).unwrap(),
-        )
-        .unwrap();
-
-        let outcome = install_claude_telemetry(&settings, &managed);
-
-        assert!(matches!(
-            outcome,
-            ClaudeTelemetryInstallOutcome::SkippedConflict(_)
-        ));
-        assert!(!settings.exists());
-    }
-
-    #[test]
-    fn claude_telemetry_install_keeps_explicit_opt_out_and_reports_reason() {
-        let dir = tempfile::tempdir().unwrap();
-        let settings = dir.path().join("settings.json");
-        let original =
-            serde_json::to_vec(&json!({"env": {"CLAUDE_CODE_ENABLE_TELEMETRY": "0"}})).unwrap();
-        fs::write(&settings, &original).unwrap();
-
-        let outcome = install_claude_telemetry(&settings, &dir.path().join("managed.json"));
-
-        assert_eq!(
-            outcome,
-            ClaudeTelemetryInstallOutcome::SkippedConflict(
-                ClaudeTelemetrySkipReason::TelemetryDisabled
-            )
-        );
-        assert_eq!(fs::read(&settings).unwrap(), original);
-        let report =
-            format_claude_telemetry_report(&outcome, RepositoryAuthorization::Unauthorized);
-        assert!(report.contains("explicitly disable telemetry"));
-        assert!(!report.contains("configured"));
     }
 }

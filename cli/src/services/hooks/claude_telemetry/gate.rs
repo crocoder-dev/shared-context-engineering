@@ -12,7 +12,7 @@ use crate::services::config::resolver::{
     resolve_default_global_config_path, resolve_observability_runtime_config_with,
 };
 use crate::services::default_paths::enclosing_repository_root;
-use crate::services::managed_telemetry::claude_helper::repository_id_for;
+use crate::services::managed_telemetry::repository::repository_id_for;
 use crate::services::managed_telemetry::{self, auth_db_present};
 use crate::services::telemetry_credential_storage::{self, TelemetryCredential};
 

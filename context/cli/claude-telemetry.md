@@ -1,10 +1,10 @@
 # Claude telemetry reconstruction
 
-The `claude-sce-owned-telemetry` plan replaces Claude Code's native OpenTelemetry export with telemetry that the SCE CLI reconstructs from hook payloads and transcripts. This file records the parts that exist today. Later tasks of the plan extend it with the parity record, the cutover record, and production activation.
+The `claude-sce-owned-telemetry` plan replaces Claude Code's native OpenTelemetry export with telemetry that the SCE CLI reconstructs from hook payloads and transcripts. This file records the module ownership, the parity and cutover records, and the production wiring.
 
 ## Current state
 
-The module `cli/src/services/hooks/claude_telemetry/` holds the reconstruction core, the authorization gate, the sender, and the hook entry point. The hook call exists in `sce hooks claude-mutation-scope`, but production never builds a `TelemetryRuntime`, so nothing is exported outside tests. The module is registered with `#[allow(dead_code)]` until production activation.
+The module `cli/src/services/hooks/claude_telemetry/` holds the reconstruction core, the authorization gate, the sender, and the hook entry point. The hook call in `sce hooks claude-mutation-scope` builds its runtime with `production::production_runtime`, which targets the pinned managed endpoints and is active only for commands carrying `SCE_CLAUDE_TELEMETRY_HOOK=1`.
 
 | Module | Owns |
 |---|---|
@@ -16,6 +16,7 @@ The module `cli/src/services/hooks/claude_telemetry/` holds the reconstruction c
 | `preflight` | Read-only check for visible legacy SCE native telemetry settings |
 | `gate` | Activation marker, consent and authorization gate, and the authorization fingerprint |
 | `sender` | Bearer-authenticated OTLP posting with fixed timeouts and size cap |
+| `production` | The runtime for the pinned managed endpoints and the production legacy-settings status |
 | `hook` | Payload parsing and the fail-open `observe_hook` entry point |
 | `error` | `TelemetryError`, the typed error for every gate, observe, and send failure |
 
@@ -32,7 +33,7 @@ flowchart LR
 
 ## Gate, sender, and hook entry
 
-`observe_hook` runs after the mutation-scope decision and its output are fixed. It returns nothing, logs every error at debug level through the existing logger, and never changes the hook result. `run_claude_mutation_scope_observed` composes the two steps. The production entry point passes no `TelemetryRuntime`, so it observes nothing.
+`observe_hook` runs after the mutation-scope decision and its output are fixed. It returns nothing, logs every error at debug level through the existing logger, and never changes the hook result. `run_claude_mutation_scope_observed` composes the two steps. The production entry point passes `production_runtime()`, which requires the activation marker.
 
 `TelemetryRuntime` carries every input the gate and sender need: endpoints, state root, activation marker, settings paths, global config path, HTTP client, and a `CredentialSource`. Tests inject all of them. No environment variable redirects export.
 
@@ -180,7 +181,18 @@ The real cleanup used an exact-value removal equivalent to `remove_claude_teleme
 
 **Negative live-edit experiment.** Claude was started with the legacy settings and unmarked hooks, so reconstructed export was off. A hook subprocess saw `CLAUDE_CODE_ENABLE_TELEMETRY=1` and no `OTEL_*` variable, in every event. About 25 s into the session the settings file was edited to remove the helper and every legacy entry. A native request still reached the SCE-destination receiver afterwards, so removing the entries from disk does not stop a running exporter. Live migration is therefore unsupported; the supported path is the stopped-process sequence. The run recorded one native request after the edit and none before it, so it is weak but unambiguous evidence that the exporter outlives the settings it was started with.
 
-Not exercised against a real process: the `sce setup` and `sce doctor --fix` cleanup runs, and the regenerated hook commands, which belong to T05.
+## Migration and activation (T05)
+
+- `sce setup` (Claude target) and `sce doctor --fix` call the same exact-value removal (`setup::claude_telemetry::remove_claude_telemetry`) and then the shared preflight (`production_legacy_settings_status`). Both report `ready` or `not ready` with remediation and the restart prerequisite. Neither installs native telemetry, and neither writes managed settings. `sce auth telemetry-headers` is removed.
+- Generated mutation-scope hook commands are `SCE_CLAUDE_TELEMETRY_HOOK=1 bash "<hook script>" sce hooks claude-mutation-scope`, and `SubagentStart` is registered on the same command. The assignment prefix is plain shell syntax, so it reaches the `sce` process of a direct Claude launch. Older binaries ignore the variable; older unmarked commands never export.
+- User cutover procedure: (1) exit every Claude process sharing the user settings, including each `CLAUDE_CONFIG_DIR` profile, before replacing the CLI on PATH; (2) upgrade SCE, then run Claude-target `sce setup` or `sce doctor --fix` for each affected profile and repository, and repair reported leftovers manually (managed settings are never modified); do not restart Claude until the preflight passes and the new hooks are installed; (3) start or resume Claude. The first `UserPromptSubmit` baselines at the transcript end, so history is not counted. Repeat the stopped-process sequence after any old-CLI rewrite or manual reintroduction of SCE native configuration. Live migration is unsupported.
+- Scope boundary: the warehouse migration and production release coordination are separate from this plan. Production export is implemented but not released or deployed by it.
+
+### Cutover replays through setup and doctor
+
+`claude_telemetry::cutover` adds replay cases that perform step 2 with the production code instead of an equivalent removal: `setup_cleanup_between_processes_enables_export_without_recounting_history` runs `migrate_claude_telemetry` between two processes of the resumed fixture and shows the exported total equals the usage after the new baseline; `failed_cleanup_leaves_visible_legacy_settings_and_blocks_export` shows a cleanup that leaves legacy settings keeps the preflight blocked for every event. `claude_telemetry_migration` (setup), the doctor `legacy_claude_telemetry` tests, and `claude_telemetry::production` cover the report text, `doctor --fix`, byte-identical preservation of user-owned, modified, malformed, symlinked, and read-only settings, and the pinned production endpoints.
+
+These are replay and configuration tests against local receivers. They were not re-run with a real Claude process in this task, because the Factory run did not repeat the isolated real-session harness; the T04 real-process evidence above stands for the process-level behavior, and the regenerated hook commands were verified as generated assets (`nix run .#pkl-check-generated`) rather than by launching Claude.
 
 ## Attribution
 

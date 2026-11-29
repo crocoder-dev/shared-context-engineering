@@ -324,7 +324,6 @@ fn managed_span_kind(args: &[String], claude_hook_caller: bool) -> Option<Manage
         (Some(first), _) if first == services::hooks::NAME => false,
         (Some(first), _) if first == services::setup::NAME => false,
         (Some(first), Some("bash")) if first == services::bash_policy::NAME => claude_hook_caller,
-        (Some(first), Some("telemetry-headers")) if first == services::auth_command::NAME => false,
         _ => return Some(ManagedSpanKind::Command),
     };
     claude_hook.then_some(ManagedSpanKind::ClaudeHook)
@@ -976,12 +975,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn stalled_telemetry_headers_lookup_fails_closed_within_deadline() {
-        run_fault_child("app::tests::isolated_stalled_telemetry_headers_lookup");
+    fn stalled_credential_lookup_fails_closed_within_deadline() {
+        run_fault_child("app::tests::isolated_stalled_credential_lookup");
     }
 
     #[test]
-    fn isolated_stalled_telemetry_headers_lookup() {
+    fn isolated_stalled_credential_lookup() {
         if !is_fault_child() {
             return;
         }
@@ -989,39 +988,24 @@ pub(crate) mod tests {
         let bound = services::managed_telemetry::CREDENTIAL_LOOKUP_DEADLINE
             + RUNTIME_SHUTDOWN_GRACE
             + Duration::from_secs(3);
-        let result = assert_finishes_within(bound, || {
+        let credential = assert_finishes_within(bound, || {
             let runtime = build_runtime().unwrap();
-            let result = runtime.block_on(services::auth_command::telemetry_headers_with(
-                Some(repo.path().to_path_buf()),
-                true,
-                false,
-                || true,
-                |_: &std::path::Path| Some("repository-a".to_string()),
-                |_: String| async {
-                    stalled_keychain_lookup().await.map(
-                        services::telemetry_credential_storage::TelemetryCredentialLookup::into_valid,
-                    )
-                },
-            ));
+            let credential = runtime.block_on(
+                services::auth_command::authorized_repository_credential_with(
+                    repo.path().to_path_buf(),
+                    || true,
+                    |_: &std::path::Path| Some("repository-a".to_string()),
+                    |_: String| async {
+                        stalled_keychain_lookup().await.map(
+                            services::telemetry_credential_storage::TelemetryCredentialLookup::into_valid,
+                        )
+                    },
+                ),
+            );
             finish_runtime(runtime);
-            result
+            credential
         });
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let code = app_support::render_run_outcome(
-            RunOutcome::<services::observability::traits::NoopLogger> {
-                result,
-                logger: None,
-                startup_diagnostic: None,
-            },
-            &mut stdout,
-            &mut stderr,
-        );
-        assert_eq!(code, ExitCode::from(4));
-        assert!(stdout.is_empty());
-        let stderr = String::from_utf8(stderr).unwrap();
-        assert!(stderr.contains("Telemetry credential is unavailable."));
-        assert!(!stderr.contains("Bearer"));
+        assert!(credential.is_none());
     }
 
     #[test]

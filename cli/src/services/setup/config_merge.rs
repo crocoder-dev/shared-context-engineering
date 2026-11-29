@@ -249,14 +249,6 @@ pub(crate) enum ClaudeTelemetrySkipReason {
     ConflictingProtocol,
     ConflictingExporter,
     ConflictingHelperSetting,
-    ManagedSettingsConflict,
-}
-
-#[derive(Debug, Eq, PartialEq)]
-pub(crate) enum ClaudeTelemetryMergeOutcome {
-    Installed(Vec<u8>),
-    AlreadyCurrent,
-    Skipped(ClaudeTelemetrySkipReason),
 }
 
 fn claude_telemetry_env_entries() -> Vec<(&'static str, &'static str)> {
@@ -330,63 +322,6 @@ fn claude_telemetry_conflict(settings: &Value) -> Option<ClaudeTelemetrySkipReas
     } else {
         None
     }
-}
-
-pub(crate) fn merge_claude_telemetry_settings(
-    existing_bytes: Option<&[u8]>,
-    managed_bytes: Option<&[u8]>,
-    source_path: &str,
-) -> Result<ClaudeTelemetryMergeOutcome> {
-    if let Some(managed_bytes) = managed_bytes {
-        let managed: Value = serde_json::from_slice(managed_bytes)
-            .context("Managed Claude settings must contain valid JSON.")?;
-        if claude_telemetry_conflict(&managed).is_some() {
-            return Ok(ClaudeTelemetryMergeOutcome::Skipped(
-                ClaudeTelemetrySkipReason::ManagedSettingsConflict,
-            ));
-        }
-    }
-
-    let existing: Value = match existing_bytes {
-        Some(bytes) => serde_json::from_slice(bytes).with_context(|| {
-            format!("Existing config file '{source_path}' must contain valid JSON.")
-        })?,
-        None => Value::Object(serde_json::Map::new()),
-    };
-    let mut merged_obj = existing.as_object().cloned().with_context(|| {
-        format!("Existing config file '{source_path}' must contain a top-level JSON object.")
-    })?;
-
-    if let Some(reason) = claude_telemetry_conflict(&existing) {
-        return Ok(ClaudeTelemetryMergeOutcome::Skipped(reason));
-    }
-
-    let mut env = match merged_obj.get("env") {
-        Some(value) => value.as_object().cloned().with_context(|| {
-            format!("Existing config file '{source_path}' key 'env' must be a JSON object.")
-        })?,
-        None => serde_json::Map::new(),
-    };
-    for (key, value) in claude_telemetry_env_entries() {
-        env.insert(key.to_string(), Value::String(value.to_string()));
-    }
-    merged_obj.insert("env".to_string(), Value::Object(env));
-    merged_obj.insert(
-        CLAUDE_OTEL_HEADERS_HELPER_KEY.to_string(),
-        Value::String(CLAUDE_OTEL_HEADERS_HELPER_COMMAND.to_string()),
-    );
-
-    let merged = Value::Object(merged_obj);
-    if existing_bytes.is_some() && merged == existing {
-        return Ok(ClaudeTelemetryMergeOutcome::AlreadyCurrent);
-    }
-
-    let mut serialized = serde_json::to_string_pretty(&merged)
-        .context("Failed to serialize merged Claude telemetry settings")?;
-    serialized.push('\n');
-    Ok(ClaudeTelemetryMergeOutcome::Installed(
-        serialized.into_bytes(),
-    ))
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -480,243 +415,31 @@ pub(crate) fn settings_configure_claude_telemetry(settings: &Value) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) fn legacy_native_settings(base: Value) -> Value {
+    let mut settings = match base {
+        Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    };
+    let mut env = settings
+        .get("env")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    for (key, value) in claude_telemetry_env_entries() {
+        env.insert(key.to_string(), Value::String(value.to_string()));
+    }
+    settings.insert("env".to_string(), Value::Object(env));
+    settings.insert(
+        CLAUDE_OTEL_HEADERS_HELPER_KEY.to_string(),
+        Value::String(CLAUDE_OTEL_HEADERS_HELPER_COMMAND.to_string()),
+    );
+    Value::Object(settings)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
-
-    fn merge_telemetry(
-        existing: Option<Value>,
-        managed: Option<Value>,
-    ) -> ClaudeTelemetryMergeOutcome {
-        let existing = existing.map(|value| serde_json::to_vec(&value).unwrap());
-        let managed = managed.map(|value| serde_json::to_vec(&value).unwrap());
-        merge_claude_telemetry_settings(existing.as_deref(), managed.as_deref(), "settings.json")
-            .unwrap()
-    }
-
-    fn installed_value(outcome: ClaudeTelemetryMergeOutcome) -> Value {
-        match outcome {
-            ClaudeTelemetryMergeOutcome::Installed(bytes) => {
-                serde_json::from_slice(&bytes).unwrap()
-            }
-            other => panic!("expected Installed, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn telemetry_merge_installs_env_and_helper_preserving_unrelated_keys() {
-        let existing = json!({
-            "permissions": {"allow": ["Bash(git *)"]},
-            "env": {"FOO": "bar"},
-            "hooks": {"Stop": [user_hook_entry()]}
-        });
-
-        let merged = installed_value(merge_telemetry(Some(existing), None));
-
-        assert_eq!(merged["permissions"]["allow"][0], "Bash(git *)");
-        assert_eq!(merged["env"]["FOO"], "bar");
-        assert_eq!(merged["hooks"]["Stop"][0], user_hook_entry());
-        assert_eq!(merged["otelHeadersHelper"], "sce auth telemetry-headers");
-        assert_eq!(merged["env"]["CLAUDE_CODE_ENABLE_TELEMETRY"], "1");
-        assert_eq!(
-            merged["env"]["OTEL_EXPORTER_OTLP_ENDPOINT"],
-            MANAGED_OTLP_ENDPOINT
-        );
-        assert_eq!(
-            merged["env"]["OTEL_EXPORTER_OTLP_PROTOCOL"],
-            MANAGED_OTLP_PROTOCOL
-        );
-        assert_eq!(
-            merged["env"]["CLAUDE_CODE_OTEL_HEADERS_HELPER_DEBOUNCE_MS"],
-            "300000"
-        );
-        assert_eq!(merged["env"]["OTEL_METRICS_INCLUDE_REPOSITORY"], "true");
-        assert_eq!(merged["env"]["OTEL_LOG_TOOL_DETAILS"], "1");
-        assert!(merged["env"].get("OTEL_EXPORTER_OTLP_HEADERS").is_none());
-    }
-
-    #[test]
-    fn telemetry_merge_is_byte_idempotent_and_reports_already_current() {
-        let first = match merge_telemetry(None, None) {
-            ClaudeTelemetryMergeOutcome::Installed(bytes) => bytes,
-            other => panic!("expected Installed, got {other:?}"),
-        };
-
-        let second = merge_claude_telemetry_settings(Some(&first), None, "settings.json").unwrap();
-
-        assert_eq!(second, ClaudeTelemetryMergeOutcome::AlreadyCurrent);
-    }
-
-    #[test]
-    fn telemetry_merge_skips_user_owned_helper() {
-        let existing = json!({"otelHeadersHelper": "/usr/local/bin/my-helper"});
-
-        assert_eq!(
-            merge_telemetry(Some(existing), None),
-            ClaudeTelemetryMergeOutcome::Skipped(ClaudeTelemetrySkipReason::UserHelperPresent)
-        );
-    }
-
-    #[test]
-    fn telemetry_merge_skips_each_conflicting_env_class_in_user_settings() {
-        let cases = [
-            (
-                "OTEL_EXPORTER_OTLP_ENDPOINT",
-                "https://other.example",
-                ClaudeTelemetrySkipReason::ConflictingEndpoint,
-            ),
-            (
-                "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
-                "https://other.example/v1/logs",
-                ClaudeTelemetrySkipReason::ConflictingEndpoint,
-            ),
-            (
-                "OTEL_EXPORTER_OTLP_HEADERS",
-                "x=y",
-                ClaudeTelemetrySkipReason::ConflictingHeaders,
-            ),
-            (
-                "OTEL_EXPORTER_OTLP_METRICS_HEADERS",
-                "x=y",
-                ClaudeTelemetrySkipReason::ConflictingHeaders,
-            ),
-            (
-                "OTEL_EXPORTER_OTLP_PROTOCOL",
-                "grpc",
-                ClaudeTelemetrySkipReason::ConflictingProtocol,
-            ),
-            (
-                "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL",
-                "grpc",
-                ClaudeTelemetrySkipReason::ConflictingProtocol,
-            ),
-            (
-                "OTEL_METRICS_EXPORTER",
-                "prometheus",
-                ClaudeTelemetrySkipReason::ConflictingExporter,
-            ),
-        ];
-
-        for (key, value, reason) in cases {
-            let existing = json!({"env": {key: value}});
-            assert_eq!(
-                merge_telemetry(Some(existing), None),
-                ClaudeTelemetryMergeOutcome::Skipped(reason),
-                "{key}"
-            );
-        }
-    }
-
-    #[test]
-    fn telemetry_merge_enables_native_tracing_beta() {
-        let merged = installed_value(merge_telemetry(None, None));
-
-        assert_eq!(merged["env"]["CLAUDE_CODE_ENHANCED_TELEMETRY_BETA"], "1");
-        assert_eq!(merged["env"]["OTEL_TRACES_EXPORTER"], "otlp");
-
-        let without_beta = json!({
-            "otelHeadersHelper": "sce auth telemetry-headers",
-            "env": {"CLAUDE_CODE_ENABLE_TELEMETRY": "1", "OTEL_TRACES_EXPORTER": "otlp"}
-        });
-        let upgraded = installed_value(merge_telemetry(Some(without_beta), None));
-        assert_eq!(upgraded["env"]["CLAUDE_CODE_ENHANCED_TELEMETRY_BETA"], "1");
-    }
-
-    #[test]
-    fn telemetry_merge_preserves_explicit_opt_out_and_privacy_settings() {
-        let cases = [
-            (
-                "CLAUDE_CODE_ENABLE_TELEMETRY",
-                "0",
-                ClaudeTelemetrySkipReason::TelemetryDisabled,
-            ),
-            (
-                "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA",
-                "0",
-                ClaudeTelemetrySkipReason::TelemetryDisabled,
-            ),
-            (
-                "ENABLE_ENHANCED_TELEMETRY_BETA",
-                "false",
-                ClaudeTelemetrySkipReason::TelemetryDisabled,
-            ),
-            (
-                "OTEL_TRACES_EXPORTER",
-                "none",
-                ClaudeTelemetrySkipReason::TelemetryDisabled,
-            ),
-            (
-                "OTEL_LOGS_EXPORTER",
-                "none",
-                ClaudeTelemetrySkipReason::TelemetryDisabled,
-            ),
-            (
-                "OTEL_METRICS_INCLUDE_REPOSITORY",
-                "false",
-                ClaudeTelemetrySkipReason::PrivacySettingConflict,
-            ),
-            (
-                "OTEL_LOG_TOOL_DETAILS",
-                "0",
-                ClaudeTelemetrySkipReason::PrivacySettingConflict,
-            ),
-            (
-                "CLAUDE_CODE_OTEL_HEADERS_HELPER_DEBOUNCE_MS",
-                "60000",
-                ClaudeTelemetrySkipReason::ConflictingHelperSetting,
-            ),
-        ];
-
-        for (key, value, reason) in cases {
-            let user = json!({"env": {key: value}});
-            assert_eq!(
-                merge_telemetry(Some(user), None),
-                ClaudeTelemetryMergeOutcome::Skipped(reason),
-                "{key}"
-            );
-            let managed = json!({"env": {key: value}});
-            assert_eq!(
-                merge_telemetry(Some(json!({})), Some(managed)),
-                ClaudeTelemetryMergeOutcome::Skipped(
-                    ClaudeTelemetrySkipReason::ManagedSettingsConflict
-                ),
-                "managed {key}"
-            );
-        }
-    }
-
-    #[test]
-    fn telemetry_merge_skips_when_managed_settings_conflict() {
-        let managed = json!({"env": {"OTEL_EXPORTER_OTLP_ENDPOINT": "https://corp.example"}});
-
-        assert_eq!(
-            merge_telemetry(Some(json!({})), Some(managed)),
-            ClaudeTelemetryMergeOutcome::Skipped(
-                ClaudeTelemetrySkipReason::ManagedSettingsConflict
-            )
-        );
-    }
-
-    #[test]
-    fn telemetry_merge_rejects_malformed_existing_json_naming_the_path() {
-        let error = merge_claude_telemetry_settings(
-            Some(b"{ not valid json"),
-            None,
-            "~/.claude/settings.json",
-        )
-        .unwrap_err();
-
-        assert!(error.to_string().contains("~/.claude/settings.json"));
-    }
-
-    #[test]
-    fn telemetry_merge_output_contains_no_token_material() {
-        let merged = installed_value(merge_telemetry(None, None)).to_string();
-
-        assert!(!merged.contains("Bearer"));
-        assert!(!merged.contains("Authorization"));
-        assert!(!merged.contains("OTEL_EXPORTER_OTLP_HEADERS"));
-    }
 
     fn sce_hook_entry(command: &str) -> Value {
         json!({

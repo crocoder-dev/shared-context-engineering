@@ -531,78 +531,6 @@ mod tests {
         assert_eq!(tokens, vec![test_access_token(USER_A, Some(WORKSPACE_A))]);
     }
 
-    #[tokio::test]
-    async fn telemetry_headers_helper_reads_stored_credential_and_follows_replacement() {
-        use crate::services::auth_command::render_telemetry_headers;
-
-        let (_guard, db) = open_db().await;
-        save_with(&db, &credential("tok-first", FAR_FUTURE))
-            .await
-            .expect("save should succeed");
-        let first = render_telemetry_headers(
-            load_with(&db, now())
-                .await
-                .map(TelemetryCredentialLookup::into_valid),
-        )
-        .expect("stored credential should render");
-        assert_eq!(first, r#"{"Authorization":"Bearer tok-first"}"#);
-
-        save_with(&db, &credential("tok-second", FAR_FUTURE))
-            .await
-            .expect("replacement save should succeed");
-        let second = render_telemetry_headers(
-            load_with(&db, now())
-                .await
-                .map(TelemetryCredentialLookup::into_valid),
-        )
-        .expect("replacement should render");
-        assert_eq!(second, r#"{"Authorization":"Bearer tok-second"}"#);
-    }
-
-    #[tokio::test]
-    async fn telemetry_headers_helper_fails_with_fixed_diagnostic_for_unusable_stored_state() {
-        use crate::services::auth_command::render_telemetry_headers;
-
-        let (_guard, db) = open_db().await;
-        let missing = render_telemetry_headers(
-            load_with(&db, now())
-                .await
-                .map(TelemetryCredentialLookup::into_valid),
-        )
-        .expect_err("missing credential should fail");
-
-        save_with(&db, &credential("tok-expired", now() - 10))
-            .await
-            .expect("save should succeed");
-        let expired = render_telemetry_headers(
-            load_with(&db, now())
-                .await
-                .map(TelemetryCredentialLookup::into_valid),
-        )
-        .expect_err("expired credential should fail");
-
-        db.execute(
-            "INSERT OR REPLACE INTO telemetry_credentials \
-             (id, token, accessor, expires_at_unix_seconds, stored_at_unix_seconds) \
-             VALUES (1, '', 'acc', ?1, 0)",
-            (i64::try_from(FAR_FUTURE).expect("fits"),),
-        )
-        .await
-        .expect("malformed row should insert");
-        let malformed = render_telemetry_headers(
-            load_with(&db, now())
-                .await
-                .map(TelemetryCredentialLookup::into_valid),
-        )
-        .expect_err("malformed credential should fail");
-
-        for error in [missing, expired, malformed] {
-            assert_eq!(error.class().exit_code(), 4);
-            let text = error.to_string();
-            assert_eq!(text, "Telemetry credential is unavailable.");
-            assert!(!text.contains("tok-"));
-        }
-    }
     #[test]
     fn telemetry_credential_storage_debug_output_is_redacted() {
         let rendered = format!("{:?}", credential("super-secret-token", FAR_FUTURE));
@@ -871,12 +799,10 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn headers_helper_in_claude_runtime_environment_only_serves_bound_repository() {
-        use crate::services::auth_command::telemetry_headers_with;
-        use crate::services::managed_telemetry::claude_helper::tests::git_repository_with_remote;
-        use crate::services::managed_telemetry::claude_helper::{
-            repository_id_for, visible_destination_conflict,
-        };
+    async fn hook_credential_lookup_only_serves_bound_repository() {
+        use crate::services::auth_command::authorized_repository_credential_with;
+        use crate::services::managed_telemetry::repository::repository_id_for;
+        use crate::services::managed_telemetry::repository::tests::git_repository_with_remote;
 
         let (_guard, db) = open_db().await;
         let dir = tempfile::tempdir().unwrap();
@@ -909,12 +835,9 @@ mod tests {
         .expect("bind should succeed"));
         drop(db);
 
-        let claude_helper_env = |_: &str| None::<String>;
-        let headers_for = |working_dir: std::path::PathBuf| {
-            telemetry_headers_with(
-                Some(working_dir),
-                true,
-                visible_destination_conflict(claude_helper_env),
+        let credential_for = |working_dir: std::path::PathBuf| {
+            authorized_repository_credential_with(
+                working_dir,
                 || true,
                 repository_id_for,
                 |repository_id: String| async move {
@@ -926,16 +849,16 @@ mod tests {
             )
         };
 
-        let headers = headers_for(repo_a.join("src").join("module"))
+        let credential = credential_for(repo_a.join("src").join("module"))
             .await
-            .expect("bound repository launched from a subdirectory should render");
-        assert_eq!(headers, r#"{"Authorization":"Bearer tok-a"}"#);
+            .expect("bound repository launched from a subdirectory should resolve");
+        assert_eq!(credential.token, "tok-a");
 
         for working_dir in [repo_b.clone(), unrelated, dir.path().to_path_buf()] {
-            let error = headers_for(working_dir)
-                .await
-                .expect_err("unbound or foreign-workspace repository must fail closed");
-            assert_eq!(error.to_string(), "Telemetry credential is unavailable.");
+            assert!(
+                credential_for(working_dir).await.is_none(),
+                "unbound or foreign-workspace repository must fail closed"
+            );
         }
     }
 }

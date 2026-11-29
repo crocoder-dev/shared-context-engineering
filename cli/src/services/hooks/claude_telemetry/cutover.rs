@@ -18,9 +18,9 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 use crate::services::setup::claude_telemetry::{
-    install_claude_telemetry, remove_claude_telemetry, ClaudeTelemetryInstallOutcome,
-    ClaudeTelemetryRemovalOutcome,
+    migrate_claude_telemetry, remove_claude_telemetry, ClaudeTelemetryRemovalOutcome,
 };
+use crate::services::setup::config_merge::legacy_native_settings;
 
 use super::hook_support::{Fixture, Receiver};
 use super::parity::{load, replay_with, Capture, Replayed};
@@ -303,7 +303,7 @@ fn recorded_live_edit_experiment_is_negative_evidence_against_live_migration() {
 }
 
 #[test]
-fn the_existing_install_and_removal_paths_agree_with_the_runtime_preflight() {
+fn the_setup_removal_path_agrees_with_the_runtime_preflight() {
     let directory = tempfile::tempdir().expect("tempdir");
     let settings = directory.path().join("settings.json");
     let managed = directory.path().join("managed-settings.json");
@@ -315,10 +315,14 @@ fn the_existing_install_and_removal_paths_agree_with_the_runtime_preflight() {
     };
 
     assert!(classify_legacy_settings(&paths, &collector).is_clean());
-    assert_eq!(
-        install_claude_telemetry(&settings, &managed),
-        ClaudeTelemetryInstallOutcome::Configured
-    );
+    fs::write(
+        &settings,
+        serde_json::to_vec(&legacy_native_settings(
+            serde_json::from_str(r#"{"theme":"dark","env":{"FOO":"bar"}}"#).expect("json"),
+        ))
+        .expect("serialize"),
+    )
+    .expect("legacy settings");
     assert!(!classify_legacy_settings(&paths, &collector).is_clean());
 
     let report = remove_claude_telemetry(&settings, &managed);
@@ -332,4 +336,63 @@ fn the_existing_install_and_removal_paths_agree_with_the_runtime_preflight() {
     assert_eq!(after["theme"], "dark");
     assert_eq!(after["env"]["FOO"], "bar");
     assert!(after.get("otelHeadersHelper").is_none());
+}
+
+fn production_shaped_legacy_settings() -> String {
+    serde_json::to_string_pretty(&legacy_native_settings(json!({"model": "opus"})))
+        .expect("settings")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn setup_cleanup_between_processes_enables_export_without_recounting_history() {
+    let capture = resume_capture();
+    let counts = RefCell::new(HashSet::new());
+    let outcomes = RefCell::new(Vec::new());
+    let replayed = replay_with(&capture, Some("1"), |fixture, process, _| {
+        let first_event_of_process = counts.borrow_mut().insert(process);
+        match process {
+            1 if first_event_of_process => {
+                write_settings(fixture, Some(&production_shaped_legacy_settings()));
+                let migration = migrate_claude_telemetry(
+                    Some(&fixture.user_settings),
+                    &fixture.managed_settings,
+                );
+                outcomes.borrow_mut().push(migration);
+            }
+            1 => {}
+            _ => write_settings(fixture, Some(&production_shaped_legacy_settings())),
+        }
+    })
+    .await;
+    let migrations = outcomes.into_inner();
+
+    assert_eq!(migrations.len(), 1);
+    assert_eq!(
+        migrations[0].removal.as_ref().map(|report| &report.outcome),
+        Some(&ClaudeTelemetryRemovalOutcome::Removed)
+    );
+    assert!(migrations[0].status.is_clean());
+    assert!(request_total(&replayed) > 0);
+    assert_eq!(exported_tokens(&replayed.receiver), capture.native_tokens);
+    assert!(!replayed.fixture.session_state_exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_cleanup_leaves_visible_legacy_settings_and_blocks_export() {
+    let capture = resume_capture();
+    let replayed = replay_with(&capture, Some("1"), |fixture, _, _| {
+        let mut modified = legacy_native_settings(json!({}));
+        modified["env"]["OTEL_EXPORTER_OTLP_HEADERS"] = json!("x=y");
+        write_settings(fixture, Some(&modified.to_string()));
+        let migration =
+            migrate_claude_telemetry(Some(&fixture.user_settings), &fixture.managed_settings);
+        assert!(!migration.status.is_clean());
+        assert_eq!(
+            fs::read_to_string(&fixture.user_settings).expect("settings"),
+            modified.to_string()
+        );
+    })
+    .await;
+    assert_eq!(request_total(&replayed), 0);
+    assert!(!replayed.fixture.session_state_exists());
 }

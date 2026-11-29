@@ -67,8 +67,8 @@ blocking local SCE features.
 - Login uses only the WorkOS `auth_credentials` row, read non-interactively
   under `CREDENTIAL_LOOKUP_DEADLINE`. The WorkOS client ID comes from the auth
   runtime config of the inspected repository. Telemetry credential expiry,
-  provisioning, and repository enrollment do not determine login status. Setup
-  and telemetry header authorization keep their repository-bound credential
+  provisioning, and repository enrollment do not determine login status. Hook
+  telemetry export keeps its repository-bound credential
   checks. Doctor contacts WorkOS only under effective `mandatory`.
 - Unreadable credential storage, database contention, outdated schema, timeout,
   an invalid system clock, a failed save of refreshed tokens, a missing WorkOS
@@ -237,3 +237,8 @@ than parse compact text.
 
 See also [doctor operator contract](agent-trace-hook-doctor.md) and [CLI command
 surface](../cli/cli-command-surface.md).
+
+## Legacy Claude telemetry row
+
+- A visible legacy SCE native Claude telemetry setting (helper or collector endpoint) renders as a blocking `legacy_claude_telemetry_settings` problem in the `global_state` category: `Claude telemetry is not ready: <cause>. Reconstructed Claude telemetry stays off until the legacy settings are gone.` Its remediation names `sce setup` or `sce doctor --fix` and the restart prerequisite (close every Claude process sharing the settings before resuming). Visible helper or endpoint leftovers are `auto_fixable`; unreadable, malformed, oversized, or unresolvable settings are `manual_only`.
+- `--fix` runs the exact-value removal and reports a `global_state` fix result: `fixed` (with the restart prerequisite), `manual`, or `failed`. A hook refresh or CLI upgrade alone never clears the row.

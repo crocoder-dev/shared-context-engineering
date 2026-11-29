@@ -247,3 +247,7 @@ durable-completion classification, and empty-stdout semantics. The adapter also 
 - [Mutation-scope hook ingress: the harness-neutral transport seam](mutation-scope-hook-ingress.md)
 - [Mutation-scope runtime: the harness-adapter contract](mutation-scope-runtime.md)
 - [Agent Trace hooks command routing](../sce/agent-trace-hooks-command-routing.md)
+
+## Telemetry activation
+
+Generated Claude mutation-scope hook commands (every registered event, including the new `SubagentStart` registration) are prefixed with `SCE_CLAUDE_TELEMETRY_HOOK=1` by `config/pkl/renderers/claude-content.pkl`. After the unchanged mutation-scope decision and output are fixed, the command runs the fail-open Claude telemetry observation against the production runtime. Unmarked commands from older generated settings still enforce the original mutation-scope behavior and neither read transcripts nor export telemetry. Mutation decisions, stdout, stderr, and exit status do not depend on telemetry. See [Claude telemetry](claude-telemetry.md).
