@@ -224,6 +224,13 @@ where
             return Err(error);
         }
     };
+    let current = match lock.load() {
+        Some(state) if state.binding != authorization.binding => {
+            lock.remove()?;
+            None
+        }
+        current => current,
+    };
 
     let scope = Scope {
         session_id: &input.session_id,
@@ -252,15 +259,9 @@ where
     let drains = DRAIN_EVENTS.contains(&input.event);
     let transcript = match input.transcript_path.as_deref() {
         Some(transcript) if drains || input.agent_id.is_some() => transcript,
-        _ => {
-            drop(lock);
-            return send(records).await;
-        }
+        _ => return send(records).await,
     };
 
-    let current = lock
-        .load()
-        .filter(|state| state.binding == authorization.binding);
     let session_end = input.event == SESSION_END;
     if session_end && current.is_none() {
         lock.remove()?;
@@ -277,7 +278,6 @@ where
         if fresh || tracked {
             lock.save(&state)?;
         }
-        drop(lock);
         return send(records).await;
     }
 

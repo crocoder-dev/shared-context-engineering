@@ -28,8 +28,8 @@ Current contract: [Claude telemetry collection](../cli/claude-telemetry.md). Bac
 
 - [x] AC1: Authorized hooks export one lifecycle record and one usage record per new transcript record with usage. Every record carries `session.id`, `sce.repository.id`, and `sce.observation.id`.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_telemetry::tests::authorized`.
-- [x] AC2: Unauthorized hooks (gate failure or a different binding) export nothing, discard collection state, and never export records from before authorization. Authorization, invalidation, and checkpoint creation and updates are serialized under the session lock, so a denial racing the first checkpoint removes it and an older authorization cannot restore state after a denial.
-  - Validate: `... claude_telemetry::tests::unauthorized`, `... claude_telemetry::tests::a_different_repository`, `... claude_telemetry::tests::a_denial_racing`, and `... claude_telemetry::tests::authorization_is_serialized`.
+- [x] AC2: Unauthorized hooks (gate failure or a different binding) export nothing, discard collection state, and never export records from before authorization. Every hook, lifecycle-only included, removes a checkpoint whose binding differs from its authorized binding. Authorization, invalidation, checkpoint transitions, and export are serialized under the session lock, so a denial racing the first checkpoint removes it, an older authorization cannot restore state after a denial, and a denial cannot interleave between an authorization and its lifecycle export.
+  - Validate: `... claude_telemetry::tests::unauthorized`, `... claude_telemetry::tests::a_different_repository`, `... claude_telemetry::tests::a_denial_racing`, `... claude_telemetry::tests::authorization_is_serialized`, `... claude_telemetry::tests::a_denial_cannot_interleave`, and `... claude_telemetry::tests::a_lifecycle_hook_with_a_different_binding`.
 - [x] AC3: No prompt, response, tool input or output, path, or credential reaches a request body or the state file. State is `0600` in a `0700` directory.
   - Validate: `... claude_telemetry::tests::sensitive_content`.
 - [x] AC4: Token fields keep raw semantics (missing versus zero, cache split, iterations, per-record identity), and partial or malformed records are handled.
@@ -38,7 +38,7 @@ Current contract: [Claude telemetry collection](../cli/claude-telemetry.md). Bac
   - Validate: `... claude_telemetry::tests::real_sessions`.
 - [x] AC6: Rejected or stalled exports keep checkpoints, and the next hook retransmits the same identities. Concurrent hooks keep state valid and lose no records. A hook that cannot get the session lock is dropped entirely, lifecycle record included (changed in T08: correctness over lifecycle delivery). An observation that cannot fit beside the lifecycle record is skipped and never blocks later observations.
   - Validate: `... claude_telemetry::tests::failed_or_partially_accepted`, `... claude_telemetry::tests::concurrent`, `... claude_telemetry::tests::a_held_lock`, `... claude_telemetry::tests::a_record_that_cannot_fit`.
-- [x] AC7: Mutation-scope outputs and seam effects are identical with telemetry off, exporting, unauthorized, rejected, and unreachable.
+- [x] AC7: Mutation-scope outputs and seam effects are identical with telemetry off, exporting, unauthorized, rejected, unreachable, and rebinding on every hook.
   - Validate: `... claude_mutation_scope::lifecycle::tests::telemetry_golden::hook_outputs_and_seam_effects`.
 - [x] AC8: No legacy integration remains. `grep -rn 'telemetry-headers\|otelHeadersHelper\|SCE_CLAUDE_TELEMETRY_HOOK' cli/src config` returns nothing. Generated assets match their sources, and `SubagentStart` is registered on the mutation-scope command.
   - Validate: the grep; `nix run .#pkl-check-generated`.
@@ -112,6 +112,25 @@ Current contract: [Claude telemetry collection](../cli/claude-telemetry.md). Bac
     - Excluded: process startup, the real authorization (policy, repository identity, and credential database lookup are replaced by a stub), the Agent Trace DB-backed mutation-scope seam and model resolver (stubbed), and TLS. "Unreachable" means connection refused, not a black-holed address, which behaves like the stalled case.
   - Deviations and assumptions:
     - No real Claude session against a local receiver was run. The logs endpoint is a compile-time constant and authorization needs an enrolled credential, so a local run would require weakening endpoint pinning or authorization.
+    - The measurement harness was temporary and is not committed.
+  - Context synchronization: synced
+
+- [x] T09: `Lifecycle export under the session lock and binding check for every hook` (status:done)
+  - Task ID: T09
+  - Completed: 2026-11-30
+  - Result:
+    - The checkpoint is loaded and its binding checked right after a successful authorization, before the hook branches into lifecycle-only or drain handling. A checkpoint with a different binding is removed. Before, lifecycle-only hooks returned without checking it, so a rebinding by a tool hook left the old checkpoint in place for the next drain.
+    - The two `drop(lock)` calls were removed, so every authorized hook holds the session lock through its export. Before, lifecycle-only hooks released the lock after authorization and then exported, so a concurrent denial could run between authorization and export.
+    - Production code: +8 / -8 lines in `hook.rs`.
+  - Verify outcomes: two new regression tests (`a_denial_cannot_interleave_between_authorization_and_lifecycle_export` and `a_lifecycle_hook_with_a_different_binding_invalidates_the_checkpoint`) fail on `e208689c` and pass after the fix. The mutation-scope golden now also drives a collector whose authorization alternates repositories on every call, so lifecycle-only invalidation runs inside it, and its outputs and seam effects are unchanged. Full `cargo test` 925 + 2 + 1 passed. `clippy --all-targets -D warnings` and `cargo fmt --check` are clean.
+  - Overhead, same methodology as T08 (release build, full `run_claude_mutation_scope_observed` in process with a `Write` tool payload, stubbed authorization, seam, and model resolver; 50 iterations for fast scenarios, 5 for stalled ones; two runs per version). `e208689c` versus T09:
+    - Single hooks are unchanged within noise: `PreToolUse` responsive +0.35–0.39 / +0.32 ms, rejected +0.29–0.40 / +0.18–0.25 ms, unreachable +0.13–0.20 / +0.13 ms, stalled +3011 / +3010–3011 ms. `Stop` with 0, 100, and 500 pending records, responsive: +1.4–1.6, +1.8–1.9, +3.2–3.6 ms in both. `Stop` stalled +3011 ms in both.
+    - Regression, 8 concurrent `PreToolUse` against a responsive receiver (absolute per-hook time, including a thread and runtime per hook): median 5.4–5.5 / 15.4–16.0 ms, p95 45 / 46–55 ms, 400 of 400 lifecycle records delivered in both. Exports of one session are now serialized, and waiting hooks poll the lock every 10 ms.
+    - Regression, 8 concurrent `PreToolUse` against a stalled receiver: median 3027 / 1033 ms, p95 3067 / 3011–3015 ms. Lifecycle records delivered drop from 40 of 40 to 5 of 40: one hook per round holds the lock for the 3 s export, and the other seven are dropped after the 1 s lock timeout.
+    - Regression, a `PreToolUse` that runs while a stalled `PreToolUse` holds the lock: 6–7 ms and exported on `e208689c`, 1012–1013 ms and dropped with T09. Behind a stalled `Stop` it was already 1018 ms and dropped, and still is.
+    - Excluded: as in T08.
+  - Deviations and assumptions:
+    - The regressions are accepted as the cost of the invariant that authorization, checkpoint transitions, and export run under one session lock. No asynchronous export, queue, or extra synchronization was added.
     - The measurement harness was temporary and is not committed.
   - Context synchronization: synced
 

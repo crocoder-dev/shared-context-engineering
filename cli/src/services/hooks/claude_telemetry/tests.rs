@@ -601,6 +601,79 @@ async fn authorization_is_serialized_with_denials_under_the_session_lock() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_denial_cannot_interleave_between_authorization_and_lifecycle_export() {
+    let stalled = Receiver::start(Reply::Stall).await;
+    let session = Arc::new(Session::new());
+    session
+        .hook(
+            &session.collector(&Receiver::start(Reply::Ok).await),
+            "UserPromptSubmit",
+            &json!({}),
+        )
+        .await;
+    let before = session.state().unwrap();
+
+    let exporting = {
+        let session = Arc::clone(&session);
+        let endpoint = stalled.endpoint;
+        tokio::spawn(async move {
+            let collector = Collector {
+                client: loopback_client(),
+                state_root: session.state_root.clone(),
+                logs_endpoint: endpoint,
+                authorize: async |_: &Path| Ok(authorization_for(REPOSITORY)),
+            };
+            session.hook(&collector, "PreToolUse", &json!({})).await;
+        })
+    };
+    while stalled.requests().is_empty() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    spawn_denied(&session, &stalled).await.unwrap();
+    assert!(
+        !exporting.is_finished(),
+        "the lifecycle export is still in flight"
+    );
+    assert_eq!(
+        session.state(),
+        Some(before),
+        "a denial never acts while an authorized export holds the lock"
+    );
+    exporting.await.unwrap();
+    assert_eq!(stalled.requests().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lifecycle_hook_with_a_different_binding_invalidates_the_checkpoint() {
+    let receiver = Receiver::start(Reply::Ok).await;
+    let session = Session::new();
+    let collector = session.collector(&receiver);
+    session
+        .hook(&collector, "UserPromptSubmit", &json!({}))
+        .await;
+    append(&session.transcript, &assistant("msg_a", 1, 1));
+
+    let other = Collector {
+        client: loopback_client(),
+        state_root: session.state_root.clone(),
+        logs_endpoint: receiver.endpoint,
+        authorize: async |_: &Path| Ok(authorization_for("repository-b")),
+    };
+    session
+        .hook(&other, "PreToolUse", &json!({"tool_name": "Read"}))
+        .await;
+    assert!(session.state().is_none());
+
+    session.hook(&collector, "Stop", &json!({})).await;
+    assert!(
+        receiver.events(USAGE_EVENT).is_empty(),
+        "records before the rebinding are never exported"
+    );
+    assert_eq!(receiver.events(LIFECYCLE_EVENT).len(), 3);
+    assert!(session.state().is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_end_waits_for_the_lock_before_removing_state() {
     let receiver = Receiver::start(Reply::Ok).await;
     let session = Session::new();

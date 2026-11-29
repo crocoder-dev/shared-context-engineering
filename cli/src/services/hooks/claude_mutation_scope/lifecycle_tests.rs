@@ -480,6 +480,7 @@ async fn an_unresolvable_route_anchor_denies_pre_tool_use_before_any_start() {
 
 mod telemetry_golden {
     use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 
     use anyhow::Result;
@@ -587,6 +588,19 @@ mod telemetry_golden {
         let denied = collector(ok.endpoint, false);
         let rejected = collector(failing.endpoint, true);
         let unreachable = collector("http://127.0.0.1:9/v1/logs", true);
+        let rebinds = AtomicUsize::new(0);
+        let rebound_receiver = Receiver::start(Reply::Ok).await;
+        let rebound = Collector {
+            client: loopback_client(),
+            state_root: dir.path().join("rebound"),
+            logs_endpoint: rebound_receiver.endpoint,
+            authorize: async |_: &Path| {
+                let repositories = ["repository-a", "repository-b"];
+                Ok(authorization_for(
+                    repositories[rebinds.fetch_add(1, Ordering::Relaxed) % 2],
+                ))
+            },
+        };
 
         let off = drive(&project("off"), Some(&on).filter(|_| false)).await;
         let exported = drive(&project("on"), Some(&on)).await;
@@ -594,13 +608,16 @@ mod telemetry_golden {
         let not_authorized = drive(&project("denied"), Some(&denied)).await;
         let failed = drive(&project("rejected"), Some(&rejected)).await;
         let offline = drive(&project("offline"), Some(&unreachable)).await;
+        let rebinding = drive(&project("rebound"), Some(&rebound)).await;
 
         assert_eq!(off, exported);
         assert_eq!(off, not_authorized);
         assert_eq!(off, failed);
         assert_eq!(off, offline);
+        assert_eq!(off, rebinding);
         assert_eq!(exported_requests, 6);
         assert_eq!(ok.records().len(), exported_requests);
+        assert_eq!(rebound_receiver.records().len(), exported_requests);
         assert!(!failing.requests().is_empty());
         assert!(off.outputs.iter().any(|output| output.starts_with("err:")));
     }
