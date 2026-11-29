@@ -181,13 +181,34 @@ enum RecordRead {
     Oversized,
 }
 
+pub(crate) struct CappedLine {
+    pub(crate) bytes: u64,
+    pub(crate) terminated: bool,
+    pub(crate) oversized: bool,
+}
+
 fn read_capped_record<R: BufRead>(
     reader: &mut R,
     record: &mut Vec<u8>,
 ) -> io::Result<Option<RecordRead>> {
+    Ok(read_capped_line(reader, record)?.map(|line| {
+        if line.oversized {
+            RecordRead::Oversized
+        } else {
+            RecordRead::Complete
+        }
+    }))
+}
+
+pub(crate) fn read_capped_line<R: BufRead>(
+    reader: &mut R,
+    record: &mut Vec<u8>,
+) -> io::Result<Option<CappedLine>> {
     record.clear();
     let mut oversized = false;
     let mut consumed_any = false;
+    let mut bytes = 0u64;
+    let mut terminated = false;
 
     loop {
         let available = match reader.fill_buf() {
@@ -213,7 +234,9 @@ fn read_capped_record<R: BufRead>(
 
         let consumed = newline.map_or(available.len(), |index| index + 1);
         reader.consume(consumed);
+        bytes += consumed as u64;
         if newline.is_some() {
+            terminated = true;
             break;
         }
     }
@@ -221,10 +244,10 @@ fn read_capped_record<R: BufRead>(
     if !consumed_any {
         return Ok(None);
     }
-    Ok(Some(if oversized {
-        RecordRead::Oversized
-    } else {
-        RecordRead::Complete
+    Ok(Some(CappedLine {
+        bytes,
+        terminated,
+        oversized,
     }))
 }
 

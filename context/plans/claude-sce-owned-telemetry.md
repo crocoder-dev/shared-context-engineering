@@ -246,7 +246,7 @@ Persist this field in every plan; this is durable plan state, not chat state:
 
 ## Task stack
 
-- [ ] T01: `Recover Claude usage and estimate cost` (status:todo)
+- [x] T01: `Recover Claude usage and estimate cost` (status:done)
   - Task ID: T01
   - Scope:
     - In:
@@ -267,7 +267,35 @@ Persist this field in every plan; this is durable plan state, not chat state:
     - Missing or partial transcripts return typed unavailable or partial results without unbounded reads.
     - The AC4 pricing cases pass.
   - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_telemetry::usage`; `... claude_telemetry::pricing`; `... claude_transcript`.
-  - Context synchronization: pending
+  - Completed: 2026-11-29
+  - Files changed:
+    - `cli/src/services/hooks/mod.rs`
+    - `cli/src/services/hooks/claude_transcript.rs`
+    - `cli/src/services/hooks/claude_telemetry/mod.rs`
+    - `cli/src/services/hooks/claude_telemetry/usage.rs`
+    - `cli/src/services/hooks/claude_telemetry/pricing.rs`
+    - `cli/src/services/hooks/claude_telemetry/fixtures/` (`LICENSE`, `NOTICE.md`, 18 `*.jsonl` fixtures including `subagent/`)
+    - `context/plans/claude-sce-owned-telemetry.md`
+  - Result:
+    - `usage` reads a transcript window from a byte offset in newline-terminated records, capped at 1 MiB per record and 32 MiB per window.
+    - It returns per-turn, per-model `Option` token measurements, newly counted call keys, the next complete-record offset, the last counted record timestamp, the last turn's slash-command skill, and a typed stop reason (`EndOfTranscript | PartialTrailingRecord | SyntaxError | ByteBudget`).
+    - Missing files, offsets beyond the end, and unsafe subagent ids return typed errors.
+    - `pricing` holds the list-price table (effective 2026-11-29), model-id normalization, per-model `complete | incomplete` cost in microdollars (incomplete emits a `0` marker), and environment-presence billing-mode detection.
+    - `claude_transcript.rs` gained `read_capped_line`, which reports consumed bytes and newline termination; the existing reader delegates to it.
+    - The module is `#[allow(dead_code)]` until T02 consumes it.
+  - Verify outcomes:
+    - `claude_telemetry::usage`: passed (31 tests).
+    - `claude_telemetry::pricing`: passed (17 tests).
+    - `claude_transcript`: passed (11 tests).
+    - `clippy --all-targets -- -D warnings` and `cargo fmt --check`: clean.
+  - Context impact: minor. A new internal module and fixtures exist; `context/cli/claude-telemetry.md` is created later per the plan's Context sync list.
+  - Deviations and assumptions:
+    - Pretty-printed multi-line transcript entries are not supported, because the checkpoint contract requires newline-terminated records. Dash0's pretty-printed fixture was not ported.
+    - A complete record with a syntax error stops the read and leaves `next_offset` before it, per the plan; the caller decides how to recover.
+    - Window turns are summed, and Dash0's "latest turn" total is the last entry of `turns`.
+    - Billing mode never reports `subscription`, because the account file is not read.
+    - Prices for models other than `claude-haiku-4-5` and `claude-opus-5` come from published list prices and are not independently verified against a real span; unlisted models are `incomplete`.
+  - Context synchronization: synced
 
 - [ ] T02: `Correlate Claude events and construct telemetry` (status:todo)
   - Task ID: T02

@@ -1,0 +1,4 @@
+{"type":"user","message":{"role":"user","content":"only prompt"}}
+{"type":"assistant","message":{"id":"msg_a","role":"assistant","model":"claude-opus-4-5","content":[{"type":"thinking","thinking":"..."}],"usage":{"input_tokens":7,"output_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}
+{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_1","type":"tool_result","content":"out"}]}}
+{"type":"assistant","message":{"id":"msg_a","role":"assistant","model":"claude-opus-4-5","content":[{"type":"text","text":"done"}],"usage":{"input_tokens":7,"output_tokens":70,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}

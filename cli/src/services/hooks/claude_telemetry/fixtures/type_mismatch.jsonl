@@ -1,0 +1,3 @@
+{"type":"user","message":{"role":"user","content":"hello"}}
+{"type":"assistant","requestId":42,"message":{"role":"assistant","model":"skipped-model"}}
+{"type":"assistant","requestId":"req_1","message":{"role":"assistant","model":"later-model","stop_reason":"end_turn","content":[],"usage":{"input_tokens":7,"output_tokens":3}}}
