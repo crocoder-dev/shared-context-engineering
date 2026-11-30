@@ -755,6 +755,86 @@ async fn a_contended_denial_during_export_invalidates_the_checkpoint_after_it() 
     assert_eq!(message_ids(&receiver), ["msg_restored"]);
 }
 
+#[cfg(unix)]
+fn fifo(path: &Path) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+}
+
+#[cfg(unix)]
+fn await_reader(path: &Path) {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .is_err()
+    {
+        assert!(Instant::now() < deadline, "the drain never opened {path:?}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_invalidation_after_checkpoint_load_and_before_export_skips_the_export() {
+    let receiver = Receiver::start(Reply::Ok).await;
+    let session = Arc::new(Session::new());
+    let collector = session.collector(&receiver);
+    session
+        .hook(&collector, "UserPromptSubmit", &json!({}))
+        .await;
+    for agent_id in ["agent-a", "agent-b"] {
+        session
+            .hook(&collector, "SubagentStart", &json!({"agent_id": agent_id}))
+            .await;
+        fifo(&session.subagent_transcript(agent_id));
+    }
+    let checkpoint = session.state().unwrap();
+    assert_eq!(checkpoint.subagents.len(), 2);
+    append(&session.transcript, &assistant("msg_invalidated", 1, 1));
+    let exported_before = receiver.requests().len();
+
+    let invalidating = {
+        let session = Arc::clone(&session);
+        std::thread::spawn(move || {
+            await_reader(&session.subagent_transcript("agent-a"));
+            session.files().invalidate().unwrap();
+            await_reader(&session.subagent_transcript("agent-b"));
+        })
+    };
+    session.hook(&collector, "Stop", &json!({})).await;
+    invalidating.join().unwrap();
+    assert_eq!(
+        receiver.requests().len(),
+        exported_before,
+        "nothing collected after an authorized checkpoint load is exported once it is invalidated"
+    );
+    assert!(
+        session.state().is_none(),
+        "the invalidated checkpoint is removed under the held lock"
+    );
+    let files = session.files();
+    let lock = files.lock(LOCK_TIMEOUT).unwrap();
+    assert_eq!(lock.load(), None);
+    lock.save(&checkpoint).unwrap();
+    assert!(
+        session.state().is_none(),
+        "the invalidated checkpoint can never be restored"
+    );
+    drop(lock);
+
+    session.hook(&collector, "Stop", &json!({})).await;
+    let baseline = session.state().unwrap();
+    assert!(baseline.subagents.is_empty());
+    assert_ne!(baseline.generation, checkpoint.generation);
+    append(&session.transcript, &assistant("msg_after", 1, 1));
+    session.hook(&collector, "Stop", &json!({})).await;
+    assert_eq!(message_ids(&receiver), ["msg_after"]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lifecycle_hook_with_a_different_binding_invalidates_the_checkpoint() {
     let receiver = Receiver::start(Reply::Ok).await;

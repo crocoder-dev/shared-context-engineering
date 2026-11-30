@@ -137,6 +137,10 @@ impl SessionLock<'_> {
             })
     }
 
+    pub(super) fn is_current(&self) -> Result<bool, CheckpointError> {
+        Ok(length(&self.file, &self.files.lock)? == self.generation)
+    }
+
     pub(super) fn save(&self, state: &CollectionState) -> Result<(), CheckpointError> {
         if length(&self.file, &self.files.lock)? != state.generation {
             return self.remove();

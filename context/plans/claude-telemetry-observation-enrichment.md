@@ -170,6 +170,7 @@ An independent review after T04 found gaps. They were fixed in one corrective ch
 - **Hook latency.** The full CLI was measured with release binaries at `cdc99259` and at the fix, in isolation (`env -i`, scratch home and repository, no credential, no network), 30 runs × 2 per binary, median / p95 ms. Before → after: `SessionEnd` with policy disabled 14.1–14.4 / 14.7–15.1 → 14.5 / 15.0–15.1; with no credential 15.4 / 16.1–16.5 → 15.3–15.5 / 16.0–16.2; contended with policy disabled 116.0–116.2 / 116.9–117.2 → 116.0–116.2 / 116.8–116.9; contended with no credential 115.9–116.1 / 116.7–116.9 → 117.1–117.3 / 118.3 (+~1.2 ms for the extra authorization and write). In process, at the fix, with 20 pending records and a loopback receiver, 2 runs: responsive 0.32–0.34 / 0.43–0.49, rejected 0.33–0.35 / 0.36–0.43, unreachable 0.22–0.24 / 0.26–0.32, stalled 1001.5 / 1001.6–1001.7, contended authorized 100.7–100.8 / 100.8–101.5, contended denied 100.8 / 101.1–101.4, denied 0.04–0.06 / 0.05–0.06. Not measured: real credential resolution (encrypted auth DB and keyring, bounded by the 2 s `CREDENTIAL_LOOKUP_DEADLINE`), TLS, and the real receiver. The user did not authorize them. Hook duration is not bounded by `LOCK_TIMEOUT + EXPORT_BUDGET`, and the docs now say so.
 - **Documentation.** `context/cli/claude-telemetry.md` and `context/cli/claude-telemetry-backend-requirements.md` now cover later-drain compaction delivery, non-human user records, duplicates from rewrites without stable uuids, best-effort lifecycle delivery, unbounded total hook duration, and the exact authorization guarantees and limitation.
 - **Validation filters.** The AC3 `claude_telemetry::export` filter matched zero tests and was replaced.
+- **Pre-export generation check (final authorization race).** The generation was checked at checkpoint load and save, but save runs after export, so an invalidation recorded after authorization and checkpoint load was still exported. Fix: the shared `send` closure in `hook.rs` calls `SessionLock::is_current` (lock file length equals the generation captured under the lock) immediately before every export. On a mismatch it removes the state file under the held lock and returns `CheckpointError::Invalidated` without sending anything. A failed length read returns the I/O error, so telemetry fails closed. This covers lifecycle-only, `SessionStart`, drain, and `SessionEnd` exports. The load and save checks are unchanged, and the mutation-scope adapter still fails open. Production code: +13 / −2 lines in `checkpoint.rs`, `error.rs`, and `hook.rs`, including an `#[allow(clippy::too_many_lines)]` on `observe`, following existing precedent. No dependency, state, lock, worker, queue, retry, or timeout change. New test `an_invalidation_after_checkpoint_load_and_before_export_skips_the_export` makes two tracked subagent transcripts FIFOs. A helper thread waits until the drain opens the first FIFO, which happens after the checkpoint load, records the invalidation, and then releases the second, so the invalidation lands before export. With the `send` check disabled it fails (4 requests instead of 3). With the fix it passed 20 of 20 runs.
 
 ## Open questions
 
@@ -182,7 +183,7 @@ An independent review after T04 found gaps. They were fixed in one corrective ch
 
 ### Commands run
 
-- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml` -> exit 0 (965 + 2 + 1 tests passed, 0 failed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml` -> exit 0 (966 + 2 + 1 tests passed, 0 failed; rerun after the pre-export generation check)
 - `nix develop -c ./scripts/run-cli-cargo.sh clippy --manifest-path cli/Cargo.toml --all-targets -- -D warnings` -> exit 0 (no lint warnings; only Nix's dirty-tree notice)
 - `nix develop -c ./scripts/run-cli-cargo.sh fmt --manifest-path cli/Cargo.toml -- --check` -> exit 0 (formatted)
 - `nix run .#pkl-check-generated` -> exit 0 (ephemeral Pkl generation passed, 157 files)
@@ -197,7 +198,8 @@ An independent review after T04 found gaps. They were fixed in one corrective ch
 - `... test ... claude_telemetry::tests::privacy` -> exit 0 (7 passed)
 - `... test ... claude_mutation_scope` -> exit 0 (40 passed)
 - `... test ... claude_model_state` -> exit 0 (3 passed)
-- `... test ... claude_telemetry` -> exit 0 (61 passed)
+- `... test ... claude_telemetry` -> exit 0 (62 passed)
+- `... test ... an_invalidation_after_checkpoint_load` -> exit 0 (1 passed, 20 consecutive runs); with the `send` generation check disabled -> exit 101 (4 requests reached the receiver instead of 3)
 - `... test ... contended_denial` -> exit 0 (2 passed)
 - `... test ... a_denial_racing_the_first_checkpoint` -> exit 0 (1 passed)
 - `... test ... authorization_is_serialized` -> exit 0 (1 passed)
@@ -219,7 +221,7 @@ An independent review after T04 found gaps. They were fixed in one corrective ch
 - [x] AC5: Usage and context metadata, no pricing in production code -> `pricing_metadata` 3 passed, price/cost scan no match
 - [x] AC6: Privacy -> `privacy` 7 passed (checkpoint key allowlist includes the integer `generation`); compact-summary test confirms no content keys
 - [x] AC7: New registrations are no-ops for mutation scope -> `claude_mutation_scope` 40 passed (golden test covers every `OBSERVED_EVENTS` entry, `PermissionDenied` included, across disabled, exporting, unauthorized, rejected, unreachable, and rebinding), `claude_model_state` 3 passed
-- [x] AC8: Timeouts fit within SessionEnd, budgets unchanged, no production collector in tests -> T04 `Result` and corrective record inspected (LOCK_TIMEOUT 100 ms at `checkpoint.rs:11`, EXPORT_BUDGET 1 s at `export.rs:21`, measurements recorded, sum documented as not a bound on hook duration), `claude_telemetry` 61 passed, no `otel.crocoderlab.dev` in tests
+- [x] AC8: Timeouts fit within SessionEnd, budgets unchanged, no production collector in tests -> T04 `Result` and corrective record inspected (LOCK_TIMEOUT 100 ms at `checkpoint.rs:11`, EXPORT_BUDGET 1 s at `export.rs:21`, measurements recorded, sum documented as not a bound on hook duration), `claude_telemetry` 62 passed, no `otel.crocoderlab.dev` in tests
 
 ### Failed checks and follow-ups
 
@@ -229,6 +231,6 @@ An independent review after T04 found gaps. They were fixed in one corrective ch
 
 - Real credential resolution (encrypted auth DB and keyring, up to the 2 s `CREDENTIAL_LOOKUP_DEADLINE`), TLS, and the real receiver were not measured. Full CLI latency was measured only without a credential and without network.
 - Total hook duration can exceed Claude's 1.5 s `SessionEnd` timeout when credential lookup is slow, which loses the final drain.
-- There is a narrow race between a contended denial's authorization returning and its one-byte invalidation write. It is documented in `context/cli/claude-telemetry.md`.
+- Authorization is a point-in-time check. Every export rechecks the invalidation generation immediately before sending, but an invalidation written after that final check (or a denial whose one-byte write has not landed yet) cannot cancel a request already in flight. That one request is sent, and the checkpoint is discarded at save. There is no atomicity between authorization and network transmission. This is documented in `context/cli/claude-telemetry.md`.
 - Documented hook fields are checked only against synthetic fixtures, not a real capture.
 - `nix flake check` ran on x86_64-linux only. Other systems were omitted.

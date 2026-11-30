@@ -19,7 +19,7 @@ use crate::services::observability::traits::Logger;
 use crate::services::telemetry_credential_storage::load_repository_telemetry_credential;
 
 use super::checkpoint::{Binding, CollectionState, SessionFiles, LOCK_TIMEOUT};
-use super::error::TelemetryError;
+use super::error::{CheckpointError, TelemetryError};
 use super::export::{
     boolean, encoded_size, export, int, model_field, name_field, request_budget, text, token_field,
     FieldRule, Scope,
@@ -331,6 +331,7 @@ impl HookInput {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn observe<A>(
     collector: &Collector<A>,
     payload: &str,
@@ -393,6 +394,10 @@ where
     };
     let mut records = vec![lifecycle];
     let send = async |records: Vec<LogRecord>| {
+        if !lock.is_current()? {
+            lock.remove()?;
+            return Err(CheckpointError::Invalidated.into());
+        }
         export(
             &collector.client,
             collector.logs_endpoint,

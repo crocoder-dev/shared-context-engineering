@@ -20,6 +20,7 @@ pub(crate) enum TelemetryError {
 pub(crate) enum CheckpointError {
     InvalidSessionId,
     LockTimedOut,
+    Invalidated,
     Io { path: PathBuf, source: io::Error },
 }
 
@@ -55,6 +56,7 @@ impl fmt::Display for CheckpointError {
         match self {
             Self::InvalidSessionId => write!(f, "Claude session id is not a safe state key"),
             Self::LockTimedOut => write!(f, "timed out waiting for the collection state lock"),
+            Self::Invalidated => write!(f, "collection was invalidated before export"),
             Self::Io { path, source } => write!(
                 f,
                 "collection state I/O failed for '{}': {source}",
@@ -93,7 +95,7 @@ impl std::error::Error for CheckpointError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io { source, .. } => Some(source),
-            Self::InvalidSessionId | Self::LockTimedOut => None,
+            Self::InvalidSessionId | Self::LockTimedOut | Self::Invalidated => None,
         }
     }
 }
