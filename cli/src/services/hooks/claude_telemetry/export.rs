@@ -28,6 +28,20 @@ const PROTOBUF: &str = "application/x-protobuf";
 const TOKEN_MAX_LEN: usize = 128;
 const NAME_MAX_LEN: usize = 200;
 const VERSION_MAX_LEN: usize = 64;
+const MODEL_ALIASES: [&str; 12] = [
+    "<synthetic>",
+    "default",
+    "best",
+    "sonnet",
+    "opus",
+    "haiku",
+    "fable",
+    "opusplan",
+    "sonnet[1m]",
+    "opus[1m]",
+    "fable[1m]",
+    "opusplan[1m]",
+];
 const ID_DOMAIN: &[u8] = b"sce.claude_code.observation.v1";
 
 pub(super) struct Scope<'a> {
@@ -162,17 +176,32 @@ pub(super) fn name_field(value: &str) -> Option<String> {
 }
 
 pub(super) fn model_field(value: &str) -> Option<String> {
-    let segment =
-        |segment: &str| name_field(segment).is_some() && !segment.bytes().all(|byte| byte == b'.');
-    let mut segments = value.split('/');
-    let valid = segments.next().is_some_and(segment)
-        && segments.next().is_none_or(segment)
-        && segments.next().is_none()
-        && value.len() <= NAME_MAX_LEN
-        && !value
-            .get(..4)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("arn:"))
-        && !matches!(value.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic());
+    let claude_id = |id: &str| {
+        let (name, tag) = id.split_once(['@', ':']).unwrap_or((id, "0"));
+        name.strip_prefix("claude-").is_some_and(|rest| {
+            !rest.is_empty()
+                && rest.bytes().all(|byte| {
+                    byte.is_ascii_lowercase()
+                        || byte.is_ascii_digit()
+                        || matches!(byte, b'-' | b'.')
+                })
+        }) && !tag.is_empty()
+            && tag.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    };
+    let id = value.strip_suffix("[1m]").unwrap_or(value);
+    let id = id
+        .strip_prefix("anthropic/")
+        .or_else(|| {
+            id.split_once("anthropic.").and_then(|(region, id)| {
+                matches!(
+                    region,
+                    "" | "us." | "eu." | "apac." | "jp." | "au." | "us-gov." | "global."
+                )
+                .then_some(id)
+            })
+        })
+        .unwrap_or(id);
+    let valid = value.len() <= NAME_MAX_LEN && (MODEL_ALIASES.contains(&value) || claude_id(id));
     valid.then(|| value.to_string())
 }
 

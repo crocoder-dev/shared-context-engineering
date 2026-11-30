@@ -171,6 +171,7 @@ An independent review after T04 found gaps. They were fixed in one corrective ch
 - **Documentation.** `context/cli/claude-telemetry.md` and `context/cli/claude-telemetry-backend-requirements.md` now cover later-drain compaction delivery, non-human user records, duplicates from rewrites without stable uuids, best-effort lifecycle delivery, unbounded total hook duration, and the exact authorization guarantees and limitation.
 - **Validation filters.** The AC3 `claude_telemetry::export` filter matched zero tests and was replaced.
 - **Pre-export generation check (final authorization race).** The generation was checked at checkpoint load and save, but save runs after export, so an invalidation recorded after authorization and checkpoint load was still exported. Fix: the shared `send` closure in `hook.rs` calls `SessionLock::is_current` (lock file length equals the generation captured under the lock) immediately before every export. On a mismatch it removes the state file under the held lock and returns `CheckpointError::Invalidated` without sending anything. A failed length read returns the I/O error, so telemetry fails closed. This covers lifecycle-only, `SessionStart`, drain, and `SessionEnd` exports. The load and save checks are unchanged, and the mutation-scope adapter still fails open. Production code: +13 / −2 lines in `checkpoint.rs`, `error.rs`, and `hook.rs`, including an `#[allow(clippy::too_many_lines)]` on `observe`, following existing precedent. No dependency, state, lock, worker, queue, retry, or timeout change. New test `an_invalidation_after_checkpoint_load_and_before_export_skips_the_export` makes two tracked subagent transcripts FIFOs. A helper thread waits until the drain opens the first FIFO, which happens after the checkpoint load, records the invalidation, and then releases the second, so the invalidation lands before export. With the `send` check disabled it fails (4 requests instead of 3). With the fix it passed 20 of 20 runs.
+- **Model identifier allowlist.** The syntactic `model_field` still accepted any one- or two-segment value, so relative paths (`config/file.json`) and credential-shaped values (`sk-ant-example-secret`) could be exported as model metadata. Fix: `model_field` now accepts only recognized Claude formats — Claude Code aliases (`default`, `best`, `sonnet`, `opus`, `haiku`, `fable`, `opusplan`, and the `[1m]` variants of `sonnet`, `opus`, `fable`, `opusplan`), `<synthetic>`, and `claude-` ids, optionally with a Vertex `@tag` or Bedrock `:tag`, an `[1m]` suffix, and an `anthropic/` or Bedrock `[region.]anthropic.` qualifier (regions `us`, `eu`, `apac`, `jp`, `au`, `us-gov`, `global`). Aliases and region prefixes come from the installed Claude Code binary; id shapes come from the existing fixtures and tests. Values are kept verbatim; anything else returns `None` and is not logged. The same validator already covers every model attribute (`SessionStart`, `PostModelSwitch`, transcript `message.model` and `requestedModel`, usage iterations). Production code: one function and one alias constant in `export.rs`. No dependency, configuration, or other module change. The synthetic `torn_mid_file.jsonl` and `type_mismatch.jsonl` fixtures and the oversized-record padding test now use Claude ids instead of arbitrary names. New tests `model_field_accepts_only_recognized_claude_model_formats` (replaces `model_field_accepts_provider_qualified_ids_and_rejects_arns_and_extra_segments`) and `rejected_model_values_never_reach_the_otlp_request` (scans raw OTLP request bodies) both failed against the previous validator and pass now. The telemetry doc now separates field allowlisting and model-format validation from secret detection, which the CLI does not do.
 
 ## Open questions
 
@@ -191,20 +192,20 @@ An independent review after T04 found gaps. They were fixed in one corrective ch
 - `... test ... claude_telemetry::tests::session_lifecycle` -> exit 0 (7 passed)
 - `... test ... claude_telemetry::tests::claude_version` -> exit 0 (2 passed)
 - `... test ... claude_telemetry::tests::permission` -> exit 0 (3 passed)
-- `... test ... claude_telemetry::tests::model_switch` -> exit 0 (3 passed, including the `model_field` path and drive-prefix regressions)
+- `... test ... claude_telemetry::tests::model_switch` -> exit 0 (4 passed, including `model_field_accepts_only_recognized_claude_model_formats` and `rejected_model_values_never_reach_the_otlp_request`; both fail against the previous syntactic validator)
 - `... test ... claude_telemetry::tests::compaction` -> exit 0 (5 passed, including `compact_summary_user_records_export_raw_summary_flags_without_content`)
 - `... test ... claude_telemetry::tests::turn_duration` -> exit 0 (2 passed)
 - `... test ... claude_telemetry::tests::pricing_metadata` -> exit 0 (3 passed)
 - `... test ... claude_telemetry::tests::privacy` -> exit 0 (7 passed)
 - `... test ... claude_mutation_scope` -> exit 0 (40 passed)
 - `... test ... claude_model_state` -> exit 0 (3 passed)
-- `... test ... claude_telemetry` -> exit 0 (62 passed)
+- `... test ... claude_` -> exit 0 (152 passed, after the model identifier allowlist)
 - `... test ... an_invalidation_after_checkpoint_load` -> exit 0 (1 passed, 20 consecutive runs); with the `send` generation check disabled -> exit 101 (4 requests reached the receiver instead of 3)
 - `... test ... contended_denial` -> exit 0 (2 passed)
 - `... test ... a_denial_racing_the_first_checkpoint` -> exit 0 (1 passed)
 - `... test ... authorization_is_serialized` -> exit 0 (1 passed)
 - `... test ... compact_summary_user_records` -> exit 0 (1 passed)
-- `... test ... model_field_accepts` -> exit 0 (1 passed)
+- `... test ... model_field_accepts_only_recognized` -> exit 0 (1 passed)
 - `... test ... hook_outputs_and_seam_effects` -> exit 0 (1 passed)
 - `rg -n 'Command::new\("claude"\)' cli/src/services/hooks/claude_telemetry` -> exit 1 (no match)
 - `rg -n PermissionRequest config/pkl/renderers/claude-content.pkl .claude/settings.json` -> exit 1 (no match)
@@ -216,7 +217,7 @@ An independent review after T04 found gaps. They were fixed in one corrective ch
 
 - [x] AC1: SessionStart baseline, SessionEnd cleanup, version, and StopFailure error -> `session_lifecycle` 7 passed, `claude_version` 2 passed, no `Command::new("claude")`
 - [x] AC2: Permission metadata and no PermissionRequest hook -> `permission` 3 passed, no `PermissionRequest` in Pkl or settings
-- [x] AC3: Model switch fields, served versus requested model, `model_field` -> `model_switch` 3 passed; `model_field` rejects `.`/`..` segments and drive prefixes and still accepts `claude-opus-5-5`, `anthropic/claude-sonnet-4-5`, `us.anthropic.claude-sonnet-4-5-20250929-v1:0`, and `<synthetic>`
+- [x] AC3: Model switch fields, served versus requested model, `model_field` -> `model_switch` 4 passed; `model_field` accepts only recognized Claude formats (aliases, `<synthetic>`, native, `anthropic/`, Bedrock with region prefixes, Vertex `@`) and rejects paths, URLs, ARNs, credential-shaped values, and arbitrary ids, which never appear in OTLP request bodies
 - [x] AC4: Compaction and turn duration -> `compaction` 5 passed, `turn_duration` 2 passed
 - [x] AC5: Usage and context metadata, no pricing in production code -> `pricing_metadata` 3 passed, price/cost scan no match
 - [x] AC6: Privacy -> `privacy` 7 passed (checkpoint key allowlist includes the integer `generation`); compact-summary test confirms no content keys

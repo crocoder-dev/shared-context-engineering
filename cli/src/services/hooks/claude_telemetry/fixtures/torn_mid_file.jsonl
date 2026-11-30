@@ -1,4 +1,4 @@
 {"type":"user","message":{"role":"user","content":"scrubbed"}}
-{"type":"assistant","requestId":"req_1","message":{"role":"assistant","model":"first-model","stop_reason":"end_turn","content":[],"usage":{"input_tokens":10,"output_tokens":20}}}
+{"type":"assistant","requestId":"req_1","message":{"role":"assistant","model":"claude-opus-4-5","stop_reason":"end_turn","content":[],"usage":{"input_tokens":10,"output_tokens":20}}}
 {"type":"assistant","requestId":"broken","message":{"role":"assis
-{"type":"assistant","requestId":"req_2","message":{"role":"assistant","model":"later-model","stop_reason":"end_turn","content":[],"usage":{"input_tokens":99,"output_tokens":99}}}
+{"type":"assistant","requestId":"req_2","message":{"role":"assistant","model":"claude-haiku-5-5","stop_reason":"end_turn","content":[],"usage":{"input_tokens":99,"output_tokens":99}}}

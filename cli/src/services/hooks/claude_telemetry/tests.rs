@@ -1124,8 +1124,8 @@ fn partial_and_malformed_records_are_handled_without_losing_later_records() {
     assert_eq!(
         models,
         [
-            Some("first-model".to_string()),
-            Some("later-model".to_string())
+            Some("claude-opus-4-5".to_string()),
+            Some("claude-haiku-5-5".to_string())
         ]
     );
 
@@ -1540,7 +1540,7 @@ async fn a_record_that_cannot_fit_beside_the_lifecycle_never_blocks_later_record
     let iteration = json!({"type": "message", "input_tokens": 1, "output_tokens": 1});
     let oversized = |count: usize, model_len: usize| {
         json!({"type": "assistant", "timestamp": now_rfc3339(),
-               "message": {"id": "msg_oversized", "model": "m".repeat(model_len),
+               "message": {"id": "msg_oversized", "model": format!("claude-{}", "m".repeat(model_len)),
                            "usage": {"input_tokens": 1, "iterations": vec![iteration.clone(); count]}}})
         .to_string()
     };
@@ -2692,53 +2692,133 @@ mod model_switch {
     use super::super::export::model_field;
     use super::*;
 
+    const REJECTED_MODELS: [&str; 30] = [
+        "provider/model.v1",
+        "config/file.json",
+        "sk-ant-example-secret",
+        "anthropic/sk-ant-example-secret",
+        "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude",
+        "ARN:aws:bedrock",
+        "https://example.com/claude-opus-5-5",
+        "/home/user/claude-opus-5-5",
+        "./claude-opus-5-5",
+        "../claude-opus-5-5",
+        "claude-opus-5-5/../secret",
+        "anthropic/../claude-opus-5-5",
+        "C:\\claude-opus-5-5",
+        "C:/claude-opus-5-5",
+        "us-east-1.anthropic.claude-sonnet-4-5-v1:0",
+        "openai/claude-opus-5-5",
+        "anthropic/sonnet",
+        "claude-",
+        "claude-opus-5-5@",
+        "claude-opus-5-5@2025/1",
+        "claude-opus-5-5:",
+        "Claude-Opus-5-5",
+        "claude opus",
+        "\"claude\"",
+        "gpt-4o",
+        "first-model",
+        "narn:x",
+        "..",
+        "",
+        "sonnet[2m]",
+    ];
+
     #[test]
-    fn model_field_accepts_provider_qualified_ids_and_rejects_arns_and_extra_segments() {
-        let longest = format!("a/{}", "b".repeat(198));
-        let too_long = format!("a/{}", "b".repeat(199));
+    fn model_field_accepts_only_recognized_claude_model_formats() {
+        let longest = format!("claude-{}", "a".repeat(193));
+        let too_long = format!("claude-{}", "a".repeat(194));
         for accepted in [
             "claude-opus-4-6[1m]",
             "claude-opus-5-5",
+            "claude-sonnet-4-5-20250929",
             "<synthetic>",
+            "default",
+            "best",
+            "sonnet",
+            "opus",
+            "haiku",
+            "fable",
+            "opusplan",
+            "sonnet[1m]",
+            "opus[1m]",
+            "fable[1m]",
+            "opusplan[1m]",
             "anthropic/claude-sonnet-4-5",
-            "provider/model.v1",
+            "anthropic.claude-opus-4-1-20250805-v1:0",
             "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            "eu.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            "apac.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            "jp.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            "au.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            "us-gov.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            "global.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            "claude-sonnet-4-5@20250929",
+            "claude-opus-4-5@20251101",
             longest.as_str(),
         ] {
             assert_eq!(model_field(accepted).as_deref(), Some(accepted));
         }
-        for rejected in [
-            "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude",
-            "ARN:aws:bedrock",
-            "Arn:x",
-            "a/b/c",
-            "a//b",
-            "/a",
-            "a/",
-            "/",
-            "",
-            "claude opus",
-            "claude\topus",
-            "\"claude\"",
-            "claude'opus",
-            "../secret",
-            "./config",
-            "provider/..",
-            "provider/.",
-            "../..",
-            "..",
-            ".",
-            "...",
-            "C:/file",
-            "c:/file",
-            "C:file",
-            "C:",
-            "C:\\file",
-            too_long.as_str(),
-        ] {
+        for rejected in REJECTED_MODELS.iter().copied().chain([too_long.as_str()]) {
             assert_eq!(model_field(rejected), None, "{rejected:?}");
         }
-        assert_eq!(model_field("narn:x").as_deref(), Some("narn:x"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rejected_model_values_never_reach_the_otlp_request() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = Session::new();
+        let collector = session.collector(&receiver);
+        session
+            .hook(&collector, "SessionStart", &json!({"source": "startup"}))
+            .await;
+        for (index, rejected) in REJECTED_MODELS.into_iter().enumerate() {
+            let mut record =
+                serde_json::from_str::<Value>(&assistant(&format!("msg_{index}"), 1, 1)).unwrap();
+            record["message"]["model"] = json!(rejected);
+            record["message"]["usage"]["iterations"] =
+                json!([{"type": "message", "model": rejected, "input_tokens": 1}]);
+            record["requestedModel"] = json!(rejected);
+            append(&session.transcript, &record.to_string());
+            session
+                .hook(&collector, "SessionStart", &json!({"model": rejected}))
+                .await;
+            session
+                .hook(
+                    &collector,
+                    "PostModelSwitch",
+                    &json!({"from_model": rejected, "to_model": rejected,
+                            "requested_model": rejected}),
+                )
+                .await;
+            session.hook(&collector, "Stop", &json!({})).await;
+        }
+
+        assert_eq!(receiver.events(USAGE_EVENT).len(), REJECTED_MODELS.len());
+        let bodies = receiver.requests();
+        assert!(!bodies.is_empty());
+        for rejected in REJECTED_MODELS.iter().filter(|value| value.len() > 2) {
+            for (_, body) in &bodies {
+                assert!(
+                    !body
+                        .windows(rejected.len())
+                        .any(|window| window == rejected.as_bytes()),
+                    "{rejected:?}"
+                );
+            }
+        }
+        for record in receiver.records() {
+            for key in [
+                "claude_code.model",
+                "claude_code.requested_model",
+                "claude_code.model_switch.from_model",
+                "claude_code.model_switch.to_model",
+                "claude_code.model_switch.requested_model",
+            ] {
+                assert_eq!(text(&record, key), None, "{key}");
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
