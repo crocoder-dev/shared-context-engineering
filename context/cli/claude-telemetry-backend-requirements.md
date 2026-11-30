@@ -39,7 +39,7 @@ The CLI delivers best effort. Transcript observations can be retransmitted, and 
    | `claude_code.user_record`, `claude_code.compaction`, `claude_code.turn_duration` | (`session.id`, `claude_code.agent.id`, `claude_code.record.uuid`) | One record. On conflict, prefer the record with more attributes. |
    | `claude_code.hook` | `sce.observation.id` only | Lifecycle ids are UUIDv7 per invocation and are never retransmitted. |
 
-   A transcript record without a `uuid` (and, for model usage, without a message or request id) has no stable key. It can be counted twice across an upgrade. The backend must tolerate this. There is no migration, version negotiation, or client-side state for this case.
+   A transcript record without a `uuid` (and, for model usage, without a message or request id) has no stable key. It can be counted twice across an upgrade, and also when Claude rewrites the transcript in place: the source restarts at offset 0, and its observation id is anchored to the new offset. The backend must tolerate this. There is no migration, version negotiation, or client-side state for this case.
 
 ## Interpretation by observation
 
@@ -77,10 +77,12 @@ The CLI delivers best effort. Transcript observations can be retransmitted, and 
 ### `claude_code.user_record`
 
 - `claude_code.permission.decision`, `.source`, `.reason_type`, and `claude_code.tool.denial_kind` are raw `permissionDecision` and `toolDenialKind` values. Count user permission decisions from them.
+- **Not every user record is a human prompt.** `claude_code.record.is_compact_summary` and `claude_code.record.is_visible_in_transcript_only` are the raw `isCompactSummary` and `isVisibleInTranscriptOnly` booleans. Claude writes the generated compaction summary as a user record with both set to `true`. The backend must not count a record with either flag `true` as a human prompt or a human intervention. A missing flag is unknown, not `false`. Tool-result user records (`claude_code.tool_results`) and records with `claude_code.record.meta` are not human prompts either. The CLI exports all of these records and does not classify them.
 
 ### `claude_code.compaction`
 
 - One record per `compact_boundary` transcript record. `claude_code.compaction.trigger` is `manual` or `auto`. `claude_code.compaction.pre_tokens` is the context size before compaction in tokens. `claude_code.compaction.duration_ms` is the compaction duration in milliseconds.
+- **Timing:** a compaction observation can arrive in a later drain than the `PostCompact` that follows it, for example when Claude flushes the boundary after the hook or the `PostCompact` export fails. Use `time_unix_nano` (the record timestamp), not arrival order or the nearest `PostCompact`, to place it.
 - **Compaction frequency:** count `claude_code.compaction` records per session (and per trigger) after deduplication. Do not count `PreCompact` or `PostCompact` lifecycle records for frequency, because a lifecycle record is lost when its export fails, while a transcript observation is retransmitted.
 - **Compaction duration:** use `claude_code.compaction.duration_ms`. When it is missing, the backend may use the time between the `PreCompact` and `PostCompact` lifecycle records of the session as an approximation, and must mark it as approximate.
 
@@ -98,6 +100,9 @@ The CLI delivers best effort. Transcript observations can be retransmitted, and 
 
 - A final drain can still be lost. Records that Claude writes after the last hook of a session (normally `SessionEnd`) are not collected. When the final export fails or `SessionEnd` cannot get the session lock, the remaining observations of the session are lost.
 - Lifecycle records are lost when their export fails, and hooks that cannot get the session lock in time are dropped with their lifecycle record. Lifecycle-based counts are therefore lower bounds.
+- Delivery is best effort in both directions: observations can be missing or duplicated, and nothing guarantees exactly once or at least once delivery.
+- Hook duration is not bounded by the CLI's lock (100 ms) and export (1 s) timeouts alone. Process startup, config resolution, and credential lookup (up to 2 s) also count, so Claude can kill a slow `SessionEnd` and its final drain is lost.
+- **Authorization.** Each hook exports only after its own authorization succeeds: telemetry enabled by the access policy, a repository identity, and an unexpired credential bound to that repository. The checkpoint is bound to the repository, workspace, and user, and a different binding starts a new baseline. A detected denial invalidates the checkpoint, even when another hook of the session holds the lock, so records written while telemetry was denied are not exported after it is restored. Authorization is a point-in-time check per hook, so changes between hooks that no hook observed are not detected, and a narrow race between a contended denial and a concurrent authorization can let one hook collect from the prior checkpoint (see [Locking and invalidation](claude-telemetry.md#locking-and-invalidation)). Repository attribution stays client-asserted.
 
 ## Remaining backend work
 
@@ -105,7 +110,7 @@ The CLI delivers best effort. Transcript observations can be retransmitted, and 
 2. **Repository trust:** treat `sce.repository.id` as client-asserted and check it against the workspace's registered repositories before attributing data.
 3. **Log loader:** read `v1/tenants/*/logs/` objects. Select records with scope `sce.claude_code`. Keep `event_name`, `time_unix_nano`, `observed_time_unix_nano` (unset by the CLI), all attributes including kvlist arrays, int64 values as 64-bit integers, and booleans.
 4. **Deduplication:** apply the rules in [Deduplication](#deduplication).
-5. **Turns:** within a source, order `claude_code.user_record`, `claude_code.model_usage`, `claude_code.compaction`, and `claude_code.turn_duration` by offset. A model call belongs to the `claude_code.prompt.id` of the nearest preceding user record, or of its `parent_uuid` chain when uuids are present. Lifecycle `UserPromptSubmit`, `Stop`, and `StopFailure` give turn wall-clock bounds. History copied into a resumed or forked session is not re-exported, because its timestamps precede that session's baseline.
+5. **Turns:** count human prompts and interventions only from user records that are not compact summaries, not transcript-only, not meta, and not tool results (see [`claude_code.user_record`](#claude_codeuser_record)). Within a source, order `claude_code.user_record`, `claude_code.model_usage`, `claude_code.compaction`, and `claude_code.turn_duration` by offset. A model call belongs to the `claude_code.prompt.id` of the nearest preceding user record, or of its `parent_uuid` chain when uuids are present. Lifecycle `UserPromptSubmit`, `Stop`, and `StopFailure` give turn wall-clock bounds. History copied into a resumed or forked session is not re-exported, because its timestamps precede that session's baseline.
 6. **Tools and skills:** link a model call to its tools with `claude_code.tool_uses[].id`, results with `claude_code.tool_results[].tool_use_id`, and lifecycle events with `claude_code.tool.use_id`. Skill attribution comes from `claude_code.tool_uses[].skill` and lifecycle `claude_code.skill.name`.
 7. **Subagents:** distinguish parallel subagents by `claude_code.agent.id`, with types from lifecycle `claude_code.agent.type`. Claude does not report a parent agent id, so nesting below the main agent cannot be reconstructed.
 8. **Pricing and cost:** normalize model ids, map the raw `service_tier`, `speed`, and `inference_geo` values, and apply a backend-owned price table to the served model. Provider identity has no reliable source in these observations.
@@ -119,3 +124,4 @@ The CLI delivers best effort. Transcript observations can be retransmitted, and 
 - Collector request body limits beyond the defaults. The CLI keeps each request under 1 MiB.
 - The documented hook fields against a real Claude capture.
 - Whether `output_tokens` includes `thinking_tokens`.
+- Hook latency with real credential resolution, TLS, and the real receiver.

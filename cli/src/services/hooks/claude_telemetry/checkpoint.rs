@@ -25,6 +25,7 @@ pub(crate) struct Binding {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(super) struct CollectionState {
     pub(super) binding: Binding,
+    pub(super) generation: u64,
     pub(super) not_before_unix_ms: i64,
     pub(super) main: Cursor,
     pub(super) subagents: BTreeMap<String, Cursor>,
@@ -78,10 +79,12 @@ impl SessionFiles {
         loop {
             match file.try_lock() {
                 Ok(()) => {
+                    let generation = length(&file, &self.lock)?;
                     return Ok(SessionLock {
                         files: self,
-                        _file: file,
-                    })
+                        file,
+                        generation,
+                    });
                 }
                 Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
                     std::thread::sleep(LOCK_POLL_INTERVAL);
@@ -96,11 +99,24 @@ impl SessionFiles {
             }
         }
     }
+
+    pub(super) fn invalidate(&self) -> Result<(), CheckpointError> {
+        let io_error = |source| CheckpointError::Io {
+            path: self.lock.clone(),
+            source,
+        };
+        match OpenOptions::new().append(true).open(&self.lock) {
+            Ok(mut file) => file.write_all(b"\n").map_err(io_error),
+            Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(source) => Err(io_error(source)),
+        }
+    }
 }
 
 pub(super) struct SessionLock<'a> {
     files: &'a SessionFiles,
-    _file: File,
+    file: File,
+    pub(super) generation: u64,
 }
 
 impl SessionLock<'_> {
@@ -113,10 +129,18 @@ impl SessionLock<'_> {
         if bytes.len() as u64 > STATE_MAX_BYTES {
             return None;
         }
-        serde_json::from_slice(&bytes).ok()
+        serde_json::from_slice::<CollectionState>(&bytes)
+            .ok()
+            .filter(|state| {
+                state.generation == self.generation
+                    && length(&self.file, &self.files.lock).ok() == Some(self.generation)
+            })
     }
 
     pub(super) fn save(&self, state: &CollectionState) -> Result<(), CheckpointError> {
+        if length(&self.file, &self.files.lock)? != state.generation {
+            return self.remove();
+        }
         let bytes = serde_json::to_vec(state).map_err(|source| CheckpointError::Io {
             path: self.files.state.clone(),
             source: io::Error::new(io::ErrorKind::InvalidData, source),
@@ -144,6 +168,15 @@ impl SessionLock<'_> {
             _ => Ok(()),
         }
     }
+}
+
+fn length(file: &File, path: &Path) -> Result<u64, CheckpointError> {
+    file.metadata()
+        .map(|metadata| metadata.len())
+        .map_err(|source| CheckpointError::Io {
+            path: path.to_path_buf(),
+            source,
+        })
 }
 
 fn is_safe_session_id(session_id: &str) -> bool {

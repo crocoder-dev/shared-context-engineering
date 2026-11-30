@@ -162,18 +162,17 @@ pub(super) fn name_field(value: &str) -> Option<String> {
 }
 
 pub(super) fn model_field(value: &str) -> Option<String> {
+    let segment =
+        |segment: &str| name_field(segment).is_some() && !segment.bytes().all(|byte| byte == b'.');
     let mut segments = value.split('/');
-    let valid = segments
-        .next()
-        .is_some_and(|first| name_field(first).is_some())
-        && segments
-            .next()
-            .is_none_or(|second| name_field(second).is_some())
+    let valid = segments.next().is_some_and(segment)
+        && segments.next().is_none_or(segment)
         && segments.next().is_none()
         && value.len() <= NAME_MAX_LEN
         && !value
             .get(..4)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("arn:"));
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("arn:"))
+        && !matches!(value.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic());
     valid.then(|| value.to_string())
 }
 

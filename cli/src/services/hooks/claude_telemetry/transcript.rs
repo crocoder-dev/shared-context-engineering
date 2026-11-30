@@ -88,6 +88,13 @@ const PERMISSION_DECISION_FIELDS: [(&str, &str); 3] = [
     ("claude_code.permission.source", "source"),
     ("claude_code.permission.reason_type", "reasonType"),
 ];
+const USER_RECORD_FLAGS: [(&str, &str); 2] = [
+    ("claude_code.record.is_compact_summary", "isCompactSummary"),
+    (
+        "claude_code.record.is_visible_in_transcript_only",
+        "isVisibleInTranscriptOnly",
+    ),
+];
 
 pub(super) struct Source<'a> {
     pub(super) path: &'a Path,
@@ -342,6 +349,11 @@ fn usage_attributes(record: &Value, attributes: &mut Vec<KeyValue>) -> Option<()
 fn user_attributes(record: &Value, attributes: &mut Vec<KeyValue>) {
     if record.get("isMeta").and_then(Value::as_bool) == Some(true) {
         attributes.push(boolean("claude_code.record.meta", true));
+    }
+    for (key, name) in USER_RECORD_FLAGS {
+        if let Some(value) = record.get(name).and_then(Value::as_bool) {
+            attributes.push(boolean(key, value));
+        }
     }
     if let Some(decision) = record.get("permissionDecision") {
         for (key, name) in PERMISSION_DECISION_FIELDS {

@@ -31,7 +31,7 @@ pub(super) const MAX_RECORDS_PER_EXPORT: usize = 512;
 const SKIPPED_EVENT_ID: &str = "sce.claude_telemetry.skipped";
 const SKILL_TOOL: &str = "Skill";
 
-const OBSERVED_EVENTS: [&str; 14] = [
+pub(crate) const OBSERVED_EVENTS: [&str; 14] = [
     "SessionStart",
     "UserPromptSubmit",
     "PreToolUse",
@@ -355,7 +355,15 @@ where
             }
         }
     }
-    let lock = files.lock(LOCK_TIMEOUT)?;
+    let lock = match files.lock(LOCK_TIMEOUT) {
+        Ok(lock) => lock,
+        Err(error) => {
+            if authorize().await.is_err() {
+                files.invalidate()?;
+            }
+            return Err(error.into());
+        }
+    };
     let authorization = match authorize().await {
         Ok(authorization) => authorization,
         Err(error) => {
@@ -412,7 +420,8 @@ where
         return send(records).await;
     }
     let fresh = current.is_none();
-    let mut state = current.unwrap_or_else(|| baseline(&authorization.binding, transcript));
+    let mut state =
+        current.unwrap_or_else(|| baseline(&authorization.binding, lock.generation, transcript));
     let tracked = input
         .agent_id
         .as_deref()
@@ -435,9 +444,10 @@ where
     exported
 }
 
-fn baseline(binding: &Binding, transcript: &Path) -> CollectionState {
+fn baseline(binding: &Binding, generation: u64, transcript: &Path) -> CollectionState {
     CollectionState {
         binding: binding.clone(),
+        generation,
         not_before_unix_ms: unix_millis(),
         main: end_cursor(transcript),
         subagents: BTreeMap::new(),

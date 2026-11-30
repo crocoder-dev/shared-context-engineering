@@ -479,6 +479,7 @@ async fn an_unresolvable_route_anchor_denies_pre_tool_use_before_any_start() {
 }
 
 mod telemetry_golden {
+    use std::collections::HashSet;
     use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
@@ -489,7 +490,7 @@ mod telemetry_golden {
     use super::super::run_claude_mutation_scope_observed;
     use crate::services::hooks::claude_model_resolver::ClaudeModelEvidence;
     use crate::services::hooks::claude_telemetry::tests::{
-        authorization_for, loopback_client, Receiver, Reply,
+        authorization_for, loopback_client, Receiver, Reply, OBSERVED_EVENTS,
     };
     use crate::services::hooks::claude_telemetry::{Authorization, Collector, TelemetryError};
     use crate::services::mutation_trace::runtime::resolve_git_dir;
@@ -499,6 +500,44 @@ mod telemetry_golden {
     struct Observed {
         outputs: Vec<String>,
         seam_calls: Vec<(String, Option<String>)>,
+    }
+
+    fn payloads(project_dir: &str) -> Vec<Value> {
+        let base = |event: &str| {
+            json!({"hook_event_name": event, "session_id": "s", "cwd": project_dir,
+                   "transcript_path": format!("{project_dir}/missing.jsonl")})
+        };
+        let tool = |event: &str, tool_use_id: &str| {
+            let mut value = base(event);
+            value["tool_name"] = json!("Write");
+            value["tool_use_id"] = json!(tool_use_id);
+            value["tool_input"] = json!({});
+            value
+        };
+        let agent = |event: &str| {
+            let mut value = base(event);
+            value["agent_id"] = json!("agent_1");
+            value["agent_type"] = json!("general-purpose");
+            value
+        };
+        vec![
+            base("SessionStart"),
+            base("UserPromptSubmit"),
+            tool("PreToolUse", "tu_1"),
+            tool("PostToolUse", "tu_1"),
+            json!({"hook_event_name": "PreToolUse", "session_id": "s"}),
+            base("PostModelSwitch"),
+            base("PreCompact"),
+            base("PostCompact"),
+            tool("PreToolUse", "tu_2"),
+            tool("PostToolUseFailure", "tu_2"),
+            tool("PermissionDenied", "tu_3"),
+            agent("SubagentStart"),
+            agent("SubagentStop"),
+            base("Stop"),
+            base("StopFailure"),
+            base("SessionEnd"),
+        ]
     }
 
     async fn drive<A>(project_dir: &str, telemetry: Option<&Collector<A>>) -> Observed
@@ -516,31 +555,8 @@ mod telemetry_golden {
             ));
             Ok(String::new())
         };
-        let base = |event: &str| {
-            json!({"hook_event_name": event, "session_id": "s", "cwd": project_dir,
-                   "transcript_path": format!("{project_dir}/missing.jsonl")})
-        };
-        let tool = |event: &str| {
-            let mut value = base(event);
-            value["tool_name"] = json!("Write");
-            value["tool_use_id"] = json!("tu_1");
-            value["tool_input"] = json!({});
-            value
-        };
-        let payloads = [
-            base("SessionStart"),
-            base("UserPromptSubmit"),
-            tool("PreToolUse"),
-            tool("PostToolUse"),
-            json!({"hook_event_name": "PreToolUse", "session_id": "s"}),
-            base("PostModelSwitch"),
-            base("PreCompact"),
-            base("PostCompact"),
-            base("Stop"),
-            base("SessionEnd"),
-        ];
         let mut outputs = Vec::new();
-        for payload in payloads {
+        for payload in payloads(project_dir) {
             let result = run_claude_mutation_scope_observed(
                 &payload.to_string(),
                 None::<&NoopLogger>,
@@ -619,11 +635,18 @@ mod telemetry_golden {
         assert_eq!(off, failed);
         assert_eq!(off, offline);
         assert_eq!(off, rebinding);
-        assert_eq!(exported_requests, 10);
+        let driven = payloads("unused");
+        let covered: HashSet<_> = driven
+            .iter()
+            .filter_map(|payload| payload["hook_event_name"].as_str())
+            .collect();
+        assert_eq!(covered, HashSet::from(OBSERVED_EVENTS));
+        assert_eq!(exported_requests, driven.len());
         assert_eq!(ok.records().len(), exported_requests);
         assert_eq!(rebound_receiver.records().len(), exported_requests);
         assert!(!failing.requests().is_empty());
         assert!(off.outputs.iter().any(|output| output.starts_with("err:")));
+        assert!(off.seam_calls.len() >= 2);
         assert_eq!(off.outputs[5], "ok:");
         assert_eq!(off.outputs[6], "ok:");
         assert_eq!(off.outputs[7], "ok:");

@@ -17,7 +17,7 @@ The baseline is PR #365 (`a4db3f3c`).
 - [x] AC2: Lifecycle records carry `permission_mode`, `prompt_id`, and `effort.level` when present. `PermissionDenied` records carry only allowlisted metadata. User records carry `permissionDecision.decision`, `.source`, `.reasonType`, and `toolDenialKind` when present. No `PermissionRequest` hook is registered.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_telemetry::tests::permission`; `rg -n PermissionRequest config/pkl/renderers/claude-content.pkl .claude/settings.json` returns no match.
 - [x] AC3: `PostModelSwitch` records carry the previous, new, and requested models and the switch `source`. Model usage records keep `message.model` as the served model and add `requestedModel` and `effort`. Every model attribute accepts at most one `/` and rejects ARNs.
-  - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_telemetry::tests::model_switch`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_telemetry::export`
+  - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_telemetry::tests::model_switch` (includes the `model_field` validator test; the former `claude_telemetry::export` filter matched zero tests and was removed)
 - [x] AC4: `PreCompact` and `PostCompact` records carry `trigger`. A `compact_boundary` transcript record exports as `claude_code.compaction`. A `turn_duration` transcript record exports as `claude_code.turn_duration` with `durationMs` and `messageCount`. Compaction does not reset the baseline, duplicate exported observations, or drop pending observations.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_telemetry::tests::compaction`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_telemetry::tests::turn_duration`
 - [x] AC5: Model usage records carry the verified usage metadata, and `SessionStart` and `PostModelSwitch` carry the documented context metadata, when present. A missing value stays absent and never becomes zero or false. Production code has no price table, cost estimate, currency, or aggregation.
@@ -159,6 +159,18 @@ Every plan keeps this field. It is durable plan state, not chat state:
   - Context impact: localized to the CLI Claude telemetry domain. `context/cli/claude-telemetry.md` needs the new timeouts (100 ms lock, 1 s export budget) everywhere it states 1 s or 3 s, the delivery limits under a stalled receiver, the test evidence (`regressions` module and the single `privacy` check), the fixture scrubbing, and the statement that the real-receiver measurement and the real-session check were not run. `context/cli/claude-telemetry-backend-requirements.md` was rewritten in this task. `context/context-map.md` may need its descriptions of these files refreshed.
   - Context synchronization: synced. `context/cli/claude-telemetry-backend-requirements.md` (rewritten), `context/cli/claude-telemetry.md` (timeouts, delivery limits, test evidence, fixture scrubbing, unmeasured real paths), and `context/context-map.md` (both entries).
 
+## Corrective completion record (post-review, PR #366)
+
+An independent review after T04 found gaps. They were fixed in one corrective change without new tasks. Production code: +69 / −15 lines in `checkpoint.rs`, `hook.rs`, `export.rs`, and `transcript.rs`. No dependency, worker, queue, retry, or exporter was added, and the timeouts are unchanged.
+
+- **Authorization under lock contention.** With the 100 ms lock timeout, a denied hook that could not get the lock left the checkpoint intact, so records written during the denial could be collected after authorization returned. Fix: the lock file length is now an append-only invalidation generation. A contended hook authorizes once without the lock and, when denied, appends one byte to the existing lock file (never creating it). Checkpoints store the generation read under the lock before authorization. Load requires a match and no growth during authorization, and save removes the state instead of writing it on a mismatch. The only new state is the `generation` integer in the existing checkpoint, which is needed because a plain removal by the unlocked hook would be overwritten by the lock holder's save. Old checkpoints without it fail to load and start a new baseline (no migration). Two existing tests encoded the defect and now assert the fix: `a_denial_racing_the_first_checkpoint_waits_for_it_and_invalidates_it` (formerly `..._never_skips_it`, which asserted the checkpoint survived) and `authorization_is_serialized_with_denials_under_the_session_lock` (a denial during an in-progress authorization now invalidates that hook's checkpoint, so `msg_1` is no longer collected). New: `a_contended_denial_during_checkpoint_creation_invalidates_the_new_checkpoint` and `a_contended_denial_during_export_invalidates_the_checkpoint_after_it`. Both failed at `cdc99259` and pass now. Remaining limitation: there is a narrow window between a contended denial's authorization returning and its one-byte write (documented in `context/cli/claude-telemetry.md`).
+- **Compaction summaries.** `claude_code.user_record` now carries the raw `claude_code.record.is_compact_summary` and `claude_code.record.is_visible_in_transcript_only` booleans. New test `compact_summary_user_records_export_raw_summary_flags_without_content`, built on the verified compaction fixture, failed before and passes now. The backend requirements now exclude these records from human prompt and intervention counts.
+- **Model validator.** `model_field` now rejects `.` and `..` segments and a drive-letter prefix (`C:/file`, `C:file`). The extended `model_field_accepts_provider_qualified_ids_and_rejects_arns_and_extra_segments` failed on `../secret` before and passes now. The docs state that two-segment ids cannot be told apart from relative paths by syntax alone.
+- **Golden coverage.** `hook_outputs_and_seam_effects_do_not_depend_on_telemetry` now drives `PostToolUseFailure`, `PermissionDenied`, `SubagentStart`, `SubagentStop`, and `StopFailure` too, and asserts that its payloads cover `OBSERVED_EVENTS` (exposed `pub(crate)` for this). It passed before and after: this closed a coverage gap, not a defect.
+- **Hook latency.** The full CLI was measured with release binaries at `cdc99259` and at the fix, in isolation (`env -i`, scratch home and repository, no credential, no network), 30 runs × 2 per binary, median / p95 ms. Before → after: `SessionEnd` with policy disabled 14.1–14.4 / 14.7–15.1 → 14.5 / 15.0–15.1; with no credential 15.4 / 16.1–16.5 → 15.3–15.5 / 16.0–16.2; contended with policy disabled 116.0–116.2 / 116.9–117.2 → 116.0–116.2 / 116.8–116.9; contended with no credential 115.9–116.1 / 116.7–116.9 → 117.1–117.3 / 118.3 (+~1.2 ms for the extra authorization and write). In process, at the fix, with 20 pending records and a loopback receiver, 2 runs: responsive 0.32–0.34 / 0.43–0.49, rejected 0.33–0.35 / 0.36–0.43, unreachable 0.22–0.24 / 0.26–0.32, stalled 1001.5 / 1001.6–1001.7, contended authorized 100.7–100.8 / 100.8–101.5, contended denied 100.8 / 101.1–101.4, denied 0.04–0.06 / 0.05–0.06. Not measured: real credential resolution (encrypted auth DB and keyring, bounded by the 2 s `CREDENTIAL_LOOKUP_DEADLINE`), TLS, and the real receiver. The user did not authorize them. Hook duration is not bounded by `LOCK_TIMEOUT + EXPORT_BUDGET`, and the docs now say so.
+- **Documentation.** `context/cli/claude-telemetry.md` and `context/cli/claude-telemetry-backend-requirements.md` now cover later-drain compaction delivery, non-human user records, duplicates from rewrites without stable uuids, best-effort lifecycle delivery, unbounded total hook duration, and the exact authorization guarantees and limitation.
+- **Validation filters.** The AC3 `claude_telemetry::export` filter matched zero tests and was replaced.
+
 ## Open questions
 
 - The real-receiver measurement and the real-session check in T04 each need the user's explicit authorization when T04 runs. Without it, T04 chooses the timeouts from loopback measurements and records the gap.
@@ -170,39 +182,44 @@ Every plan keeps this field. It is durable plan state, not chat state:
 
 ### Commands run
 
-- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml` -> exit 0 (962 + 2 + 1 tests passed, 0 failed)
-- `nix develop -c ./scripts/run-cli-cargo.sh clippy --manifest-path cli/Cargo.toml --all-targets -- -D warnings` -> exit 0 (no warnings)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml` -> exit 0 (965 + 2 + 1 tests passed, 0 failed)
+- `nix develop -c ./scripts/run-cli-cargo.sh clippy --manifest-path cli/Cargo.toml --all-targets -- -D warnings` -> exit 0 (no lint warnings; only Nix's dirty-tree notice)
 - `nix develop -c ./scripts/run-cli-cargo.sh fmt --manifest-path cli/Cargo.toml -- --check` -> exit 0 (formatted)
 - `nix run .#pkl-check-generated` -> exit 0 (ephemeral Pkl generation passed, 157 files)
 - `nix flake check` -> exit 0 (all checks passed; x86_64-linux only)
 - `... test ... claude_telemetry::tests::session_lifecycle` -> exit 0 (7 passed)
 - `... test ... claude_telemetry::tests::claude_version` -> exit 0 (2 passed)
 - `... test ... claude_telemetry::tests::permission` -> exit 0 (3 passed)
-- `... test ... claude_telemetry::tests::model_switch` -> exit 0 (3 passed)
-- `... test ... claude_telemetry::export` -> exit 0 (0 tests matched the filter)
-- `... test ... claude_telemetry::tests::compaction` -> exit 0 (4 passed)
+- `... test ... claude_telemetry::tests::model_switch` -> exit 0 (3 passed, including the `model_field` path and drive-prefix regressions)
+- `... test ... claude_telemetry::tests::compaction` -> exit 0 (5 passed, including `compact_summary_user_records_export_raw_summary_flags_without_content`)
 - `... test ... claude_telemetry::tests::turn_duration` -> exit 0 (2 passed)
 - `... test ... claude_telemetry::tests::pricing_metadata` -> exit 0 (3 passed)
 - `... test ... claude_telemetry::tests::privacy` -> exit 0 (7 passed)
 - `... test ... claude_mutation_scope` -> exit 0 (40 passed)
 - `... test ... claude_model_state` -> exit 0 (3 passed)
-- `... test ... claude_telemetry` -> exit 0 (58 passed)
+- `... test ... claude_telemetry` -> exit 0 (61 passed)
+- `... test ... contended_denial` -> exit 0 (2 passed)
+- `... test ... a_denial_racing_the_first_checkpoint` -> exit 0 (1 passed)
+- `... test ... authorization_is_serialized` -> exit 0 (1 passed)
+- `... test ... compact_summary_user_records` -> exit 0 (1 passed)
+- `... test ... model_field_accepts` -> exit 0 (1 passed)
+- `... test ... hook_outputs_and_seam_effects` -> exit 0 (1 passed)
 - `rg -n 'Command::new\("claude"\)' cli/src/services/hooks/claude_telemetry` -> exit 1 (no match)
 - `rg -n PermissionRequest config/pkl/renderers/claude-content.pkl .claude/settings.json` -> exit 1 (no match)
 - `rg -n -i 'usd|price|pricing|cost' cli/src/services/hooks/claude_telemetry --glob '!tests.rs' --glob '!fixtures/**'` -> exit 1 (no match)
 - `rg -n 'otel.crocoderlab.dev' cli/src/services/hooks/claude_telemetry/tests.rs` -> exit 1 (no match)
-- `git status --porcelain --untracked-files=all` -> exit 0 (no untracked or leftover files)
+- `git status --porcelain --untracked-files=all` -> exit 0 (only the corrective modifications; no untracked or leftover files)
 
 ### Success-criteria verification
 
 - [x] AC1: SessionStart baseline, SessionEnd cleanup, version, and StopFailure error -> `session_lifecycle` 7 passed, `claude_version` 2 passed, no `Command::new("claude")`
 - [x] AC2: Permission metadata and no PermissionRequest hook -> `permission` 3 passed, no `PermissionRequest` in Pkl or settings
-- [x] AC3: Model switch fields, served versus requested model, `model_field` -> `model_switch` 3 passed, including `model_field_accepts_provider_qualified_ids_and_rejects_arns_and_extra_segments`; the `claude_telemetry::export` filter matched 0 tests, because the `model_field` unit test lives in `tests::model_switch`
-- [x] AC4: Compaction and turn duration -> `compaction` 4 passed, `turn_duration` 2 passed
+- [x] AC3: Model switch fields, served versus requested model, `model_field` -> `model_switch` 3 passed; `model_field` rejects `.`/`..` segments and drive prefixes and still accepts `claude-opus-5-5`, `anthropic/claude-sonnet-4-5`, `us.anthropic.claude-sonnet-4-5-20250929-v1:0`, and `<synthetic>`
+- [x] AC4: Compaction and turn duration -> `compaction` 5 passed, `turn_duration` 2 passed
 - [x] AC5: Usage and context metadata, no pricing in production code -> `pricing_metadata` 3 passed, price/cost scan no match
-- [x] AC6: Privacy -> `privacy` 7 passed
-- [x] AC7: New registrations are no-ops for mutation scope -> `claude_mutation_scope` 40 passed, `claude_model_state` 3 passed
-- [x] AC8: Timeouts fit within SessionEnd, budgets unchanged, no production collector in tests -> T04 `Result` inspected (LOCK_TIMEOUT 100 ms + EXPORT_BUDGET 1 s = 1.1 s < 1.5 s, measurements recorded; constants confirmed in `checkpoint.rs:11` and `export.rs:21`), `claude_telemetry` 58 passed, no `otel.crocoderlab.dev` in tests
+- [x] AC6: Privacy -> `privacy` 7 passed (checkpoint key allowlist includes the integer `generation`); compact-summary test confirms no content keys
+- [x] AC7: New registrations are no-ops for mutation scope -> `claude_mutation_scope` 40 passed (golden test covers every `OBSERVED_EVENTS` entry, `PermissionDenied` included, across disabled, exporting, unauthorized, rejected, unreachable, and rebinding), `claude_model_state` 3 passed
+- [x] AC8: Timeouts fit within SessionEnd, budgets unchanged, no production collector in tests -> T04 `Result` and corrective record inspected (LOCK_TIMEOUT 100 ms at `checkpoint.rs:11`, EXPORT_BUDGET 1 s at `export.rs:21`, measurements recorded, sum documented as not a bound on hook duration), `claude_telemetry` 61 passed, no `otel.crocoderlab.dev` in tests
 
 ### Failed checks and follow-ups
 
@@ -210,7 +227,8 @@ Every plan keeps this field. It is durable plan state, not chat state:
 
 ### Residual risks
 
-- The timeouts were chosen from loopback measurements only. The real TLS receiver path and a real Claude session were not measured (T04).
+- Real credential resolution (encrypted auth DB and keyring, up to the 2 s `CREDENTIAL_LOOKUP_DEADLINE`), TLS, and the real receiver were not measured. Full CLI latency was measured only without a credential and without network.
+- Total hook duration can exceed Claude's 1.5 s `SessionEnd` timeout when credential lookup is slow, which loses the final drain.
+- There is a narrow race between a contended denial's authorization returning and its one-byte invalidation write. It is documented in `context/cli/claude-telemetry.md`.
 - Documented hook fields are checked only against synthetic fixtures, not a real capture.
-- The AC3 `claude_telemetry::export` validate filter selects no tests. Its intended coverage runs under `claude_telemetry::tests::model_switch`.
 - `nix flake check` ran on x86_64-linux only. Other systems were omitted.

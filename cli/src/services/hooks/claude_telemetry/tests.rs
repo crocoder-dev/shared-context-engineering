@@ -22,6 +22,7 @@ use crate::services::telemetry_credential_storage::{TelemetryCredential, Telemet
 
 use super::checkpoint::{Binding, CollectionState, Cursor, SessionFiles, LOCK_TIMEOUT};
 use super::export::{encoded_size, request_budget, Scope, EXPORT_BUDGET, MAX_REQUEST_BYTES};
+pub(crate) use super::hook::OBSERVED_EVENTS;
 use super::hook::{
     observe_hook, Authorization, Collector, LIFECYCLE_EVENT, MAX_RECORDS_PER_EXPORT,
 };
@@ -521,11 +522,18 @@ fn spawn_denied(session: &Arc<Session>, receiver: &Receiver) -> tokio::task::Joi
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_denial_racing_the_first_checkpoint_waits_for_it_and_never_skips_it() {
+async fn a_denial_racing_the_first_checkpoint_waits_for_it_and_invalidates_it() {
     let receiver = Receiver::start(Reply::Ok).await;
     let session = Arc::new(Session::new());
     let files = session.files();
     let creating = files.lock(Duration::from_secs(1)).unwrap();
+    let state = CollectionState {
+        binding: binding(REPOSITORY, "workspace-1", "user-1"),
+        generation: creating.generation,
+        not_before_unix_ms: 0,
+        main: Cursor::default(),
+        subagents: BTreeMap::new(),
+    };
 
     let started = Instant::now();
     spawn_denied(&session, &receiver).await.unwrap();
@@ -533,22 +541,20 @@ async fn a_denial_racing_the_first_checkpoint_waits_for_it_and_never_skips_it() 
         started.elapsed() >= LOCK_TIMEOUT,
         "a denial never skips a checkpoint that is being created"
     );
-    creating
-        .save(&CollectionState {
-            binding: binding(REPOSITORY, "workspace-1", "user-1"),
-            not_before_unix_ms: 0,
-            main: Cursor::default(),
-            subagents: BTreeMap::new(),
-        })
-        .unwrap();
-    drop(creating);
+    creating.save(&state).unwrap();
     assert!(
-        session.state().is_some(),
-        "a denial dropped at the lock leaves the checkpoint to the next hook"
+        session.state().is_none(),
+        "a denial detected at a held lock prevents the checkpoint from being saved"
     );
+    assert_eq!(creating.load(), None);
+    drop(creating);
 
-    spawn_denied(&session, &receiver).await.unwrap();
-    assert!(session.state().is_none());
+    let unseen = SessionFiles::new(&session.state_root, "sess-unseen").unwrap();
+    unseen.invalidate().unwrap();
+    assert!(!session
+        .state_root
+        .join("sce/claude-telemetry/sess-unseen.lock")
+        .exists());
     assert!(receiver.requests().is_empty());
 }
 
@@ -612,7 +618,11 @@ async fn authorization_is_serialized_with_denials_under_the_session_lock() {
         .iter()
         .filter_map(|record| text(record, "claude_code.message.id"))
         .collect();
-    assert_eq!(messages, ["msg_1", "msg_3"]);
+    assert_eq!(
+        messages,
+        ["msg_3"],
+        "a denial detected while an authorization is in progress invalidates its checkpoint"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -656,6 +666,93 @@ async fn a_denial_cannot_interleave_between_authorization_and_lifecycle_export()
     );
     exporting.await.unwrap();
     assert_eq!(stalled.requests().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_contended_denial_during_checkpoint_creation_invalidates_the_new_checkpoint() {
+    let receiver = Receiver::start(Reply::Ok).await;
+    let session = Arc::new(Session::new());
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let creating = {
+        let session = Arc::clone(&session);
+        let endpoint = receiver.endpoint;
+        let (entered, release) = (Arc::clone(&entered), Arc::clone(&release));
+        tokio::spawn(async move {
+            let collector = Collector {
+                client: loopback_client(),
+                state_root: session.state_root.clone(),
+                logs_endpoint: endpoint,
+                authorize: async move |_: &Path| {
+                    entered.notify_one();
+                    release.notified().await;
+                    Ok(authorization_for(REPOSITORY))
+                },
+            };
+            session
+                .hook(&collector, "SessionStart", &json!({"source": "startup"}))
+                .await;
+        })
+    };
+    entered.notified().await;
+    release.notify_one();
+    entered.notified().await;
+    spawn_denied(&session, &receiver).await.unwrap();
+    release.notify_one();
+    creating.await.unwrap();
+    append(&session.transcript, &assistant("msg_denied", 1, 1));
+    assert!(
+        session.state().is_none(),
+        "a checkpoint created across a detected denial is never kept"
+    );
+
+    let collector = session.collector(&receiver);
+    session.hook(&collector, "Stop", &json!({})).await;
+    append(&session.transcript, &assistant("msg_restored", 1, 1));
+    session.hook(&collector, "Stop", &json!({})).await;
+    assert_eq!(message_ids(&receiver), ["msg_restored"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_contended_denial_during_export_invalidates_the_checkpoint_after_it() {
+    let stalled = Receiver::start(Reply::Stall).await;
+    let receiver = Receiver::start(Reply::Ok).await;
+    let session = Arc::new(Session::new());
+    let collector = session.collector(&receiver);
+    session
+        .hook(&collector, "UserPromptSubmit", &json!({}))
+        .await;
+    append(&session.transcript, &assistant("msg_authorized", 1, 1));
+
+    let exporting = {
+        let session = Arc::clone(&session);
+        let endpoint = stalled.endpoint;
+        tokio::spawn(async move {
+            let collector = Collector {
+                client: loopback_client(),
+                state_root: session.state_root.clone(),
+                logs_endpoint: endpoint,
+                authorize: async |_: &Path| Ok(authorization_for(REPOSITORY)),
+            };
+            session.hook(&collector, "Stop", &json!({})).await;
+        })
+    };
+    while stalled.requests().is_empty() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    spawn_denied(&session, &stalled).await.unwrap();
+    assert!(!exporting.is_finished(), "the export is still in flight");
+    append(&session.transcript, &assistant("msg_denied", 1, 1));
+    exporting.await.unwrap();
+    assert!(
+        session.state().is_none(),
+        "an export in flight never restores a checkpoint invalidated by a denial"
+    );
+
+    session.hook(&collector, "Stop", &json!({})).await;
+    append(&session.transcript, &assistant("msg_restored", 1, 1));
+    session.hook(&collector, "Stop", &json!({})).await;
+    assert_eq!(message_ids(&receiver), ["msg_restored"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1940,7 +2037,13 @@ mod privacy {
         };
         assert_eq!(
             keys(&state),
-            ["binding", "main", "not_before_unix_ms", "subagents"]
+            [
+                "binding",
+                "generation",
+                "main",
+                "not_before_unix_ms",
+                "subagents"
+            ]
         );
         assert_eq!(keys(&state["binding"]), ["repository", "user", "workspace"]);
         let cursors =
@@ -2515,7 +2618,10 @@ mod model_switch {
         let too_long = format!("a/{}", "b".repeat(199));
         for accepted in [
             "claude-opus-4-6[1m]",
+            "claude-opus-5-5",
+            "<synthetic>",
             "anthropic/claude-sonnet-4-5",
+            "provider/model.v1",
             "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
             longest.as_str(),
         ] {
@@ -2535,6 +2641,19 @@ mod model_switch {
             "claude\topus",
             "\"claude\"",
             "claude'opus",
+            "../secret",
+            "./config",
+            "provider/..",
+            "provider/.",
+            "../..",
+            "..",
+            ".",
+            "...",
+            "C:/file",
+            "c:/file",
+            "C:file",
+            "C:",
+            "C:\\file",
             too_long.as_str(),
         ] {
             assert_eq!(model_field(rejected), None, "{rejected:?}");
@@ -2896,6 +3015,68 @@ mod compaction {
             assert_eq!(record.event_name, COMPACTION_EVENT);
             assert_eq!(fields(record), (None, None, None));
         }
+    }
+
+    #[test]
+    fn compact_summary_user_records_export_raw_summary_flags_without_content() {
+        let records = verified_records();
+        let users: Vec<_> = records
+            .iter()
+            .filter(|record| record.event_name == USER_EVENT)
+            .collect();
+        assert_eq!(users.len(), 1, "the compact summary is never filtered out");
+        let flags = |record: &LogRecord| {
+            (
+                flag(record, "claude_code.record.is_compact_summary"),
+                flag(record, "claude_code.record.is_visible_in_transcript_only"),
+            )
+        };
+        assert_eq!(flags(users[0]), (Some(true), Some(true)));
+        assert_eq!(
+            text(users[0], "claude_code.record.uuid").as_deref(),
+            Some("0b6f3a52-6c1e-4d47-9a43-3f0e5f6c1a05")
+        );
+        assert!(users[0]
+            .attributes
+            .iter()
+            .all(|attribute| !attribute.key.contains("content")
+                && !attribute.key.contains("summary_text")));
+
+        let summary: Value = fs::read_to_string(fixture("verified/compaction.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|record| record["type"] == "user")
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("summaries.jsonl");
+        let cases = [
+            (json!(false), json!(false), (Some(false), Some(false))),
+            (json!(null), json!("true"), (None, None)),
+            (json!(1), json!([true]), (None, None)),
+        ];
+        for (summary_flag, visible_flag, _) in &cases {
+            let mut record = summary.clone();
+            record["uuid"] = json!(uuid::Uuid::new_v4().to_string());
+            record["isCompactSummary"] = summary_flag.clone();
+            record["isVisibleInTranscriptOnly"] = visible_flag.clone();
+            append(&path, &record.to_string());
+        }
+        let mut missing = summary.clone();
+        let object = missing.as_object_mut().unwrap();
+        object.remove("isCompactSummary");
+        object.remove("isVisibleInTranscriptOnly");
+        append(&path, &missing.to_string());
+        let (records, _) = read_records(
+            &path,
+            &binding(REPOSITORY, "workspace-1", "user-1"),
+            Cursor::default(),
+        );
+        assert_eq!(records.len(), cases.len() + 1);
+        for (record, (_, _, expected)) in records.iter().zip(&cases) {
+            assert_eq!(&flags(record), expected);
+        }
+        assert_eq!(flags(&records[cases.len()]), (None, None));
     }
 }
 
