@@ -262,7 +262,9 @@ pub(super) async fn dispatch_claude_hook_event<
             handle_worktree_remove(&worktree_remove, logger, project_dir, resolve_git_dir, seam)
                 .await
         }
-        ClaudeHookEvent::SessionStart | ClaudeHookEvent::SubagentStart => Ok(String::new()),
+        ClaudeHookEvent::SessionStart
+        | ClaudeHookEvent::SubagentStart
+        | ClaudeHookEvent::PostModelSwitch => Ok(String::new()),
     }
 }
 

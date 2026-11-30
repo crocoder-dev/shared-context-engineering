@@ -1548,9 +1548,7 @@ async fn session_end_removes_state_and_unobserved_events_send_nothing() {
     let receiver = Receiver::start(Reply::Ok).await;
     let session = Session::new();
     let collector = session.collector(&receiver);
-    session
-        .hook(&collector, "PermissionDenied", &json!({}))
-        .await;
+    session.hook(&collector, "WorktreeRemove", &json!({})).await;
     assert!(receiver.requests().is_empty());
 
     session
@@ -1914,5 +1912,409 @@ mod privacy {
         }
         let state = fs::read_to_string(session.state_file()).unwrap();
         assert!(!state.contains(SENTINEL));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn permission_denial_reasons_suggestions_and_tool_inputs_never_leave_the_client() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = Session::new();
+        let collector = session.collector(&receiver);
+        session
+            .hook(&collector, "SessionStart", &json!({"source": "startup"}))
+            .await;
+        for tool_name in ["Bash", "Skill"] {
+            session
+                .hook(
+                    &collector,
+                    "PermissionDenied",
+                    &json!({"tool_name": tool_name, "tool_use_id": "toolu_1",
+                            "reason": SENTINEL,
+                            "permission_suggestions": [{"type": "addRules", "rules": [SENTINEL]}],
+                            "tool_input": {"command": SENTINEL, "skill": SENTINEL}}),
+                )
+                .await;
+        }
+
+        assert_eq!(lifecycle_for(&receiver, "PermissionDenied").len(), 2);
+        for (_, body) in receiver.requests() {
+            assert!(!body
+                .windows(SENTINEL.len())
+                .any(|window| window == SENTINEL.as_bytes()));
+        }
+        let state = fs::read_to_string(session.state_file()).unwrap();
+        assert!(!state.contains(SENTINEL));
+    }
+}
+
+mod permission {
+    use super::*;
+
+    fn keys(record: &LogRecord) -> Vec<&str> {
+        let mut keys: Vec<_> = record
+            .attributes
+            .iter()
+            .map(|attribute| attribute.key.as_str())
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lifecycle_records_carry_permission_mode_prompt_id_and_effort_only_when_valid() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = Session::new();
+        let collector = session.collector(&receiver);
+        session
+            .hook(
+                &collector,
+                "UserPromptSubmit",
+                &json!({"permission_mode": "acceptEdits", "prompt_id": "prompt-1",
+                        "effort": {"level": "high"}}),
+            )
+            .await;
+        session.hook(&collector, "Stop", &json!({})).await;
+        session
+            .hook(
+                &collector,
+                "SubagentStart",
+                &json!({"permission_mode": "accept edits", "prompt_id": "a b",
+                        "effort": "high"}),
+            )
+            .await;
+        session
+            .hook(
+                &collector,
+                "SubagentStop",
+                &json!({"permission_mode": 1, "effort": {"level": 3}}),
+            )
+            .await;
+
+        let submitted = &lifecycle_for(&receiver, "UserPromptSubmit")[0];
+        assert_eq!(
+            text(submitted, "claude_code.permission_mode").as_deref(),
+            Some("acceptEdits")
+        );
+        assert_eq!(
+            text(submitted, "claude_code.prompt.id").as_deref(),
+            Some("prompt-1")
+        );
+        assert_eq!(
+            text(submitted, "claude_code.effort.level").as_deref(),
+            Some("high")
+        );
+        for event in ["Stop", "SubagentStart", "SubagentStop"] {
+            let record = &lifecycle_for(&receiver, event)[0];
+            for key in [
+                "claude_code.permission_mode",
+                "claude_code.prompt.id",
+                "claude_code.effort.level",
+            ] {
+                assert_eq!(text(record, key), None, "{event} {key}");
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn permission_denied_exports_only_allowlisted_metadata_and_never_drains() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = Session::new();
+        let collector = session.collector(&receiver);
+        session
+            .hook(&collector, "SessionStart", &json!({"source": "startup"}))
+            .await;
+        append(&session.transcript, &assistant("msg_pending", 1, 1));
+        session
+            .hook(
+                &collector,
+                "PermissionDenied",
+                &json!({"tool_name": "Skill", "tool_use_id": "toolu_1", "agent_id": "a1",
+                        "agent_type": "general-purpose", "permission_mode": "auto",
+                        "prompt_id": "prompt-1", "effort": {"level": "high"},
+                        "reason": "denied", "tool_input": {"skill": "commit"},
+                        "permission_suggestions": [{"type": "addRules"}]}),
+            )
+            .await;
+        session
+            .hook(
+                &collector,
+                "PermissionDenied",
+                &json!({"tool_name": "Bash", "permission_mode": "auto"}),
+            )
+            .await;
+
+        assert!(receiver.events(USAGE_EVENT).is_empty());
+        let denied = lifecycle_for(&receiver, "PermissionDenied");
+        assert_eq!(
+            keys(&denied[0]),
+            [
+                "claude_code.agent.id",
+                "claude_code.agent.type",
+                "claude_code.hook.event",
+                "claude_code.permission_mode",
+                "claude_code.prompt.id",
+                "claude_code.tool.name",
+                "claude_code.tool.use_id",
+                "sce.observation.id",
+                "sce.repository.id",
+                "session.id",
+            ]
+        );
+        assert_eq!(
+            text(&denied[0], "claude_code.tool.use_id").as_deref(),
+            Some("toolu_1")
+        );
+        assert_eq!(
+            keys(&denied[1]),
+            [
+                "claude_code.hook.event",
+                "claude_code.permission_mode",
+                "claude_code.tool.name",
+                "sce.observation.id",
+                "sce.repository.id",
+                "session.id",
+            ]
+        );
+
+        session.hook(&collector, "Stop", &json!({})).await;
+        assert_eq!(message_ids(&receiver), ["msg_pending"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn user_records_carry_only_the_verified_permission_decision_fields() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = Session::new();
+        let collector = session.collector(&receiver);
+        session
+            .hook(&collector, "SessionStart", &json!({"source": "startup"}))
+            .await;
+        let user = |extra: Value| {
+            let mut record = json!({"type": "user", "uuid": uuid::Uuid::new_v4().to_string(),
+                                    "timestamp": now_rfc3339(),
+                                    "message": {"role": "user", "content": []}});
+            for (key, value) in extra.as_object().into_iter().flatten() {
+                record[key] = value.clone();
+            }
+            record.to_string()
+        };
+        append(
+            &session.transcript,
+            &user(
+                json!({"permissionDecision": {"decision": "reject", "source": "user",
+                                                "reasonType": "user_reject",
+                                                "reasonCode": "rule_7", "ruleSource": "local"},
+                         "toolDenialKind": "user-rejected"}),
+            ),
+        );
+        append(&session.transcript, &user(json!({})));
+        append(
+            &session.transcript,
+            &user(json!({"permissionDecision": "accept", "toolDenialKind": 3})),
+        );
+        append(
+            &session.transcript,
+            &user(json!({"permissionDecision": {"decision": "acc ept", "source": 1}})),
+        );
+        session.hook(&collector, "Stop", &json!({})).await;
+
+        let records = receiver.events(USER_EVENT);
+        assert_eq!(records.len(), 4);
+        assert_eq!(
+            text(&records[0], "claude_code.permission.decision").as_deref(),
+            Some("reject")
+        );
+        assert_eq!(
+            text(&records[0], "claude_code.permission.source").as_deref(),
+            Some("user")
+        );
+        assert_eq!(
+            text(&records[0], "claude_code.permission.reason_type").as_deref(),
+            Some("user_reject")
+        );
+        assert_eq!(
+            text(&records[0], "claude_code.tool.denial_kind").as_deref(),
+            Some("user-rejected")
+        );
+        assert!(keys(&records[0])
+            .iter()
+            .all(|key| !key.contains("reason_code") && !key.contains("rule")));
+        for record in &records[1..] {
+            for key in [
+                "claude_code.permission.decision",
+                "claude_code.permission.source",
+                "claude_code.permission.reason_type",
+                "claude_code.tool.denial_kind",
+            ] {
+                assert_eq!(text(record, key), None, "{key}");
+            }
+        }
+    }
+}
+
+mod model_switch {
+    use super::super::export::model_field;
+    use super::*;
+
+    #[test]
+    fn model_field_accepts_provider_qualified_ids_and_rejects_arns_and_extra_segments() {
+        let longest = format!("a/{}", "b".repeat(198));
+        let too_long = format!("a/{}", "b".repeat(199));
+        for accepted in [
+            "claude-opus-4-6[1m]",
+            "anthropic/claude-sonnet-4-5",
+            "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            longest.as_str(),
+        ] {
+            assert_eq!(model_field(accepted).as_deref(), Some(accepted));
+        }
+        for rejected in [
+            "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude",
+            "ARN:aws:bedrock",
+            "Arn:x",
+            "a/b/c",
+            "a//b",
+            "/a",
+            "a/",
+            "/",
+            "",
+            "claude opus",
+            "claude\topus",
+            "\"claude\"",
+            "claude'opus",
+            too_long.as_str(),
+        ] {
+            assert_eq!(model_field(rejected), None, "{rejected:?}");
+        }
+        assert_eq!(model_field("narn:x").as_deref(), Some("narn:x"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn post_model_switch_exports_verbatim_switch_fields_without_draining() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = Session::new();
+        let collector = session.collector(&receiver);
+        session
+            .hook(&collector, "SessionStart", &json!({"source": "startup"}))
+            .await;
+        append(&session.transcript, &assistant("msg_pending", 1, 1));
+        session
+            .hook(
+                &collector,
+                "PostModelSwitch",
+                &json!({"from_model": "claude-opus-5-5", "to_model": "anthropic/claude-sonnet-5-5",
+                        "requested_model": "sonnet", "source": "slash_command"}),
+            )
+            .await;
+        session
+            .hook(
+                &collector,
+                "PostModelSwitch",
+                &json!({"from_model": "claude-sonnet-5-5",
+                        "to_model": "arn:aws:bedrock:us-east-1:1:inference-profile/x",
+                        "requested_model": null, "source": "Fallback Rule"}),
+            )
+            .await;
+        session
+            .hook(
+                &collector,
+                "Stop",
+                &json!({"from_model": "claude-opus-5-5", "to_model": "claude-opus-5-5",
+                        "requested_model": "opus"}),
+            )
+            .await;
+
+        let switches = lifecycle_for(&receiver, "PostModelSwitch");
+        let field = |index: usize, key: &str| text(&switches[index], key);
+        assert_eq!(
+            field(0, "claude_code.model_switch.from_model").as_deref(),
+            Some("claude-opus-5-5")
+        );
+        assert_eq!(
+            field(0, "claude_code.model_switch.to_model").as_deref(),
+            Some("anthropic/claude-sonnet-5-5")
+        );
+        assert_eq!(
+            field(0, "claude_code.model_switch.requested_model").as_deref(),
+            Some("sonnet")
+        );
+        assert_eq!(
+            field(0, "claude_code.model_switch.source").as_deref(),
+            Some("slash_command")
+        );
+        assert_eq!(
+            field(1, "claude_code.model_switch.from_model").as_deref(),
+            Some("claude-sonnet-5-5")
+        );
+        assert_eq!(field(1, "claude_code.model_switch.to_model"), None);
+        assert_eq!(field(1, "claude_code.model_switch.requested_model"), None);
+        assert_eq!(field(1, "claude_code.model_switch.source"), None);
+        let stop = &lifecycle_for(&receiver, "Stop")[0];
+        for key in [
+            "claude_code.model_switch.from_model",
+            "claude_code.model_switch.to_model",
+            "claude_code.model_switch.requested_model",
+        ] {
+            assert_eq!(text(stop, key), None);
+        }
+        assert_eq!(message_ids(&receiver), ["msg_pending"]);
+        assert_eq!(receiver.events(USAGE_EVENT).len(), 1);
+    }
+
+    #[test]
+    fn model_usage_keeps_the_served_model_and_adds_requested_model_and_effort() {
+        let record = |served: &str, requested: Value, effort: Value| {
+            let mut record = serde_json::from_str::<Value>(&assistant("msg_m", 1, 1)).unwrap();
+            record["message"]["model"] = json!(served);
+            record["message"]["usage"]["iterations"] =
+                json!([{"type": "message", "model": served, "input_tokens": 1}]);
+            record["requestedModel"] = requested;
+            record["effort"] = effort;
+            record.to_string()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("models.jsonl");
+        append(
+            &path,
+            &record(
+                "claude-haiku-5-5",
+                json!("claude-opus-5-5"),
+                json!("medium"),
+            ),
+        );
+        append(
+            &path,
+            &record(
+                "anthropic/claude-haiku-5-5",
+                json!("arn:aws:bedrock:us-east-1:1:application-inference-profile/x"),
+                json!("very high"),
+            ),
+        );
+        append(&path, &record("a/b/c", Value::Null, json!(3)));
+
+        let (usage, _) = read_all(&path);
+        assert_eq!(usage.len(), 3);
+        let expected = [
+            (
+                Some("claude-haiku-5-5"),
+                Some("claude-opus-5-5"),
+                Some("medium"),
+            ),
+            (Some("anthropic/claude-haiku-5-5"), None, None),
+            (None, None, None),
+        ];
+        for (record, (served, requested, effort)) in usage.iter().zip(expected) {
+            assert_eq!(text(record, "claude_code.model").as_deref(), served);
+            assert_eq!(
+                text(record, "claude_code.requested_model").as_deref(),
+                requested
+            );
+            assert_eq!(text(record, "claude_code.effort").as_deref(), effort);
+            assert_eq!(
+                entries(record, "claude_code.usage.iterations")
+                    .first()
+                    .and_then(|iteration| entry_text(iteration, "model"))
+                    .as_deref(),
+                served
+            );
+        }
     }
 }

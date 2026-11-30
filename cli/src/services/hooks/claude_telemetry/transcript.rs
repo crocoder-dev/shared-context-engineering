@@ -15,8 +15,8 @@ use crate::services::hooks::claude_transcript::{
 
 use super::checkpoint::Cursor;
 use super::export::{
-    boolean, encoded_size, int, int_value, key_value, list, name_field, text, token_field,
-    uuid_field, version_field, FieldRule, Scope,
+    boolean, encoded_size, int, int_value, key_value, list, model_field, name_field, text,
+    token_field, uuid_field, version_field, FieldRule, Scope,
 };
 
 pub(super) const USAGE_EVENT: &str = "claude_code.model_usage";
@@ -48,6 +48,12 @@ const CACHE_CREATION_FIELDS: [(&str, &str); 2] = [
         "ephemeral_1h_input_tokens",
         "claude_code.usage.cache_creation.ephemeral_1h_input_tokens",
     ),
+];
+
+const PERMISSION_DECISION_FIELDS: [(&str, &str); 3] = [
+    ("claude_code.permission.decision", "decision"),
+    ("claude_code.permission.source", "source"),
+    ("claude_code.permission.reason_type", "reasonType"),
 ];
 
 pub(super) struct Source<'a> {
@@ -210,7 +216,7 @@ fn observation(
     }
     let event = match string(record, "type")? {
         "assistant" => {
-            usage_attributes(record.get("message")?, &mut attributes)?;
+            usage_attributes(record, &mut attributes)?;
             USAGE_EVENT
         }
         "user" => {
@@ -232,14 +238,27 @@ fn observation(
     Some(scope.record(event, SystemTime::from(time), id, attributes))
 }
 
-fn usage_attributes(message: &Value, attributes: &mut Vec<KeyValue>) -> Option<()> {
+fn usage_attributes(record: &Value, attributes: &mut Vec<KeyValue>) -> Option<()> {
+    let message = record.get("message")?;
     let usage = message.get("usage")?.as_object()?;
     for (key, name, parse) in [
         ("claude_code.message.id", "id", token_field as FieldRule),
-        ("claude_code.model", "model", name_field),
+        ("claude_code.model", "model", model_field),
         ("claude_code.stop_reason", "stop_reason", token_field),
     ] {
         if let Some(value) = string(message, name).and_then(parse) {
+            attributes.push(text(key, value));
+        }
+    }
+    for (key, name, parse) in [
+        (
+            "claude_code.requested_model",
+            "requestedModel",
+            model_field as FieldRule,
+        ),
+        ("claude_code.effort", "effort", token_field),
+    ] {
+        if let Some(value) = string(record, name).and_then(parse) {
             attributes.push(text(key, value));
         }
     }
@@ -272,6 +291,16 @@ fn user_attributes(record: &Value, attributes: &mut Vec<KeyValue>) {
     if record.get("isMeta").and_then(Value::as_bool) == Some(true) {
         attributes.push(boolean("claude_code.record.meta", true));
     }
+    if let Some(decision) = record.get("permissionDecision") {
+        for (key, name) in PERMISSION_DECISION_FIELDS {
+            if let Some(value) = string(decision, name).and_then(token_field) {
+                attributes.push(text(key, value));
+            }
+        }
+    }
+    if let Some(kind) = string(record, "toolDenialKind").and_then(token_field) {
+        attributes.push(text("claude_code.tool.denial_kind", kind));
+    }
     let Some(message) = record.get("message") else {
         return;
     };
@@ -302,7 +331,7 @@ fn iteration(entry: &Value) -> Vec<KeyValue> {
     if let Some(value) = string(entry, "type").and_then(token_field) {
         fields.push(text("type", value));
     }
-    if let Some(value) = string(entry, "model").and_then(name_field) {
+    if let Some(value) = string(entry, "model").and_then(model_field) {
         fields.push(text("model", value));
     }
     fields

@@ -31,6 +31,7 @@ pub(super) const HOOK_EVENT_SESSION_END: &str = "SessionEnd";
 pub(super) const HOOK_EVENT_WORKTREE_REMOVE: &str = "WorktreeRemove";
 pub(super) const HOOK_EVENT_SESSION_START: &str = "SessionStart";
 pub(super) const HOOK_EVENT_SUBAGENT_START: &str = "SubagentStart";
+pub(super) const HOOK_EVENT_POST_MODEL_SWITCH: &str = "PostModelSwitch";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum ClaudeHookEvent {
@@ -46,6 +47,7 @@ pub(crate) enum ClaudeHookEvent {
     WorktreeRemove(ClaudeWorktreeRemove),
     SessionStart,
     SubagentStart,
+    PostModelSwitch,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -210,6 +212,7 @@ pub(crate) fn parse_claude_hook_event(stdin_payload: &str) -> Result<ClaudeHookE
         }
         HOOK_EVENT_SESSION_START => Ok(ClaudeHookEvent::SessionStart),
         HOOK_EVENT_SUBAGENT_START => Ok(ClaudeHookEvent::SubagentStart),
+        HOOK_EVENT_POST_MODEL_SWITCH => Ok(ClaudeHookEvent::PostModelSwitch),
         other => bail!(validation_error(&format!(
             "unsupported hook_event_name '{other}'"
         ))),

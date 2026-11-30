@@ -21,7 +21,8 @@ use crate::services::telemetry_credential_storage::load_repository_telemetry_cre
 use super::checkpoint::{Binding, CollectionState, SessionFiles, LOCK_TIMEOUT};
 use super::error::TelemetryError;
 use super::export::{
-    encoded_size, export, name_field, request_budget, text, token_field, FieldRule, Scope,
+    encoded_size, export, model_field, name_field, request_budget, text, token_field, FieldRule,
+    Scope,
 };
 use super::transcript::{end_cursor, read_source, Budget, Source, MAX_READ_BYTES};
 
@@ -30,12 +31,14 @@ pub(super) const MAX_RECORDS_PER_EXPORT: usize = 512;
 const SKIPPED_EVENT_ID: &str = "sce.claude_telemetry.skipped";
 const SKILL_TOOL: &str = "Skill";
 
-const OBSERVED_EVENTS: [&str; 10] = [
+const OBSERVED_EVENTS: [&str; 12] = [
     "SessionStart",
     "UserPromptSubmit",
     "PreToolUse",
     "PostToolUse",
     "PostToolUseFailure",
+    PERMISSION_DENIED,
+    POST_MODEL_SWITCH,
     "SubagentStart",
     "SubagentStop",
     "Stop",
@@ -51,20 +54,28 @@ const DRAIN_EVENTS: [&str; 5] = [
 ];
 const SESSION_START: &str = "SessionStart";
 const SESSION_END: &str = "SessionEnd";
-const LIFECYCLE_FIELDS: [(&str, &str, FieldRule); 4] = [
+const PERMISSION_DENIED: &str = "PermissionDenied";
+const POST_MODEL_SWITCH: &str = "PostModelSwitch";
+const LIFECYCLE_FIELDS: [(&str, &str, FieldRule); 6] = [
     ("tool_name", "claude_code.tool.name", name_field),
     ("tool_use_id", "claude_code.tool.use_id", token_field),
     ("agent_id", "claude_code.agent.id", token_field),
     ("agent_type", "claude_code.agent.type", name_field),
+    (
+        "permission_mode",
+        "claude_code.permission_mode",
+        token_field,
+    ),
+    ("prompt_id", "claude_code.prompt.id", token_field),
 ];
-const EVENT_FIELDS: [(&str, &str, &str, FieldRule); 4] = [
+const EVENT_FIELDS: [(&str, &str, &str, FieldRule); 8] = [
     (
         SESSION_START,
         "source",
         "claude_code.session.source",
         token_field,
     ),
-    (SESSION_START, "model", "claude_code.model", name_field),
+    (SESSION_START, "model", "claude_code.model", model_field),
     (
         SESSION_END,
         "reason",
@@ -75,6 +86,30 @@ const EVENT_FIELDS: [(&str, &str, &str, FieldRule); 4] = [
         "StopFailure",
         "error",
         "claude_code.error.type",
+        token_field,
+    ),
+    (
+        POST_MODEL_SWITCH,
+        "from_model",
+        "claude_code.model_switch.from_model",
+        model_field,
+    ),
+    (
+        POST_MODEL_SWITCH,
+        "to_model",
+        "claude_code.model_switch.to_model",
+        model_field,
+    ),
+    (
+        POST_MODEL_SWITCH,
+        "requested_model",
+        "claude_code.model_switch.requested_model",
+        model_field,
+    ),
+    (
+        POST_MODEL_SWITCH,
+        "source",
+        "claude_code.model_switch.source",
         token_field,
     ),
 ];
@@ -203,15 +238,26 @@ impl HookInput {
                 attributes.push(text(key, value));
             }
         }
-        if self.field("tool_name") == Some(SKILL_TOOL) {
-            if let Some(skill) = self
+        if self.event != PERMISSION_DENIED {
+            if let Some(level) = self
                 .payload
-                .get("tool_input")
-                .and_then(|input| input.get("skill"))
+                .get("effort")
+                .and_then(|effort| effort.get("level"))
                 .and_then(Value::as_str)
-                .and_then(name_field)
+                .and_then(token_field)
             {
-                attributes.push(text("claude_code.skill.name", skill));
+                attributes.push(text("claude_code.effort.level", level));
+            }
+            if self.field("tool_name") == Some(SKILL_TOOL) {
+                if let Some(skill) = self
+                    .payload
+                    .get("tool_input")
+                    .and_then(|input| input.get("skill"))
+                    .and_then(Value::as_str)
+                    .and_then(name_field)
+                {
+                    attributes.push(text("claude_code.skill.name", skill));
+                }
             }
         }
         scope.record(

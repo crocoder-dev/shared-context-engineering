@@ -34,8 +34,8 @@ below.
 `session_id` / `agent_id` are only identity inputs distinguishing tool
 executions. Two parallel mutation-capable tools produce two simultaneously live
 scopes and may correctly yield `AiContended`; sequential tool calls are
-sequential scopes. `SessionStart`, `UserPromptSubmit`, and `SubagentStart`
-establish no scope, and neither does native background `Bash` (see
+sequential scopes. `SessionStart`, `PostModelSwitch`, `UserPromptSubmit`, and
+`SubagentStart` establish no scope, and neither does native background `Bash` (see
 [Background shell execution](#background-shell-execution)).
 
 `classify_tool(tool_name)`:
@@ -250,4 +250,4 @@ durable-completion classification, and empty-stdout semantics. The adapter also 
 
 ## Telemetry observation
 
-`config/pkl/renderers/claude-content.pkl` also registers `SessionStart` (as a separate matcher group beside `sce hooks claude-model-state`) and `SubagentStart` on the mutation-scope hook command. The adapter returns empty output for both events. After the unchanged mutation-scope decision and output are fixed, the command runs the fail-open Claude telemetry observation (`claude_telemetry::observe_hook` with `managed_collector()`). Mutation decisions, stdout, stderr, and exit status do not depend on telemetry. See [Claude telemetry](claude-telemetry.md).
+`config/pkl/renderers/claude-content.pkl` also registers `SessionStart` and `PostModelSwitch` (each as a separate matcher group beside `sce hooks claude-model-state`) and `SubagentStart` on the mutation-scope hook command. The adapter parses these three events without validating other fields, returns empty output for them, and runs only telemetry for them. After the unchanged mutation-scope decision and output are fixed, the command runs the fail-open Claude telemetry observation (`claude_telemetry::observe_hook` with `managed_collector()`). Mutation decisions, stdout, stderr, and exit status do not depend on telemetry. See [Claude telemetry](claude-telemetry.md).

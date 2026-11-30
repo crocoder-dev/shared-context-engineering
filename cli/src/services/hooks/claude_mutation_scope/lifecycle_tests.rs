@@ -533,6 +533,7 @@ mod telemetry_golden {
             tool("PreToolUse"),
             tool("PostToolUse"),
             json!({"hook_event_name": "PreToolUse", "session_id": "s"}),
+            base("PostModelSwitch"),
             base("Stop"),
             base("SessionEnd"),
         ];
@@ -616,10 +617,11 @@ mod telemetry_golden {
         assert_eq!(off, failed);
         assert_eq!(off, offline);
         assert_eq!(off, rebinding);
-        assert_eq!(exported_requests, 7);
+        assert_eq!(exported_requests, 8);
         assert_eq!(ok.records().len(), exported_requests);
         assert_eq!(rebound_receiver.records().len(), exported_requests);
         assert!(!failing.requests().is_empty());
         assert!(off.outputs.iter().any(|output| output.starts_with("err:")));
+        assert_eq!(off.outputs[5], "ok:");
     }
 }

@@ -49,6 +49,14 @@ settings = new common.RenderedTextFile {
             "command": "\(sceHookCommand("sce hooks claude-model-state"))"
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\(sceHookCommand("sce hooks claude-mutation-scope"))"
+          }
+        ]
       }
     ],
     "PreToolUse": [
