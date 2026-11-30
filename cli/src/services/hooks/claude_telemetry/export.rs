@@ -18,7 +18,7 @@ use crate::services::managed_telemetry::ManagedBearerToken;
 use super::checkpoint::Binding;
 use super::error::ExportError;
 
-pub(super) const EXPORT_BUDGET: Duration = Duration::from_secs(3);
+pub(super) const EXPORT_BUDGET: Duration = Duration::from_secs(1);
 pub(super) const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const REQUEST_ENVELOPE_BYTES: usize = 1024;
 const RECORD_FRAMING_BYTES: usize = 6;

@@ -3,7 +3,7 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use opentelemetry_proto::tonic::collector::logs::v1::{
     ExportLogsPartialSuccess, ExportLogsServiceRequest, ExportLogsServiceResponse,
@@ -20,8 +20,8 @@ use crate::services::managed_telemetry::{select_mode, ManagedTelemetryMode};
 use crate::services::observability::traits::NoopLogger;
 use crate::services::telemetry_credential_storage::{TelemetryCredential, TelemetryIdentity};
 
-use super::checkpoint::{Binding, CollectionState, Cursor, SessionFiles};
-use super::export::{encoded_size, request_budget, Scope, MAX_REQUEST_BYTES};
+use super::checkpoint::{Binding, CollectionState, Cursor, SessionFiles, LOCK_TIMEOUT};
+use super::export::{encoded_size, request_budget, Scope, EXPORT_BUDGET, MAX_REQUEST_BYTES};
 use super::hook::{
     observe_hook, Authorization, Collector, LIFECYCLE_EVENT, MAX_RECORDS_PER_EXPORT,
 };
@@ -521,16 +521,16 @@ fn spawn_denied(session: &Arc<Session>, receiver: &Receiver) -> tokio::task::Joi
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_denial_racing_the_first_checkpoint_waits_for_it_and_removes_it() {
+async fn a_denial_racing_the_first_checkpoint_waits_for_it_and_never_skips_it() {
     let receiver = Receiver::start(Reply::Ok).await;
     let session = Arc::new(Session::new());
     let files = session.files();
     let creating = files.lock(Duration::from_secs(1)).unwrap();
 
-    let denied = spawn_denied(&session, &receiver);
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let started = Instant::now();
+    spawn_denied(&session, &receiver).await.unwrap();
     assert!(
-        !denied.is_finished(),
+        started.elapsed() >= LOCK_TIMEOUT,
         "a denial never skips a checkpoint that is being created"
     );
     creating
@@ -542,8 +542,12 @@ async fn a_denial_racing_the_first_checkpoint_waits_for_it_and_removes_it() {
         })
         .unwrap();
     drop(creating);
-    denied.await.unwrap();
+    assert!(
+        session.state().is_some(),
+        "a denial dropped at the lock leaves the checkpoint to the next hook"
+    );
 
+    spawn_denied(&session, &receiver).await.unwrap();
     assert!(session.state().is_none());
     assert!(receiver.requests().is_empty());
 }
@@ -559,6 +563,7 @@ async fn authorization_is_serialized_with_denials_under_the_session_lock() {
             &json!({}),
         )
         .await;
+    let before = session.state().unwrap();
     append(&session.transcript, &assistant("msg_1", 1, 1));
 
     let entered = Arc::new(tokio::sync::Notify::new());
@@ -582,19 +587,20 @@ async fn authorization_is_serialized_with_denials_under_the_session_lock() {
         })
     };
     entered.notified().await;
-    let denied = spawn_denied(&session, &receiver);
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    spawn_denied(&session, &receiver).await.unwrap();
     assert!(
-        !denied.is_finished(),
+        !authorized.is_finished(),
+        "the authorization is still in progress"
+    );
+    assert_eq!(
+        session.state(),
+        Some(before),
         "a denial cannot interleave with an authorization in progress"
     );
     release.notify_one();
     authorized.await.unwrap();
-    denied.await.unwrap();
-    assert!(
-        session.state().is_none(),
-        "an older authorization cannot restore state after a denial"
-    );
+    spawn_denied(&session, &receiver).await.unwrap();
+    assert!(session.state().is_none());
 
     append(&session.transcript, &assistant("msg_2", 1, 1));
     let collector = session.collector(&receiver);
@@ -727,86 +733,6 @@ async fn a_different_repository_or_identity_starts_a_new_baseline() {
 
     assert!(receiver.events(USAGE_EVENT).is_empty());
     assert_eq!(session.state().unwrap().binding.repository, "repository-b");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sensitive_content_never_leaves_the_client_or_reaches_state() {
-    let receiver = Receiver::start(Reply::Ok).await;
-    let session = Session::new();
-    let collector = session.collector(&receiver);
-    session
-        .hook(&collector, "UserPromptSubmit", &json!({"prompt": SENTINEL}))
-        .await;
-    append(
-        &session.transcript,
-        &json!({"type": "user", "timestamp": now_rfc3339(), "cwd": format!("/home/{SENTINEL}"),
-                "promptId": format!("{SENTINEL}-prompt"),
-                "message": {"role": "user", "content": [
-                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": SENTINEL, "is_error": true}]}})
-        .to_string(),
-    );
-    append(
-        &session.transcript,
-        &json!({"type": "assistant", "timestamp": now_rfc3339(), "requestId": "req.1",
-                "message": {"id": "msg_1", "model": "claude-opus-4-6[1m]", "stop_reason": "tool_use",
-                            "content": [{"type": "tool_use", "id": "toolu_2", "name": "Bash",
-                                         "input": {"command": SENTINEL, "skill": SENTINEL}}],
-                            "usage": {"input_tokens": 1}}})
-        .to_string(),
-    );
-    append(
-        &session.transcript,
-        &json!({"type": "assistant", "timestamp": now_rfc3339(),
-                "message": {"id": format!("/etc/{SENTINEL}"), "model": format!("{SENTINEL} model"),
-                            "usage": {"input_tokens": 1}}})
-        .to_string(),
-    );
-    session
-        .hook(
-            &collector,
-            "PostToolUseFailure",
-            &json!({"tool_name": "Bash", "tool_use_id": "toolu_1",
-                    "tool_input": {"command": SENTINEL}, "tool_response": SENTINEL,
-                    "error": SENTINEL, "agent_type": format!("/tmp/{SENTINEL}")}),
-        )
-        .await;
-    session.hook(&collector, "Stop", &json!({})).await;
-
-    let usage = receiver.events(USAGE_EVENT);
-    assert_eq!(usage.len(), 2);
-    assert_eq!(
-        text(&usage[0], "claude_code.model").as_deref(),
-        Some("claude-opus-4-6[1m]")
-    );
-    assert_eq!(text(&usage[0], "claude_code.request.id"), None);
-    assert_eq!(text(&usage[1], "claude_code.model"), None);
-    assert_eq!(text(&usage[1], "claude_code.message.id"), None);
-    let user = receiver.events(USER_EVENT);
-    assert_eq!(user.len(), 1);
-    assert_eq!(text(&user[0], "claude_code.prompt.id"), None);
-    for (head, body) in receiver.requests() {
-        for needle in [
-            SENTINEL.as_bytes(),
-            b"/home",
-            b"/etc",
-            b"/tmp",
-            session.project.to_str().unwrap().as_bytes(),
-        ] {
-            assert!(!body.windows(needle.len()).any(|window| window == needle));
-        }
-        assert!(!head.contains(&SENTINEL.to_lowercase()));
-    }
-    let state = fs::read_to_string(session.state_file()).unwrap();
-    assert!(!state.contains(SENTINEL));
-    assert!(!state.contains(BEARER));
-    assert!(!state.contains("transcripts"));
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&session.state_file()), 0o600);
-        assert_eq!(mode(session.state_file().parent().unwrap()), 0o700);
-    }
 }
 
 fn fixture(name: &str) -> PathBuf {
@@ -1350,11 +1276,11 @@ async fn failed_or_partially_accepted_exports_keep_the_checkpoint_with_stable_id
         "partial acceptance is not acceptance"
     );
 
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     session
         .hook(&session.collector(&stalled), "Stop", &json!({}))
         .await;
-    assert!(started.elapsed() < Duration::from_secs(6));
+    assert!(started.elapsed() < LOCK_TIMEOUT + EXPORT_BUDGET + Duration::from_millis(500));
     assert_eq!(session.state().unwrap(), baseline);
 
     session
@@ -1885,7 +1811,387 @@ mod claude_version {
 }
 
 mod privacy {
+    use opentelemetry_proto::tonic::common::v1::KeyValue;
+
+    use super::super::export;
     use super::*;
+
+    const SCRUB_PLACEHOLDERS: [&str; 2] = ["scrubbed", "[scrubbed]"];
+    const PROHIBITED_FIELDS: [&str; 22] = [
+        "prompt",
+        "content",
+        "text",
+        "thinking",
+        "input",
+        "tool_input",
+        "tool_response",
+        "command",
+        "cwd",
+        "transcript_path",
+        "file_path",
+        "path",
+        "title",
+        "authorization",
+        "token",
+        "error_details",
+        "last_assistant_message",
+        "reason",
+        "permission_suggestions",
+        "custom_instructions",
+        "compact_summary",
+        "summary",
+    ];
+    const PROHIBITED_PRICING_FIELDS: [&str; 2] = ["estimated_cache_write_usd", "pricing"];
+    const TOOL_INPUT_FIELDS: [&str; 2] = ["input", "tool_input"];
+    const ALLOWED_TOOL_INPUT_FIELDS: [&str; 1] = ["skill"];
+
+    fn prohibited(key: &str) -> bool {
+        let leaf = key.rsplit('.').next().unwrap_or(key);
+        PROHIBITED_FIELDS.contains(&leaf) || PROHIBITED_PRICING_FIELDS.contains(&leaf)
+    }
+
+    fn walk_attributes<'a>(attributes: &'a [KeyValue], visit: &mut impl FnMut(&'a KeyValue)) {
+        for attribute in attributes {
+            visit(attribute);
+            let nested = attribute
+                .value
+                .as_ref()
+                .and_then(|value| value.value.as_ref());
+            let values = match nested {
+                Some(ProtoValue::KvlistValue(map)) => vec![map.values.as_slice()],
+                Some(ProtoValue::ArrayValue(list)) => list
+                    .values
+                    .iter()
+                    .filter_map(|value| match &value.value {
+                        Some(ProtoValue::KvlistValue(map)) => Some(map.values.as_slice()),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            for values in values {
+                walk_attributes(values, visit);
+            }
+        }
+    }
+
+    fn prohibited_keys(attributes: &[KeyValue]) -> Vec<String> {
+        let mut keys = Vec::new();
+        walk_attributes(attributes, &mut |attribute| {
+            if prohibited(&attribute.key) {
+                keys.push(attribute.key.clone());
+            }
+        });
+        keys
+    }
+
+    fn string_values(attributes: &[KeyValue]) -> Vec<String> {
+        let mut values = Vec::new();
+        walk_attributes(attributes, &mut |attribute| {
+            if let Some(ProtoValue::StringValue(value)) = attribute
+                .value
+                .as_ref()
+                .and_then(|value| value.value.as_ref())
+            {
+                values.push(value.clone());
+            }
+        });
+        values
+    }
+
+    pub(super) fn assert_private_requests(receiver: &Receiver, forbidden_values: &[&str]) {
+        for (head, body) in receiver.requests() {
+            for needle in forbidden_values {
+                assert!(
+                    !head.contains(&needle.to_lowercase()),
+                    "{needle} in headers"
+                );
+            }
+            let request = ExportLogsServiceRequest::decode(body.as_slice()).unwrap();
+            for resource in request.resource_logs {
+                let resource_attributes = resource.resource.unwrap_or_default().attributes;
+                let records = resource
+                    .scope_logs
+                    .into_iter()
+                    .flat_map(|scope| scope.log_records);
+                for attributes in std::iter::once(resource_attributes)
+                    .chain(records.map(|record| record.attributes))
+                {
+                    assert_eq!(prohibited_keys(&attributes), Vec::<String>::new());
+                    for value in string_values(&attributes) {
+                        for needle in forbidden_values {
+                            assert!(!value.contains(needle), "{needle} in {value}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn assert_private_checkpoint(session: &Session, forbidden_values: &[&str]) {
+        let Ok(raw) = fs::read_to_string(session.state_file()) else {
+            return;
+        };
+        let state: Value = serde_json::from_str(&raw).unwrap();
+        let keys = |value: &Value| {
+            let mut keys: Vec<_> = value.as_object().unwrap().keys().cloned().collect();
+            keys.sort();
+            keys
+        };
+        assert_eq!(
+            keys(&state),
+            ["binding", "main", "not_before_unix_ms", "subagents"]
+        );
+        assert_eq!(keys(&state["binding"]), ["repository", "user", "workspace"]);
+        let cursors =
+            std::iter::once(&state["main"]).chain(state["subagents"].as_object().unwrap().values());
+        for cursor in cursors {
+            assert_eq!(keys(cursor), ["offset", "tail"]);
+            assert!(cursor["offset"].is_u64() && cursor["tail"].is_u64());
+        }
+        for agent_id in state["subagents"].as_object().unwrap().keys() {
+            assert!(export::token_field(agent_id).is_some());
+        }
+        for needle in forbidden_values.iter().chain([&BEARER, &"transcripts"]) {
+            assert!(!raw.contains(needle), "{needle} in the checkpoint");
+        }
+    }
+
+    fn assert_private_fixture_value(location: &str, value: &Value) {
+        match value {
+            Value::Object(map) => {
+                for (key, value) in map {
+                    let location = format!("{location}.{key}");
+                    assert!(
+                        !PROHIBITED_PRICING_FIELDS.contains(&key.as_str()),
+                        "{location}"
+                    );
+                    if let (true, Value::Object(input)) =
+                        (TOOL_INPUT_FIELDS.contains(&key.as_str()), value)
+                    {
+                        assert!(
+                            input
+                                .keys()
+                                .all(|key| ALLOWED_TOOL_INPUT_FIELDS.contains(&key.as_str())),
+                            "{location}"
+                        );
+                    } else if PROHIBITED_FIELDS.contains(&key.as_str()) {
+                        if let Value::String(text) = value {
+                            assert!(
+                                SCRUB_PLACEHOLDERS.contains(&text.as_str()),
+                                "{location} holds {text:?}"
+                            );
+                        }
+                    }
+                    assert_private_fixture_value(&location, value);
+                }
+            }
+            Value::Array(values) => {
+                for (index, value) in values.iter().enumerate() {
+                    assert_private_fixture_value(&format!("{location}[{index}]"), value);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn fixture_files(dir: &Path, files: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                fixture_files(&path, files);
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension == "jsonl" || extension == "json")
+            {
+                files.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn the_privacy_check_flags_prohibited_fields_at_any_depth_and_accepts_identifiers() {
+        let attributes = vec![
+            export::text("claude_code.prompt.id", "prompt-1".to_string()),
+            export::text("claude_code.message.content", SENTINEL.to_string()),
+            export::list(
+                "claude_code.tool_uses",
+                vec![vec![export::text("command", SENTINEL.to_string())]],
+            ),
+            export::text("claude_code.session.end_reason", "clear".to_string()),
+        ];
+        assert_eq!(
+            prohibited_keys(&attributes),
+            ["claude_code.message.content", "command"]
+        );
+        assert_eq!(
+            string_values(&attributes)
+                .iter()
+                .filter(|value| value.as_str() == SENTINEL)
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn every_fixture_omits_prohibited_fields_or_holds_the_scrub_placeholder() {
+        let mut files = Vec::new();
+        fixture_files(&fixture(""), &mut files);
+        let mut checked = 0;
+        for path in &files {
+            let raw = fs::read_to_string(path).unwrap();
+            let documents: Vec<&str> = if path.extension().is_some_and(|ext| ext == "json") {
+                vec![raw.as_str()]
+            } else {
+                raw.lines().collect()
+            };
+            for (index, document) in documents.into_iter().enumerate() {
+                let location = format!("{}:{}", path.display(), index + 1);
+                match serde_json::from_str::<Value>(document) {
+                    Ok(value) => {
+                        assert_private_fixture_value(&location, &value);
+                        checked += 1;
+                    }
+                    Err(_) => assert!(
+                        path.file_name()
+                            .unwrap()
+                            .to_string_lossy()
+                            .starts_with("torn_"),
+                        "{location} is not JSON"
+                    ),
+                }
+            }
+        }
+        assert!(
+            files.len() > 20 && checked > 100,
+            "{} {checked}",
+            files.len()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sensitive_content_never_leaves_the_client_or_reaches_state() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = Session::new();
+        let collector = session.collector(&receiver);
+        session
+            .hook(&collector, "UserPromptSubmit", &json!({"prompt": SENTINEL}))
+            .await;
+        append(
+            &session.transcript,
+            &json!({"type": "user", "timestamp": now_rfc3339(), "cwd": format!("/home/{SENTINEL}"),
+                    "promptId": format!("{SENTINEL}-prompt"),
+                    "message": {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "toolu_1", "content": SENTINEL, "is_error": true}]}})
+            .to_string(),
+        );
+        append(
+            &session.transcript,
+            &json!({"type": "assistant", "timestamp": now_rfc3339(), "requestId": "req.1",
+                    "message": {"id": "msg_1", "model": "claude-opus-4-6[1m]", "stop_reason": "tool_use",
+                                "content": [{"type": "tool_use", "id": "toolu_2", "name": "Bash",
+                                             "input": {"command": SENTINEL, "skill": SENTINEL}}],
+                                "usage": {"input_tokens": 1}}})
+            .to_string(),
+        );
+        append(
+            &session.transcript,
+            &json!({"type": "assistant", "timestamp": now_rfc3339(),
+                    "message": {"id": format!("/etc/{SENTINEL}"), "model": format!("{SENTINEL} model"),
+                                "usage": {"input_tokens": 1}}})
+            .to_string(),
+        );
+        session
+            .hook(
+                &collector,
+                "PostToolUseFailure",
+                &json!({"tool_name": "Bash", "tool_use_id": "toolu_1",
+                        "tool_input": {"command": SENTINEL}, "tool_response": SENTINEL,
+                        "error": SENTINEL, "agent_type": format!("/tmp/{SENTINEL}")}),
+            )
+            .await;
+        session.hook(&collector, "Stop", &json!({})).await;
+
+        let usage = receiver.events(USAGE_EVENT);
+        assert_eq!(usage.len(), 2);
+        assert_eq!(
+            text(&usage[0], "claude_code.model").as_deref(),
+            Some("claude-opus-4-6[1m]")
+        );
+        assert_eq!(text(&usage[0], "claude_code.request.id"), None);
+        assert_eq!(text(&usage[1], "claude_code.model"), None);
+        assert_eq!(text(&usage[1], "claude_code.message.id"), None);
+        let user = receiver.events(USER_EVENT);
+        assert_eq!(user.len(), 1);
+        assert_eq!(text(&user[0], "claude_code.prompt.id"), None);
+        let project = session.project.to_str().unwrap();
+        let forbidden = [SENTINEL, "/home", "/etc", "/tmp", project];
+        assert_private_requests(&receiver, &forbidden);
+        assert_private_checkpoint(&session, &forbidden);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&session.state_file()), 0o600);
+            assert_eq!(mode(session.state_file().parent().unwrap()), 0o700);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prompt_ids_and_other_legitimate_metadata_pass_the_privacy_check() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = Session::new();
+        let collector = session.collector(&receiver);
+        session
+            .hook(
+                &collector,
+                "SessionStart",
+                &json!({"source": "startup", "model": "claude-opus-5-5"}),
+            )
+            .await;
+        let prompt_id = uuid::Uuid::new_v4().to_string();
+        append(
+            &session.transcript,
+            &json!({"type": "user", "uuid": uuid::Uuid::new_v4().to_string(),
+                    "timestamp": now_rfc3339(), "promptId": prompt_id,
+                    "permissionDecision": {"decision": "deny", "source": "user",
+                                           "reasonType": "user"},
+                    "message": {"role": "user", "content": "scrubbed"}})
+            .to_string(),
+        );
+        session
+            .hook(
+                &collector,
+                "UserPromptSubmit",
+                &json!({"prompt_id": "prompt-1", "permission_mode": "default"}),
+            )
+            .await;
+        session
+            .hook(&collector, "SessionEnd", &json!({"reason": "clear"}))
+            .await;
+
+        assert_eq!(
+            text(&receiver.events(USER_EVENT)[0], "claude_code.prompt.id"),
+            Some(prompt_id)
+        );
+        assert_eq!(
+            text(
+                &lifecycle_for(&receiver, "UserPromptSubmit")[0],
+                "claude_code.prompt.id"
+            )
+            .as_deref(),
+            Some("prompt-1")
+        );
+        assert_eq!(
+            text(
+                &lifecycle_for(&receiver, "SessionEnd")[0],
+                "claude_code.session.end_reason"
+            )
+            .as_deref(),
+            Some("clear")
+        );
+        assert_private_requests(&receiver, &[SENTINEL]);
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn api_failure_details_and_assistant_messages_never_leave_the_client() {
@@ -1919,13 +2225,8 @@ mod privacy {
             .as_deref(),
             Some("rate_limit")
         );
-        for (_, body) in receiver.requests() {
-            assert!(!body
-                .windows(SENTINEL.len())
-                .any(|window| window == SENTINEL.as_bytes()));
-        }
-        let state = fs::read_to_string(session.state_file()).unwrap();
-        assert!(!state.contains(SENTINEL));
+        assert_private_requests(&receiver, &[SENTINEL]);
+        assert_private_checkpoint(&session, &[SENTINEL]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1950,13 +2251,8 @@ mod privacy {
         }
 
         assert_eq!(lifecycle_for(&receiver, "PermissionDenied").len(), 2);
-        for (_, body) in receiver.requests() {
-            assert!(!body
-                .windows(SENTINEL.len())
-                .any(|window| window == SENTINEL.as_bytes()));
-        }
-        let state = fs::read_to_string(session.state_file()).unwrap();
-        assert!(!state.contains(SENTINEL));
+        assert_private_requests(&receiver, &[SENTINEL]);
+        assert_private_checkpoint(&session, &[SENTINEL]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2000,13 +2296,8 @@ mod privacy {
 
         assert_eq!(receiver.events(COMPACTION_EVENT).len(), 1);
         assert_eq!(receiver.events(USER_EVENT).len(), 1);
-        for (_, body) in receiver.requests() {
-            assert!(!body
-                .windows(SENTINEL.len())
-                .any(|window| window == SENTINEL.as_bytes()));
-        }
-        let state = fs::read_to_string(session.state_file()).unwrap();
-        assert!(!state.contains(SENTINEL));
+        assert_private_requests(&receiver, &[SENTINEL]);
+        assert_private_checkpoint(&session, &[SENTINEL]);
     }
 }
 
@@ -2931,6 +3222,552 @@ mod pricing_metadata {
         assert_eq!(
             fields(&lifecycle_for(&receiver, "Stop")[0]),
             (None, None, None, None)
+        );
+    }
+}
+
+mod regressions {
+    use super::*;
+
+    const SESSION_END_HOOK_TIMEOUT: Duration = Duration::from_millis(1500);
+
+    const LIFECYCLE_TEXT_KEYS: [&str; 12] = [
+        "claude_code.session.source",
+        "claude_code.model",
+        "claude_code.session.end_reason",
+        "claude_code.error.type",
+        "claude_code.permission_mode",
+        "claude_code.prompt.id",
+        "claude_code.effort.level",
+        "claude_code.model_switch.from_model",
+        "claude_code.model_switch.to_model",
+        "claude_code.model_switch.requested_model",
+        "claude_code.model_switch.source",
+        "claude_code.compaction.trigger",
+    ];
+    const LIFECYCLE_TYPED_KEYS: [&str; 4] = [
+        "claude_code.session.seconds_since_last_response",
+        "claude_code.context.tokens",
+        "claude_code.prompt_cache.likely_expired",
+        "claude_code.prompt_cache.warm",
+    ];
+    const TRANSCRIPT_KEYS: [&str; 18] = [
+        "claude_code.version",
+        "claude_code.requested_model",
+        "claude_code.effort",
+        "claude_code.usage.service_tier",
+        "claude_code.usage.speed",
+        "claude_code.usage.inference_geo",
+        "claude_code.usage.server_tool_use.web_search_requests",
+        "claude_code.usage.server_tool_use.web_fetch_requests",
+        "claude_code.usage.output_tokens_details.thinking_tokens",
+        "claude_code.permission.decision",
+        "claude_code.permission.source",
+        "claude_code.permission.reason_type",
+        "claude_code.tool.denial_kind",
+        "claude_code.compaction.trigger",
+        "claude_code.compaction.pre_tokens",
+        "claude_code.compaction.duration_ms",
+        "claude_code.turn.duration_ms",
+        "claude_code.turn.message_count",
+    ];
+    const NEW_EVENTS: [&str; 7] = [
+        "SessionStart",
+        "PermissionDenied",
+        "PostModelSwitch",
+        "PreCompact",
+        "PostCompact",
+        "StopFailure",
+        "SessionEnd",
+    ];
+
+    fn wrong_texts() -> [Value; 8] {
+        [
+            json!(1),
+            json!(1.5),
+            json!(true),
+            json!(null),
+            json!({}),
+            json!(["high"]),
+            json!(""),
+            json!("two words"),
+        ]
+    }
+
+    fn wrong_counts() -> [Value; 8] {
+        [
+            json!("5"),
+            json!(-1),
+            json!(1.5),
+            json!(true),
+            json!(null),
+            json!({}),
+            json!([1]),
+            json!(""),
+        ]
+    }
+
+    fn wrong_flags() -> [Value; 8] {
+        [
+            json!("true"),
+            json!(1),
+            json!(0),
+            json!(null),
+            json!({}),
+            json!([true]),
+            json!(""),
+            json!("false"),
+        ]
+    }
+
+    fn valid_payload(event: &str) -> Value {
+        match event {
+            "SessionStart" => json!({"source": "resume", "model": "claude-opus-5-5",
+                                     "seconds_since_last_response": 30, "context_tokens": 1000,
+                                     "prompt_cache_likely_expired": false}),
+            "PermissionDenied" => json!({"tool_name": "Bash", "tool_use_id": "toolu_1",
+                                         "permission_mode": "auto", "prompt_id": "prompt-1"}),
+            "PostModelSwitch" => json!({"from_model": "claude-opus-5-5",
+                                        "to_model": "claude-sonnet-5-5", "source": "command",
+                                        "context_tokens": 1000, "prompt_cache_warm": true}),
+            "PreCompact" | "PostCompact" => json!({"trigger": "manual"}),
+            "StopFailure" => json!({"error": "rate_limit"}),
+            "SessionEnd" => json!({"reason": "clear"}),
+            _ => json!({}),
+        }
+    }
+
+    fn enriched_assistant(message_id: &str, iterations: usize) -> String {
+        let iteration = json!({"type": "message", "input_tokens": 1, "output_tokens": 1,
+                               "cache_creation": {"ephemeral_5m_input_tokens": 0,
+                                                  "ephemeral_1h_input_tokens": 1}});
+        json!({"type": "assistant", "uuid": uuid::Uuid::new_v4().to_string(),
+               "timestamp": now_rfc3339(), "version": "2.1.309",
+               "requestedModel": "claude-opus-5-5", "effort": "high",
+               "message": {"id": message_id, "model": "claude-opus-5-5",
+                           "usage": {"input_tokens": 1, "output_tokens": 1,
+                                     "service_tier": "standard", "speed": "standard",
+                                     "inference_geo": "global",
+                                     "server_tool_use": {"web_search_requests": 1,
+                                                         "web_fetch_requests": 0},
+                                     "output_tokens_details": {"thinking_tokens": 1},
+                                     "iterations": vec![iteration; iterations]}}})
+        .to_string()
+    }
+
+    fn permission_user() -> String {
+        json!({"type": "user", "uuid": uuid::Uuid::new_v4().to_string(),
+               "timestamp": now_rfc3339(), "version": "2.1.309",
+               "permissionDecision": {"decision": "deny", "source": "user", "reasonType": "user"},
+               "toolDenialKind": "user_rejected",
+               "message": {"role": "user", "content": "scrubbed"}})
+        .to_string()
+    }
+
+    fn enriched_records(index: usize) -> [String; 4] {
+        [
+            enriched_assistant(&format!("msg_{index}"), 3),
+            system_record(
+                "compact_boundary",
+                &json!({"compactMetadata": {"trigger": "auto", "preTokens": 1000,
+                                            "durationMs": 50}}),
+            ),
+            system_record(
+                "turn_duration",
+                &json!({"durationMs": 900, "messageCount": 4}),
+            ),
+            permission_user(),
+        ]
+    }
+
+    fn transcript_observations(receiver: &Receiver) -> Vec<LogRecord> {
+        receiver
+            .records()
+            .into_iter()
+            .filter(|record| record.event_name != LIFECYCLE_EVENT)
+            .collect()
+    }
+
+    #[test]
+    fn lock_and_export_budgets_fit_within_the_session_end_hook_timeout_with_margin() {
+        let margin = Duration::from_millis(250);
+        assert!(LOCK_TIMEOUT + EXPORT_BUDGET + margin <= SESSION_END_HOOK_TIMEOUT);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_session_start_compaction_and_drain_hooks_export_each_observation_once() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = Arc::new(Session::new());
+        session
+            .hook(
+                &session.collector(&receiver),
+                "SessionStart",
+                &json!({"source": "startup"}),
+            )
+            .await;
+        let baseline = session.state().unwrap();
+        let mut appended = 0;
+        for index in 0..4 {
+            for line in enriched_records(index) {
+                append(&session.transcript, &line);
+                appended += 1;
+            }
+        }
+
+        let events = [
+            "SessionStart",
+            "PreCompact",
+            "PostCompact",
+            "Stop",
+            "SessionStart",
+            "UserPromptSubmit",
+            "PostCompact",
+            "SubagentStop",
+        ];
+        let mut tasks = Vec::new();
+        for event in events {
+            let session = Arc::clone(&session);
+            let endpoint = receiver.endpoint;
+            tasks.push(tokio::spawn(async move {
+                let collector = Collector {
+                    client: loopback_client(),
+                    state_root: session.state_root.clone(),
+                    logs_endpoint: endpoint,
+                    authorize: async |_: &Path| Ok(authorization_for(REPOSITORY)),
+                };
+                session
+                    .hook(
+                        &collector,
+                        event,
+                        &json!({"source": "resume", "trigger": "auto"}),
+                    )
+                    .await;
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap();
+        }
+        session
+            .hook(
+                &session.collector(&receiver),
+                "PostCompact",
+                &json!({"trigger": "auto"}),
+            )
+            .await;
+
+        let state = session.state().expect("state stays valid JSON");
+        assert_eq!(state.not_before_unix_ms, baseline.not_before_unix_ms);
+        assert_eq!(
+            state.main.offset,
+            fs::metadata(&session.transcript).unwrap().len()
+        );
+        let observations = transcript_observations(&receiver);
+        assert_eq!(observations.len(), appended, "no observation is lost");
+        assert_eq!(
+            ids(&observations).len(),
+            appended,
+            "no observation is exported twice"
+        );
+        assert_eq!(receiver.events(COMPACTION_EVENT).len(), 4);
+        assert_eq!(receiver.events(TURN_DURATION_EVENT).len(), 4);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_new_lifecycle_field_with_a_wrong_type_is_omitted() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = Session::new();
+        let collector = session.collector(&receiver);
+        for (index, ((text_value, count), flag_value)) in wrong_texts()
+            .into_iter()
+            .zip(wrong_counts())
+            .zip(wrong_flags())
+            .enumerate()
+        {
+            let effort = if index.is_multiple_of(2) {
+                json!({"level": text_value})
+            } else {
+                text_value.clone()
+            };
+            let payloads = [
+                (
+                    "SessionStart",
+                    json!({"source": text_value, "model": text_value,
+                           "seconds_since_last_response": count, "context_tokens": count,
+                           "prompt_cache_likely_expired": flag_value,
+                           "permission_mode": text_value, "prompt_id": text_value,
+                           "effort": effort}),
+                ),
+                (
+                    "PostModelSwitch",
+                    json!({"from_model": text_value, "to_model": text_value,
+                           "requested_model": text_value, "source": text_value,
+                           "context_tokens": count, "prompt_cache_warm": flag_value}),
+                ),
+                (
+                    "PermissionDenied",
+                    json!({"permission_mode": text_value, "prompt_id": text_value}),
+                ),
+                ("PreCompact", json!({"trigger": text_value})),
+                ("PostCompact", json!({"trigger": text_value})),
+                ("StopFailure", json!({"error": text_value})),
+                ("SessionEnd", json!({"reason": text_value})),
+            ];
+            for (event, payload) in payloads {
+                session.hook(&collector, event, &payload).await;
+            }
+        }
+
+        let lifecycle = receiver.events(LIFECYCLE_EVENT);
+        assert_eq!(
+            lifecycle.len(),
+            8 * 7,
+            "a wrong field never drops the record"
+        );
+        for record in &lifecycle {
+            for key in LIFECYCLE_TEXT_KEYS.iter().chain(&LIFECYCLE_TYPED_KEYS) {
+                assert_eq!(attribute(record, key), None, "{key}");
+            }
+        }
+    }
+
+    fn wrong_transcript_records(index: usize, text_value: &Value, count: &Value) -> [String; 4] {
+        let nested = |object: Value| {
+            if index.is_multiple_of(2) {
+                object
+            } else {
+                text_value.clone()
+            }
+        };
+        let record = |kind: &str, extra: Value| {
+            let mut record = json!({"type": kind, "uuid": uuid::Uuid::new_v4().to_string(),
+                                    "timestamp": now_rfc3339(), "version": text_value});
+            for (key, value) in extra.as_object().into_iter().flatten() {
+                record[key] = value.clone();
+            }
+            record.to_string()
+        };
+        [
+            record(
+                "assistant",
+                json!({"requestedModel": text_value, "effort": text_value,
+                       "message": {"id": format!("msg_{index}"), "usage": {
+                           "input_tokens": 1, "service_tier": text_value,
+                           "speed": text_value, "inference_geo": text_value,
+                           "server_tool_use": nested(json!({"web_search_requests": count,
+                                                            "web_fetch_requests": count})),
+                           "output_tokens_details": nested(json!({"thinking_tokens": count})),
+                           "iterations": [{"input_tokens": 1, "cache_creation": nested(
+                               json!({"ephemeral_5m_input_tokens": count,
+                                      "ephemeral_1h_input_tokens": count}))}]}}}),
+            ),
+            record(
+                "user",
+                json!({"permissionDecision": nested(json!({"decision": text_value,
+                                                           "source": text_value,
+                                                           "reasonType": text_value})),
+                       "toolDenialKind": text_value,
+                       "message": {"role": "user", "content": "scrubbed"}}),
+            ),
+            record(
+                "system",
+                json!({"subtype": "compact_boundary",
+                       "compactMetadata": nested(json!({"trigger": text_value,
+                                                        "preTokens": count,
+                                                        "durationMs": count}))}),
+            ),
+            record(
+                "system",
+                json!({"subtype": "turn_duration", "durationMs": count, "messageCount": count}),
+            ),
+        ]
+    }
+
+    #[test]
+    fn every_new_transcript_field_with_a_wrong_type_is_omitted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wrong.jsonl");
+        for (index, (text_value, count)) in
+            wrong_texts().into_iter().zip(wrong_counts()).enumerate()
+        {
+            for line in wrong_transcript_records(index, &text_value, &count) {
+                append(&path, &line);
+            }
+        }
+
+        let (records, _) = read_records(
+            &path,
+            &binding(REPOSITORY, "workspace-1", "user-1"),
+            Cursor::default(),
+        );
+        assert_eq!(records.len(), 8 * 4, "a wrong field never drops the record");
+        for record in &records {
+            assert!(text(record, "claude_code.record.uuid").is_some());
+            for key in TRANSCRIPT_KEYS {
+                assert_eq!(attribute(record, key), None, "{key}");
+            }
+            for iteration in entries(record, "claude_code.usage.iterations") {
+                assert_eq!(entry(iteration, "ephemeral_5m_input_tokens"), None);
+                assert_eq!(entry(iteration, "ephemeral_1h_input_tokens"), None);
+                assert_eq!(entry_number(iteration, "input_tokens"), 1);
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unauthorized_sessions_export_nothing_and_keep_no_state_for_every_new_event() {
+        for event in NEW_EVENTS {
+            let receiver = Receiver::start(Reply::Ok).await;
+            let session = Session::new();
+            for line in enriched_records(0) {
+                append(&session.transcript, &line);
+            }
+            session
+                .hook(&session.denied(&receiver), event, &valid_payload(event))
+                .await;
+            assert!(receiver.requests().is_empty(), "{event}");
+            assert!(!session.state_root.exists(), "{event} creates no files");
+
+            session
+                .hook(
+                    &session.collector(&receiver),
+                    "SessionStart",
+                    &json!({"source": "startup"}),
+                )
+                .await;
+            assert!(session.state().is_some(), "{event}");
+            for line in enriched_records(1) {
+                append(&session.transcript, &line);
+            }
+            let exported = receiver.requests().len();
+            session
+                .hook(&session.denied(&receiver), event, &valid_payload(event))
+                .await;
+            assert_eq!(receiver.requests().len(), exported, "{event}");
+            assert!(
+                session.state().is_none(),
+                "{event} invalidates the checkpoint"
+            );
+
+            session
+                .hook(&session.collector(&receiver), "Stop", &json!({}))
+                .await;
+            assert!(
+                transcript_observations(&receiver).is_empty(),
+                "{event}: records written before the denial are never exported"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retransmitted_enriched_observations_keep_their_identity() {
+        let failing = Receiver::start(Reply::Status500).await;
+        let partial = Receiver::start(Reply::PartialReject).await;
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = Session::new();
+        session
+            .hook(
+                &session.collector(&receiver),
+                "SessionStart",
+                &json!({"source": "startup"}),
+            )
+            .await;
+        let baseline = session.state().unwrap();
+        let verified = fs::read_to_string(fixture("verified/compaction.jsonl")).unwrap();
+        for line in verified.lines() {
+            let mut record: Value = serde_json::from_str(line).unwrap();
+            record["timestamp"] = json!(now_rfc3339());
+            append(&session.transcript, &record.to_string());
+        }
+        append(&session.transcript, &permission_user());
+
+        let trigger = json!({"trigger": "auto"});
+        session
+            .hook(&session.collector(&failing), "PostCompact", &trigger)
+            .await;
+        assert_eq!(session.state().unwrap(), baseline);
+        session
+            .hook(&session.collector(&partial), "PostCompact", &trigger)
+            .await;
+        assert_eq!(session.state().unwrap(), baseline);
+        session
+            .hook(&session.collector(&receiver), "PostCompact", &trigger)
+            .await;
+        session
+            .hook(&session.collector(&receiver), "PostCompact", &trigger)
+            .await;
+
+        let delivered = transcript_observations(&receiver);
+        assert_eq!(
+            delivered
+                .iter()
+                .map(|record| record.event_name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                USAGE_EVENT,
+                COMPACTION_EVENT,
+                USER_EVENT,
+                TURN_DURATION_EVENT,
+                USER_EVENT
+            ],
+            "delivered exactly once"
+        );
+        assert_eq!(ids(&delivered), ids(&transcript_observations(&failing)));
+        assert_eq!(ids(&delivered), ids(&transcript_observations(&partial)));
+        assert!(session.state().unwrap().main.offset > baseline.main.offset);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn enriched_observations_stay_within_the_request_and_record_budgets() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = Session::new();
+        let collector = session.collector(&receiver);
+        session
+            .hook(&collector, "SessionStart", &json!({"source": "startup"}))
+            .await;
+        let mut appended = 0;
+        for index in 0..4 {
+            append(
+                &session.transcript,
+                &enriched_assistant(&format!("large_{index}"), 1_500),
+            );
+            appended += 1;
+        }
+        for index in 0..MAX_RECORDS_PER_EXPORT / 2 {
+            for line in enriched_records(index) {
+                append(&session.transcript, &line);
+                appended += 1;
+            }
+        }
+
+        for event in [
+            "PostCompact",
+            "Stop",
+            "PostCompact",
+            "Stop",
+            "PostCompact",
+            "Stop",
+        ] {
+            session
+                .hook(&collector, event, &json!({"trigger": "auto"}))
+                .await;
+        }
+        for (_, body) in receiver.requests() {
+            assert!(body.len() <= MAX_REQUEST_BYTES, "{} bytes", body.len());
+            let request = ExportLogsServiceRequest::decode(body.as_slice()).unwrap();
+            assert!(
+                request.resource_logs[0].scope_logs[0].log_records.len() <= MAX_RECORDS_PER_EXPORT
+            );
+        }
+        let observations = transcript_observations(&receiver);
+        assert_eq!(observations.len(), appended, "no valid record is lost");
+        assert_eq!(ids(&observations).len(), appended);
+        assert!(
+            receiver.requests().len() > 3,
+            "large windows span several hooks"
+        );
+        assert_eq!(
+            session.state().unwrap().main.offset,
+            fs::metadata(&session.transcript).unwrap().len()
         );
     }
 }

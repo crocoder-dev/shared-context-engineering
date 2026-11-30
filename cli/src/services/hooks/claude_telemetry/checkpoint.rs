@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use super::error::CheckpointError;
 
-pub(super) const LOCK_TIMEOUT: Duration = Duration::from_secs(1);
+pub(super) const LOCK_TIMEOUT: Duration = Duration::from_millis(100);
 pub(super) const MAX_SUBAGENTS: usize = 128;
 const STATE_MAX_BYTES: u64 = 64 * 1024;
 const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(10);
