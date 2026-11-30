@@ -528,6 +528,7 @@ mod telemetry_golden {
             value
         };
         let payloads = [
+            base("SessionStart"),
             base("UserPromptSubmit"),
             tool("PreToolUse"),
             tool("PostToolUse"),
@@ -615,7 +616,7 @@ mod telemetry_golden {
         assert_eq!(off, failed);
         assert_eq!(off, offline);
         assert_eq!(off, rebinding);
-        assert_eq!(exported_requests, 6);
+        assert_eq!(exported_requests, 7);
         assert_eq!(ok.records().len(), exported_requests);
         assert_eq!(rebound_receiver.records().len(), exported_requests);
         assert!(!failing.requests().is_empty());

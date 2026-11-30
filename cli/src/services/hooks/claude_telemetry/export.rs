@@ -27,6 +27,7 @@ const SERVICE_NAME: &str = "sce";
 const PROTOBUF: &str = "application/x-protobuf";
 const TOKEN_MAX_LEN: usize = 128;
 const NAME_MAX_LEN: usize = 200;
+const VERSION_MAX_LEN: usize = 64;
 const ID_DOMAIN: &[u8] = b"sce.claude_code.observation.v1";
 
 pub(super) struct Scope<'a> {
@@ -158,6 +159,13 @@ pub(super) fn name_field(value: &str) -> Option<String> {
                 b'_' | b'-' | b'.' | b':' | b'@' | b'<' | b'>' | b'[' | b']'
             )
     })
+}
+
+pub(super) fn version_field(value: &str) -> Option<String> {
+    restricted(value, VERSION_MAX_LEN, |byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'+')
+    })
+    .filter(|version| version.as_bytes()[0].is_ascii_digit())
 }
 
 fn restricted(value: &str, max_len: usize, allowed: impl Fn(u8) -> bool) -> Option<String> {

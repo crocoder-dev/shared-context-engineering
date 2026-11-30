@@ -16,7 +16,7 @@ use crate::services::hooks::claude_transcript::{
 use super::checkpoint::Cursor;
 use super::export::{
     boolean, encoded_size, int, int_value, key_value, list, name_field, text, token_field,
-    uuid_field, FieldRule, Scope,
+    uuid_field, version_field, FieldRule, Scope,
 };
 
 pub(super) const USAGE_EVENT: &str = "claude_code.model_usage";
@@ -202,6 +202,7 @@ fn observation(
         ("claude_code.record.parent_uuid", "parentUuid", uuid_field),
         ("claude_code.prompt.id", "promptId", uuid_field),
         ("claude_code.request.id", "requestId", token_field),
+        ("claude_code.version", "version", version_field),
     ] {
         if let Some(value) = string(record, name).and_then(parse) {
             attributes.push(text(key, value));

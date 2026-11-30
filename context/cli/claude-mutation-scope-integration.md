@@ -250,4 +250,4 @@ durable-completion classification, and empty-stdout semantics. The adapter also 
 
 ## Telemetry observation
 
-`config/pkl/renderers/claude-content.pkl` also registers `SubagentStart` on the mutation-scope hook command. After the unchanged mutation-scope decision and output are fixed, the command runs the fail-open Claude telemetry observation (`claude_telemetry::observe_hook` with `managed_collector()`). Mutation decisions, stdout, stderr, and exit status do not depend on telemetry. See [Claude telemetry](claude-telemetry.md).
+`config/pkl/renderers/claude-content.pkl` also registers `SessionStart` (as a separate matcher group beside `sce hooks claude-model-state`) and `SubagentStart` on the mutation-scope hook command. The adapter returns empty output for both events. After the unchanged mutation-scope decision and output are fixed, the command runs the fail-open Claude telemetry observation (`claude_telemetry::observe_hook` with `managed_collector()`). Mutation decisions, stdout, stderr, and exit status do not depend on telemetry. See [Claude telemetry](claude-telemetry.md).

@@ -1562,3 +1562,357 @@ async fn session_end_removes_state_and_unobserved_events_send_nothing() {
     assert!(session.state().is_none());
     assert_eq!(receiver.records().len(), 3);
 }
+
+fn lifecycle_for(receiver: &Receiver, event: &str) -> Vec<LogRecord> {
+    receiver
+        .events(LIFECYCLE_EVENT)
+        .into_iter()
+        .filter(|record| text(record, "claude_code.hook.event").as_deref() == Some(event))
+        .collect()
+}
+
+fn message_ids(receiver: &Receiver) -> Vec<String> {
+    receiver
+        .events(USAGE_EVENT)
+        .iter()
+        .filter_map(|record| text(record, "claude_code.message.id"))
+        .collect()
+}
+
+mod session_lifecycle {
+    use super::*;
+
+    fn future_assistant(message_id: &str) -> String {
+        let mut record = serde_json::from_str::<Value>(&assistant(message_id, 1, 1)).unwrap();
+        record["timestamp"] = json!((chrono::Utc::now() + chrono::Duration::hours(1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+        record.to_string()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fresh_session_with_a_missing_transcript_exports_only_later_records() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = Session::new();
+        let collector = session.collector(&receiver);
+        session
+            .hook(
+                &collector,
+                "SessionStart",
+                &json!({"source": "startup", "model": "claude-opus-4-6[1m]"}),
+            )
+            .await;
+        assert!(!session.transcript.exists());
+        assert_eq!(session.state().unwrap().main, Cursor::default());
+        assert!(receiver.events(USAGE_EVENT).is_empty());
+
+        append(&session.transcript, &assistant("msg_1", 1, 1));
+        session.hook(&collector, "Stop", &json!({})).await;
+
+        assert_eq!(message_ids(&receiver), ["msg_1"]);
+        let start = lifecycle_for(&receiver, "SessionStart");
+        assert_eq!(start.len(), 1);
+        assert_eq!(
+            text(&start[0], "claude_code.session.source").as_deref(),
+            Some("startup")
+        );
+        assert_eq!(
+            text(&start[0], "claude_code.model").as_deref(),
+            Some("claude-opus-4-6[1m]")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resumed_and_forked_transcripts_start_after_their_existing_records() {
+        for source in ["resume", "fork"] {
+            let receiver = Receiver::start(Reply::Ok).await;
+            let session = Session::new();
+            let collector = session.collector(&receiver);
+            append(&session.transcript, &future_assistant("msg_prior"));
+            let prior = fs::metadata(&session.transcript).unwrap().len();
+
+            session
+                .hook(&collector, "SessionStart", &json!({"source": source}))
+                .await;
+            assert_eq!(session.state().unwrap().main.offset, prior, "{source}");
+            assert!(receiver.events(USAGE_EVENT).is_empty(), "{source}");
+
+            append(&session.transcript, &assistant("msg_after", 1, 1));
+            session.hook(&collector, "Stop", &json!({})).await;
+            assert_eq!(message_ids(&receiver), ["msg_after"], "{source}");
+            assert_eq!(
+                text(
+                    &lifecycle_for(&receiver, "SessionStart")[0],
+                    "claude_code.session.source"
+                )
+                .as_deref(),
+                Some(source)
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_repeated_session_start_keeps_the_checkpoint_and_its_pending_records() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = Session::new();
+        let collector = session.collector(&receiver);
+        session
+            .hook(&collector, "SessionStart", &json!({"source": "startup"}))
+            .await;
+        let checkpoint = fs::read(session.state_file()).unwrap();
+        append(&session.transcript, &assistant("msg_pending", 1, 1));
+
+        for source in ["resume", "clear", "compact"] {
+            session
+                .hook(&collector, "SessionStart", &json!({"source": source}))
+                .await;
+            assert_eq!(fs::read(session.state_file()).unwrap(), checkpoint);
+        }
+        assert!(receiver.events(USAGE_EVENT).is_empty());
+
+        session.hook(&collector, "Stop", &json!({})).await;
+        assert_eq!(message_ids(&receiver), ["msg_pending"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unauthorized_session_start_creates_no_files() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = Session::new();
+        session
+            .hook(
+                &session.denied(&receiver),
+                "SessionStart",
+                &json!({"source": "startup"}),
+            )
+            .await;
+        assert!(!session.state_root.exists());
+        assert!(receiver.requests().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_end_without_a_prompt_drains_from_the_baseline_and_removes_state() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = Session::new();
+        let collector = session.collector(&receiver);
+        append(&session.transcript, &future_assistant("msg_prior"));
+        session
+            .hook(&collector, "SessionStart", &json!({"source": "startup"}))
+            .await;
+        append(&session.transcript, &assistant("msg_1", 1, 1));
+
+        session
+            .hook(&collector, "SessionEnd", &json!({"reason": "logout"}))
+            .await;
+
+        assert_eq!(message_ids(&receiver), ["msg_1"]);
+        assert!(!session.state_file().exists());
+        assert_eq!(
+            text(
+                &lifecycle_for(&receiver, "SessionEnd")[0],
+                "claude_code.session.end_reason"
+            )
+            .as_deref(),
+            Some("logout")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_end_without_a_transcript_path_removes_state() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = Session::new();
+        let collector = session.collector(&receiver);
+        session
+            .hook(&collector, "SessionStart", &json!({"source": "startup"}))
+            .await;
+        assert!(session.state_file().exists());
+
+        session
+            .hook(
+                &collector,
+                "SessionEnd",
+                &json!({"transcript_path": null, "reason": "clear"}),
+            )
+            .await;
+
+        assert!(!session.state_file().exists());
+        let end = lifecycle_for(&receiver, "SessionEnd");
+        assert_eq!(end.len(), 1);
+        assert_eq!(
+            text(&end[0], "claude_code.session.end_reason").as_deref(),
+            Some("clear")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn event_fields_are_exported_only_on_their_own_event_and_when_valid() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = Session::new();
+        let collector = session.collector(&receiver);
+        session
+            .hook(
+                &collector,
+                "SessionStart",
+                &json!({"source": "start up", "model": "claude opus"}),
+            )
+            .await;
+        session
+            .hook(
+                &collector,
+                "PostToolUseFailure",
+                &json!({"tool_name": "Bash", "error": "rate_limit"}),
+            )
+            .await;
+        session
+            .hook(
+                &collector,
+                "Stop",
+                &json!({"source": "startup", "reason": "logout", "model": "claude-test-1"}),
+            )
+            .await;
+        session
+            .hook(&collector, "StopFailure", &json!({"error": "rate_limit"}))
+            .await;
+        session
+            .hook(
+                &collector,
+                "StopFailure",
+                &json!({"error": "rate limit: 429 Too Many Requests"}),
+            )
+            .await;
+
+        let keys = [
+            "claude_code.session.source",
+            "claude_code.model",
+            "claude_code.session.end_reason",
+            "claude_code.error.type",
+        ];
+        for event in ["SessionStart", "PostToolUseFailure", "Stop"] {
+            for key in keys {
+                assert_eq!(text(&lifecycle_for(&receiver, event)[0], key), None);
+            }
+        }
+        let failures = lifecycle_for(&receiver, "StopFailure");
+        assert_eq!(
+            text(&failures[0], "claude_code.error.type").as_deref(),
+            Some("rate_limit")
+        );
+        assert_eq!(text(&failures[1], "claude_code.error.type"), None);
+    }
+}
+
+mod claude_version {
+    use super::*;
+
+    fn versioned(version: &Value) -> String {
+        let mut record = serde_json::from_str::<Value>(&assistant("msg_v", 1, 1)).unwrap();
+        if !version.is_null() {
+            record["version"] = version.clone();
+        }
+        record.to_string()
+    }
+
+    #[test]
+    fn transcript_observations_carry_only_a_valid_record_version() {
+        let longest = format!("1{}", "a".repeat(63));
+        let too_long = format!("1{}", "a".repeat(64));
+        let cases = [
+            (json!("2.1.309"), Some("2.1.309")),
+            (json!("2+build.1-rc.2"), Some("2+build.1-rc.2")),
+            (json!(longest), Some(longest.as_str())),
+            (json!(too_long), None),
+            (json!(""), None),
+            (json!("v2.1.309"), None),
+            (json!(".2"), None),
+            (json!("2.1 beta"), None),
+            (json!("2.1/3"), None),
+            (json!("2_1"), None),
+            (json!(2), None),
+            (Value::Null, None),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("versions.jsonl");
+        for (version, _) in &cases {
+            append(&path, &versioned(version));
+        }
+
+        let (usage, _) = read_all(&path);
+        assert_eq!(usage.len(), cases.len());
+        for ((version, expected), record) in cases.iter().zip(&usage) {
+            assert_eq!(
+                text(record, "claude_code.version").as_deref(),
+                *expected,
+                "{version}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lifecycle_records_never_carry_a_version() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = Session::new();
+        let collector = session.collector(&receiver);
+        session
+            .hook(
+                &collector,
+                "SessionStart",
+                &json!({"source": "startup", "version": "2.1.309"}),
+            )
+            .await;
+        append(&session.transcript, &versioned(&json!("2.1.309")));
+        session
+            .hook(&collector, "Stop", &json!({"version": "2.1.309"}))
+            .await;
+
+        for record in receiver.events(LIFECYCLE_EVENT) {
+            assert_eq!(text(&record, "claude_code.version"), None);
+        }
+        assert_eq!(
+            text(&receiver.events(USAGE_EVENT)[0], "claude_code.version").as_deref(),
+            Some("2.1.309")
+        );
+    }
+}
+
+mod privacy {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn api_failure_details_and_assistant_messages_never_leave_the_client() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = Session::new();
+        let collector = session.collector(&receiver);
+        session
+            .hook(&collector, "SessionStart", &json!({"source": "startup"}))
+            .await;
+        session
+            .hook(
+                &collector,
+                "StopFailure",
+                &json!({"error": "rate_limit", "error_details": SENTINEL,
+                        "last_assistant_message": SENTINEL}),
+            )
+            .await;
+        session
+            .hook(
+                &collector,
+                "Stop",
+                &json!({"last_assistant_message": SENTINEL}),
+            )
+            .await;
+
+        assert_eq!(
+            text(
+                &lifecycle_for(&receiver, "StopFailure")[0],
+                "claude_code.error.type"
+            )
+            .as_deref(),
+            Some("rate_limit")
+        );
+        for (_, body) in receiver.requests() {
+            assert!(!body
+                .windows(SENTINEL.len())
+                .any(|window| window == SENTINEL.as_bytes()));
+        }
+        let state = fs::read_to_string(session.state_file()).unwrap();
+        assert!(!state.contains(SENTINEL));
+    }
+}

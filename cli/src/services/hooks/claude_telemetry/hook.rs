@@ -30,7 +30,8 @@ pub(super) const MAX_RECORDS_PER_EXPORT: usize = 512;
 const SKIPPED_EVENT_ID: &str = "sce.claude_telemetry.skipped";
 const SKILL_TOOL: &str = "Skill";
 
-const OBSERVED_EVENTS: [&str; 9] = [
+const OBSERVED_EVENTS: [&str; 10] = [
+    "SessionStart",
     "UserPromptSubmit",
     "PreToolUse",
     "PostToolUse",
@@ -48,12 +49,34 @@ const DRAIN_EVENTS: [&str; 5] = [
     "StopFailure",
     "SessionEnd",
 ];
+const SESSION_START: &str = "SessionStart";
 const SESSION_END: &str = "SessionEnd";
 const LIFECYCLE_FIELDS: [(&str, &str, FieldRule); 4] = [
     ("tool_name", "claude_code.tool.name", name_field),
     ("tool_use_id", "claude_code.tool.use_id", token_field),
     ("agent_id", "claude_code.agent.id", token_field),
     ("agent_type", "claude_code.agent.type", name_field),
+];
+const EVENT_FIELDS: [(&str, &str, &str, FieldRule); 4] = [
+    (
+        SESSION_START,
+        "source",
+        "claude_code.session.source",
+        token_field,
+    ),
+    (SESSION_START, "model", "claude_code.model", name_field),
+    (
+        SESSION_END,
+        "reason",
+        "claude_code.session.end_reason",
+        token_field,
+    ),
+    (
+        "StopFailure",
+        "error",
+        "claude_code.error.type",
+        token_field,
+    ),
 ];
 
 pub(crate) struct Authorization {
@@ -172,6 +195,14 @@ impl HookInput {
                 attributes.push(text(key, value));
             }
         }
+        for (_, field, key, parse) in EVENT_FIELDS
+            .into_iter()
+            .filter(|(event, ..)| *event == self.event)
+        {
+            if let Some(value) = self.field(field).and_then(parse) {
+                attributes.push(text(key, value));
+            }
+        }
         if self.field("tool_name") == Some(SKILL_TOOL) {
             if let Some(skill) = self
                 .payload
@@ -257,12 +288,17 @@ where
     };
 
     let drains = DRAIN_EVENTS.contains(&input.event);
+    let starts = input.event == SESSION_START;
+    let session_end = input.event == SESSION_END;
     let transcript = match input.transcript_path.as_deref() {
-        Some(transcript) if drains || input.agent_id.is_some() => transcript,
+        Some(transcript) if drains || starts || input.agent_id.is_some() => transcript,
+        _ if session_end => {
+            lock.remove()?;
+            return send(records).await;
+        }
         _ => return send(records).await,
     };
 
-    let session_end = input.event == SESSION_END;
     if session_end && current.is_none() {
         lock.remove()?;
         return send(records).await;
