@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -8,7 +9,9 @@ use serde_json::{Map, Value};
 use crate::services::auth_command::authorized_repository_credential_with;
 use crate::services::config::resolver::resolve_observability_runtime_config;
 use crate::services::default_paths::{enclosing_repository_root, resolve_state_data_root};
-use crate::services::hooks::claude_model_resolver::claude_subagent_transcript_path;
+use crate::services::hooks::claude_model_resolver::{
+    claude_subagent_id, claude_subagent_transcript_path, claude_subagents_dir,
+};
 use crate::services::managed_telemetry::repository::repository_id_for;
 use crate::services::managed_telemetry::trace_export::pinned_http_client;
 use crate::services::managed_telemetry::{
@@ -18,7 +21,9 @@ use crate::services::managed_telemetry::{
 use crate::services::observability::traits::Logger;
 use crate::services::telemetry_credential_storage::load_repository_telemetry_credential;
 
-use super::checkpoint::{Binding, CollectionState, SessionFiles, LOCK_TIMEOUT};
+use super::checkpoint::{
+    Binding, CollectionState, Cursor, SessionFiles, LOCK_TIMEOUT, MAX_SUBAGENTS,
+};
 use super::error::{CheckpointError, TelemetryError};
 use super::export::{
     boolean, encoded_size, export, int, model_field, name_field, request_budget, text, token_field,
@@ -28,7 +33,10 @@ use super::transcript::{end_cursor, read_source, Budget, Source, MAX_READ_BYTES}
 
 pub(super) const LIFECYCLE_EVENT: &str = "claude_code.hook";
 pub(super) const MAX_RECORDS_PER_EXPORT: usize = 512;
+pub(super) const MAX_DISCOVERY_ENTRIES: usize = 4 * 1024;
 const SKIPPED_EVENT_ID: &str = "sce.claude_telemetry.skipped";
+const UNTRACKED_EVENT_ID: &str = "sce.claude_telemetry.subagents_untracked";
+const MODIFIED_SLACK_MS: i64 = 2_000;
 const SKILL_TOOL: &str = "Skill";
 
 pub(crate) const OBSERVED_EVENTS: [&str; 14] = [
@@ -222,7 +230,7 @@ pub(crate) async fn observe_hook<A, L>(
     A: AsyncFn(&Path) -> Result<Authorization, TelemetryError>,
     L: Logger,
 {
-    if let Err(error) = observe(collector, payload, project_dir).await {
+    if let Err(error) = observe(collector, payload, project_dir, logger).await {
         if let Some(logger) = logger {
             logger.debug(SKIPPED_EVENT_ID, &error.to_string(), &[], None);
         }
@@ -332,13 +340,15 @@ impl HookInput {
 }
 
 #[allow(clippy::too_many_lines)]
-async fn observe<A>(
+async fn observe<A, L>(
     collector: &Collector<A>,
     payload: &str,
     project_dir: Option<&str>,
+    logger: Option<&L>,
 ) -> Result<(), TelemetryError>
 where
     A: AsyncFn(&Path) -> Result<Authorization, TelemetryError>,
+    L: Logger,
 {
     let Some(input) = HookInput::parse(payload)? else {
         return Ok(());
@@ -427,18 +437,27 @@ where
     let fresh = current.is_none();
     let mut state =
         current.unwrap_or_else(|| baseline(&authorization.binding, lock.generation, transcript));
-    let tracked = input
-        .agent_id
-        .as_deref()
-        .is_some_and(|agent_id| state.track_subagent(agent_id));
 
     if !drains {
-        if fresh || tracked {
+        if fresh {
             lock.save(&state)?;
         }
         return send(records).await;
     }
 
+    let discovery = discover(&mut state, transcript, &input.session_id);
+    if let Some(logger) = logger.filter(|_| discovery.untracked > 0 || discovery.truncated) {
+        logger.warn(
+            UNTRACKED_EVENT_ID,
+            &format!(
+                "{} subagent transcript(s) exceed the {MAX_SUBAGENTS}-source limit; \
+                 directory scan truncated: {}",
+                discovery.untracked, discovery.truncated
+            ),
+            &[],
+            None,
+        );
+    }
     let advanced = collect(&state, &scope, transcript, &mut budget, &mut records);
     let exported = send(records).await;
     if session_end {
@@ -457,6 +476,64 @@ fn baseline(binding: &Binding, generation: u64, transcript: &Path) -> Collection
         main: end_cursor(transcript),
         subagents: BTreeMap::new(),
     }
+}
+
+#[derive(Default)]
+struct Discovery {
+    untracked: usize,
+    truncated: bool,
+}
+
+/// Tracks every regular `agent-<agent-id>.jsonl` file in the session's
+/// subagents directory, and forgets tracked sources that were never read and
+/// whose transcript no longer exists. Transcripts last modified well before
+/// `not_before_unix_ms` cannot hold eligible records and are left untracked
+/// until they change, so historical transcripts never consume capacity.
+fn discover(state: &mut CollectionState, transcript: &Path, session_id: &str) -> Discovery {
+    state.subagents.retain(|agent_id, cursor| {
+        *cursor != Cursor::default()
+            || claude_subagent_transcript_path(transcript, session_id, agent_id)
+                .is_some_and(|path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()))
+    });
+    let mut discovery = Discovery::default();
+    let Some(mut entries) =
+        claude_subagents_dir(transcript, session_id).and_then(|dir| fs::read_dir(dir).ok())
+    else {
+        return discovery;
+    };
+    for entry in entries.by_ref().take(MAX_DISCOVERY_ENTRIES).flatten() {
+        let name = entry.file_name();
+        let Some(agent_id) = name.to_str().and_then(claude_subagent_id) else {
+            continue;
+        };
+        if state.subagents.contains_key(agent_id) || token_field(agent_id).is_none() {
+            continue;
+        }
+        let eligible = entry
+            .metadata()
+            .is_ok_and(|meta| meta.is_file() && !modified_before(&meta, state.not_before_unix_ms));
+        if !eligible {
+            continue;
+        }
+        if state.subagents.len() < MAX_SUBAGENTS {
+            state
+                .subagents
+                .insert(agent_id.to_string(), Cursor::default());
+        } else {
+            discovery.untracked += 1;
+        }
+    }
+    discovery.truncated = entries.next().is_some();
+    discovery
+}
+
+fn modified_before(metadata: &fs::Metadata, not_before_unix_ms: i64) -> bool {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+        .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
+        .is_some_and(|modified| modified.saturating_add(MODIFIED_SLACK_MS) < not_before_unix_ms)
 }
 
 fn collect(

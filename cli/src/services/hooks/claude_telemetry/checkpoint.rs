@@ -37,17 +37,6 @@ pub(super) struct Cursor {
     pub(super) tail: u64,
 }
 
-impl CollectionState {
-    pub(super) fn track_subagent(&mut self, agent_id: &str) -> bool {
-        if self.subagents.len() >= MAX_SUBAGENTS || self.subagents.contains_key(agent_id) {
-            return false;
-        }
-        self.subagents
-            .insert(agent_id.to_string(), Cursor::default());
-        true
-    }
-}
-
 pub(super) struct SessionFiles {
     dir: PathBuf,
     state: PathBuf,

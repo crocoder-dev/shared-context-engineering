@@ -72,29 +72,43 @@ pub(crate) fn claude_subagent_transcript_path(
     session_id: &str,
     agent_id: &str,
 ) -> Option<PathBuf> {
+    if !is_safe_path_component(agent_id) {
+        return None;
+    }
+    claude_subagents_dir(transcript_path, session_id)
+        .map(|dir| dir.join(format!("agent-{agent_id}.jsonl")))
+}
+
+/// Resolves the `<project>/<session-id>/subagents` directory that holds the
+/// session's subagent transcripts, rejecting a subagent transcript path that
+/// belongs to another session.
+pub(crate) fn claude_subagents_dir(transcript_path: &Path, session_id: &str) -> Option<PathBuf> {
     let raw_session_id = session_id
         .strip_prefix(DIFF_TRACE_CLAUDE_SESSION_ID_PREFIX)
         .unwrap_or(session_id);
-    if !is_safe_path_component(raw_session_id) || !is_safe_path_component(agent_id) {
+    if !is_safe_path_component(raw_session_id) {
         return None;
     }
 
-    let file_name = format!("agent-{agent_id}.jsonl");
     let parent = transcript_path.parent()?;
     if parent.file_name().is_some_and(|name| name == "subagents") {
         let names_session_dir = parent
             .parent()
             .and_then(Path::file_name)
             .is_some_and(|name| name == raw_session_id);
-        return names_session_dir.then(|| parent.join(file_name));
+        return names_session_dir.then(|| parent.to_path_buf());
     }
 
-    Some(
-        parent
-            .join(raw_session_id)
-            .join("subagents")
-            .join(file_name),
-    )
+    Some(parent.join(raw_session_id).join("subagents"))
+}
+
+/// Extracts the agent id from a subagent transcript file name of the form
+/// `agent-<agent-id>.jsonl`.
+pub(crate) fn claude_subagent_id(file_name: &str) -> Option<&str> {
+    file_name
+        .strip_prefix("agent-")?
+        .strip_suffix(".jsonl")
+        .filter(|agent_id| is_safe_path_component(agent_id))
 }
 
 pub(crate) fn resolve_claude_patch_attribution(
@@ -170,8 +184,8 @@ mod tests {
     use crate::services::agent_trace_db::{ClaudeModelStateObservation, ObservationKind};
 
     use super::{
-        claude_subagent_meta_path, claude_subagent_transcript_path, resolve_claude_model,
-        ClaudeModelEvidence,
+        claude_subagent_id, claude_subagent_meta_path, claude_subagent_transcript_path,
+        claude_subagents_dir, resolve_claude_model, ClaudeModelEvidence,
     };
 
     const SESSION: &str = "5f0c2a7e-1111-4222-8333-944445555666";
@@ -403,6 +417,48 @@ mod tests {
             claude_subagent_transcript_path(main, "cc_../x", "abc123"),
             None
         );
+    }
+
+    #[test]
+    fn claude_subagents_dir_derivation_stays_in_the_session_directory() {
+        let expected = Some(PathBuf::from("/projects/repo/5f0c2a7e/subagents"));
+        for transcript in [
+            "/projects/repo/5f0c2a7e.jsonl",
+            "/projects/repo/5f0c2a7e/subagents/agent-zzz999.jsonl",
+        ] {
+            assert_eq!(
+                claude_subagents_dir(Path::new(transcript), "cc_5f0c2a7e"),
+                expected
+            );
+        }
+        assert_eq!(
+            claude_subagents_dir(
+                Path::new("/projects/repo/0badc0de/subagents/agent-zzz999.jsonl"),
+                "cc_5f0c2a7e"
+            ),
+            None
+        );
+        assert_eq!(
+            claude_subagents_dir(Path::new("/projects/repo/x.jsonl"), "cc_../x"),
+            None
+        );
+    }
+
+    #[test]
+    fn claude_subagent_id_accepts_only_transcript_file_names() {
+        assert_eq!(claude_subagent_id("agent-abc123.jsonl"), Some("abc123"));
+        assert_eq!(claude_subagent_id("agent-a_b-c.jsonl"), Some("a_b-c"));
+        for name in [
+            "agent-abc123.meta.json",
+            "agent-.jsonl",
+            "agent-a.b.jsonl",
+            "agent-../x.jsonl",
+            "agent-abc123.jsonl.tmp",
+            "abc123.jsonl",
+            "Agent-abc123.jsonl",
+        ] {
+            assert_eq!(claude_subagent_id(name), None, "{name}");
+        }
     }
 
     #[test]

@@ -20,11 +20,14 @@ use crate::services::managed_telemetry::{select_mode, ManagedTelemetryMode};
 use crate::services::observability::traits::NoopLogger;
 use crate::services::telemetry_credential_storage::{TelemetryCredential, TelemetryIdentity};
 
-use super::checkpoint::{Binding, CollectionState, Cursor, SessionFiles, LOCK_TIMEOUT};
+use super::checkpoint::{
+    Binding, CollectionState, Cursor, SessionFiles, LOCK_TIMEOUT, MAX_SUBAGENTS,
+};
 use super::export::{encoded_size, request_budget, Scope, EXPORT_BUDGET, MAX_REQUEST_BYTES};
 pub(crate) use super::hook::OBSERVED_EVENTS;
 use super::hook::{
-    observe_hook, Authorization, Collector, LIFECYCLE_EVENT, MAX_RECORDS_PER_EXPORT,
+    observe_hook, Authorization, Collector, LIFECYCLE_EVENT, MAX_DISCOVERY_ENTRIES,
+    MAX_RECORDS_PER_EXPORT,
 };
 use super::transcript::{
     read_source, Budget, Source, COMPACTION_EVENT, TURN_DURATION_EVENT, USAGE_EVENT, USER_EVENT,
@@ -787,9 +790,14 @@ async fn an_invalidation_after_checkpoint_load_and_before_export_skips_the_expor
         .hook(&collector, "UserPromptSubmit", &json!({}))
         .await;
     for agent_id in ["agent-a", "agent-b"] {
-        session
-            .hook(&collector, "SubagentStart", &json!({"agent_id": agent_id}))
-            .await;
+        append(
+            &session.subagent_transcript(agent_id),
+            &assistant(&format!("msg_{agent_id}"), 1, 1),
+        );
+    }
+    session.hook(&collector, "Stop", &json!({})).await;
+    for agent_id in ["agent-a", "agent-b"] {
+        fs::remove_file(session.subagent_transcript(agent_id)).unwrap();
         fifo(&session.subagent_transcript(agent_id));
     }
     let checkpoint = session.state().unwrap();
@@ -832,7 +840,10 @@ async fn an_invalidation_after_checkpoint_load_and_before_export_skips_the_expor
     assert_ne!(baseline.generation, checkpoint.generation);
     append(&session.transcript, &assistant("msg_after", 1, 1));
     session.hook(&collector, "Stop", &json!({})).await;
-    assert_eq!(message_ids(&receiver), ["msg_after"]);
+    assert_eq!(
+        message_ids(&receiver),
+        ["msg_agent-a", "msg_agent-b", "msg_after"]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4110,5 +4121,557 @@ mod regressions {
             session.state().unwrap().main.offset,
             fs::metadata(&session.transcript).unwrap().len()
         );
+    }
+}
+
+mod subagent_discovery {
+    use crate::services::error::CliError;
+    use crate::services::observability::traits::Logger;
+
+    use super::*;
+
+    fn agent_ids(receiver: &Receiver) -> Vec<String> {
+        receiver
+            .events(USAGE_EVENT)
+            .iter()
+            .filter_map(|record| text(record, "claude_code.agent.id"))
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn phantom_agents_never_exhaust_capacity_for_real_subagents() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = Session::new();
+        let collector = session.collector(&receiver);
+        session
+            .hook(&collector, "UserPromptSubmit", &json!({}))
+            .await;
+        for index in 0..256 {
+            let agent_id = format!("phantom{index}");
+            session
+                .hook(&collector, "SubagentStart", &json!({"agent_id": agent_id}))
+                .await;
+            session
+                .hook(&collector, "SubagentStop", &json!({"agent_id": agent_id}))
+                .await;
+        }
+        let real = session.subagent_transcript("real");
+        append(&real, &assistant("sub_1", 1, 1));
+        append(&real, &assistant("sub_2", 2, 2));
+        session
+            .hook(&collector, "SubagentStop", &json!({"agent_id": "real"}))
+            .await;
+
+        assert_eq!(message_ids(&receiver), ["sub_1", "sub_2"]);
+        assert_eq!(agent_ids(&receiver), ["real", "real"]);
+        assert_eq!(
+            session
+                .state()
+                .unwrap()
+                .subagents
+                .keys()
+                .collect::<Vec<_>>(),
+            ["real"]
+        );
+        let stops = lifecycle_for(&receiver, "SubagentStop");
+        assert_eq!(
+            stops.len(),
+            257,
+            "agents without transcripts keep lifecycle"
+        );
+        assert_eq!(
+            text(&stops[0], "claude_code.agent.id").as_deref(),
+            Some("phantom0")
+        );
+        assert_eq!(lifecycle_for(&receiver, "SubagentStart").len(), 256);
+    }
+
+    #[derive(Default)]
+    struct RecordingLogger {
+        warnings: Mutex<Vec<(String, String)>>,
+    }
+
+    impl Logger for RecordingLogger {
+        fn info(&self, _: &str, _: &str, _: &[(&str, &str)], _: Option<&str>) {}
+        fn debug(&self, _: &str, _: &str, _: &[(&str, &str)], _: Option<&str>) {}
+        fn warn(&self, event_id: &str, message: &str, _: &[(&str, &str)], _: Option<&str>) {
+            self.warnings
+                .lock()
+                .unwrap()
+                .push((event_id.to_string(), message.to_string()));
+        }
+        fn error(&self, _: &str, _: &str, _: &[(&str, &str)], _: Option<&str>) {}
+        fn log_cli_error(&self, _: &CliError, _: Option<&str>) {}
+    }
+
+    fn collector_for(
+        session: &Session,
+        receiver: &Receiver,
+        repository: &'static str,
+    ) -> Collector<impl AsyncFn(&Path) -> Result<Authorization, TelemetryError>> {
+        Collector {
+            client: loopback_client(),
+            state_root: session.state_root.clone(),
+            logs_endpoint: receiver.endpoint,
+            authorize: async move |_: &Path| Ok(authorization_for(repository)),
+        }
+    }
+
+    fn attributed(receiver: &Receiver) -> Vec<(String, String)> {
+        let mut pairs: Vec<_> = receiver
+            .events(USAGE_EVENT)
+            .iter()
+            .map(|record| {
+                (
+                    text(record, "claude_code.agent.id").unwrap_or_default(),
+                    text(record, "claude_code.message.id").unwrap(),
+                )
+            })
+            .collect();
+        pairs.sort();
+        pairs
+    }
+
+    fn pairs(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+        expected
+            .iter()
+            .map(|(agent, message)| ((*agent).to_string(), (*message).to_string()))
+            .collect()
+    }
+
+    fn past_assistant(message_id: &str) -> String {
+        let mut record = serde_json::from_str::<Value>(&assistant(message_id, 1, 1)).unwrap();
+        record["timestamp"] = json!((chrono::Utc::now() - chrono::Duration::hours(1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+        record.to_string()
+    }
+
+    fn subagents_dir(session: &Session) -> PathBuf {
+        session
+            .subagent_transcript("any")
+            .parent()
+            .unwrap()
+            .to_path_buf()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_transcript_created_after_subagent_stop_is_exported_by_the_next_drain() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = Session::new();
+        let collector = session.collector(&receiver);
+        session
+            .hook(&collector, "UserPromptSubmit", &json!({}))
+            .await;
+        for event in ["SubagentStart", "SubagentStop"] {
+            session
+                .hook(&collector, event, &json!({"agent_id": "late"}))
+                .await;
+        }
+        assert!(receiver.events(USAGE_EVENT).is_empty());
+        assert!(session.state().unwrap().subagents.is_empty());
+
+        append(
+            &session.subagent_transcript("late"),
+            &assistant("late_1", 1, 1),
+        );
+        session.hook(&collector, "Stop", &json!({})).await;
+
+        assert_eq!(attributed(&receiver), pairs(&[("late", "late_1")]));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn multiple_transcripts_keep_independent_cursors_across_repeated_drains() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = Session::new();
+        let collector = session.collector(&receiver);
+        session
+            .hook(&collector, "UserPromptSubmit", &json!({}))
+            .await;
+        for agent_id in ["alpha", "beta", "gamma"] {
+            append(
+                &session.subagent_transcript(agent_id),
+                &assistant(&format!("{agent_id}_1"), 1, 1),
+            );
+        }
+        append(
+            &session.subagent_transcript("beta"),
+            &assistant("beta_2", 1, 1),
+        );
+        session.hook(&collector, "Stop", &json!({})).await;
+
+        let discovered = session.state().unwrap();
+        for agent_id in ["alpha", "beta", "gamma"] {
+            assert_eq!(
+                discovered.subagents[agent_id].offset,
+                fs::metadata(session.subagent_transcript(agent_id))
+                    .unwrap()
+                    .len()
+            );
+        }
+        let first = pairs(&[
+            ("alpha", "alpha_1"),
+            ("beta", "beta_1"),
+            ("beta", "beta_2"),
+            ("gamma", "gamma_1"),
+        ]);
+        assert_eq!(attributed(&receiver), first);
+
+        for event in ["UserPromptSubmit", "Stop", "SubagentStop"] {
+            session.hook(&collector, event, &json!({})).await;
+        }
+        assert_eq!(session.state().unwrap(), discovered, "cursors never reset");
+        assert_eq!(attributed(&receiver), first, "nothing is exported twice");
+
+        append(
+            &session.subagent_transcript("alpha"),
+            &assistant("alpha_2", 1, 1),
+        );
+        session.hook(&collector, "Stop", &json!({})).await;
+        let advanced = session.state().unwrap();
+        assert!(advanced.subagents["alpha"].offset > discovered.subagents["alpha"].offset);
+        assert_eq!(advanced.subagents["beta"], discovered.subagents["beta"]);
+        assert_eq!(advanced.subagents["gamma"], discovered.subagents["gamma"]);
+        let usage = receiver.events(USAGE_EVENT);
+        assert_eq!(ids(&usage).len(), usage.len());
+        assert_eq!(
+            text(usage.last().unwrap(), "claude_code.message.id").as_deref(),
+            Some("alpha_2")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nested_subagents_are_discovered_without_their_own_lifecycle_hooks() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = Session::new();
+        let collector = session.collector(&receiver);
+        session
+            .hook(&collector, "UserPromptSubmit", &json!({}))
+            .await;
+        session
+            .hook(&collector, "SubagentStart", &json!({"agent_id": "parent"}))
+            .await;
+        append(
+            &session.subagent_transcript("parent"),
+            &assistant("parent_1", 1, 1),
+        );
+        session
+            .hook(
+                &collector,
+                "PreToolUse",
+                &json!({"agent_id": "parent", "tool_name": "Agent", "tool_use_id": "toolu_n"}),
+            )
+            .await;
+        append(
+            &session.subagent_transcript("child"),
+            &assistant("child_1", 1, 1),
+        );
+        session
+            .hook(&collector, "SubagentStop", &json!({"agent_id": "parent"}))
+            .await;
+
+        assert_eq!(
+            attributed(&receiver),
+            pairs(&[("child", "child_1"), ("parent", "parent_1")])
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_export_keeps_discovered_sources_and_retransmits_identical_ids() {
+        let failing = Receiver::start(Reply::Status500).await;
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = Session::new();
+        session
+            .hook(
+                &session.collector(&receiver),
+                "UserPromptSubmit",
+                &json!({}),
+            )
+            .await;
+        append(
+            &session.subagent_transcript("fresh"),
+            &assistant("fresh_1", 1, 1),
+        );
+
+        session
+            .hook(&session.collector(&failing), "Stop", &json!({}))
+            .await;
+        assert_eq!(failing.events(USAGE_EVENT).len(), 1);
+        assert_eq!(
+            session.state().unwrap().subagents,
+            BTreeMap::from([("fresh".to_string(), Cursor::default())])
+        );
+
+        session
+            .hook(&session.collector(&receiver), "Stop", &json!({}))
+            .await;
+        let delivered = receiver.events(USAGE_EVENT);
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(ids(&delivered), ids(&failing.events(USAGE_EVENT)));
+        assert_eq!(
+            session.state().unwrap().subagents["fresh"].offset,
+            fs::metadata(session.subagent_transcript("fresh"))
+                .unwrap()
+                .len()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resumed_and_forked_sessions_never_export_historical_subagent_records() {
+        for source in ["resume", "fork"] {
+            let receiver = Receiver::start(Reply::Ok).await;
+            let session = Session::new();
+            let collector = session.collector(&receiver);
+            append(
+                &session.subagent_transcript("old"),
+                &past_assistant("old_1"),
+            );
+            let stale = session.subagent_transcript("stale");
+            append(&stale, &past_assistant("stale_1"));
+            fs::File::options()
+                .write(true)
+                .open(&stale)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - Duration::from_hours(1))
+                .unwrap();
+
+            session
+                .hook(&collector, "SessionStart", &json!({"source": source}))
+                .await;
+            session.hook(&collector, "Stop", &json!({})).await;
+            assert!(receiver.events(USAGE_EVENT).is_empty(), "{source}");
+            assert_eq!(
+                session
+                    .state()
+                    .unwrap()
+                    .subagents
+                    .keys()
+                    .collect::<Vec<_>>(),
+                ["old"],
+                "{source}: an unmodified historical transcript takes no capacity"
+            );
+
+            append(
+                &session.subagent_transcript("old"),
+                &assistant("old_2", 1, 1),
+            );
+            append(&stale, &assistant("stale_2", 1, 1));
+            session.hook(&collector, "Stop", &json!({})).await;
+            assert_eq!(
+                attributed(&receiver),
+                pairs(&[("old", "old_2"), ("stale", "stale_2")]),
+                "{source}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn restored_authorization_and_rebinding_never_export_records_before_the_new_baseline() {
+        for rebind in [false, true] {
+            let receiver = Receiver::start(Reply::Ok).await;
+            let session = Session::new();
+            let collector = session.collector(&receiver);
+            let rebound = collector_for(&session, &receiver, "repository-b");
+            session
+                .hook(&collector, "UserPromptSubmit", &json!({}))
+                .await;
+            let transcript = session.subagent_transcript("agent");
+            append(&transcript, &assistant("before_1", 1, 1));
+            session.hook(&collector, "Stop", &json!({})).await;
+
+            append(&transcript, &assistant("unauthorized", 1, 1));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            if rebind {
+                session.hook(&rebound, "Stop", &json!({})).await;
+            } else {
+                session
+                    .hook(&session.denied(&receiver), "Stop", &json!({}))
+                    .await;
+                assert!(session.state().is_none());
+                session.hook(&collector, "Stop", &json!({})).await;
+            }
+            append(&transcript, &assistant("after_1", 1, 1));
+            if rebind {
+                session.hook(&rebound, "Stop", &json!({})).await;
+            } else {
+                session.hook(&collector, "Stop", &json!({})).await;
+            }
+            assert_eq!(
+                message_ids(&receiver),
+                ["before_1", "after_1"],
+                "rebind: {rebind}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn discovery_ignores_invalid_entries_and_other_sessions() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = Session::new();
+        let collector = session.collector(&receiver);
+        session
+            .hook(&collector, "UserPromptSubmit", &json!({}))
+            .await;
+        let dir = subagents_dir(&session);
+        let long = format!("agent-{}.jsonl", "a".repeat(129));
+        for name in [
+            "notes.txt",
+            "agent-meta.meta.json",
+            "agent-bad.id.jsonl",
+            "agent-.jsonl",
+            "agent-bad id.jsonl",
+            "agent-ok.jsonl.bak",
+            "AGENT-upper.jsonl",
+            "valid.jsonl",
+            long.as_str(),
+        ] {
+            append(&dir.join(name), &assistant("invalid", 1, 1));
+        }
+        fs::create_dir_all(dir.join("agent-directory.jsonl")).unwrap();
+        fifo(&dir.join("agent-pipe.jsonl"));
+        let target = session.project.join("outside.jsonl");
+        append(&target, &assistant("invalid", 1, 1));
+        std::os::unix::fs::symlink(&target, dir.join("agent-link.jsonl")).unwrap();
+        let foreign = session
+            .transcript
+            .with_file_name("sess-other")
+            .join("subagents")
+            .join("agent-foreign.jsonl");
+        append(&foreign, &assistant("invalid", 1, 1));
+        append(&dir.join("agent-valid.jsonl"), &assistant("valid_1", 1, 1));
+
+        session.hook(&collector, "Stop", &json!({})).await;
+
+        assert_eq!(attributed(&receiver), pairs(&[("valid", "valid_1")]));
+        assert_eq!(
+            session
+                .state()
+                .unwrap()
+                .subagents
+                .keys()
+                .collect::<Vec<_>>(),
+            ["valid"]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn existing_checkpoints_recover_phantom_capacity_and_keep_cursor_progress() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = Session::new();
+        let collector = session.collector(&receiver);
+        session
+            .hook(&collector, "UserPromptSubmit", &json!({}))
+            .await;
+        let kept = session.subagent_transcript("kept");
+        append(&kept, &assistant("kept_1", 1, 1));
+        session.hook(&collector, "Stop", &json!({})).await;
+        let progress = session.state().unwrap().subagents["kept"];
+        assert_ne!(progress, Cursor::default());
+
+        let contents = fs::read(&kept).unwrap();
+        fs::remove_file(&kept).unwrap();
+        {
+            let files = session.files();
+            let lock = files.lock(LOCK_TIMEOUT).unwrap();
+            let mut state = lock.load().unwrap();
+            for index in 0..MAX_SUBAGENTS - 1 {
+                state
+                    .subagents
+                    .insert(format!("phantom{index}"), Cursor::default());
+            }
+            lock.save(&state).unwrap();
+        }
+        assert_eq!(session.state().unwrap().subagents.len(), MAX_SUBAGENTS);
+
+        append(
+            &session.subagent_transcript("real"),
+            &assistant("real_1", 1, 1),
+        );
+        session.hook(&collector, "Stop", &json!({})).await;
+        let recovered = session.state().unwrap();
+        assert_eq!(
+            recovered.subagents.keys().collect::<Vec<_>>(),
+            ["kept", "real"]
+        );
+        assert_eq!(recovered.subagents["kept"], progress);
+
+        fs::write(&kept, contents).unwrap();
+        append(&kept, &assistant("kept_2", 1, 1));
+        session.hook(&collector, "Stop", &json!({})).await;
+        assert_eq!(message_ids(&receiver), ["kept_1", "real_1", "kept_2"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn excess_transcript_sources_stay_bounded_and_emit_a_sanitized_diagnostic() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = Session::new();
+        let collector = session.collector(&receiver);
+        let logger = RecordingLogger::default();
+        session
+            .hook(&collector, "UserPromptSubmit", &json!({}))
+            .await;
+        let excess = 8;
+        for index in 0..MAX_SUBAGENTS + excess {
+            append(
+                &session.subagent_transcript(&format!("agent{index:03}")),
+                &assistant(&format!("msg_{index}"), 1, 1),
+            );
+        }
+        let drain = async || {
+            observe_hook(
+                &collector,
+                &session.payload("Stop", &json!({})),
+                session.project.to_str(),
+                Some(&logger),
+            )
+            .await;
+        };
+        drain().await;
+        let tracked = session.state().unwrap();
+        assert_eq!(tracked.subagents.len(), MAX_SUBAGENTS);
+        assert_eq!(receiver.events(USAGE_EVENT).len(), MAX_SUBAGENTS);
+
+        drain().await;
+        assert_eq!(session.state().unwrap(), tracked);
+        assert_eq!(receiver.events(USAGE_EVENT).len(), MAX_SUBAGENTS);
+
+        let warnings = logger.warnings.lock().unwrap().clone();
+        assert_eq!(warnings.len(), 2);
+        for (event_id, message) in &warnings {
+            assert_eq!(event_id, "sce.claude_telemetry.subagents_untracked");
+            assert!(message.starts_with(&format!("{excess} subagent transcript(s)")));
+            assert!(message.ends_with("directory scan truncated: false"));
+            assert!(!message.contains("agent0") && !message.contains(SESSION));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_oversized_subagents_directory_bounds_each_scan() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = Session::new();
+        let collector = session.collector(&receiver);
+        let logger = RecordingLogger::default();
+        session
+            .hook(&collector, "UserPromptSubmit", &json!({}))
+            .await;
+        let dir = subagents_dir(&session);
+        fs::create_dir_all(&dir).unwrap();
+        for index in 0..MAX_DISCOVERY_ENTRIES + 16 {
+            fs::write(dir.join(format!("agent-{index}.meta.json")), "{}").unwrap();
+        }
+
+        let started = Instant::now();
+        observe_hook(
+            &collector,
+            &session.payload("Stop", &json!({})),
+            session.project.to_str(),
+            Some(&logger),
+        )
+        .await;
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(session.state().unwrap().subagents.is_empty());
+        let warnings = logger.warnings.lock().unwrap().clone();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].1.ends_with("directory scan truncated: true"));
     }
 }
