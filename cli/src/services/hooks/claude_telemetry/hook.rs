@@ -21,8 +21,8 @@ use crate::services::telemetry_credential_storage::load_repository_telemetry_cre
 use super::checkpoint::{Binding, CollectionState, SessionFiles, LOCK_TIMEOUT};
 use super::error::TelemetryError;
 use super::export::{
-    encoded_size, export, model_field, name_field, request_budget, text, token_field, FieldRule,
-    Scope,
+    boolean, encoded_size, export, int, model_field, name_field, request_budget, text, token_field,
+    FieldRule, Scope,
 };
 use super::transcript::{end_cursor, read_source, Budget, Source, MAX_READ_BYTES};
 
@@ -31,7 +31,7 @@ pub(super) const MAX_RECORDS_PER_EXPORT: usize = 512;
 const SKIPPED_EVENT_ID: &str = "sce.claude_telemetry.skipped";
 const SKILL_TOOL: &str = "Skill";
 
-const OBSERVED_EVENTS: [&str; 12] = [
+const OBSERVED_EVENTS: [&str; 14] = [
     "SessionStart",
     "UserPromptSubmit",
     "PreToolUse",
@@ -39,14 +39,17 @@ const OBSERVED_EVENTS: [&str; 12] = [
     "PostToolUseFailure",
     PERMISSION_DENIED,
     POST_MODEL_SWITCH,
+    PRE_COMPACT,
+    POST_COMPACT,
     "SubagentStart",
     "SubagentStop",
     "Stop",
     "StopFailure",
     "SessionEnd",
 ];
-const DRAIN_EVENTS: [&str; 5] = [
+const DRAIN_EVENTS: [&str; 6] = [
     "UserPromptSubmit",
+    POST_COMPACT,
     "SubagentStop",
     "Stop",
     "StopFailure",
@@ -56,6 +59,8 @@ const SESSION_START: &str = "SessionStart";
 const SESSION_END: &str = "SessionEnd";
 const PERMISSION_DENIED: &str = "PermissionDenied";
 const POST_MODEL_SWITCH: &str = "PostModelSwitch";
+const PRE_COMPACT: &str = "PreCompact";
+const POST_COMPACT: &str = "PostCompact";
 const LIFECYCLE_FIELDS: [(&str, &str, FieldRule); 6] = [
     ("tool_name", "claude_code.tool.name", name_field),
     ("tool_use_id", "claude_code.tool.use_id", token_field),
@@ -68,7 +73,7 @@ const LIFECYCLE_FIELDS: [(&str, &str, FieldRule); 6] = [
     ),
     ("prompt_id", "claude_code.prompt.id", token_field),
 ];
-const EVENT_FIELDS: [(&str, &str, &str, FieldRule); 8] = [
+const EVENT_FIELDS: [(&str, &str, &str, FieldRule); 10] = [
     (
         SESSION_START,
         "source",
@@ -111,6 +116,47 @@ const EVENT_FIELDS: [(&str, &str, &str, FieldRule); 8] = [
         "source",
         "claude_code.model_switch.source",
         token_field,
+    ),
+    (
+        PRE_COMPACT,
+        "trigger",
+        "claude_code.compaction.trigger",
+        token_field,
+    ),
+    (
+        POST_COMPACT,
+        "trigger",
+        "claude_code.compaction.trigger",
+        token_field,
+    ),
+];
+const EVENT_COUNTS: [(&str, &str, &str); 3] = [
+    (
+        SESSION_START,
+        "seconds_since_last_response",
+        "claude_code.session.seconds_since_last_response",
+    ),
+    (
+        SESSION_START,
+        "context_tokens",
+        "claude_code.context.tokens",
+    ),
+    (
+        POST_MODEL_SWITCH,
+        "context_tokens",
+        "claude_code.context.tokens",
+    ),
+];
+const EVENT_FLAGS: [(&str, &str, &str); 2] = [
+    (
+        SESSION_START,
+        "prompt_cache_likely_expired",
+        "claude_code.prompt_cache.likely_expired",
+    ),
+    (
+        POST_MODEL_SWITCH,
+        "prompt_cache_warm",
+        "claude_code.prompt_cache.warm",
     ),
 ];
 
@@ -236,6 +282,22 @@ impl HookInput {
         {
             if let Some(value) = self.field(field).and_then(parse) {
                 attributes.push(text(key, value));
+            }
+        }
+        for (_, field, key) in EVENT_COUNTS
+            .into_iter()
+            .filter(|(event, ..)| *event == self.event)
+        {
+            if let Some(value) = self.payload.get(field).and_then(Value::as_u64) {
+                attributes.push(int(key, value));
+            }
+        }
+        for (_, field, key) in EVENT_FLAGS
+            .into_iter()
+            .filter(|(event, ..)| *event == self.event)
+        {
+            if let Some(value) = self.payload.get(field).and_then(Value::as_bool) {
+                attributes.push(boolean(key, value));
             }
         }
         if self.event != PERMISSION_DENIED {

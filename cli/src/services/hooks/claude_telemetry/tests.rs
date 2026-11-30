@@ -25,7 +25,9 @@ use super::export::{encoded_size, request_budget, Scope, MAX_REQUEST_BYTES};
 use super::hook::{
     observe_hook, Authorization, Collector, LIFECYCLE_EVENT, MAX_RECORDS_PER_EXPORT,
 };
-use super::transcript::{read_source, Budget, Source, USAGE_EVENT, USER_EVENT};
+use super::transcript::{
+    read_source, Budget, Source, COMPACTION_EVENT, TURN_DURATION_EVENT, USAGE_EVENT, USER_EVENT,
+};
 use super::TelemetryError;
 
 const SESSION: &str = "sess-hook";
@@ -198,6 +200,13 @@ fn text(record: &LogRecord, key: &str) -> Option<String> {
 fn number(record: &LogRecord, key: &str) -> Option<u64> {
     match attribute(record, key) {
         Some(ProtoValue::IntValue(value)) => u64::try_from(*value).ok(),
+        _ => None,
+    }
+}
+
+fn flag(record: &LogRecord, key: &str) -> Option<bool> {
+    match attribute(record, key) {
+        Some(ProtoValue::BoolValue(value)) => Some(*value),
         _ => None,
     }
 }
@@ -806,7 +815,7 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
-fn read_with(path: &Path, binding: &Binding, cursor: Cursor) -> (Vec<LogRecord>, Cursor) {
+fn read_records(path: &Path, binding: &Binding, cursor: Cursor) -> (Vec<LogRecord>, Cursor) {
     let scope = Scope {
         session_id: SESSION,
         binding,
@@ -825,6 +834,11 @@ fn read_with(path: &Path, binding: &Binding, cursor: Cursor) -> (Vec<LogRecord>,
         not_before_unix_ms: i64::MIN,
     };
     let cursor = read_source(&source, &scope, &mut budget, &mut records).unwrap();
+    (records, cursor)
+}
+
+fn read_with(path: &Path, binding: &Binding, cursor: Cursor) -> (Vec<LogRecord>, Cursor) {
+    let (records, cursor) = read_records(path, binding, cursor);
     let usage = records
         .into_iter()
         .filter(|record| record.event_name == USAGE_EVENT)
@@ -1944,6 +1958,56 @@ mod privacy {
         let state = fs::read_to_string(session.state_file()).unwrap();
         assert!(!state.contains(SENTINEL));
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn compaction_instructions_summaries_and_content_never_leave_the_client() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = Session::new();
+        let collector = session.collector(&receiver);
+        session
+            .hook(&collector, "SessionStart", &json!({"source": "startup"}))
+            .await;
+        session
+            .hook(
+                &collector,
+                "PreCompact",
+                &json!({"trigger": "manual", "custom_instructions": SENTINEL}),
+            )
+            .await;
+        append(
+            &session.transcript,
+            &json!({"type": "system", "subtype": "compact_boundary",
+                    "uuid": uuid::Uuid::new_v4().to_string(), "timestamp": now_rfc3339(),
+                    "content": SENTINEL,
+                    "compactMetadata": {"trigger": "manual", "preTokens": 10,
+                                        "preservedSegment": {"headUuid": SENTINEL}}})
+            .to_string(),
+        );
+        append(
+            &session.transcript,
+            &json!({"type": "user", "uuid": uuid::Uuid::new_v4().to_string(),
+                    "timestamp": now_rfc3339(), "isCompactSummary": true,
+                    "message": {"role": "user", "content": SENTINEL}})
+            .to_string(),
+        );
+        session
+            .hook(
+                &collector,
+                "PostCompact",
+                &json!({"trigger": "manual", "compact_summary": SENTINEL}),
+            )
+            .await;
+
+        assert_eq!(receiver.events(COMPACTION_EVENT).len(), 1);
+        assert_eq!(receiver.events(USER_EVENT).len(), 1);
+        for (_, body) in receiver.requests() {
+            assert!(!body
+                .windows(SENTINEL.len())
+                .any(|window| window == SENTINEL.as_bytes()));
+        }
+        let state = fs::read_to_string(session.state_file()).unwrap();
+        assert!(!state.contains(SENTINEL));
+    }
 }
 
 mod permission {
@@ -2316,5 +2380,557 @@ mod model_switch {
                 served
             );
         }
+    }
+}
+
+fn verified_records() -> Vec<LogRecord> {
+    read_records(
+        &fixture("verified/compaction.jsonl"),
+        &binding(REPOSITORY, "workspace-1", "user-1"),
+        Cursor::default(),
+    )
+    .0
+}
+
+fn system_record(subtype: &str, extra: &Value) -> String {
+    let mut record = json!({"type": "system", "subtype": subtype,
+                            "uuid": uuid::Uuid::new_v4().to_string(),
+                            "timestamp": now_rfc3339(), "version": "2.1.309"});
+    for (key, value) in extra.as_object().into_iter().flatten() {
+        record[key] = value.clone();
+    }
+    record.to_string()
+}
+
+mod compaction {
+    use super::*;
+
+    fn boundary(trigger: &str) -> String {
+        system_record(
+            "compact_boundary",
+            &json!({"compactMetadata": {"trigger": trigger, "preTokens": 1000,
+                                        "durationMs": 50}}),
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn compaction_hooks_export_their_trigger_and_only_post_compact_drains() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = Session::new();
+        let collector = session.collector(&receiver);
+        session
+            .hook(&collector, "SessionStart", &json!({"source": "startup"}))
+            .await;
+        append(&session.transcript, &assistant("msg_pending", 1, 1));
+        session
+            .hook(&collector, "PreCompact", &json!({"trigger": "manual"}))
+            .await;
+        assert!(receiver.events(USAGE_EVENT).is_empty());
+
+        session
+            .hook(&collector, "PostCompact", &json!({"trigger": "auto"}))
+            .await;
+        assert_eq!(message_ids(&receiver), ["msg_pending"]);
+        session
+            .hook(
+                &collector,
+                "PreCompact",
+                &json!({"trigger": "auto compact"}),
+            )
+            .await;
+        session
+            .hook(&collector, "PostCompact", &json!({"trigger": 1}))
+            .await;
+        session
+            .hook(&collector, "Stop", &json!({"trigger": "manual"}))
+            .await;
+
+        let trigger = |record: &LogRecord| text(record, "claude_code.compaction.trigger");
+        let pre = lifecycle_for(&receiver, "PreCompact");
+        let post = lifecycle_for(&receiver, "PostCompact");
+        assert_eq!(trigger(&pre[0]).as_deref(), Some("manual"));
+        assert_eq!(trigger(&post[0]).as_deref(), Some("auto"));
+        assert_eq!(trigger(&pre[1]), None);
+        assert_eq!(trigger(&post[1]), None);
+        assert_eq!(trigger(&lifecycle_for(&receiver, "Stop")[0]), None);
+        assert_eq!(message_ids(&receiver), ["msg_pending"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn post_compact_exports_pending_usage_and_the_boundary_exactly_once() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = Session::new();
+        let collector = session.collector(&receiver);
+        session
+            .hook(&collector, "SessionStart", &json!({"source": "startup"}))
+            .await;
+        let baseline = session.state().unwrap();
+        append(&session.transcript, &assistant("msg_1", 1, 1));
+        session
+            .hook(&collector, "PreCompact", &json!({"trigger": "manual"}))
+            .await;
+        append(&session.transcript, &boundary("manual"));
+        session
+            .hook(&collector, "PostCompact", &json!({"trigger": "manual"}))
+            .await;
+        session
+            .hook(&collector, "PostCompact", &json!({"trigger": "manual"}))
+            .await;
+        session.hook(&collector, "Stop", &json!({})).await;
+
+        assert_eq!(message_ids(&receiver), ["msg_1"]);
+        let boundaries = receiver.events(COMPACTION_EVENT);
+        assert_eq!(boundaries.len(), 1);
+        assert_eq!(
+            text(&boundaries[0], "claude_code.compaction.trigger").as_deref(),
+            Some("manual")
+        );
+        let state = session.state().unwrap();
+        assert_eq!(
+            state.main.offset,
+            fs::metadata(&session.transcript).unwrap().len(),
+            "an appended transcript keeps its cursor"
+        );
+        assert_eq!(state.not_before_unix_ms, baseline.not_before_unix_ms);
+
+        append(&session.transcript, &assistant("msg_2", 1, 1));
+        session.hook(&collector, "Stop", &json!({})).await;
+        assert_eq!(message_ids(&receiver), ["msg_1", "msg_2"]);
+        assert_eq!(receiver.events(COMPACTION_EVENT).len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_truncated_transcript_restarts_at_offset_zero_under_not_before() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = Session::new();
+        let collector = session.collector(&receiver);
+        session
+            .hook(&collector, "SessionStart", &json!({"source": "startup"}))
+            .await;
+        append(&session.transcript, &assistant("msg_1", 1, 1));
+        append(&session.transcript, &assistant("msg_2", 1, 1));
+        session.hook(&collector, "Stop", &json!({})).await;
+
+        let mut stale = serde_json::from_str::<Value>(&assistant("msg_stale", 1, 1)).unwrap();
+        stale["timestamp"] = json!((chrono::Utc::now() - chrono::Duration::hours(1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+        fs::write(&session.transcript, "").unwrap();
+        append(&session.transcript, &stale.to_string());
+        append(&session.transcript, &boundary("auto"));
+        append(&session.transcript, &assistant("msg_3", 1, 1));
+        session
+            .hook(&collector, "PostCompact", &json!({"trigger": "auto"}))
+            .await;
+
+        assert_eq!(message_ids(&receiver), ["msg_1", "msg_2", "msg_3"]);
+        assert_eq!(receiver.events(COMPACTION_EVENT).len(), 1);
+        assert_eq!(
+            session.state().unwrap().main.offset,
+            fs::metadata(&session.transcript).unwrap().len()
+        );
+    }
+
+    #[test]
+    fn compact_boundaries_export_raw_metadata_with_record_identity() {
+        let records = verified_records();
+        let boundaries: Vec<_> = records
+            .iter()
+            .filter(|record| record.event_name == COMPACTION_EVENT)
+            .collect();
+        assert_eq!(
+            boundaries.len(),
+            1,
+            "other system subtypes are not exported"
+        );
+        let boundary = boundaries[0];
+        assert_eq!(
+            text(boundary, "claude_code.compaction.trigger").as_deref(),
+            Some("auto")
+        );
+        assert_eq!(
+            number(boundary, "claude_code.compaction.pre_tokens"),
+            Some(284_598)
+        );
+        assert_eq!(
+            number(boundary, "claude_code.compaction.duration_ms"),
+            Some(46_794)
+        );
+        assert_eq!(
+            text(boundary, "claude_code.record.uuid").as_deref(),
+            Some("0b6f3a52-6c1e-4d47-9a43-3f0e5f6c1a04")
+        );
+        assert_eq!(text(boundary, "claude_code.record.parent_uuid"), None);
+        assert_eq!(
+            text(boundary, "claude_code.version").as_deref(),
+            Some("2.1.309")
+        );
+        assert!(number(boundary, "claude_code.transcript.offset").is_some());
+        assert!(text(boundary, "sce.observation.id").is_some());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("boundaries.jsonl");
+        let cases = [
+            json!({"compactMetadata": {"trigger": "manual", "preTokens": 0, "durationMs": 0}}),
+            json!({}),
+            json!({"compactMetadata": {"trigger": 3, "preTokens": "12", "durationMs": -1}}),
+            json!({"compactMetadata": {"trigger": "auto mode", "preTokens": 1.5,
+                                       "durationMs": null}}),
+        ];
+        for case in &cases {
+            append(&path, &system_record("compact_boundary", case));
+        }
+        append(&path, &system_record("informational", &json!({})));
+        append(
+            &path,
+            &json!({"type": "system", "timestamp": now_rfc3339()}).to_string(),
+        );
+        let (records, _) = read_records(
+            &path,
+            &binding(REPOSITORY, "workspace-1", "user-1"),
+            Cursor::default(),
+        );
+        assert_eq!(records.len(), cases.len());
+        let fields = |record: &LogRecord| {
+            (
+                text(record, "claude_code.compaction.trigger"),
+                number(record, "claude_code.compaction.pre_tokens"),
+                number(record, "claude_code.compaction.duration_ms"),
+            )
+        };
+        assert_eq!(
+            fields(&records[0]),
+            (Some("manual".to_string()), Some(0), Some(0))
+        );
+        for record in &records[1..] {
+            assert_eq!(record.event_name, COMPACTION_EVENT);
+            assert_eq!(fields(record), (None, None, None));
+        }
+    }
+}
+
+mod turn_duration {
+    use super::*;
+
+    #[test]
+    fn turn_durations_export_raw_values_with_record_identity() {
+        let records = verified_records();
+        let turns: Vec<_> = records
+            .iter()
+            .filter(|record| record.event_name == TURN_DURATION_EVENT)
+            .collect();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(
+            number(turns[0], "claude_code.turn.duration_ms"),
+            Some(154_685)
+        );
+        assert_eq!(number(turns[0], "claude_code.turn.message_count"), Some(45));
+        assert_eq!(
+            text(turns[0], "claude_code.record.parent_uuid").as_deref(),
+            Some("0b6f3a52-6c1e-4d47-9a43-3f0e5f6c1a05")
+        );
+        assert_eq!(
+            text(turns[0], "claude_code.version").as_deref(),
+            Some("2.1.309")
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("turns.jsonl");
+        let cases = [
+            (
+                json!({"durationMs": 0, "messageCount": 0}),
+                (Some(0), Some(0)),
+            ),
+            (json!({"durationMs": 7}), (Some(7), None)),
+            (json!({}), (None, None)),
+            (json!({"durationMs": "7", "messageCount": -2}), (None, None)),
+            (
+                json!({"durationMs": 1.5, "messageCount": true}),
+                (None, None),
+            ),
+        ];
+        for (case, _) in &cases {
+            append(&path, &system_record("turn_duration", case));
+        }
+        let (records, _) = read_records(
+            &path,
+            &binding(REPOSITORY, "workspace-1", "user-1"),
+            Cursor::default(),
+        );
+        assert_eq!(records.len(), cases.len());
+        for ((case, expected), record) in cases.iter().zip(&records) {
+            assert_eq!(record.event_name, TURN_DURATION_EVENT);
+            assert_eq!(
+                (
+                    number(record, "claude_code.turn.duration_ms"),
+                    number(record, "claude_code.turn.message_count"),
+                ),
+                *expected,
+                "{case}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn turn_durations_drain_once_after_the_baseline() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = Session::new();
+        let collector = session.collector(&receiver);
+        let mut prior = serde_json::from_str::<Value>(&system_record(
+            "turn_duration",
+            &json!({"durationMs": 1, "messageCount": 1}),
+        ))
+        .unwrap();
+        prior["timestamp"] = json!((chrono::Utc::now() + chrono::Duration::hours(1))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+        append(&session.transcript, &prior.to_string());
+        session
+            .hook(&collector, "SessionStart", &json!({"source": "resume"}))
+            .await;
+        append(
+            &session.transcript,
+            &system_record(
+                "turn_duration",
+                &json!({"durationMs": 900, "messageCount": 3}),
+            ),
+        );
+        session.hook(&collector, "Stop", &json!({})).await;
+        session.hook(&collector, "Stop", &json!({})).await;
+
+        let turns = receiver.events(TURN_DURATION_EVENT);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(number(&turns[0], "claude_code.turn.duration_ms"), Some(900));
+    }
+}
+
+mod pricing_metadata {
+    use super::*;
+
+    const USAGE_METADATA: [&str; 3] = [
+        "claude_code.usage.service_tier",
+        "claude_code.usage.speed",
+        "claude_code.usage.inference_geo",
+    ];
+    const USAGE_DETAILS: [&str; 3] = [
+        "claude_code.usage.server_tool_use.web_search_requests",
+        "claude_code.usage.server_tool_use.web_fetch_requests",
+        "claude_code.usage.output_tokens_details.thinking_tokens",
+    ];
+
+    #[test]
+    fn model_usage_carries_verified_usage_metadata_only_when_present() {
+        let records = verified_records();
+        let usage: Vec<_> = records
+            .iter()
+            .filter(|record| record.event_name == USAGE_EVENT)
+            .collect();
+        assert_eq!(usage.len(), 1);
+        let record = usage[0];
+        for (key, expected) in USAGE_METADATA
+            .iter()
+            .zip(["standard", "standard", "global"])
+        {
+            assert_eq!(text(record, key).as_deref(), Some(expected), "{key}");
+        }
+        for (key, expected) in USAGE_DETAILS.iter().zip([0, 0, 23]) {
+            assert_eq!(number(record, key), Some(expected), "{key}");
+        }
+        let iterations = entries(record, "claude_code.usage.iterations");
+        assert_eq!(
+            entry(iterations[0], "ephemeral_5m_input_tokens"),
+            Some(&ProtoValue::IntValue(0))
+        );
+        assert_eq!(
+            entry(iterations[0], "ephemeral_1h_input_tokens"),
+            Some(&ProtoValue::IntValue(12_434))
+        );
+        for attribute in &record.attributes {
+            let key = attribute.key.to_lowercase();
+            for prohibited in ["fallback", "ttl", "cost", "usd", "pric"] {
+                assert!(!key.contains(prohibited), "{key}");
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage.jsonl");
+        let usage_record = |usage: Value| {
+            json!({"type": "assistant", "timestamp": now_rfc3339(),
+                   "message": {"id": "msg_u", "usage": usage}})
+            .to_string()
+        };
+        append(&path, &usage_record(json!({"input_tokens": 1})));
+        append(
+            &path,
+            &usage_record(json!({
+                "input_tokens": 1, "service_tier": 1, "speed": "fast mode",
+                "inference_geo": null,
+                "server_tool_use": {"web_search_requests": "2", "web_fetch_requests": -1},
+                "output_tokens_details": 5,
+                "iterations": [{"input_tokens": 1,
+                                "cache_creation": {"ephemeral_5m_input_tokens": "3"}},
+                               {"input_tokens": 1, "cache_creation": 4}]
+            })),
+        );
+        let (usage, _) = read_all(&path);
+        assert_eq!(usage.len(), 2);
+        for record in &usage {
+            for key in USAGE_METADATA {
+                assert_eq!(text(record, key), None, "{key}");
+            }
+            for key in USAGE_DETAILS {
+                assert_eq!(number(record, key), None, "{key}");
+            }
+            for iteration in entries(record, "claude_code.usage.iterations") {
+                assert_eq!(entry(iteration, "ephemeral_5m_input_tokens"), None);
+                assert_eq!(entry(iteration, "ephemeral_1h_input_tokens"), None);
+            }
+        }
+    }
+
+    #[test]
+    fn existing_token_and_cache_attributes_match_the_raw_records_for_every_fixture() {
+        let mut paths: Vec<(Option<tempfile::TempDir>, PathBuf)> = [
+            "fallback_iterations.jsonl",
+            "partial_usage.jsonl",
+            "streamed_duplicates.jsonl",
+            "torn_final_entry.jsonl",
+            "torn_mid_file.jsonl",
+            "type_mismatch.jsonl",
+        ]
+        .into_iter()
+        .map(|name| {
+            let (dir, path) = stamped(name);
+            (Some(dir), path)
+        })
+        .collect();
+        paths.push((None, fixture("verified/compaction.jsonl")));
+        for scenario in fs::read_dir(fixture("real")).unwrap().flatten() {
+            paths.push((None, scenario.path().join("main.jsonl")));
+            for agent in fs::read_dir(scenario.path().join("agents"))
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                paths.push((None, agent.path()));
+            }
+        }
+
+        let token_keys = [
+            "input_tokens",
+            "output_tokens",
+            "cache_read_input_tokens",
+            "cache_creation_input_tokens",
+        ];
+        let split_keys = ["ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"];
+        let mut compared = 0;
+        for (_dir, path) in &paths {
+            let raw = fs::read(path).unwrap();
+            for record in read_all(path).0 {
+                let offset =
+                    usize::try_from(number(&record, "claude_code.transcript.offset").unwrap())
+                        .unwrap();
+                let end = raw[offset..]
+                    .iter()
+                    .position(|byte| *byte == b'\n')
+                    .unwrap();
+                let line: Value = serde_json::from_slice(&raw[offset..offset + end]).unwrap();
+                let usage = &line["message"]["usage"];
+                for key in token_keys {
+                    assert_eq!(
+                        number(&record, &format!("claude_code.usage.{key}")),
+                        usage[key].as_u64(),
+                        "{} {key}",
+                        path.display()
+                    );
+                }
+                for key in split_keys {
+                    assert_eq!(
+                        number(&record, &format!("claude_code.usage.cache_creation.{key}")),
+                        usage["cache_creation"][key].as_u64(),
+                        "{} {key}",
+                        path.display()
+                    );
+                }
+                let raw_iterations = usage["iterations"].as_array();
+                let iterations = entries(&record, "claude_code.usage.iterations");
+                assert_eq!(iterations.len(), raw_iterations.map_or(0, Vec::len));
+                for (exported, raw_iteration) in
+                    iterations.iter().zip(raw_iterations.into_iter().flatten())
+                {
+                    for key in token_keys {
+                        let expected = raw_iteration[key].as_u64();
+                        let actual = match entry(exported, key) {
+                            Some(ProtoValue::IntValue(value)) => u64::try_from(*value).ok(),
+                            _ => None,
+                        };
+                        assert_eq!(actual, expected, "{} iteration {key}", path.display());
+                    }
+                }
+                compared += 1;
+            }
+        }
+        assert!(compared > 20, "{compared}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn session_context_metadata_is_exported_only_on_its_own_event_and_when_valid() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = Session::new();
+        let collector = session.collector(&receiver);
+        let context = json!({"seconds_since_last_response": 0, "context_tokens": 120_000,
+                             "prompt_cache_likely_expired": false, "prompt_cache_warm": true});
+        let mut resumed = context.clone();
+        resumed["source"] = json!("resume");
+        session.hook(&collector, "SessionStart", &resumed).await;
+        session
+            .hook(
+                &collector,
+                "SessionStart",
+                &json!({"source": "fork", "seconds_since_last_response": "5",
+                        "context_tokens": -1, "prompt_cache_likely_expired": "true"}),
+            )
+            .await;
+        session
+            .hook(&collector, "SessionStart", &json!({"source": "startup"}))
+            .await;
+        session
+            .hook(
+                &collector,
+                "PostModelSwitch",
+                &json!({"context_tokens": 0, "prompt_cache_warm": false,
+                        "prompt_cache_likely_expired": true,
+                        "seconds_since_last_response": 9}),
+            )
+            .await;
+        session
+            .hook(
+                &collector,
+                "PostModelSwitch",
+                &json!({"context_tokens": 1.5, "prompt_cache_warm": 1}),
+            )
+            .await;
+        session.hook(&collector, "Stop", &context).await;
+
+        let fields = |record: &LogRecord| {
+            (
+                number(record, "claude_code.session.seconds_since_last_response"),
+                number(record, "claude_code.context.tokens"),
+                flag(record, "claude_code.prompt_cache.likely_expired"),
+                flag(record, "claude_code.prompt_cache.warm"),
+            )
+        };
+        let starts = lifecycle_for(&receiver, "SessionStart");
+        assert_eq!(
+            fields(&starts[0]),
+            (Some(0), Some(120_000), Some(false), None)
+        );
+        assert_eq!(fields(&starts[1]), (None, None, None, None));
+        assert_eq!(fields(&starts[2]), (None, None, None, None));
+        let switches = lifecycle_for(&receiver, "PostModelSwitch");
+        assert_eq!(fields(&switches[0]), (None, Some(0), None, Some(false)));
+        assert_eq!(fields(&switches[1]), (None, None, None, None));
+        assert_eq!(
+            fields(&lifecycle_for(&receiver, "Stop")[0]),
+            (None, None, None, None)
+        );
     }
 }

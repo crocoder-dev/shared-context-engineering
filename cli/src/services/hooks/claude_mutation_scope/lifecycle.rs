@@ -264,7 +264,9 @@ pub(super) async fn dispatch_claude_hook_event<
         }
         ClaudeHookEvent::SessionStart
         | ClaudeHookEvent::SubagentStart
-        | ClaudeHookEvent::PostModelSwitch => Ok(String::new()),
+        | ClaudeHookEvent::PostModelSwitch
+        | ClaudeHookEvent::PreCompact
+        | ClaudeHookEvent::PostCompact => Ok(String::new()),
     }
 }
 

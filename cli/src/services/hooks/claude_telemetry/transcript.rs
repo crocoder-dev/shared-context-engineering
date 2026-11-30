@@ -21,6 +21,8 @@ use super::export::{
 
 pub(super) const USAGE_EVENT: &str = "claude_code.model_usage";
 pub(super) const USER_EVENT: &str = "claude_code.user_record";
+pub(super) const COMPACTION_EVENT: &str = "claude_code.compaction";
+pub(super) const TURN_DURATION_EVENT: &str = "claude_code.turn_duration";
 pub(super) const MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
 const MAIN_SOURCE: &str = "main";
 const SKILL_TOOL: &str = "Skill";
@@ -48,6 +50,37 @@ const CACHE_CREATION_FIELDS: [(&str, &str); 2] = [
         "ephemeral_1h_input_tokens",
         "claude_code.usage.cache_creation.ephemeral_1h_input_tokens",
     ),
+];
+
+const USAGE_TEXT_FIELDS: [(&str, &str); 3] = [
+    ("service_tier", "claude_code.usage.service_tier"),
+    ("speed", "claude_code.usage.speed"),
+    ("inference_geo", "claude_code.usage.inference_geo"),
+];
+const USAGE_DETAIL_FIELDS: [(&str, &str, &str); 3] = [
+    (
+        "server_tool_use",
+        "web_search_requests",
+        "claude_code.usage.server_tool_use.web_search_requests",
+    ),
+    (
+        "server_tool_use",
+        "web_fetch_requests",
+        "claude_code.usage.server_tool_use.web_fetch_requests",
+    ),
+    (
+        "output_tokens_details",
+        "thinking_tokens",
+        "claude_code.usage.output_tokens_details.thinking_tokens",
+    ),
+];
+const COMPACTION_COUNTS: [(&str, &str); 2] = [
+    ("preTokens", "claude_code.compaction.pre_tokens"),
+    ("durationMs", "claude_code.compaction.duration_ms"),
+];
+const TURN_DURATION_COUNTS: [(&str, &str); 2] = [
+    ("durationMs", "claude_code.turn.duration_ms"),
+    ("messageCount", "claude_code.turn.message_count"),
 ];
 
 const PERMISSION_DECISION_FIELDS: [(&str, &str); 3] = [
@@ -223,6 +256,7 @@ fn observation(
             user_attributes(record, &mut attributes);
             USER_EVENT
         }
+        "system" => system_event(record, &mut attributes)?,
         _ => return None,
     };
 
@@ -274,6 +308,24 @@ fn usage_attributes(record: &Value, attributes: &mut Vec<KeyValue>) -> Option<()
             }
         }
     }
+    for (field, key) in USAGE_TEXT_FIELDS {
+        if let Some(value) = usage
+            .get(field)
+            .and_then(Value::as_str)
+            .and_then(token_field)
+        {
+            attributes.push(text(key, value));
+        }
+    }
+    for (parent, field, key) in USAGE_DETAIL_FIELDS {
+        if let Some(value) = usage
+            .get(parent)
+            .and_then(|details| details.get(field))
+            .and_then(Value::as_u64)
+        {
+            attributes.push(int(key, value));
+        }
+    }
     if let Some(iterations) = usage.get("iterations").and_then(Value::as_array) {
         attributes.push(list(
             "claude_code.usage.iterations",
@@ -321,11 +373,50 @@ fn user_attributes(record: &Value, attributes: &mut Vec<KeyValue>) {
     }
 }
 
+fn system_event(record: &Value, attributes: &mut Vec<KeyValue>) -> Option<&'static str> {
+    match string(record, "subtype")? {
+        "compact_boundary" => {
+            let metadata = record.get("compactMetadata");
+            if let Some(trigger) = metadata
+                .and_then(|metadata| string(metadata, "trigger"))
+                .and_then(token_field)
+            {
+                attributes.push(text("claude_code.compaction.trigger", trigger));
+            }
+            counts(metadata, &COMPACTION_COUNTS, attributes);
+            Some(COMPACTION_EVENT)
+        }
+        "turn_duration" => {
+            counts(Some(record), &TURN_DURATION_COUNTS, attributes);
+            Some(TURN_DURATION_EVENT)
+        }
+        _ => None,
+    }
+}
+
+fn counts(source: Option<&Value>, fields: &[(&str, &str)], attributes: &mut Vec<KeyValue>) {
+    for (field, key) in fields {
+        if let Some(value) = source
+            .and_then(|source| source.get(field))
+            .and_then(Value::as_u64)
+        {
+            attributes.push(int(key, value));
+        }
+    }
+}
+
 fn iteration(entry: &Value) -> Vec<KeyValue> {
     let mut fields = Vec::new();
     for (field, _) in TOKEN_FIELDS {
         if let Some(value) = entry.get(field).and_then(Value::as_u64) {
             fields.push(key_value(field, int_value(value)));
+        }
+    }
+    if let Some(split) = entry.get("cache_creation") {
+        for (field, _) in CACHE_CREATION_FIELDS {
+            if let Some(value) = split.get(field).and_then(Value::as_u64) {
+                fields.push(key_value(field, int_value(value)));
+            }
         }
     }
     if let Some(value) = string(entry, "type").and_then(token_field) {

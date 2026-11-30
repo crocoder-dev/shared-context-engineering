@@ -59,6 +59,26 @@ settings = new common.RenderedTextFile {
         ]
       }
     ],
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\(sceHookCommand("sce hooks claude-mutation-scope"))"
+          }
+        ]
+      }
+    ],
+    "PostCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\(sceHookCommand("sce hooks claude-mutation-scope"))"
+          }
+        ]
+      }
+    ],
     "PreToolUse": [
       {
         "matcher": "Bash",
