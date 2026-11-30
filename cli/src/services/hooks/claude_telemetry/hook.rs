@@ -22,7 +22,7 @@ use crate::services::observability::traits::Logger;
 use crate::services::telemetry_credential_storage::load_repository_telemetry_credential;
 
 use super::checkpoint::{
-    Binding, CollectionState, Cursor, SessionFiles, LOCK_TIMEOUT, MAX_SUBAGENTS,
+    Binding, CollectionState, Cursor, SessionFiles, SessionLock, LOCK_TIMEOUT, MAX_SUBAGENTS,
 };
 use super::error::{CheckpointError, TelemetryError};
 use super::export::{
@@ -237,7 +237,7 @@ pub(crate) async fn observe_hook<A, L>(
     }
 }
 
-struct HookInput {
+pub(super) struct HookInput {
     event: &'static str,
     session_id: String,
     transcript_path: Option<PathBuf>,
@@ -246,7 +246,7 @@ struct HookInput {
 }
 
 impl HookInput {
-    fn parse(payload: &str) -> Result<Option<Self>, TelemetryError> {
+    pub(super) fn parse(payload: &str) -> Result<Option<Self>, TelemetryError> {
         let Ok(Value::Object(payload)) = serde_json::from_str(payload) else {
             return Err(TelemetryError::InvalidPayload("not a JSON object"));
         };
@@ -339,7 +339,6 @@ impl HookInput {
     }
 }
 
-#[allow(clippy::too_many_lines)]
 async fn observe<A, L>(
     collector: &Collector<A>,
     payload: &str,
@@ -355,40 +354,181 @@ where
     };
     let files = SessionFiles::new(&collector.state_root, &input.session_id)?;
     let project_root = project_dir.and_then(|dir| enclosing_repository_root(Path::new(dir)));
-    let authorize = async || match project_root {
-        Some(project_root) => (collector.authorize)(project_root).await,
-        None => Err(TelemetryError::NoRepository),
-    };
+    match prepare(collector, &input, &files, project_root, logger).await? {
+        Some(lifecycle) => lifecycle.send(collector, &files).await,
+        None => Ok(()),
+    }
+}
+
+impl<A> Collector<A>
+where
+    A: AsyncFn(&Path) -> Result<Authorization, TelemetryError>,
+{
+    async fn authorization(
+        &self,
+        project_root: Option<&Path>,
+    ) -> Result<Authorization, TelemetryError> {
+        match project_root {
+            Some(project_root) => (self.authorize)(project_root).await,
+            None => Err(TelemetryError::NoRepository),
+        }
+    }
+}
+
+pub(super) struct Lifecycle {
+    generation: u64,
+    bearer: ManagedBearerToken,
+    record: LogRecord,
+}
+
+impl Lifecycle {
+    fn new(input: &HookInput, generation: u64, authorization: Authorization) -> Self {
+        let scope = Scope {
+            session_id: &input.session_id,
+            binding: &authorization.binding,
+        };
+        Self {
+            generation,
+            record: input.lifecycle_record(&scope),
+            bearer: authorization.bearer,
+        }
+    }
+
+    pub(super) async fn send<A>(
+        self,
+        collector: &Collector<A>,
+        files: &SessionFiles,
+    ) -> Result<(), TelemetryError> {
+        if files.generation()? != self.generation {
+            return Err(CheckpointError::Invalidated.into());
+        }
+        export(
+            &collector.client,
+            collector.logs_endpoint,
+            &self.bearer,
+            vec![self.record],
+        )
+        .await
+        .map_err(TelemetryError::from)
+    }
+}
+
+pub(super) async fn prepare<A, L>(
+    collector: &Collector<A>,
+    input: &HookInput,
+    files: &SessionFiles,
+    project_root: Option<&Path>,
+    logger: Option<&L>,
+) -> Result<Option<Lifecycle>, TelemetryError>
+where
+    A: AsyncFn(&Path) -> Result<Authorization, TelemetryError>,
+    L: Logger,
+{
     if !files.has_lock() {
-        if let Err(error) = authorize().await {
+        if let Err(error) = collector.authorization(project_root).await {
             if !files.has_lock() {
                 return Err(error);
             }
         }
     }
-    let lock = match files.lock(LOCK_TIMEOUT) {
-        Ok(lock) => lock,
-        Err(error) => {
-            if authorize().await.is_err() {
-                files.invalidate()?;
-            }
-            return Err(error.into());
-        }
-    };
-    let authorization = match authorize().await {
+    match files.lock(LOCK_TIMEOUT) {
+        Ok(lock) => synchronize(collector, input, lock, project_root, logger).await,
+        Err(CheckpointError::LockTimedOut) => contended(collector, input, files, project_root)
+            .await
+            .map(Some),
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn contended<A>(
+    collector: &Collector<A>,
+    input: &HookInput,
+    files: &SessionFiles,
+    project_root: Option<&Path>,
+) -> Result<Lifecycle, TelemetryError>
+where
+    A: AsyncFn(&Path) -> Result<Authorization, TelemetryError>,
+{
+    let generation = files.generation()?;
+    let authorization = match collector.authorization(project_root).await {
         Ok(authorization) => authorization,
         Err(error) => {
-            lock.remove()?;
+            files.invalidate()?;
             return Err(error);
         }
     };
+    let state = files
+        .snapshot(generation)
+        .ok_or(CheckpointError::LockTimedOut)?;
+    if state.binding != authorization.binding {
+        files.invalidate()?;
+        return Err(CheckpointError::Invalidated.into());
+    }
+    Ok(Lifecycle::new(input, generation, authorization))
+}
+
+async fn authorize_locked<A>(
+    collector: &Collector<A>,
+    lock: &mut SessionLock<'_>,
+    project_root: Option<&Path>,
+) -> Result<Authorization, TelemetryError>
+where
+    A: AsyncFn(&Path) -> Result<Authorization, TelemetryError>,
+{
+    let authorization = collector.authorization(project_root).await;
+    if authorization.is_err() {
+        lock.invalidate()?;
+    }
+    authorization
+}
+
+async fn synchronize<A, L>(
+    collector: &Collector<A>,
+    input: &HookInput,
+    mut lock: SessionLock<'_>,
+    project_root: Option<&Path>,
+    logger: Option<&L>,
+) -> Result<Option<Lifecycle>, TelemetryError>
+where
+    A: AsyncFn(&Path) -> Result<Authorization, TelemetryError>,
+    L: Logger,
+{
+    let mut authorization = authorize_locked(collector, &mut lock, project_root).await?;
     let current = match lock.load() {
         Some(state) if state.binding != authorization.binding => {
-            lock.remove()?;
+            lock.invalidate()?;
+            authorization = authorize_locked(collector, &mut lock, project_root).await?;
             None
         }
         current => current,
     };
+
+    let drains = DRAIN_EVENTS.contains(&input.event);
+    let starts = input.event == SESSION_START;
+    let session_end = input.event == SESSION_END;
+    let transcript = match input.transcript_path.as_deref() {
+        Some(transcript)
+            if (drains || starts || input.agent_id.is_some())
+                && !(session_end && current.is_none()) =>
+        {
+            transcript
+        }
+        _ => {
+            if session_end {
+                lock.remove()?;
+            }
+            return Ok(Some(Lifecycle::new(input, lock.generation, authorization)));
+        }
+    };
+    let fresh = current.is_none();
+    let mut state =
+        current.unwrap_or_else(|| baseline(&authorization.binding, lock.generation, transcript));
+    if !drains {
+        if fresh {
+            lock.save(&state)?;
+        }
+        return Ok(Some(Lifecycle::new(input, lock.generation, authorization)));
+    }
 
     let scope = Scope {
         session_id: &input.session_id,
@@ -403,48 +543,6 @@ where
         record_bytes: request_bytes,
     };
     let mut records = vec![lifecycle];
-    let send = async |records: Vec<LogRecord>| {
-        if !lock.is_current()? {
-            lock.remove()?;
-            return Err(CheckpointError::Invalidated.into());
-        }
-        export(
-            &collector.client,
-            collector.logs_endpoint,
-            &authorization.bearer,
-            records,
-        )
-        .await
-        .map_err(TelemetryError::from)
-    };
-
-    let drains = DRAIN_EVENTS.contains(&input.event);
-    let starts = input.event == SESSION_START;
-    let session_end = input.event == SESSION_END;
-    let transcript = match input.transcript_path.as_deref() {
-        Some(transcript) if drains || starts || input.agent_id.is_some() => transcript,
-        _ if session_end => {
-            lock.remove()?;
-            return send(records).await;
-        }
-        _ => return send(records).await,
-    };
-
-    if session_end && current.is_none() {
-        lock.remove()?;
-        return send(records).await;
-    }
-    let fresh = current.is_none();
-    let mut state =
-        current.unwrap_or_else(|| baseline(&authorization.binding, lock.generation, transcript));
-
-    if !drains {
-        if fresh {
-            lock.save(&state)?;
-        }
-        return send(records).await;
-    }
-
     let discovery = discover(&mut state, transcript, &input.session_id);
     if let Some(logger) = logger.filter(|_| discovery.untracked > 0 || discovery.truncated) {
         logger.warn(
@@ -459,13 +557,24 @@ where
         );
     }
     let advanced = collect(&state, &scope, transcript, &mut budget, &mut records);
-    let exported = send(records).await;
+    if !lock.is_current()? {
+        lock.remove()?;
+        return Err(CheckpointError::Invalidated.into());
+    }
+    let exported = export(
+        &collector.client,
+        collector.logs_endpoint,
+        &authorization.bearer,
+        records,
+    )
+    .await
+    .map_err(TelemetryError::from);
     if session_end {
         lock.remove()?;
     } else {
         lock.save(if exported.is_ok() { &advanced } else { &state })?;
     }
-    exported
+    exported.map(|()| None)
 }
 
 fn baseline(binding: &Binding, generation: u64, transcript: &Path) -> CollectionState {

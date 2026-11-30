@@ -89,6 +89,21 @@ impl SessionFiles {
         }
     }
 
+    pub(super) fn generation(&self) -> Result<u64, CheckpointError> {
+        fs::metadata(&self.lock)
+            .map(|metadata| metadata.len())
+            .map_err(|source| CheckpointError::Io {
+                path: self.lock.clone(),
+                source,
+            })
+    }
+
+    pub(super) fn snapshot(&self, generation: u64) -> Option<CollectionState> {
+        read_state(&self.state).filter(|state| {
+            state.generation == generation && self.generation().ok() == Some(generation)
+        })
+    }
+
     pub(super) fn invalidate(&self) -> Result<(), CheckpointError> {
         let io_error = |source| CheckpointError::Io {
             path: self.lock.clone(),
@@ -110,20 +125,17 @@ pub(super) struct SessionLock<'a> {
 
 impl SessionLock<'_> {
     pub(super) fn load(&self) -> Option<CollectionState> {
-        let file = File::open(&self.files.state).ok()?;
-        let mut bytes = Vec::new();
-        file.take(STATE_MAX_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .ok()?;
-        if bytes.len() as u64 > STATE_MAX_BYTES {
-            return None;
-        }
-        serde_json::from_slice::<CollectionState>(&bytes)
-            .ok()
-            .filter(|state| {
-                state.generation == self.generation
-                    && length(&self.file, &self.files.lock).ok() == Some(self.generation)
-            })
+        read_state(&self.files.state).filter(|state| {
+            state.generation == self.generation
+                && length(&self.file, &self.files.lock).ok() == Some(self.generation)
+        })
+    }
+
+    pub(super) fn invalidate(&mut self) -> Result<(), CheckpointError> {
+        self.files.invalidate()?;
+        self.remove()?;
+        self.generation = length(&self.file, &self.files.lock)?;
+        Ok(())
     }
 
     pub(super) fn is_current(&self) -> Result<bool, CheckpointError> {
@@ -161,6 +173,18 @@ impl SessionLock<'_> {
             _ => Ok(()),
         }
     }
+}
+
+fn read_state(path: &Path) -> Option<CollectionState> {
+    let file = File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(STATE_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > STATE_MAX_BYTES {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
 }
 
 fn length(file: &File, path: &Path) -> Result<u64, CheckpointError> {

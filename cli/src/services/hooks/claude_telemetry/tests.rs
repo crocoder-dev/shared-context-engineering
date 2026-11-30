@@ -629,7 +629,7 @@ async fn authorization_is_serialized_with_denials_under_the_session_lock() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_denial_cannot_interleave_between_authorization_and_lifecycle_export() {
+async fn a_denial_during_an_in_flight_lifecycle_export_invalidates_the_checkpoint() {
     let stalled = Receiver::start(Reply::Stall).await;
     let session = Arc::new(Session::new());
     session
@@ -639,7 +639,7 @@ async fn a_denial_cannot_interleave_between_authorization_and_lifecycle_export()
             &json!({}),
         )
         .await;
-    let before = session.state().unwrap();
+    let generation = session.state().unwrap().generation;
 
     let exporting = {
         let session = Arc::clone(&session);
@@ -657,18 +657,24 @@ async fn a_denial_cannot_interleave_between_authorization_and_lifecycle_export()
     while stalled.requests().is_empty() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    let started = Instant::now();
     spawn_denied(&session, &stalled).await.unwrap();
+    assert!(
+        started.elapsed() < LOCK_TIMEOUT,
+        "a lifecycle export never holds the session lock"
+    );
     assert!(
         !exporting.is_finished(),
         "the lifecycle export is still in flight"
     );
-    assert_eq!(
-        session.state(),
-        Some(before),
-        "a denial never acts while an authorized export holds the lock"
-    );
+    assert!(session.state().is_none());
+    assert!(session.files().generation().unwrap() > generation);
     exporting.await.unwrap();
-    assert_eq!(stalled.requests().len(), 1);
+    assert_eq!(
+        stalled.requests().len(),
+        1,
+        "a request already in flight is not cancelled"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1651,7 +1657,7 @@ async fn concurrent_hooks_keep_state_valid_and_lose_no_records() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_held_lock_drops_lifecycle_and_collecting_observations() {
+async fn a_held_lock_keeps_lifecycle_observations_and_leaves_transcript_records_pending() {
     let receiver = Receiver::start(Reply::Ok).await;
     let session = Session::new();
     let collector = session.collector(&receiver);
@@ -1659,7 +1665,7 @@ async fn a_held_lock_drops_lifecycle_and_collecting_observations() {
         .hook(&collector, "UserPromptSubmit", &json!({}))
         .await;
     append(&session.transcript, &assistant("msg_1", 1, 1));
-    let before = session.state().unwrap();
+    let before = fs::read(session.state_file()).unwrap();
 
     let files = session.files();
     let held = files.lock(Duration::from_secs(1)).unwrap();
@@ -1667,8 +1673,11 @@ async fn a_held_lock_drops_lifecycle_and_collecting_observations() {
     session.hook(&collector, "Stop", &json!({})).await;
     drop(held);
 
-    assert_eq!(receiver.records().len(), 1);
-    assert_eq!(session.state().unwrap(), before);
+    assert_eq!(receiver.events(LIFECYCLE_EVENT).len(), 3);
+    assert!(receiver.events(USAGE_EVENT).is_empty());
+    assert_eq!(fs::read(session.state_file()).unwrap(), before);
+    session.hook(&collector, "Stop", &json!({})).await;
+    assert_eq!(message_ids(&receiver), ["msg_1"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4673,5 +4682,574 @@ mod subagent_discovery {
         let warnings = logger.warnings.lock().unwrap().clone();
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].1.ends_with("directory scan truncated: true"));
+    }
+}
+
+mod contention {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::super::error::CheckpointError;
+    use super::super::hook::{prepare, HookInput, Lifecycle};
+    use super::*;
+
+    const AUTHORIZATION_DELAY: Duration = Duration::from_millis(30);
+
+    fn slow_collector(
+        state_root: PathBuf,
+        endpoint: &'static str,
+    ) -> Collector<impl AsyncFn(&Path) -> Result<Authorization, TelemetryError>> {
+        Collector {
+            client: loopback_client(),
+            state_root,
+            logs_endpoint: endpoint,
+            authorize: async |_: &Path| {
+                tokio::time::sleep(AUTHORIZATION_DELAY).await;
+                Ok(authorization_for(REPOSITORY))
+            },
+        }
+    }
+
+    async fn concurrently(
+        session: &Arc<Session>,
+        endpoint: &'static str,
+        hooks: Vec<(&'static str, Value)>,
+    ) {
+        let barrier = Arc::new(std::sync::Barrier::new(hooks.len()));
+        let threads: Vec<_> = hooks
+            .into_iter()
+            .map(|(event, extra)| {
+                let session = Arc::clone(session);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    runtime.block_on(async {
+                        let collector = slow_collector(session.state_root.clone(), endpoint);
+                        barrier.wait();
+                        session.hook(&collector, event, &extra).await;
+                    });
+                })
+            })
+            .collect();
+        tokio::task::spawn_blocking(move || {
+            for thread in threads {
+                thread.join().unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    fn tool_hooks(event: &'static str, count: usize) -> Vec<(&'static str, Value)> {
+        (0..count)
+            .map(|index| {
+                (
+                    event,
+                    json!({"tool_name": "Read", "tool_use_id": format!("toolu_{index}")}),
+                )
+            })
+            .collect()
+    }
+
+    async fn prepared<A>(session: &Session, collector: &Collector<A>) -> Lifecycle
+    where
+        A: AsyncFn(&Path) -> Result<Authorization, TelemetryError>,
+    {
+        let payload = session.payload("PreToolUse", &json!({"tool_use_id": "toolu_prepared"}));
+        let input = HookInput::parse(&payload).unwrap().unwrap();
+        prepare(
+            collector,
+            &input,
+            &session.files(),
+            Some(session.project.as_path()),
+            None::<&NoopLogger>,
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    }
+
+    fn invalidated(result: &Result<(), TelemetryError>) -> bool {
+        matches!(
+            result,
+            Err(TelemetryError::Checkpoint(CheckpointError::Invalidated))
+        )
+    }
+
+    async fn started(receiver: &Receiver) -> Session {
+        let session = Session::new();
+        session
+            .hook(&session.collector(receiver), "UserPromptSubmit", &json!({}))
+            .await;
+        session
+    }
+
+    async fn await_request(receiver: &Receiver) {
+        while receiver.requests().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn eight_and_sixteen_concurrent_lifecycle_hooks_are_each_exported_once() {
+        for count in [8, 16] {
+            let receiver = Receiver::start(Reply::Ok).await;
+            let session = Arc::new(started(&receiver).await);
+            let before = fs::read(session.state_file()).unwrap();
+
+            concurrently(&session, receiver.endpoint, tool_hooks("PreToolUse", count)).await;
+
+            let lifecycle = lifecycle_for(&receiver, "PreToolUse");
+            assert_eq!(lifecycle.len(), count, "no lifecycle observation is lost");
+            assert_eq!(ids(&lifecycle).len(), count, "none is exported twice");
+            let tools: HashSet<_> = lifecycle
+                .iter()
+                .filter_map(|record| text(record, "claude_code.tool.use_id"))
+                .collect();
+            assert_eq!(tools.len(), count);
+            assert_eq!(receiver.requests().len(), count + 1);
+            assert_eq!(fs::read(session.state_file()).unwrap(), before);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_slow_lifecycle_export_never_blocks_other_lifecycle_exports() {
+        let stalled = Receiver::start(Reply::Stall).await;
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = Arc::new(started(&receiver).await);
+        let slow = {
+            let session = Arc::clone(&session);
+            let endpoint = stalled.endpoint;
+            tokio::spawn(async move {
+                let collector = Collector {
+                    client: loopback_client(),
+                    state_root: session.state_root.clone(),
+                    logs_endpoint: endpoint,
+                    authorize: async |_: &Path| Ok(authorization_for(REPOSITORY)),
+                };
+                session
+                    .hook(
+                        &collector,
+                        "PreToolUse",
+                        &json!({"tool_use_id": "toolu_slow"}),
+                    )
+                    .await;
+            })
+        };
+        await_request(&stalled).await;
+        assert!(
+            session.files().lock(Duration::ZERO).is_ok(),
+            "a lifecycle export never holds the session lock"
+        );
+
+        let started = Instant::now();
+        concurrently(&session, receiver.endpoint, tool_hooks("PostToolUse", 8)).await;
+        assert!(started.elapsed() < EXPORT_BUDGET);
+        assert!(!slow.is_finished(), "the slow export is still in flight");
+        assert_eq!(lifecycle_for(&receiver, "PostToolUse").len(), 8);
+        slow.await.unwrap();
+        assert_eq!(stalled.requests().len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stalled_drain_never_prevents_authorized_lifecycle_exports() {
+        let stalled = Receiver::start(Reply::Stall).await;
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = Arc::new(started(&receiver).await);
+        append(&session.transcript, &assistant("msg_pending", 1, 1));
+        let before = fs::read(session.state_file()).unwrap();
+        let draining = {
+            let session = Arc::clone(&session);
+            let endpoint = stalled.endpoint;
+            tokio::spawn(async move {
+                let collector = Collector {
+                    client: loopback_client(),
+                    state_root: session.state_root.clone(),
+                    logs_endpoint: endpoint,
+                    authorize: async |_: &Path| Ok(authorization_for(REPOSITORY)),
+                };
+                session.hook(&collector, "Stop", &json!({})).await;
+            })
+        };
+        await_request(&stalled).await;
+
+        let events = [
+            "PreToolUse",
+            "PostToolUseFailure",
+            "PermissionDenied",
+            "SubagentStart",
+            "PostModelSwitch",
+            "Stop",
+            "SubagentStop",
+            "UserPromptSubmit",
+        ];
+        let hooks = events
+            .iter()
+            .map(|event| (*event, json!({"agent_type": "Explore"})))
+            .collect();
+        concurrently(&session, receiver.endpoint, hooks).await;
+        assert!(!draining.is_finished(), "the drain still holds the lock");
+        let lifecycle = receiver.events(LIFECYCLE_EVENT);
+        assert_eq!(lifecycle.len(), events.len() + 1);
+        assert_eq!(ids(&lifecycle).len(), events.len() + 1);
+        assert!(
+            receiver.events(USAGE_EVENT).is_empty(),
+            "contended drains leave transcript records pending"
+        );
+
+        draining.await.unwrap();
+        assert_eq!(
+            fs::read(session.state_file()).unwrap(),
+            before,
+            "neither the failed drain nor the contended hooks move a cursor"
+        );
+        session
+            .hook(&session.collector(&receiver), "Stop", &json!({}))
+            .await;
+        assert_eq!(message_ids(&receiver), ["msg_pending"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_drains_keep_cursor_progress_and_every_lifecycle_observation() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = Arc::new(started(&receiver).await);
+        for index in 0..8 {
+            append(
+                &session.transcript,
+                &assistant(&format!("msg_{index}"), 1, 1),
+            );
+            append(
+                &session.subagent_transcript("agent_a"),
+                &assistant(&format!("sub_{index}"), 1, 1),
+            );
+        }
+        let hooks = (0..8)
+            .map(|index| {
+                let event = if index % 2 == 0 {
+                    "Stop"
+                } else {
+                    "SubagentStop"
+                };
+                (event, json!({"agent_id": "agent_a"}))
+            })
+            .collect();
+
+        concurrently(&session, receiver.endpoint, hooks).await;
+        session
+            .hook(&session.collector(&receiver), "Stop", &json!({}))
+            .await;
+
+        let usage = receiver.events(USAGE_EVENT);
+        assert_eq!(
+            usage.len(),
+            16,
+            "no transcript observation is exported twice"
+        );
+        assert_eq!(ids(&usage).len(), 16, "no transcript observation is lost");
+        assert_eq!(
+            lifecycle_for(&receiver, "Stop").len() + lifecycle_for(&receiver, "SubagentStop").len(),
+            9
+        );
+        let state = session.state().expect("state stays valid JSON");
+        assert_eq!(
+            state.main.offset,
+            fs::metadata(&session.transcript).unwrap().len()
+        );
+        assert_eq!(
+            state.subagents["agent_a"].offset,
+            fs::metadata(session.subagent_transcript("agent_a"))
+                .unwrap()
+                .len()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_lifecycle_export_never_changes_transcript_cursors() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let failing = Receiver::start(Reply::Status500).await;
+        let session = started(&receiver).await;
+        append(&session.transcript, &assistant("msg_1", 1, 1));
+        let before = fs::read(session.state_file()).unwrap();
+        let collector = session.collector(&failing);
+
+        session.hook(&collector, "PreToolUse", &json!({})).await;
+        let files = session.files();
+        let held = files.lock(Duration::from_secs(1)).unwrap();
+        session.hook(&collector, "PostToolUse", &json!({})).await;
+        drop(held);
+
+        assert_eq!(failing.records().len(), 2);
+        assert_eq!(fs::read(session.state_file()).unwrap(), before);
+        session
+            .hook(&session.collector(&receiver), "Stop", &json!({}))
+            .await;
+        assert_eq!(message_ids(&receiver), ["msg_1"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_contended_session_end_exports_its_lifecycle_and_keeps_state() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = started(&receiver).await;
+        let collector = session.collector(&receiver);
+        append(&session.transcript, &assistant("msg_1", 1, 1));
+
+        let files = session.files();
+        let held = files.lock(Duration::from_secs(1)).unwrap();
+        session.hook(&collector, "SessionEnd", &json!({})).await;
+        drop(held);
+        assert_eq!(lifecycle_for(&receiver, "SessionEnd").len(), 1);
+        assert!(receiver.events(USAGE_EVENT).is_empty());
+        assert!(
+            session.state().is_some(),
+            "a contended SessionEnd neither drains nor removes state"
+        );
+
+        session.hook(&collector, "SessionEnd", &json!({})).await;
+        assert_eq!(message_ids(&receiver), ["msg_1"]);
+        assert!(session.state().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_denial_under_the_lock_cancels_prepared_lifecycle_exports() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = started(&receiver).await;
+        let collector = session.collector(&receiver);
+        let lifecycle = prepared(&session, &collector).await;
+
+        session
+            .hook(&session.denied(&receiver), "PreToolUse", &json!({}))
+            .await;
+        assert!(session.state().is_none());
+        assert!(invalidated(
+            &lifecycle.send(&collector, &session.files()).await
+        ));
+        assert_eq!(receiver.requests().len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_contended_denial_cancels_prepared_lifecycle_exports() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = started(&receiver).await;
+        let collector = session.collector(&receiver);
+        let checkpoint = session.state().unwrap();
+        let lifecycle = prepared(&session, &collector).await;
+
+        let files = session.files();
+        let held = files.lock(Duration::from_secs(1)).unwrap();
+        session
+            .hook(&session.denied(&receiver), "PreToolUse", &json!({}))
+            .await;
+        drop(held);
+        assert!(invalidated(&lifecycle.send(&collector, &files).await));
+        assert_eq!(receiver.requests().len(), 1);
+        assert!(files.snapshot(checkpoint.generation).is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_invalidation_during_authorization_prevents_export() {
+        for contended in [false, true] {
+            let receiver = Receiver::start(Reply::Ok).await;
+            let session = started(&receiver).await;
+            let state_root = session.state_root.clone();
+            let invalidating = Collector {
+                client: loopback_client(),
+                state_root: session.state_root.clone(),
+                logs_endpoint: receiver.endpoint,
+                authorize: async move |_: &Path| {
+                    SessionFiles::new(&state_root, SESSION)
+                        .unwrap()
+                        .invalidate()
+                        .unwrap();
+                    Ok(authorization_for(REPOSITORY))
+                },
+            };
+            let files = session.files();
+            let held = contended.then(|| files.lock(Duration::from_secs(1)).unwrap());
+            session.hook(&invalidating, "PreToolUse", &json!({})).await;
+            drop(held);
+            assert_eq!(receiver.requests().len(), 1, "contended: {contended}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_invalidation_after_preparation_prevents_transmission() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = started(&receiver).await;
+        let collector = session.collector(&receiver);
+        let files = session.files();
+        prepared(&session, &collector)
+            .await
+            .send(&collector, &files)
+            .await
+            .unwrap();
+        assert_eq!(receiver.requests().len(), 2);
+
+        let lifecycle = prepared(&session, &collector).await;
+        files.invalidate().unwrap();
+        assert!(invalidated(&lifecycle.send(&collector, &files).await));
+        assert_eq!(receiver.requests().len(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rebinding_cancels_prepared_exports_and_reauthorizes_for_the_new_generation() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = started(&receiver).await;
+        let collector = session.collector(&receiver);
+        let original = session.state().unwrap();
+        append(&session.transcript, &assistant("msg_before", 1, 1));
+        let stale = prepared(&session, &collector).await;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let rebound = {
+            let calls = Arc::clone(&calls);
+            Collector {
+                client: loopback_client(),
+                state_root: session.state_root.clone(),
+                logs_endpoint: receiver.endpoint,
+                authorize: async move |_: &Path| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(authorization_for("repository-b"))
+                },
+            }
+        };
+        session
+            .hook(&rebound, "SessionStart", &json!({"source": "resume"}))
+            .await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "a rebinding authorizes again after advancing the generation"
+        );
+        let rebound_state = session.state().unwrap();
+        assert_eq!(rebound_state.binding.repository, "repository-b");
+        assert!(rebound_state.generation > original.generation);
+        assert_eq!(
+            rebound_state.generation,
+            session.files().generation().unwrap()
+        );
+
+        let exported = receiver.requests().len();
+        assert!(invalidated(&stale.send(&collector, &session.files()).await));
+        assert_eq!(receiver.requests().len(), exported);
+        let starts = lifecycle_for(&receiver, "SessionStart");
+        assert_eq!(starts.len(), 1);
+        assert_eq!(
+            text(&starts[0], "sce.repository.id").as_deref(),
+            Some("repository-b")
+        );
+
+        session.hook(&collector, "Stop", &json!({})).await;
+        assert!(message_ids(&receiver).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_fallback_never_exports_under_an_incompatible_binding() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = started(&receiver).await;
+        let checkpoint = session.state().unwrap();
+        append(&session.transcript, &assistant("msg_before", 1, 1));
+        let other = Collector {
+            client: loopback_client(),
+            state_root: session.state_root.clone(),
+            logs_endpoint: receiver.endpoint,
+            authorize: async |_: &Path| Ok(authorization_for("repository-b")),
+        };
+
+        let files = session.files();
+        let held = files.lock(Duration::from_secs(1)).unwrap();
+        session.hook(&other, "PreToolUse", &json!({})).await;
+        drop(held);
+        assert_eq!(receiver.requests().len(), 1);
+        assert!(files.generation().unwrap() > checkpoint.generation);
+        assert_eq!(
+            session.state(),
+            Some(checkpoint.clone()),
+            "the fallback never writes collection state"
+        );
+        assert!(files.snapshot(checkpoint.generation).is_none());
+
+        session
+            .hook(&session.collector(&receiver), "Stop", &json!({}))
+            .await;
+        assert!(message_ids(&receiver).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_fallback_fails_closed_without_a_valid_checkpoint() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = Session::new();
+        let files = session.files();
+        let held = files.lock(Duration::from_secs(1)).unwrap();
+        let generation = files.generation().unwrap();
+        session
+            .hook(&session.collector(&receiver), "PreToolUse", &json!({}))
+            .await;
+        drop(held);
+        assert!(receiver.requests().is_empty(), "missing checkpoint");
+        assert!(!session.state_file().exists());
+        assert_eq!(files.generation().unwrap(), generation);
+
+        for corrupt in [true, false] {
+            let receiver = Receiver::start(Reply::Ok).await;
+            let session = started(&receiver).await;
+            let files = session.files();
+            if corrupt {
+                fs::write(session.state_file(), b"{not json").unwrap();
+            } else {
+                files.invalidate().unwrap();
+            }
+            let generation = files.generation().unwrap();
+            let held = files.lock(Duration::from_secs(1)).unwrap();
+            session
+                .hook(&session.collector(&receiver), "PreToolUse", &json!({}))
+                .await;
+            drop(held);
+            assert_eq!(receiver.requests().len(), 1, "corrupt: {corrupt}");
+            assert_eq!(files.generation().unwrap(), generation);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn records_written_during_a_contended_denial_are_never_exported_after_restoration() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = started(&receiver).await;
+        let collector = session.collector(&receiver);
+        append(&session.transcript, &assistant("msg_denied", 1, 1));
+
+        let files = session.files();
+        let held = files.lock(Duration::from_secs(1)).unwrap();
+        session
+            .hook(&session.denied(&receiver), "Stop", &json!({}))
+            .await;
+        drop(held);
+        session.hook(&collector, "Stop", &json!({})).await;
+        append(&session.transcript, &assistant("msg_restored", 1, 1));
+        session.hook(&collector, "Stop", &json!({})).await;
+        assert_eq!(message_ids(&receiver), ["msg_restored"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_checkpoint_from_an_earlier_generation_is_never_loaded() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = started(&receiver).await;
+        let collector = session.collector(&receiver);
+        append(&session.transcript, &assistant("msg_stale", 1, 1));
+        let stale = session.state().unwrap();
+
+        session.files().invalidate().unwrap();
+        assert_eq!(
+            session.state(),
+            Some(stale.clone()),
+            "a lockless invalidation leaves the state file in place"
+        );
+        session.hook(&collector, "Stop", &json!({})).await;
+        assert!(message_ids(&receiver).is_empty());
+        assert!(session.state().unwrap().generation > stale.generation);
+
+        append(&session.transcript, &assistant("msg_after", 1, 1));
+        session.hook(&collector, "Stop", &json!({})).await;
+        assert_eq!(message_ids(&receiver), ["msg_after"]);
     }
 }
