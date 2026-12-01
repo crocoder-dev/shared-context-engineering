@@ -189,19 +189,64 @@ impl GitSnapshotService {
     }
 
     pub async fn diff_trees(&self, before: &TreeId, after: &TreeId) -> Result<String> {
-        self.run_git(
-            &[
-                "diff",
-                "--binary",
-                "--full-index",
-                "--no-ext-diff",
-                "--no-textconv",
-                &before.0,
-                &after.0,
-            ],
-            None,
-        )
-        .await
+        let stdout = self
+            .run_git_bytes(
+                &[
+                    "diff",
+                    "--binary",
+                    "--full-index",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    &before.0,
+                    &after.0,
+                ],
+                None,
+            )
+            .await?;
+        Ok(String::from_utf8_lossy(&stdout).into_owned())
+    }
+
+    pub async fn staged_trees(&self) -> Result<CommittedTrees> {
+        let tmp_dir = self.git_dir.join(SCE_RUNTIME_DIR).join(TMP_INDEX_DIR);
+        tokio::fs::create_dir_all(&tmp_dir).await.with_context(|| {
+            format!(
+                "Failed to create temporary index directory '{}'",
+                tmp_dir.display()
+            )
+        })?;
+        let mut index_guard = TempIndexGuard::reserve(&tmp_dir);
+        let staged_tree = self.write_staged_tree(index_guard.path()).await;
+        index_guard.cleanup().await;
+
+        let parent_tree = if self.head_exists().await? {
+            Some(self.object_tree("HEAD").await?)
+        } else {
+            None
+        };
+        Ok(CommittedTrees {
+            commit_tree: staged_tree?,
+            parent_tree,
+        })
+    }
+
+    async fn write_staged_tree(&self, index_copy: &Path) -> Result<TreeId> {
+        let active_index = self
+            .run_git(
+                &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+                None,
+            )
+            .await?;
+        let active_index = active_index.trim();
+        tokio::fs::copy(active_index, index_copy)
+            .await
+            .with_context(|| {
+                format!(
+                    "Failed to copy index '{active_index}' to '{}'",
+                    index_copy.display()
+                )
+            })?;
+        let tree_sha = self.run_git(&["write-tree"], Some(index_copy)).await?;
+        Ok(TreeId(tree_sha.trim().to_string()))
     }
 
     pub async fn committed_trees(&self, commit_oid: &str) -> Result<CommittedTrees> {
@@ -425,6 +470,11 @@ impl GitSnapshotService {
     }
 
     async fn run_git(&self, args: &[&str], index_file: Option<&Path>) -> Result<String> {
+        let stdout = self.run_git_bytes(args, index_file).await?;
+        String::from_utf8(stdout).with_context(|| format!("git {args:?} emitted invalid UTF-8"))
+    }
+
+    async fn run_git_bytes(&self, args: &[&str], index_file: Option<&Path>) -> Result<Vec<u8>> {
         let output = self
             .cancellable_git_command(args, index_file)
             .output()
@@ -444,8 +494,7 @@ impl GitSnapshotService {
             return Err(anyhow!("git {args:?} failed: {detail}"));
         }
 
-        String::from_utf8(output.stdout)
-            .with_context(|| format!("git {args:?} emitted invalid UTF-8"))
+        Ok(output.stdout)
     }
 
     async fn run_git_with_stdin(&self, args: &[&str], stdin_payload: Vec<u8>) -> Result<String> {
