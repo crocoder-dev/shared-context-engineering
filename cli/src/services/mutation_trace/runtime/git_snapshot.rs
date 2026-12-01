@@ -206,6 +206,36 @@ impl GitSnapshotService {
         Ok(String::from_utf8_lossy(&stdout).into_owned())
     }
 
+    pub async fn diff_tree_pairs(&self, pairs: &[(TreeId, TreeId)]) -> Result<Vec<String>> {
+        if pairs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stdin_payload = String::new();
+        for (before, after) in pairs {
+            stdin_payload.push_str(&before.0);
+            stdin_payload.push(' ');
+            stdin_payload.push_str(&after.0);
+            stdin_payload.push('\n');
+        }
+        let stdout = self
+            .run_git_with_stdin_bytes(
+                &[
+                    "diff-tree",
+                    "--stdin",
+                    "-r",
+                    "-p",
+                    "-M",
+                    "--binary",
+                    "--full-index",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                ],
+                stdin_payload.into_bytes(),
+            )
+            .await?;
+        split_diff_tree_output(&String::from_utf8_lossy(&stdout), pairs)
+    }
+
     pub async fn staged_trees(&self) -> Result<CommittedTrees> {
         let tmp_dir = self.git_dir.join(SCE_RUNTIME_DIR).join(TMP_INDEX_DIR);
         tokio::fs::create_dir_all(&tmp_dir).await.with_context(|| {
@@ -498,6 +528,15 @@ impl GitSnapshotService {
     }
 
     async fn run_git_with_stdin(&self, args: &[&str], stdin_payload: Vec<u8>) -> Result<String> {
+        let stdout = self.run_git_with_stdin_bytes(args, stdin_payload).await?;
+        String::from_utf8(stdout).with_context(|| format!("git {args:?} emitted invalid UTF-8"))
+    }
+
+    async fn run_git_with_stdin_bytes(
+        &self,
+        args: &[&str],
+        stdin_payload: Vec<u8>,
+    ) -> Result<Vec<u8>> {
         let mut child = self
             .cancellable_git_command(args, None)
             .stdin(Stdio::piped())
@@ -535,9 +574,35 @@ impl GitSnapshotService {
             return Err(anyhow!("git {args:?} failed: {stderr}"));
         }
 
-        String::from_utf8(output.stdout)
-            .with_context(|| format!("git {args:?} emitted invalid UTF-8"))
+        Ok(output.stdout)
     }
+}
+
+fn split_diff_tree_output(output: &str, pairs: &[(TreeId, TreeId)]) -> Result<Vec<String>> {
+    let headers: Vec<String> = pairs
+        .iter()
+        .map(|(before, after)| format!("{} {}", before.0, after.0))
+        .collect();
+    let mut patches: Vec<String> = Vec::with_capacity(pairs.len());
+    for line in output.split_inclusive('\n') {
+        let next_header = headers.get(patches.len());
+        if next_header.is_some_and(|header| line.trim_end_matches('\n') == header) {
+            patches.push(String::new());
+            continue;
+        }
+        let Some(current) = patches.last_mut() else {
+            bail!("git diff-tree emitted output before the first pair header");
+        };
+        current.push_str(line);
+    }
+    if patches.len() != pairs.len() {
+        bail!(
+            "git diff-tree emitted {} pair headers for {} requested pairs",
+            patches.len(),
+            pairs.len()
+        );
+    }
+    Ok(patches)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -866,7 +931,7 @@ mod tests {
         resolve_git_dir, resolve_worktree_id, GitSnapshotService, PinnedRef, TempIndexGuard,
         SCE_RUNTIME_DIR, TMP_INDEX_DIR,
     };
-    use crate::services::mutation_trace::types::WorktreeId;
+    use crate::services::mutation_trace::types::{TreeId, WorktreeId};
 
     const LOCK_CONTENDED_TIMEOUT: Duration = Duration::from_millis(300);
     const LOCK_RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1294,5 +1359,66 @@ mod tests {
             linked_id.0.starts_with("worktrees/"),
             "unexpected linked worktree id {linked_id:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn diff_tree_pairs_matches_individual_tree_diffs() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let repo_root = dir.path().join("repo");
+        init_committed_repository(&repo_root);
+        let snapshot = GitSnapshotService::new(&repo_root)
+            .await
+            .expect("snapshot service");
+
+        let initial = snapshot.capture_tree().await.expect("initial tree");
+        std::fs::write(repo_root.join("tracked.txt"), "tracked\nedited\n").expect("edit file");
+        let edited = snapshot.capture_tree().await.expect("edited tree");
+        std::fs::rename(repo_root.join("tracked.txt"), repo_root.join("moved.txt"))
+            .expect("rename file");
+        std::fs::write(repo_root.join("blob.bin"), [0_u8, 159, 146, 150, 0, 255])
+            .expect("write binary file");
+        let renamed = snapshot.capture_tree().await.expect("renamed tree");
+
+        let pairs = vec![
+            (initial.clone(), edited.clone()),
+            (edited.clone(), edited.clone()),
+            (edited.clone(), renamed.clone()),
+            (initial.clone(), renamed.clone()),
+        ];
+        let batched = snapshot
+            .diff_tree_pairs(&pairs)
+            .await
+            .expect("batched tree diffs");
+
+        let mut individual = Vec::new();
+        for (before, after) in &pairs {
+            individual.push(
+                snapshot
+                    .diff_trees(before, after)
+                    .await
+                    .expect("individual tree diff"),
+            );
+        }
+        assert_eq!(batched, individual);
+        assert!(batched[1].is_empty());
+        assert!(batched[2].contains("rename from tracked.txt"));
+        assert!(batched[2].contains("GIT binary patch"));
+    }
+
+    #[tokio::test]
+    async fn diff_tree_pairs_fails_when_a_tree_is_missing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let repo_root = dir.path().join("repo");
+        init_committed_repository(&repo_root);
+        let snapshot = GitSnapshotService::new(&repo_root)
+            .await
+            .expect("snapshot service");
+        let tree = snapshot.capture_tree().await.expect("tree");
+        let missing = TreeId("0".repeat(tree.0.len()));
+
+        assert!(snapshot
+            .diff_tree_pairs(&[(tree.clone(), tree), (missing.clone(), missing)])
+            .await
+            .is_err());
     }
 }
