@@ -1,4 +1,4 @@
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::SystemTime;
@@ -122,7 +122,7 @@ pub(super) fn read_source(
     budget: &mut Budget,
     records: &mut Vec<LogRecord>,
 ) -> io::Result<Cursor> {
-    let mut file = match File::open(source.path) {
+    let mut file = match open_regular(source.path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(source.cursor),
         Err(error) => return Err(error),
@@ -187,7 +187,7 @@ pub(super) fn read_source(
 
 pub(super) fn end_cursor(path: &Path) -> Cursor {
     let scan = || -> io::Result<Cursor> {
-        let mut file = File::open(path)?;
+        let mut file = open_regular(path)?;
         let length = file.metadata()?.len();
         let floor = length.saturating_sub(CLAUDE_TRANSCRIPT_MAX_RECORD_BYTES as u64 + 1);
         let mut end = length;
@@ -210,6 +210,25 @@ pub(super) fn end_cursor(path: &Path) -> Cursor {
         })
     };
     scan().unwrap_or_default()
+}
+
+fn open_regular(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if file.metadata()?.is_file() {
+        Ok(file)
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "transcript is not a regular file",
+        ))
+    }
 }
 
 pub(super) fn fingerprint(bytes: &[u8]) -> u64 {

@@ -16,8 +16,9 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+use crate::services::error::CliError;
 use crate::services::managed_telemetry::{select_mode, ManagedTelemetryMode};
-use crate::services::observability::traits::NoopLogger;
+use crate::services::observability::traits::{Logger, NoopLogger};
 use crate::services::telemetry_credential_storage::{TelemetryCredential, TelemetryIdentity};
 
 use super::checkpoint::{
@@ -771,22 +772,22 @@ fn fifo(path: &Path) {
     assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
 }
 
-#[cfg(unix)]
-fn await_reader(path: &Path) {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while fs::OpenOptions::new()
-        .write(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-        .is_err()
-    {
-        assert!(Instant::now() < deadline, "the drain never opened {path:?}");
-        std::thread::sleep(Duration::from_millis(1));
-    }
+struct InvalidatingLogger {
+    files: SessionFiles,
+    invalidations: Mutex<usize>,
 }
 
-#[cfg(unix)]
+impl Logger for InvalidatingLogger {
+    fn info(&self, _: &str, _: &str, _: &[(&str, &str)], _: Option<&str>) {}
+    fn debug(&self, _: &str, _: &str, _: &[(&str, &str)], _: Option<&str>) {}
+    fn warn(&self, _: &str, _: &str, _: &[(&str, &str)], _: Option<&str>) {
+        self.files.invalidate().unwrap();
+        *self.invalidations.lock().unwrap() += 1;
+    }
+    fn error(&self, _: &str, _: &str, _: &[(&str, &str)], _: Option<&str>) {}
+    fn log_cli_error(&self, _: &CliError, _: Option<&str>) {}
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_invalidation_after_checkpoint_load_and_before_export_skips_the_export() {
     let receiver = Receiver::start(Reply::Ok).await;
@@ -802,25 +803,36 @@ async fn an_invalidation_after_checkpoint_load_and_before_export_skips_the_expor
         );
     }
     session.hook(&collector, "Stop", &json!({})).await;
-    for agent_id in ["agent-a", "agent-b"] {
-        fs::remove_file(session.subagent_transcript(agent_id)).unwrap();
-        fifo(&session.subagent_transcript(agent_id));
-    }
     let checkpoint = session.state().unwrap();
     assert_eq!(checkpoint.subagents.len(), 2);
+    let dir = session.subagent_transcript("any").with_file_name("");
+    for index in 0..=MAX_DISCOVERY_ENTRIES {
+        fs::write(dir.join(format!("agent-{index}.meta.json")), "{}").unwrap();
+    }
     append(&session.transcript, &assistant("msg_invalidated", 1, 1));
+    for agent_id in ["agent-a", "agent-b"] {
+        append(
+            &session.subagent_transcript(agent_id),
+            &assistant(&format!("msg_{agent_id}_invalidated"), 1, 1),
+        );
+    }
     let exported_before = receiver.requests().len();
 
-    let invalidating = {
-        let session = Arc::clone(&session);
-        std::thread::spawn(move || {
-            await_reader(&session.subagent_transcript("agent-a"));
-            session.files().invalidate().unwrap();
-            await_reader(&session.subagent_transcript("agent-b"));
-        })
+    let logger = InvalidatingLogger {
+        files: session.files(),
+        invalidations: Mutex::new(0),
     };
-    session.hook(&collector, "Stop", &json!({})).await;
-    invalidating.join().unwrap();
+    observe_hook(
+        &collector,
+        &session.payload("Stop", &json!({})),
+        session.project.to_str(),
+        Some(&logger),
+    )
+    .await;
+    assert_eq!(*logger.invalidations.lock().unwrap(), 1);
+    for agent_id in ["agent-a", "agent-b"] {
+        fs::remove_file(session.subagent_transcript(agent_id)).unwrap();
+    }
     assert_eq!(
         receiver.requests().len(),
         exported_before,
@@ -5251,5 +5263,191 @@ mod contention {
         append(&session.transcript, &assistant("msg_after", 1, 1));
         session.hook(&collector, "Stop", &json!({})).await;
         assert_eq!(message_ids(&receiver), ["msg_after"]);
+    }
+}
+
+#[cfg(unix)]
+mod transcript_sources {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    use super::*;
+
+    const FIFO_DEADLINE: Duration = Duration::from_secs(5);
+
+    #[derive(Clone, Copy, Debug)]
+    enum Replacement {
+        Symlink,
+        Fifo,
+        Directory,
+    }
+
+    fn replace(path: &Path, kind: Replacement, outside: &Path) {
+        fs::remove_file(path).unwrap();
+        match kind {
+            Replacement::Symlink => std::os::unix::fs::symlink(outside, path).unwrap(),
+            Replacement::Fifo => fifo(path),
+            Replacement::Directory => fs::create_dir(path).unwrap(),
+        }
+    }
+
+    fn restore(path: &Path, contents: &[u8]) {
+        if path.is_dir() {
+            fs::remove_dir(path).unwrap();
+        } else {
+            fs::remove_file(path).unwrap();
+        }
+        fs::write(path, contents).unwrap();
+    }
+
+    fn bounded<T: Send>(fifo: &Path, task: impl FnOnce() -> T + Send) -> T {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(move || {
+                let result = task();
+                done.send(()).unwrap();
+                result
+            });
+            if finished.recv_timeout(FIFO_DEADLINE).is_err() {
+                drop(
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .custom_flags(libc::O_NONBLOCK)
+                        .open(fifo),
+                );
+                panic!("reading {fifo:?} blocked past the deadline");
+            }
+            worker.join().unwrap()
+        })
+    }
+
+    fn bounded_stop(session: &Session, receiver: &Receiver, fifo: &Path) {
+        bounded(fifo, || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(session.hook(&session.collector(receiver), "Stop", &json!({})));
+        });
+    }
+
+    fn sorted(receiver: &Receiver) -> Vec<String> {
+        let mut ids = message_ids(receiver);
+        ids.sort();
+        ids
+    }
+
+    fn strings(ids: &[&str]) -> Vec<String> {
+        let mut ids: Vec<_> = ids.iter().map(ToString::to_string).collect();
+        ids.sort();
+        ids
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_tracked_transcript_replaced_by_a_non_regular_file_is_skipped_until_restored() {
+        for kind in [
+            Replacement::Symlink,
+            Replacement::Fifo,
+            Replacement::Directory,
+        ] {
+            let receiver = Receiver::start(Reply::Ok).await;
+            let session = Session::new();
+            let collector = session.collector(&receiver);
+            session
+                .hook(&collector, "UserPromptSubmit", &json!({}))
+                .await;
+            let swapped = session.subagent_transcript("swapped");
+            let steady = session.subagent_transcript("steady");
+            append(&session.transcript, &assistant("main_1", 1, 1));
+            append(&swapped, &assistant("swapped_1", 1, 1));
+            append(&steady, &assistant("steady_1", 1, 1));
+            session.hook(&collector, "Stop", &json!({})).await;
+            let tracked = session.state().unwrap();
+            assert_ne!(tracked.subagents["swapped"], Cursor::default());
+
+            let contents = fs::read(&swapped).unwrap();
+            let outside = session.project.join("outside.jsonl");
+            fs::write(&outside, &contents).unwrap();
+            append(&outside, &assistant("outside_1", 1, 1));
+            replace(&swapped, kind, &outside);
+            append(&session.transcript, &assistant("main_2", 1, 1));
+            append(&steady, &assistant("steady_2", 1, 1));
+
+            let started = Instant::now();
+            bounded_stop(&session, &receiver, &swapped);
+            assert!(started.elapsed() < FIFO_DEADLINE, "{kind:?}");
+            assert_eq!(
+                sorted(&receiver),
+                strings(&["main_1", "swapped_1", "steady_1", "main_2", "steady_2"]),
+                "{kind:?}"
+            );
+            let skipped = session.state().unwrap();
+            assert_eq!(
+                skipped.subagents["swapped"], tracked.subagents["swapped"],
+                "{kind:?}: an invalid source keeps its cursor"
+            );
+            assert_ne!(skipped.subagents["steady"], tracked.subagents["steady"]);
+            assert_ne!(skipped.main, tracked.main);
+
+            restore(&swapped, &contents);
+            append(&swapped, &assistant("swapped_2", 1, 1));
+            session.hook(&collector, "Stop", &json!({})).await;
+            assert_eq!(
+                sorted(&receiver),
+                strings(&[
+                    "main_1",
+                    "swapped_1",
+                    "steady_1",
+                    "main_2",
+                    "steady_2",
+                    "swapped_2"
+                ]),
+                "{kind:?}: a restored source resumes from its cursor"
+            );
+        }
+    }
+
+    #[test]
+    fn read_source_rejects_non_regular_files_without_consuming_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let regular = dir.path().join("regular.jsonl");
+        append(&regular, &assistant("regular_1", 1, 1));
+        let link = dir.path().join("link.jsonl");
+        std::os::unix::fs::symlink(&regular, &link).unwrap();
+        let pipe = dir.path().join("pipe.jsonl");
+        fifo(&pipe);
+        let directory = dir.path().join("directory.jsonl");
+        fs::create_dir(&directory).unwrap();
+        let binding = binding(REPOSITORY, "workspace-1", "user-1");
+        let scope = Scope {
+            session_id: SESSION,
+            binding: &binding,
+        };
+        let cursor = Cursor {
+            offset: 7,
+            tail: 11,
+        };
+
+        for path in [link.as_path(), &pipe, &directory, Path::new("/dev/null")] {
+            let mut budget = Budget {
+                read_bytes: 1024,
+                records: 8,
+                request_bytes: 1024,
+                record_bytes: 1024,
+            };
+            let mut records = Vec::new();
+            let source = Source {
+                path,
+                agent_id: None,
+                cursor,
+                not_before_unix_ms: i64::MIN,
+            };
+            let result = bounded(&pipe, || {
+                read_source(&source, &scope, &mut budget, &mut records)
+            });
+            assert!(result.is_err(), "{path:?}");
+            assert!(records.is_empty(), "{path:?}");
+            assert_eq!((budget.read_bytes, budget.records), (1024, 8), "{path:?}");
+        }
+        assert_eq!(read_all(&regular).0.len(), 1);
     }
 }
