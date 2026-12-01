@@ -237,16 +237,15 @@ pub(crate) async fn observe_hook<A, L>(
     }
 }
 
-pub(super) struct HookInput {
+struct HookInput {
     event: &'static str,
     session_id: String,
     transcript_path: Option<PathBuf>,
-    agent_id: Option<String>,
     payload: Map<String, Value>,
 }
 
 impl HookInput {
-    pub(super) fn parse(payload: &str) -> Result<Option<Self>, TelemetryError> {
+    fn parse(payload: &str) -> Result<Option<Self>, TelemetryError> {
         let Ok(Value::Object(payload)) = serde_json::from_str(payload) else {
             return Err(TelemetryError::InvalidPayload("not a JSON object"));
         };
@@ -268,7 +267,6 @@ impl HookInput {
             event,
             session_id,
             transcript_path: text("transcript_path").map(PathBuf::from),
-            agent_id: text("agent_id").and_then(|id| token_field(&id)),
             payload,
         }))
     }
@@ -277,7 +275,17 @@ impl HookInput {
         self.payload.get(name).and_then(Value::as_str)
     }
 
-    fn lifecycle_record(&self, scope: &Scope<'_>) -> LogRecord {
+    fn updates_checkpoint(&self) -> bool {
+        self.event == SESSION_END
+            || (self.transcript_path.is_some()
+                && (self.event == SESSION_START || DRAIN_EVENTS.contains(&self.event)))
+    }
+
+    fn lifecycle_record(&self, binding: &Binding) -> LogRecord {
+        let scope = Scope {
+            session_id: &self.session_id,
+            binding,
+        };
         let mut attributes = vec![text("claude_code.hook.event", self.event.to_string())];
         for (field, key, parse) in LIFECYCLE_FIELDS {
             if let Some(value) = self.field(field).and_then(parse) {
@@ -354,10 +362,80 @@ where
     };
     let files = SessionFiles::new(&collector.state_root, &input.session_id)?;
     let project_root = project_dir.and_then(|dir| enclosing_repository_root(Path::new(dir)));
-    match prepare(collector, &input, &files, project_root, logger).await? {
-        Some(lifecycle) => lifecycle.send(collector, &files).await,
-        None => Ok(()),
+
+    let lock = if input.updates_checkpoint() {
+        if !files.exists() {
+            if let Err(error) = collector.authorization(project_root).await {
+                files.revoke()?;
+                return Err(error);
+            }
+        }
+        match files.lock(LOCK_TIMEOUT) {
+            Ok(lock) => Some(lock),
+            Err(CheckpointError::LockTimedOut) => None,
+            Err(error) => return Err(error.into()),
+        }
+    } else {
+        None
+    };
+    let authorization = match collector.authorization(project_root).await {
+        Ok(authorization) => authorization,
+        Err(error) => {
+            match lock {
+                Some(lock) => lock.remove()?,
+                None => files.revoke()?,
+            }
+            return Err(error);
+        }
+    };
+    let lifecycle = input.lifecycle_record(&authorization.binding);
+
+    let Some(lock) = lock else {
+        if files
+            .binding()
+            .is_some_and(|binding| binding != authorization.binding)
+        {
+            files.revoke()?;
+        }
+        return collector.send(&authorization, vec![lifecycle]).await;
+    };
+    let checkpoint = lock
+        .load()
+        .filter(|state| state.binding == authorization.binding);
+    match (input.event, input.transcript_path.as_deref(), checkpoint) {
+        (SESSION_END, Some(transcript), Some(state)) => {
+            return drain(
+                collector,
+                &input,
+                &lock,
+                &authorization,
+                state,
+                transcript,
+                logger,
+            )
+            .await;
+        }
+        (SESSION_END, ..) => lock.remove()?,
+        (SESSION_START, Some(transcript), None) => {
+            lock.save(&baseline(&authorization.binding, transcript))?;
+        }
+        (SESSION_START, ..) | (_, None, _) => {}
+        (_, Some(transcript), checkpoint) => {
+            let state = checkpoint.unwrap_or_else(|| baseline(&authorization.binding, transcript));
+            return drain(
+                collector,
+                &input,
+                &lock,
+                &authorization,
+                state,
+                transcript,
+                logger,
+            )
+            .await;
+        }
     }
+    drop(lock);
+    collector.send(&authorization, vec![lifecycle]).await
 }
 
 impl<A> Collector<A>
@@ -373,168 +451,36 @@ where
             None => Err(TelemetryError::NoRepository),
         }
     }
-}
 
-pub(super) struct Lifecycle {
-    generation: u64,
-    bearer: ManagedBearerToken,
-    record: LogRecord,
-}
-
-impl Lifecycle {
-    fn new(input: &HookInput, generation: u64, authorization: Authorization) -> Self {
-        let scope = Scope {
-            session_id: &input.session_id,
-            binding: &authorization.binding,
-        };
-        Self {
-            generation,
-            record: input.lifecycle_record(&scope),
-            bearer: authorization.bearer,
-        }
-    }
-
-    pub(super) async fn send<A>(
-        self,
-        collector: &Collector<A>,
-        files: &SessionFiles,
+    async fn send(
+        &self,
+        authorization: &Authorization,
+        records: Vec<LogRecord>,
     ) -> Result<(), TelemetryError> {
-        if files.generation()? != self.generation {
-            return Err(CheckpointError::Invalidated.into());
-        }
-        export(
-            &collector.client,
-            collector.logs_endpoint,
-            &self.bearer,
-            vec![self.record],
+        Ok(export(
+            &self.client,
+            self.logs_endpoint,
+            &authorization.bearer,
+            records,
         )
-        .await
-        .map_err(TelemetryError::from)
+        .await?)
     }
 }
 
-pub(super) async fn prepare<A, L>(
+async fn drain<A, L>(
     collector: &Collector<A>,
     input: &HookInput,
-    files: &SessionFiles,
-    project_root: Option<&Path>,
+    lock: &SessionLock<'_>,
+    authorization: &Authorization,
+    mut state: CollectionState,
+    transcript: &Path,
     logger: Option<&L>,
-) -> Result<Option<Lifecycle>, TelemetryError>
+) -> Result<(), TelemetryError>
 where
     A: AsyncFn(&Path) -> Result<Authorization, TelemetryError>,
     L: Logger,
 {
-    if !files.has_lock() {
-        if let Err(error) = collector.authorization(project_root).await {
-            if !files.has_lock() {
-                return Err(error);
-            }
-        }
-    }
-    match files.lock(LOCK_TIMEOUT) {
-        Ok(lock) => synchronize(collector, input, lock, project_root, logger).await,
-        Err(CheckpointError::LockTimedOut) => contended(collector, input, files, project_root)
-            .await
-            .map(Some),
-        Err(error) => Err(error.into()),
-    }
-}
-
-async fn contended<A>(
-    collector: &Collector<A>,
-    input: &HookInput,
-    files: &SessionFiles,
-    project_root: Option<&Path>,
-) -> Result<Lifecycle, TelemetryError>
-where
-    A: AsyncFn(&Path) -> Result<Authorization, TelemetryError>,
-{
-    let generation = files.generation()?;
-    let authorization = match collector.authorization(project_root).await {
-        Ok(authorization) => authorization,
-        Err(error) => {
-            files.invalidate()?;
-            return Err(error);
-        }
-    };
-    let state = files
-        .snapshot(generation)
-        .ok_or(CheckpointError::LockTimedOut)?;
-    if state.binding != authorization.binding {
-        files.invalidate()?;
-        return Err(CheckpointError::Invalidated.into());
-    }
-    Ok(Lifecycle::new(input, generation, authorization))
-}
-
-async fn authorize_locked<A>(
-    collector: &Collector<A>,
-    lock: &mut SessionLock<'_>,
-    project_root: Option<&Path>,
-) -> Result<Authorization, TelemetryError>
-where
-    A: AsyncFn(&Path) -> Result<Authorization, TelemetryError>,
-{
-    let authorization = collector.authorization(project_root).await;
-    if authorization.is_err() {
-        lock.invalidate()?;
-    }
-    authorization
-}
-
-async fn synchronize<A, L>(
-    collector: &Collector<A>,
-    input: &HookInput,
-    mut lock: SessionLock<'_>,
-    project_root: Option<&Path>,
-    logger: Option<&L>,
-) -> Result<Option<Lifecycle>, TelemetryError>
-where
-    A: AsyncFn(&Path) -> Result<Authorization, TelemetryError>,
-    L: Logger,
-{
-    let mut authorization = authorize_locked(collector, &mut lock, project_root).await?;
-    let current = match lock.load() {
-        Some(state) if state.binding != authorization.binding => {
-            lock.invalidate()?;
-            authorization = authorize_locked(collector, &mut lock, project_root).await?;
-            None
-        }
-        current => current,
-    };
-
-    let drains = DRAIN_EVENTS.contains(&input.event);
-    let starts = input.event == SESSION_START;
-    let session_end = input.event == SESSION_END;
-    let transcript = match input.transcript_path.as_deref() {
-        Some(transcript)
-            if (drains || starts || input.agent_id.is_some())
-                && !(session_end && current.is_none()) =>
-        {
-            transcript
-        }
-        _ => {
-            if session_end {
-                lock.remove()?;
-            }
-            return Ok(Some(Lifecycle::new(input, lock.generation, authorization)));
-        }
-    };
-    let fresh = current.is_none();
-    let mut state =
-        current.unwrap_or_else(|| baseline(&authorization.binding, lock.generation, transcript));
-    if !drains {
-        if fresh {
-            lock.save(&state)?;
-        }
-        return Ok(Some(Lifecycle::new(input, lock.generation, authorization)));
-    }
-
-    let scope = Scope {
-        session_id: &input.session_id,
-        binding: &authorization.binding,
-    };
-    let lifecycle = input.lifecycle_record(&scope);
+    let lifecycle = input.lifecycle_record(&authorization.binding);
     let request_bytes = request_budget().saturating_sub(encoded_size(&lifecycle));
     let mut budget = Budget {
         read_bytes: MAX_READ_BYTES,
@@ -556,31 +502,24 @@ where
             None,
         );
     }
+    let scope = Scope {
+        session_id: &input.session_id,
+        binding: &authorization.binding,
+    };
     let advanced = collect(&state, &scope, transcript, &mut budget, &mut records);
-    if !lock.is_current()? {
-        lock.remove()?;
-        return Err(CheckpointError::Invalidated.into());
-    }
-    let exported = export(
-        &collector.client,
-        collector.logs_endpoint,
-        &authorization.bearer,
-        records,
-    )
-    .await
-    .map_err(TelemetryError::from);
-    if session_end {
+    lock.ensure_current()?;
+    let exported = collector.send(authorization, records).await;
+    if input.event == SESSION_END {
         lock.remove()?;
     } else {
         lock.save(if exported.is_ok() { &advanced } else { &state })?;
     }
-    exported.map(|()| None)
+    exported
 }
 
-fn baseline(binding: &Binding, generation: u64, transcript: &Path) -> CollectionState {
+fn baseline(binding: &Binding, transcript: &Path) -> CollectionState {
     CollectionState {
         binding: binding.clone(),
-        generation,
         not_before_unix_ms: unix_millis(),
         main: end_cursor(transcript),
         subagents: BTreeMap::new(),

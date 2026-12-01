@@ -526,14 +526,13 @@ fn spawn_denied(session: &Arc<Session>, receiver: &Receiver) -> tokio::task::Joi
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_denial_racing_the_first_checkpoint_waits_for_it_and_invalidates_it() {
+async fn a_denial_racing_the_first_checkpoint_revokes_it_without_waiting() {
     let receiver = Receiver::start(Reply::Ok).await;
     let session = Arc::new(Session::new());
     let files = session.files();
     let creating = files.lock(Duration::from_secs(1)).unwrap();
     let state = CollectionState {
         binding: binding(REPOSITORY, "workspace-1", "user-1"),
-        generation: creating.generation,
         not_before_unix_ms: 0,
         main: Cursor::default(),
         subagents: BTreeMap::new(),
@@ -542,19 +541,28 @@ async fn a_denial_racing_the_first_checkpoint_waits_for_it_and_invalidates_it() 
     let started = Instant::now();
     spawn_denied(&session, &receiver).await.unwrap();
     assert!(
-        started.elapsed() >= LOCK_TIMEOUT,
-        "a denial never skips a checkpoint that is being created"
+        started.elapsed() < LOCK_TIMEOUT,
+        "a denial never waits for the lock"
     );
     creating.save(&state).unwrap();
     assert!(
-        session.state().is_none(),
-        "a denial detected at a held lock prevents the checkpoint from being saved"
+        matches!(
+            creating.ensure_current(),
+            Err(super::error::CheckpointError::Invalidated)
+        ),
+        "a denial detected at a held lock cancels the holder's export"
     );
     assert_eq!(creating.load(), None);
+    creating.save(&state).unwrap();
     drop(creating);
+    assert_eq!(
+        files.lock(LOCK_TIMEOUT).unwrap().load(),
+        Some(state),
+        "the holder that applied a revocation owns the checkpoint again"
+    );
 
     let unseen = SessionFiles::new(&session.state_root, "sess-unseen").unwrap();
-    unseen.invalidate().unwrap();
+    unseen.revoke().unwrap();
     assert!(!session
         .state_root
         .join("sce/claude-telemetry/sess-unseen.lock")
@@ -640,7 +648,6 @@ async fn a_denial_during_an_in_flight_lifecycle_export_invalidates_the_checkpoin
             &json!({}),
         )
         .await;
-    let generation = session.state().unwrap().generation;
 
     let exporting = {
         let session = Arc::clone(&session);
@@ -669,7 +676,6 @@ async fn a_denial_during_an_in_flight_lifecycle_export_invalidates_the_checkpoin
         "the lifecycle export is still in flight"
     );
     assert!(session.state().is_none());
-    assert!(session.files().generation().unwrap() > generation);
     exporting.await.unwrap();
     assert_eq!(
         stalled.requests().len(),
@@ -711,9 +717,10 @@ async fn a_contended_denial_during_checkpoint_creation_invalidates_the_new_check
     release.notify_one();
     creating.await.unwrap();
     append(&session.transcript, &assistant("msg_denied", 1, 1));
-    assert!(
-        session.state().is_none(),
-        "a checkpoint created across a detected denial is never kept"
+    assert_eq!(
+        session.files().lock(LOCK_TIMEOUT).unwrap().load(),
+        None,
+        "a checkpoint created across a detected denial is never loaded"
     );
 
     let collector = session.collector(&receiver);
@@ -754,9 +761,10 @@ async fn a_contended_denial_during_export_invalidates_the_checkpoint_after_it() 
     assert!(!exporting.is_finished(), "the export is still in flight");
     append(&session.transcript, &assistant("msg_denied", 1, 1));
     exporting.await.unwrap();
-    assert!(
-        session.state().is_none(),
-        "an export in flight never restores a checkpoint invalidated by a denial"
+    assert_eq!(
+        session.files().lock(LOCK_TIMEOUT).unwrap().load(),
+        None,
+        "an export in flight never restores a checkpoint revoked by a denial"
     );
 
     session.hook(&collector, "Stop", &json!({})).await;
@@ -781,7 +789,7 @@ impl Logger for InvalidatingLogger {
     fn info(&self, _: &str, _: &str, _: &[(&str, &str)], _: Option<&str>) {}
     fn debug(&self, _: &str, _: &str, _: &[(&str, &str)], _: Option<&str>) {}
     fn warn(&self, _: &str, _: &str, _: &[(&str, &str)], _: Option<&str>) {
-        self.files.invalidate().unwrap();
+        self.files.revoke().unwrap();
         *self.invalidations.lock().unwrap() += 1;
     }
     fn error(&self, _: &str, _: &str, _: &[(&str, &str)], _: Option<&str>) {}
@@ -840,22 +848,13 @@ async fn an_invalidation_after_checkpoint_load_and_before_export_skips_the_expor
     );
     assert!(
         session.state().is_none(),
-        "the invalidated checkpoint is removed under the held lock"
+        "the revoked checkpoint is removed under the held lock"
     );
-    let files = session.files();
-    let lock = files.lock(LOCK_TIMEOUT).unwrap();
-    assert_eq!(lock.load(), None);
-    lock.save(&checkpoint).unwrap();
-    assert!(
-        session.state().is_none(),
-        "the invalidated checkpoint can never be restored"
-    );
-    drop(lock);
 
     session.hook(&collector, "Stop", &json!({})).await;
     let baseline = session.state().unwrap();
     assert!(baseline.subagents.is_empty());
-    assert_ne!(baseline.generation, checkpoint.generation);
+    assert!(baseline.not_before_unix_ms > checkpoint.not_before_unix_ms);
     append(&session.transcript, &assistant("msg_after", 1, 1));
     session.hook(&collector, "Stop", &json!({})).await;
     assert_eq!(
@@ -2149,13 +2148,7 @@ mod privacy {
         };
         assert_eq!(
             keys(&state),
-            [
-                "binding",
-                "generation",
-                "main",
-                "not_before_unix_ms",
-                "subagents"
-            ]
+            ["binding", "main", "not_before_unix_ms", "subagents"]
         );
         assert_eq!(keys(&state["binding"]), ["repository", "user", "workspace"]);
         let cursors =
@@ -4700,8 +4693,6 @@ mod subagent_discovery {
 mod contention {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::super::error::CheckpointError;
-    use super::super::hook::{prepare, HookInput, Lifecycle};
     use super::*;
 
     const AUTHORIZATION_DELAY: Duration = Duration::from_millis(30);
@@ -4763,31 +4754,6 @@ mod contention {
                 )
             })
             .collect()
-    }
-
-    async fn prepared<A>(session: &Session, collector: &Collector<A>) -> Lifecycle
-    where
-        A: AsyncFn(&Path) -> Result<Authorization, TelemetryError>,
-    {
-        let payload = session.payload("PreToolUse", &json!({"tool_use_id": "toolu_prepared"}));
-        let input = HookInput::parse(&payload).unwrap().unwrap();
-        prepare(
-            collector,
-            &input,
-            &session.files(),
-            Some(session.project.as_path()),
-            None::<&NoopLogger>,
-        )
-        .await
-        .unwrap()
-        .unwrap()
-    }
-
-    fn invalidated(result: &Result<(), TelemetryError>) -> bool {
-        matches!(
-            result,
-            Err(TelemetryError::Checkpoint(CheckpointError::Invalidated))
-        )
     }
 
     async fn started(receiver: &Receiver) -> Session {
@@ -5024,94 +4990,40 @@ mod contention {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_denial_under_the_lock_cancels_prepared_lifecycle_exports() {
+    async fn a_revocation_during_a_drain_authorization_cancels_its_export() {
         let receiver = Receiver::start(Reply::Ok).await;
         let session = started(&receiver).await;
-        let collector = session.collector(&receiver);
-        let lifecycle = prepared(&session, &collector).await;
-
-        session
-            .hook(&session.denied(&receiver), "PreToolUse", &json!({}))
-            .await;
+        append(&session.transcript, &assistant("msg_revoked", 1, 1));
+        let state_root = session.state_root.clone();
+        let revoking = Collector {
+            client: loopback_client(),
+            state_root: session.state_root.clone(),
+            logs_endpoint: receiver.endpoint,
+            authorize: async move |_: &Path| {
+                SessionFiles::new(&state_root, SESSION)
+                    .unwrap()
+                    .revoke()
+                    .unwrap();
+                Ok(authorization_for(REPOSITORY))
+            },
+        };
+        session.hook(&revoking, "Stop", &json!({})).await;
+        assert_eq!(receiver.requests().len(), 1, "nothing is sent");
         assert!(session.state().is_none());
-        assert!(invalidated(
-            &lifecycle.send(&collector, &session.files()).await
-        ));
-        assert_eq!(receiver.requests().len(), 1);
+
+        let collector = session.collector(&receiver);
+        session.hook(&collector, "Stop", &json!({})).await;
+        append(&session.transcript, &assistant("msg_after", 1, 1));
+        session.hook(&collector, "Stop", &json!({})).await;
+        assert_eq!(message_ids(&receiver), ["msg_after"]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_contended_denial_cancels_prepared_lifecycle_exports() {
+    async fn a_rebinding_replaces_the_checkpoint_with_a_single_authorization() {
         let receiver = Receiver::start(Reply::Ok).await;
         let session = started(&receiver).await;
         let collector = session.collector(&receiver);
-        let checkpoint = session.state().unwrap();
-        let lifecycle = prepared(&session, &collector).await;
-
-        let files = session.files();
-        let held = files.lock(Duration::from_secs(1)).unwrap();
-        session
-            .hook(&session.denied(&receiver), "PreToolUse", &json!({}))
-            .await;
-        drop(held);
-        assert!(invalidated(&lifecycle.send(&collector, &files).await));
-        assert_eq!(receiver.requests().len(), 1);
-        assert!(files.snapshot(checkpoint.generation).is_none());
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_invalidation_during_authorization_prevents_export() {
-        for contended in [false, true] {
-            let receiver = Receiver::start(Reply::Ok).await;
-            let session = started(&receiver).await;
-            let state_root = session.state_root.clone();
-            let invalidating = Collector {
-                client: loopback_client(),
-                state_root: session.state_root.clone(),
-                logs_endpoint: receiver.endpoint,
-                authorize: async move |_: &Path| {
-                    SessionFiles::new(&state_root, SESSION)
-                        .unwrap()
-                        .invalidate()
-                        .unwrap();
-                    Ok(authorization_for(REPOSITORY))
-                },
-            };
-            let files = session.files();
-            let held = contended.then(|| files.lock(Duration::from_secs(1)).unwrap());
-            session.hook(&invalidating, "PreToolUse", &json!({})).await;
-            drop(held);
-            assert_eq!(receiver.requests().len(), 1, "contended: {contended}");
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_invalidation_after_preparation_prevents_transmission() {
-        let receiver = Receiver::start(Reply::Ok).await;
-        let session = started(&receiver).await;
-        let collector = session.collector(&receiver);
-        let files = session.files();
-        prepared(&session, &collector)
-            .await
-            .send(&collector, &files)
-            .await
-            .unwrap();
-        assert_eq!(receiver.requests().len(), 2);
-
-        let lifecycle = prepared(&session, &collector).await;
-        files.invalidate().unwrap();
-        assert!(invalidated(&lifecycle.send(&collector, &files).await));
-        assert_eq!(receiver.requests().len(), 2);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn rebinding_cancels_prepared_exports_and_reauthorizes_for_the_new_generation() {
-        let receiver = Receiver::start(Reply::Ok).await;
-        let session = started(&receiver).await;
-        let collector = session.collector(&receiver);
-        let original = session.state().unwrap();
         append(&session.transcript, &assistant("msg_before", 1, 1));
-        let stale = prepared(&session, &collector).await;
 
         let calls = Arc::new(AtomicUsize::new(0));
         let rebound = {
@@ -5129,22 +5041,8 @@ mod contention {
         session
             .hook(&rebound, "SessionStart", &json!({"source": "resume"}))
             .await;
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            2,
-            "a rebinding authorizes again after advancing the generation"
-        );
-        let rebound_state = session.state().unwrap();
-        assert_eq!(rebound_state.binding.repository, "repository-b");
-        assert!(rebound_state.generation > original.generation);
-        assert_eq!(
-            rebound_state.generation,
-            session.files().generation().unwrap()
-        );
-
-        let exported = receiver.requests().len();
-        assert!(invalidated(&stale.send(&collector, &session.files()).await));
-        assert_eq!(receiver.requests().len(), exported);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(session.state().unwrap().binding.repository, "repository-b");
         let starts = lifecycle_for(&receiver, "SessionStart");
         assert_eq!(starts.len(), 1);
         assert_eq!(
@@ -5157,7 +5055,7 @@ mod contention {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_fallback_never_exports_under_an_incompatible_binding() {
+    async fn a_contended_rebinding_revokes_the_checkpoint_for_the_next_holder() {
         let receiver = Receiver::start(Reply::Ok).await;
         let session = started(&receiver).await;
         let checkpoint = session.state().unwrap();
@@ -5171,16 +5069,27 @@ mod contention {
 
         let files = session.files();
         let held = files.lock(Duration::from_secs(1)).unwrap();
-        session.hook(&other, "PreToolUse", &json!({})).await;
-        drop(held);
-        assert_eq!(receiver.requests().len(), 1);
-        assert!(files.generation().unwrap() > checkpoint.generation);
+        session.hook(&other, "Stop", &json!({})).await;
         assert_eq!(
             session.state(),
-            Some(checkpoint.clone()),
-            "the fallback never writes collection state"
+            Some(checkpoint),
+            "only the lock holder mutates the checkpoint"
         );
-        assert!(files.snapshot(checkpoint.generation).is_none());
+        assert!(matches!(
+            held.ensure_current(),
+            Err(super::super::error::CheckpointError::Invalidated)
+        ));
+        drop(held);
+        let stops = lifecycle_for(&receiver, "Stop");
+        assert_eq!(
+            stops.len(),
+            1,
+            "the lifecycle is exported under its own authorization"
+        );
+        assert_eq!(
+            text(&stops[0], "sce.repository.id").as_deref(),
+            Some("repository-b")
+        );
 
         session
             .hook(&session.collector(&receiver), "Stop", &json!({}))
@@ -5189,38 +5098,50 @@ mod contention {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_fallback_fails_closed_without_a_valid_checkpoint() {
+    async fn lifecycle_hooks_never_need_or_create_a_checkpoint() {
         let receiver = Receiver::start(Reply::Ok).await;
         let session = Session::new();
+        let collector = session.collector(&receiver);
+        for event in ["PreToolUse", "PostToolUse", "SubagentStart", "PreCompact"] {
+            session
+                .hook(&collector, event, &json!({"agent_id": "agent_a"}))
+                .await;
+        }
+        assert_eq!(receiver.events(LIFECYCLE_EVENT).len(), 4);
+        assert!(!session.state_root.exists(), "no files are created");
+
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = started(&receiver).await;
+        fs::write(session.state_file(), b"{not json").unwrap();
         let files = session.files();
         let held = files.lock(Duration::from_secs(1)).unwrap();
-        let generation = files.generation().unwrap();
         session
             .hook(&session.collector(&receiver), "PreToolUse", &json!({}))
             .await;
         drop(held);
-        assert!(receiver.requests().is_empty(), "missing checkpoint");
-        assert!(!session.state_file().exists());
-        assert_eq!(files.generation().unwrap(), generation);
+        assert_eq!(receiver.requests().len(), 2);
+        assert_eq!(fs::read(session.state_file()).unwrap(), b"{not json");
+    }
 
-        for corrupt in [true, false] {
-            let receiver = Receiver::start(Reply::Ok).await;
-            let session = started(&receiver).await;
-            let files = session.files();
-            if corrupt {
-                fs::write(session.state_file(), b"{not json").unwrap();
-            } else {
-                files.invalidate().unwrap();
-            }
-            let generation = files.generation().unwrap();
-            let held = files.lock(Duration::from_secs(1)).unwrap();
-            session
-                .hook(&session.collector(&receiver), "PreToolUse", &json!({}))
-                .await;
-            drop(held);
-            assert_eq!(receiver.requests().len(), 1, "corrupt: {corrupt}");
-            assert_eq!(files.generation().unwrap(), generation);
-        }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_checkpoint_written_by_an_earlier_version_is_replaced_by_a_baseline() {
+        let receiver = Receiver::start(Reply::Ok).await;
+        let session = started(&receiver).await;
+        let collector = session.collector(&receiver);
+        append(&session.transcript, &assistant("msg_stale", 1, 1));
+        let mut legacy = serde_json::to_value(session.state().unwrap()).unwrap();
+        legacy["generation"] = json!(0);
+        fs::write(session.state_file(), legacy.to_string()).unwrap();
+
+        session.hook(&collector, "Stop", &json!({})).await;
+        assert!(message_ids(&receiver).is_empty(), "no historical replay");
+        assert!(!fs::read_to_string(session.state_file())
+            .unwrap()
+            .contains("generation"));
+
+        append(&session.transcript, &assistant("msg_after", 1, 1));
+        session.hook(&collector, "Stop", &json!({})).await;
+        assert_eq!(message_ids(&receiver), ["msg_after"]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5240,29 +5161,6 @@ mod contention {
         append(&session.transcript, &assistant("msg_restored", 1, 1));
         session.hook(&collector, "Stop", &json!({})).await;
         assert_eq!(message_ids(&receiver), ["msg_restored"]);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_checkpoint_from_an_earlier_generation_is_never_loaded() {
-        let receiver = Receiver::start(Reply::Ok).await;
-        let session = started(&receiver).await;
-        let collector = session.collector(&receiver);
-        append(&session.transcript, &assistant("msg_stale", 1, 1));
-        let stale = session.state().unwrap();
-
-        session.files().invalidate().unwrap();
-        assert_eq!(
-            session.state(),
-            Some(stale.clone()),
-            "a lockless invalidation leaves the state file in place"
-        );
-        session.hook(&collector, "Stop", &json!({})).await;
-        assert!(message_ids(&receiver).is_empty());
-        assert!(session.state().unwrap().generation > stale.generation);
-
-        append(&session.transcript, &assistant("msg_after", 1, 1));
-        session.hook(&collector, "Stop", &json!({})).await;
-        assert_eq!(message_ids(&receiver), ["msg_after"]);
     }
 }
 

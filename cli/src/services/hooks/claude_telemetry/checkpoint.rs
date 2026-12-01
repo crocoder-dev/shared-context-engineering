@@ -23,9 +23,9 @@ pub(crate) struct Binding {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct CollectionState {
     pub(super) binding: Binding,
-    pub(super) generation: u64,
     pub(super) not_before_unix_ms: i64,
     pub(super) main: Cursor,
     pub(super) subagents: BTreeMap<String, Cursor>,
@@ -41,6 +41,7 @@ pub(super) struct SessionFiles {
     dir: PathBuf,
     state: PathBuf,
     lock: PathBuf,
+    revoked: PathBuf,
 }
 
 impl SessionFiles {
@@ -53,11 +54,12 @@ impl SessionFiles {
         Ok(Self {
             state: dir.join(format!("{session_id}.json")),
             lock: dir.join(format!("{session_id}.lock")),
+            revoked: dir.join(format!("{session_id}.revoked")),
             dir,
         })
     }
 
-    pub(super) fn has_lock(&self) -> bool {
+    pub(super) fn exists(&self) -> bool {
         self.lock.exists()
     }
 
@@ -68,12 +70,14 @@ impl SessionFiles {
         loop {
             match file.try_lock() {
                 Ok(()) => {
-                    let generation = length(&file, &self.lock)?;
-                    return Ok(SessionLock {
+                    let lock = SessionLock {
                         files: self,
-                        file,
-                        generation,
-                    });
+                        _file: file,
+                    };
+                    if lock.is_revoked()? {
+                        lock.remove()?;
+                    }
+                    return Ok(lock);
                 }
                 Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
                     std::thread::sleep(LOCK_POLL_INTERVAL);
@@ -89,63 +93,41 @@ impl SessionFiles {
         }
     }
 
-    pub(super) fn generation(&self) -> Result<u64, CheckpointError> {
-        fs::metadata(&self.lock)
-            .map(|metadata| metadata.len())
-            .map_err(|source| CheckpointError::Io {
-                path: self.lock.clone(),
-                source,
-            })
+    pub(super) fn binding(&self) -> Option<Binding> {
+        read_state(&self.state).map(|state| state.binding)
     }
 
-    pub(super) fn snapshot(&self, generation: u64) -> Option<CollectionState> {
-        read_state(&self.state).filter(|state| {
-            state.generation == generation && self.generation().ok() == Some(generation)
-        })
-    }
-
-    pub(super) fn invalidate(&self) -> Result<(), CheckpointError> {
-        let io_error = |source| CheckpointError::Io {
-            path: self.lock.clone(),
-            source,
-        };
-        match OpenOptions::new().append(true).open(&self.lock) {
-            Ok(mut file) => file.write_all(b"\n").map_err(io_error),
-            Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(source) => Err(io_error(source)),
+    pub(super) fn revoke(&self) -> Result<(), CheckpointError> {
+        if !self.exists() {
+            return Ok(());
+        }
+        open_private(&self.revoked, false)?;
+        match self.lock(Duration::ZERO) {
+            Ok(_) | Err(CheckpointError::LockTimedOut) => Ok(()),
+            Err(error) => Err(error),
         }
     }
 }
 
 pub(super) struct SessionLock<'a> {
     files: &'a SessionFiles,
-    file: File,
-    pub(super) generation: u64,
+    _file: File,
 }
 
 impl SessionLock<'_> {
     pub(super) fn load(&self) -> Option<CollectionState> {
-        read_state(&self.files.state).filter(|state| {
-            state.generation == self.generation
-                && length(&self.file, &self.files.lock).ok() == Some(self.generation)
-        })
+        read_state(&self.files.state)
     }
 
-    pub(super) fn invalidate(&mut self) -> Result<(), CheckpointError> {
-        self.files.invalidate()?;
-        self.remove()?;
-        self.generation = length(&self.file, &self.files.lock)?;
+    pub(super) fn ensure_current(&self) -> Result<(), CheckpointError> {
+        if self.is_revoked()? {
+            self.remove()?;
+            return Err(CheckpointError::Invalidated);
+        }
         Ok(())
     }
 
-    pub(super) fn is_current(&self) -> Result<bool, CheckpointError> {
-        Ok(length(&self.file, &self.files.lock)? == self.generation)
-    }
-
     pub(super) fn save(&self, state: &CollectionState) -> Result<(), CheckpointError> {
-        if length(&self.file, &self.files.lock)? != state.generation {
-            return self.remove();
-        }
         let bytes = serde_json::to_vec(state).map_err(|source| CheckpointError::Io {
             path: self.files.state.clone(),
             source: io::Error::new(io::ErrorKind::InvalidData, source),
@@ -165,13 +147,18 @@ impl SessionLock<'_> {
     }
 
     pub(super) fn remove(&self) -> Result<(), CheckpointError> {
-        match fs::remove_file(&self.files.state) {
-            Err(source) if source.kind() != io::ErrorKind::NotFound => Err(CheckpointError::Io {
-                path: self.files.state.clone(),
+        remove_if_present(&self.files.revoked)?;
+        remove_if_present(&self.files.state)
+    }
+
+    fn is_revoked(&self) -> Result<bool, CheckpointError> {
+        self.files
+            .revoked
+            .try_exists()
+            .map_err(|source| CheckpointError::Io {
+                path: self.files.revoked.clone(),
                 source,
-            }),
-            _ => Ok(()),
-        }
+            })
     }
 }
 
@@ -187,13 +174,14 @@ fn read_state(path: &Path) -> Option<CollectionState> {
     serde_json::from_slice(&bytes).ok()
 }
 
-fn length(file: &File, path: &Path) -> Result<u64, CheckpointError> {
-    file.metadata()
-        .map(|metadata| metadata.len())
-        .map_err(|source| CheckpointError::Io {
+fn remove_if_present(path: &Path) -> Result<(), CheckpointError> {
+    match fs::remove_file(path) {
+        Err(source) if source.kind() != io::ErrorKind::NotFound => Err(CheckpointError::Io {
             path: path.to_path_buf(),
             source,
-        })
+        }),
+        _ => Ok(()),
+    }
 }
 
 fn is_safe_session_id(session_id: &str) -> bool {
