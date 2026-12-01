@@ -12,6 +12,8 @@ The SCE CLI exports raw Claude observations as OTLP log records (see [Claude tel
 | Is user attribution trusted? | No. The token's `user_id` is available as `auth.user_id` but no processor writes it to archived data, and the CLI does not send it. | Same |
 | Is repository attribution trusted? | No. `sce.repository.id` is computed by the client. The token lookup carries only workspace and user. | Same; `context/sce/telemetry-credential.md` |
 | Can the backend tell Claude observations from SCE application logs? | Yes, by instrumentation scope `sce.claude_code` and event names `claude_code.hook`, `claude_code.model_usage`, `claude_code.user_record`, `claude_code.compaction`, and `claude_code.turn_duration`. CLI diagnostics use scope `sce.cli` and attribute `sce.event_id`. | This repository |
+| Is an expired or revoked telemetry token rejected? | Yes, per request, if it is revoked in OpenBao. Read at `control-plane` `0ff799e2`: `openbaoauth` performs `auth/token/lookup` for every public request and has no lookup cache. | `otel/openbaoauth/openbao.go`, `context/otel/collector.md` |
+| Does withdrawing local consent stop ingestion? | No. Disabling telemetry or `sce auth logout` only removes or ignores the local credential. The token is not revoked and stays valid until its TTL expires. Consent and repository scoping are enforced only by the client. | `context/sce/telemetry-credential.md` (this repository) |
 | Does anything read the logs? | No. The event warehouse reads only `metrics/` objects. `traces/` and `logs/` are not read. | `context/otel/s3-archive.md`, `context/event-warehouse/otel-metrics.md` |
 
 ## Rollout dependency
