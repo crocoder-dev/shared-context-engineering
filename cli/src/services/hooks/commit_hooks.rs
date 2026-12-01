@@ -18,7 +18,7 @@ use crate::services::agent_trace_db::{
 };
 use crate::services::config::{self, ResolvedHookRuntimeConfig};
 use crate::services::mutation_trace::attribution::MutationAttributionResult;
-use crate::services::mutation_trace::runtime::resolve_staged_mutation_attribution;
+use crate::services::mutation_trace::runtime::resolve_staged_mutation_ai_patch;
 use crate::services::patch::{parse_patch as parse_patch_from_text, ParsedPatch};
 use crate::services::sync::auto_sync;
 
@@ -546,8 +546,9 @@ pub(crate) async fn staged_patch_ai_overlap(
         return direct;
     }
 
-    let mutation = resolve_staged_mutation_attribution(repository_root, db, &staged_patch).await;
-    if patch_has_touched_lines(&mutation.mutation_ai_patch) {
+    let mutation_ai_patch =
+        resolve_staged_mutation_ai_patch(repository_root, db, &staged_patch).await;
+    if patch_has_touched_lines(&mutation_ai_patch) {
         StagedDiffAiOverlapResult::Overlap
     } else {
         StagedDiffAiOverlapResult::NoOverlap

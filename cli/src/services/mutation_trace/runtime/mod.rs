@@ -29,7 +29,7 @@ pub(crate) use git_snapshot::{
 #[allow(unused_imports)]
 pub(crate) use mutation_attribution::{
     resolve_bounded_mutation_attribution, resolve_post_commit_mutation_attribution,
-    resolve_staged_mutation_attribution, BoundedMutationAttribution, MutationAttributionBarrier,
+    resolve_staged_mutation_ai_patch, BoundedMutationAttribution, MutationAttributionBarrier,
     MutationEventPageSource, TreeReadSource, MAX_MUTATION_ATTRIBUTION_EVENTS,
 };
 pub(crate) use ref_advisory::{advise_after_completed_boundary, AdvisoryReport, AdvisorySeverity};

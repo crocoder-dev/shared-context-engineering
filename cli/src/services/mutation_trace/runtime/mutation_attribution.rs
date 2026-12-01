@@ -92,11 +92,36 @@ impl MutationEventPageSource for CommitBoundedEvents<'_, '_> {
 pub trait TreeReadSource {
     async fn diff_trees(&self, before: &TreeId, after: &TreeId) -> Result<String>;
     async fn file_at_tree(&self, tree: &TreeId, path: &str) -> Result<Option<String>>;
+
+    async fn diff_tree_pairs(&self, pairs: &[(TreeId, TreeId)]) -> Vec<Option<String>> {
+        diff_pairs_individually(self, pairs).await
+    }
+}
+
+async fn diff_pairs_individually<R>(
+    tree_source: &R,
+    pairs: &[(TreeId, TreeId)],
+) -> Vec<Option<String>>
+where
+    R: TreeReadSource + ?Sized,
+{
+    let mut diffs = Vec::with_capacity(pairs.len());
+    for (before, after) in pairs {
+        diffs.push(tree_source.diff_trees(before, after).await.ok());
+    }
+    diffs
 }
 
 impl TreeReadSource for GitSnapshotService {
     async fn diff_trees(&self, before: &TreeId, after: &TreeId) -> Result<String> {
         GitSnapshotService::diff_trees(self, before, after).await
+    }
+
+    async fn diff_tree_pairs(&self, pairs: &[(TreeId, TreeId)]) -> Vec<Option<String>> {
+        if let Ok(diffs) = GitSnapshotService::diff_tree_pairs(self, pairs).await {
+            return diffs.into_iter().map(Some).collect();
+        }
+        diff_pairs_individually(self, pairs).await
     }
 
     async fn file_at_tree(&self, tree: &TreeId, path: &str) -> Result<Option<String>> {
@@ -169,16 +194,36 @@ where
         return BoundedMutationAttribution::empty();
     }
 
-    let mut state = ReplayState {
-        loaded_pages: 0,
-        loaded_rows: 0,
-        inspected_events: 0,
-        reconstructed_events: 0,
-        gap_resets: 0,
-        barrier: None,
-    };
-
+    let mut state = ReplayState::default();
     let events = load_event_window(page_source, worktree, revision_ceiling, &mut state).await;
+    attribute_event_window(
+        page_source,
+        tree_source,
+        &events,
+        state,
+        committed_patch,
+        &target_paths,
+        commit_tree,
+        parent_tree,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn attribute_event_window<P, R>(
+    page_source: &P,
+    tree_source: &R,
+    events: &[MutationEventPageRow],
+    mut state: ReplayState,
+    committed_patch: &ParsedPatch,
+    target_paths: &BTreeSet<String>,
+    commit_tree: &TreeId,
+    parent_tree: Option<&TreeId>,
+) -> BoundedMutationAttribution
+where
+    P: MutationEventPageSource + ?Sized,
+    R: TreeReadSource,
+{
     let lineages = if events.is_empty() {
         None
     } else {
@@ -188,8 +233,8 @@ where
         });
         Some(
             replay(
-                &events,
-                &target_paths,
+                events,
+                target_paths,
                 removal_anchor,
                 commit_tree,
                 tree_source,
@@ -201,6 +246,7 @@ where
     finish(committed_patch, lineages.as_ref(), &state, page_source).await
 }
 
+#[derive(Default)]
 struct ReplayState {
     loaded_pages: usize,
     loaded_rows: usize,
@@ -419,6 +465,16 @@ where
     );
     let mut prev_after = events[0].before_tree.clone();
 
+    let last_after = &events[events.len() - 1].after_tree;
+    let mut pairs: Vec<(TreeId, TreeId)> = events
+        .iter()
+        .map(|row| (row.before_tree.clone(), row.after_tree.clone()))
+        .collect();
+    if last_after != commit_tree {
+        pairs.push((last_after.clone(), commit_tree.clone()));
+    }
+    let mut diffs = tree_source.diff_tree_pairs(&pairs).await.into_iter();
+
     for (index, row) in events.iter().enumerate() {
         state.inspected_events += 1;
 
@@ -427,10 +483,9 @@ where
             state.gap_resets += 1;
         }
 
-        let reconstructed = tree_source
-            .diff_trees(&row.before_tree, &row.after_tree)
-            .await
-            .ok()
+        let reconstructed = diffs
+            .next()
+            .flatten()
             .and_then(|text| parse_patch(&text, None).ok());
         if reconstructed.is_some() {
             state.reconstructed_events += 1;
@@ -466,10 +521,9 @@ where
         settle_removal_replay(removal_replay, &prev_after, commit_tree, tree_source).await;
 
     if prev_after != *commit_tree {
-        let tail = tree_source
-            .diff_trees(&prev_after, commit_tree)
-            .await
-            .ok()
+        let tail = diffs
+            .next()
+            .flatten()
             .and_then(|text| parse_patch(&text, None).ok());
         if apply_or_reset(
             &mut lineage,
@@ -695,44 +749,59 @@ pub(crate) async fn resolve_post_commit_mutation_attribution(
     .result
 }
 
-pub(crate) async fn resolve_staged_mutation_attribution(
+pub(crate) async fn resolve_staged_mutation_ai_patch(
     repository_root: &Path,
     db: &mut RepositoryAgentTraceDb,
     staged_patch: &ParsedPatch,
-) -> MutationAttributionResult {
+) -> ParsedPatch {
+    let target_paths = target_logical_paths(staged_patch);
+    if target_paths.is_empty() {
+        return empty_patch();
+    }
     let Ok(git_dir) = resolve_git_dir(repository_root).await else {
-        return empty_attribution();
+        return empty_patch();
     };
     let Ok(worktree) = resolve_worktree_id(repository_root).await else {
-        return empty_attribution();
+        return empty_patch();
     };
+    let store = MutationTraceStore::new(db);
+    let Some(revision_ceiling) = capture_revision_cut(&git_dir, &store, &worktree).await else {
+        return empty_patch();
+    };
+
+    let mut state = ReplayState::default();
+    let events = load_event_window(&store, &worktree, Some(revision_ceiling), &mut state).await;
+    let window_has_ai_event = events
+        .iter()
+        .any(|row| matches!(transition_origin(row), TransitionOrigin::MutationAi(_)));
+    if !window_has_ai_event {
+        return empty_patch();
+    }
+
     let Ok(snapshot) = GitSnapshotService::new(repository_root).await else {
-        return empty_attribution();
+        return empty_patch();
     };
     let Ok(CommittedTrees {
         commit_tree,
         parent_tree,
     }) = snapshot.staged_trees().await
     else {
-        return empty_attribution();
-    };
-    let store = MutationTraceStore::new(db);
-
-    let Some(revision_ceiling) = capture_revision_cut(&git_dir, &store, &worktree).await else {
-        return empty_attribution();
+        return empty_patch();
     };
 
-    resolve_bounded_mutation_attribution(
+    attribute_event_window(
         &store,
         &snapshot,
-        &worktree,
+        &events,
+        state,
         staged_patch,
+        &target_paths,
         &commit_tree,
         parent_tree.as_ref(),
-        Some(revision_ceiling),
     )
     .await
     .result
+    .mutation_ai_patch
 }
 
 async fn capture_revision_cut(
