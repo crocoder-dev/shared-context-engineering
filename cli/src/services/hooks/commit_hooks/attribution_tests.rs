@@ -31,9 +31,10 @@ use crate::services::mutation_trace::types::{FailureKind, ScopeId, TreeId, Workt
 use crate::services::patch::{parse_patch, ParsedPatch, TouchedLineKind};
 
 use super::{
-    capture_post_commit_patch_from_git, run_post_commit_agent_trace_flow_with,
-    run_post_commit_intersection_flow_with, staged_diff_has_ai_overlap_with,
-    PostCommitIntersectionFlowResult, StagedDiffAiOverlapResult,
+    capture_post_commit_patch_from_git, capture_staged_patch_from_git,
+    run_post_commit_agent_trace_flow_with, run_post_commit_intersection_flow_with,
+    staged_diff_has_ai_overlap_with, staged_patch_ai_overlap, PostCommitIntersectionFlowResult,
+    StagedDiffAiOverlapResult,
 };
 
 const PLAN_PATH: &str = "context/plans/plan.md";
@@ -1031,6 +1032,133 @@ async fn staged_coauthor_check_rejects_conflicting_direct_sessions() {
         .await,
         StagedDiffAiOverlapResult::Overlap
     );
+}
+
+const SHELL_EDITED_PATH: &str = "src/lib.rs";
+const NON_UTF8_FIXTURE_PATH: &str = "fixtures/request.binpb";
+const NON_UTF8_FIXTURE: &[u8] = b"\x0a\x12raw\xff\xfeprotobuf\n";
+
+struct ShellEditRepo {
+    dir: tempfile::TempDir,
+    head_tree: TreeId,
+    staged_tree: TreeId,
+}
+
+impl ShellEditRepo {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"], None);
+        git(
+            root,
+            &["config", "user.email", "attribution@example.invalid"],
+            None,
+        );
+        git(root, &["config", "user.name", "Attribution Test"], None);
+        git(root, &["config", "commit.gpgsign", "false"], None);
+        std::fs::create_dir_all(root.join("src")).expect("src dir");
+        std::fs::create_dir_all(root.join("fixtures")).expect("fixtures dir");
+
+        std::fs::write(root.join(SHELL_EDITED_PATH), "fn base() {}\n").expect("write base");
+        git(root, &["add", "-A"], None);
+        git(root, &["commit", "-q", "-m", "base"], Some(COMMIT_B_TIME_S));
+        let head_tree = TreeId(git(root, &["rev-parse", "HEAD^{tree}"], None));
+
+        std::fs::write(
+            root.join(SHELL_EDITED_PATH),
+            "fn base() {}\nfn shell_edit() {}\n",
+        )
+        .expect("write shell edit");
+        std::fs::write(root.join(NON_UTF8_FIXTURE_PATH), NON_UTF8_FIXTURE).expect("write fixture");
+        git(root, &["add", "-A"], None);
+        let staged_tree = TreeId(git(root, &["write-tree"], None));
+
+        ShellEditRepo {
+            dir,
+            head_tree,
+            staged_tree,
+        }
+    }
+
+    fn root(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn shell_edit_event(&self) -> MutationEventPageRow {
+        MutationEventPageRow {
+            revision: 1,
+            before_tree: self.head_tree.clone(),
+            after_tree: self.staged_tree.clone(),
+            failure_kind: FailureKind::Healthy,
+            attribution_kind: AttributionKind::AiExclusive,
+            attribution_scope_id: Some(ScopeId(SCOPE_C.to_owned())),
+        }
+    }
+}
+
+#[test]
+fn staged_and_committed_patch_capture_tolerate_non_utf8_text_blobs() {
+    let repo = ShellEditRepo::new();
+
+    let staged = capture_staged_patch_from_git(repo.root()).expect("staged patch captures");
+    assert!(staged
+        .files
+        .iter()
+        .any(|file| file.new_path == NON_UTF8_FIXTURE_PATH));
+
+    git(repo.root(), &["commit", "-q", "-m", "shell edit"], None);
+    let committed = capture_post_commit_patch_from_git(repo.root()).expect("commit patch captures");
+    assert!(committed
+        .parsed_patch
+        .files
+        .iter()
+        .any(|file| file.new_path == NON_UTF8_FIXTURE_PATH));
+}
+
+#[tokio::test]
+async fn staged_coauthor_check_accepts_mutation_lineage_for_shell_edits() {
+    let repo = ShellEditRepo::new();
+    let (_db_dir, mut db) = open_db().await;
+    insert_mutation_rows(&db, &[repo.shell_edit_event()]).await;
+
+    let staged = capture_staged_patch_from_git(repo.root()).expect("staged patch captures");
+    assert_eq!(
+        staged_patch_ai_overlap(repo.root(), &mut db, staged).await,
+        StagedDiffAiOverlapResult::Overlap
+    );
+}
+
+#[tokio::test]
+async fn staged_coauthor_check_without_direct_or_lineage_evidence_has_no_overlap() {
+    let repo = ShellEditRepo::new();
+    let (_db_dir, mut db) = open_db().await;
+
+    let staged = capture_staged_patch_from_git(repo.root()).expect("staged patch captures");
+    assert_eq!(
+        staged_patch_ai_overlap(repo.root(), &mut db, staged).await,
+        StagedDiffAiOverlapResult::NoOverlap
+    );
+}
+
+#[tokio::test]
+async fn staged_mutation_lineage_leaves_the_active_index_untouched() {
+    let repo = ShellEditRepo::new();
+    let (_db_dir, mut db) = open_db().await;
+    insert_mutation_rows(&db, &[repo.shell_edit_event()]).await;
+    let index_path = repo.root().join(".git/index");
+    let index_before = std::fs::read(&index_path).expect("read index");
+
+    let staged = capture_staged_patch_from_git(repo.root()).expect("staged patch captures");
+    staged_patch_ai_overlap(repo.root(), &mut db, staged).await;
+
+    assert_eq!(
+        std::fs::read(&index_path).expect("read index"),
+        index_before
+    );
+    let leftovers = std::fs::read_dir(repo.root().join(".git/sce/tmp"))
+        .expect("temporary index dir")
+        .count();
+    assert_eq!(leftovers, 0, "temporary index copy is removed");
 }
 
 fn file_identity_cases(repo: &HistoryRepo, outside: &Path) -> Vec<(String, bool)> {

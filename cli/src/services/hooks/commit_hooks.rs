@@ -11,12 +11,14 @@ use crate::services::agent_trace::{
     AgentTraceEvidence, AgentTraceMetadataInput, AgentTraceVcsType, DirectEvidenceSource,
     GitCommittedFiles, RepositoryRoot,
 };
+use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
 use crate::services::agent_trace_db::{
     AgentTraceInsert, CommitTimeCutoff, ParsedDiffTracePatch, PostCommitPatchIntersectionInsert,
     RecentDiffTracePatches,
 };
 use crate::services::config::{self, ResolvedHookRuntimeConfig};
 use crate::services::mutation_trace::attribution::MutationAttributionResult;
+use crate::services::mutation_trace::runtime::resolve_staged_mutation_attribution;
 use crate::services::patch::{parse_patch as parse_patch_from_text, ParsedPatch};
 use crate::services::sync::auto_sync;
 
@@ -24,8 +26,8 @@ use super::commit_patch_id::compute_commit_patch_id;
 use super::runtime::{
     commit_msg_policy_gate_passed, current_unix_time_ms, open_agent_trace_db_for_hook_runtime,
     post_rewrite_no_op_reason, pre_commit_no_op_reason, read_hook_stdin,
-    resolve_commit_author_email, resolve_runtime_state, run_git_command_capture_stdout,
-    HookRuntimeState,
+    resolve_commit_author_email, resolve_runtime_state, run_git_command_capture_patch,
+    run_git_command_capture_stdout, HookRuntimeState,
 };
 use super::HookSubcommand;
 use super::{CANONICAL_SCE_COAUTHOR_TRAILER, SCE_IDENTITY_EMAIL};
@@ -493,7 +495,7 @@ pub(crate) async fn staged_diff_has_ai_overlap<
     )
     .await;
 
-    let db = match db_open_result {
+    let mut db = match db_open_result {
         Ok(db) => db,
         Err(error) => {
             if let Some(log) = logger {
@@ -508,14 +510,10 @@ pub(crate) async fn staged_diff_has_ai_overlap<
         }
     };
 
-    let result = staged_diff_has_ai_overlap_with(
-        repository_root,
-        capture_staged_patch_from_git,
-        |root| Ok(capture_head_timestamp_from_git(root).ok()),
-        current_unix_time_ms,
-        async |cutoff_ms, end_ms| db.recent_diff_trace_patches(cutoff_ms, end_ms).await,
-    )
-    .await;
+    let result = match capture_staged_patch_from_git(repository_root) {
+        Ok(staged_patch) => staged_patch_ai_overlap(repository_root, &mut db, staged_patch).await,
+        Err(_) => StagedDiffAiOverlapResult::Error,
+    };
 
     if result == StagedDiffAiOverlapResult::Error {
         if let Some(log) = logger {
@@ -529,6 +527,31 @@ pub(crate) async fn staged_diff_has_ai_overlap<
     }
 
     result
+}
+
+pub(crate) async fn staged_patch_ai_overlap(
+    repository_root: &Path,
+    db: &mut RepositoryAgentTraceDb,
+    staged_patch: ParsedPatch,
+) -> StagedDiffAiOverlapResult {
+    let direct = staged_diff_has_ai_overlap_with(
+        repository_root,
+        |_| Ok(staged_patch.clone()),
+        |root| Ok(capture_head_timestamp_from_git(root).ok()),
+        current_unix_time_ms,
+        async |cutoff_ms, end_ms| db.recent_diff_trace_patches(cutoff_ms, end_ms).await,
+    )
+    .await;
+    if direct != StagedDiffAiOverlapResult::NoOverlap || !patch_has_touched_lines(&staged_patch) {
+        return direct;
+    }
+
+    let mutation = resolve_staged_mutation_attribution(repository_root, db, &staged_patch).await;
+    if patch_has_touched_lines(&mutation.mutation_ai_patch) {
+        StagedDiffAiOverlapResult::Overlap
+    } else {
+        StagedDiffAiOverlapResult::NoOverlap
+    }
 }
 
 pub(crate) async fn staged_diff_has_ai_overlap_with<C, H, N, Q>(
@@ -598,7 +621,7 @@ pub(crate) fn capture_staged_patch_from_git(repository_root: &Path) -> Result<Pa
 }
 
 pub(crate) fn capture_staged_diff_from_git(repository_root: &Path) -> Result<String> {
-    run_git_command_capture_stdout(
+    run_git_command_capture_patch(
         repository_root,
         &["diff", "--cached", "--patch", "--no-ext-diff"],
         "Failed to capture staged patch from git.",
@@ -901,7 +924,7 @@ pub(crate) fn capture_commit_patch_from_git(
     repository_root: &Path,
     commit_oid: &str,
 ) -> Result<String> {
-    run_git_command_capture_stdout(
+    run_git_command_capture_patch(
         repository_root,
         &[
             "show",

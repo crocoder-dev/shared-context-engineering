@@ -695,6 +695,46 @@ pub(crate) async fn resolve_post_commit_mutation_attribution(
     .result
 }
 
+pub(crate) async fn resolve_staged_mutation_attribution(
+    repository_root: &Path,
+    db: &mut RepositoryAgentTraceDb,
+    staged_patch: &ParsedPatch,
+) -> MutationAttributionResult {
+    let Ok(git_dir) = resolve_git_dir(repository_root).await else {
+        return empty_attribution();
+    };
+    let Ok(worktree) = resolve_worktree_id(repository_root).await else {
+        return empty_attribution();
+    };
+    let Ok(snapshot) = GitSnapshotService::new(repository_root).await else {
+        return empty_attribution();
+    };
+    let Ok(CommittedTrees {
+        commit_tree,
+        parent_tree,
+    }) = snapshot.staged_trees().await
+    else {
+        return empty_attribution();
+    };
+    let store = MutationTraceStore::new(db);
+
+    let Some(revision_ceiling) = capture_revision_cut(&git_dir, &store, &worktree).await else {
+        return empty_attribution();
+    };
+
+    resolve_bounded_mutation_attribution(
+        &store,
+        &snapshot,
+        &worktree,
+        staged_patch,
+        &commit_tree,
+        parent_tree.as_ref(),
+        Some(revision_ceiling),
+    )
+    .await
+    .result
+}
+
 async fn capture_revision_cut(
     git_dir: &Path,
     store: &MutationTraceStore<'_>,

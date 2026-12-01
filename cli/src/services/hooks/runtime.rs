@@ -86,6 +86,24 @@ pub(crate) fn run_git_command_capture_stdout(
     args: &[&str],
     context_message: &str,
 ) -> Result<String> {
+    let stdout = run_git_command_capture_stdout_bytes(repository_root, args, context_message)?;
+    String::from_utf8(stdout).context("git command output contained invalid UTF-8")
+}
+
+pub(crate) fn run_git_command_capture_patch(
+    repository_root: &Path,
+    args: &[&str],
+    context_message: &str,
+) -> Result<String> {
+    let stdout = run_git_command_capture_stdout_bytes(repository_root, args, context_message)?;
+    Ok(String::from_utf8_lossy(&stdout).into_owned())
+}
+
+fn run_git_command_capture_stdout_bytes(
+    repository_root: &Path,
+    args: &[&str],
+    context_message: &str,
+) -> Result<Vec<u8>> {
     let output = Command::new("git")
         .args(args)
         .current_dir(repository_root)
@@ -108,7 +126,7 @@ pub(crate) fn run_git_command_capture_stdout(
         bail!("{context_message} {diagnostic}");
     }
 
-    String::from_utf8(output.stdout).context("git command output contained invalid UTF-8")
+    Ok(output.stdout)
 }
 
 #[derive(Debug)]
