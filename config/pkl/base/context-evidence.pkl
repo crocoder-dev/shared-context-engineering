@@ -1,0 +1,60 @@
+implementationDiscovery = """
+  Establish:
+
+  - Entry points, executables, and published interfaces.
+  - Module and package boundaries, and the dependency direction between them.
+  - Data shapes, persistence, and external integrations.
+  - Error handling, configuration surfaces, and observable behavior.
+  """
+
+executableDiscovery = """
+  Read, when present:
+
+  - Test suites, for intended behavior, invariants, and edge cases the code alone
+    does not state.
+  - Schemas and migrations, for the data model and its history.
+  - Build, packaging, and dependency manifests, for the artifact set and toolchain.
+  - Runtime and deployment configuration, for environments, services, and
+    operational behavior.
+  """
+
+documentationDiscovery = """
+  Do not assume a README is the only documentation. Sweep the repository for it:
+
+  - Repository-root Markdown and plain-text documents.
+  - `docs/`, `doc/`, `documentation/`, `wiki/`, `adr/`, `decisions/`, `rfcs/`,
+    `design/`, and `notes/` directories, at any depth.
+  - Per-package or per-module `README`, `CONTRIBUTING`, `ARCHITECTURE`, and
+    `CHANGELOG` files.
+  - Comment blocks that document a whole module rather than a single line.
+  - Issue, pull-request, and agent-instruction files committed to the repository,
+    such as `AGENTS.md` or equivalent.
+  """
+
+historyDiscovery = """
+  Use it for:
+
+  - When and why current structure arrived.
+  - Migrations, renames, deletions, and reversals.
+  - Recurring risk areas and repeatedly repaired code.
+
+  Read older history only when recent evidence points at a still-relevant
+  architectural decision, migration, rename, deletion, or recurring risk. Follow
+  that thread as far back as it stays relevant, and no further.
+  """
+
+localOnly = """
+  This workflow performs no network access. Do not fetch a URL, search the web,
+  query a package registry, call a remote API, or read any external documentation
+  source.
+  """
+
+scorePrinciple = """
+  Assign the score from the evidence, not from how plausible the statement sounds:
+  """
+
+ledger = """
+  Maintain an internal ledger with one entry per important fact:
+  the statement, its supporting evidence, its status, and a confidence score from
+  `1` to `100`.
+  """
