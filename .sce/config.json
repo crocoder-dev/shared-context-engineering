@@ -7,7 +7,9 @@
     "mode": "mandatory"
   },
   "integrations": {
-    "optional_workflows": [],
+    "optional_workflows": [
+      "audit-context"
+    ],
     "target": [
       "opencode",
       "claude",
