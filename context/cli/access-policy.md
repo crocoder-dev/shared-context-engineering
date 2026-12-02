@@ -107,13 +107,10 @@ Each string is a `WARNING_*` constant in `resolver.rs`. The skipped file's own e
   - `- auth.mode: <mode> (source: …[, config_source: …])` (the effective mode and its deciding layer)
   - `- telemetry.enabled: <bool> (source: …[, config_source: …])` (the deciding layer's configured value)
   - `- telemetry.effective: enabled`, or `- telemetry.effective: disabled (reason: <reason>)`
-  - only when disabled with reason `not_enabled`: `- telemetry.note: Set telemetry.enabled: true in the repository SCE config to enable SCE telemetry for this repository. Claude Code telemetry settings written by sce setup are removed by the next sce setup run after the global SCE config sets telemetry.enabled to false or auth.mode to disabled; repository-level opt-outs leave them in place.`
-  - only when disabled with any other reason: `- telemetry.note: Claude Code telemetry settings written by sce setup are removed by the next sce setup run after the global SCE config sets telemetry.enabled to false or auth.mode to disabled; repository-level opt-outs leave them in place.`
-- **JSON:** `result.resolved.auth.mode` and `result.resolved.telemetry.enabled` use the usual `{value, source, config_source}` shape. `result.resolved.telemetry.effective` is `{state, reason}`, where `reason` is `null` when the state is enabled. `result.resolved.telemetry.note` is the same fixed note string as the text line, or `null` when enabled.
+  - only when disabled with reason `not_enabled`: `- telemetry.note: Set telemetry.enabled: true in the repository SCE config to enable SCE telemetry for this repository.` Other reasons print no note; the reason string is sufficient.
+- **JSON:** `result.resolved.auth.mode` and `result.resolved.telemetry.enabled` use the usual `{value, source, config_source}` shape. `result.resolved.telemetry.effective` is `{state, reason}`, where `reason` is `null` when the state is enabled. `result.resolved.telemetry.note` is the same fixed note string as the text line when the reason is `not_enabled`, and `null` otherwise (enabled, or any other disabled reason).
 - **Reason strings** (`TelemetryDisabledReason::as_str`): `not_enabled`, `user_opt_out`, `repository_opt_out`, `auth_disabled`, `invalid_config`.
 - **Warnings:** the contradiction warnings appear in `show` warnings after any `Skipped invalid config: …` entries. In `validate` they appear in `warnings` / `Validation warnings`. `validate` adds no policy fields.
-
-The note text predates the [native Claude telemetry retirement](../sce/telemetry-credential.md#native-claude-telemetry-retirement) and is now inaccurate: every accepted `sce setup` run reconciles SCE-owned Claude settings, whatever the global, repository, or explicit consent.
 
 ## Setup
 

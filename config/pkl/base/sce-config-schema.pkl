@@ -179,19 +179,19 @@ local sceConfigSchema = new JsonSchema {
     }
     ["telemetry"] = new JsonSchema {
       type = "object"
-      description = "Consent for SCE-managed telemetry. A repository layer can opt out but cannot enable telemetry without user-layer consent."
+      description = "Consent for SCE CLI operational telemetry. A repository layer can opt out but cannot enable telemetry without user-layer consent."
       additionalProperties = false
       properties {
         ["enabled"] = new JsonSchema {
           type = "boolean"
-          description = "Enable SCE-managed OTLP export and the Claude telemetry headers helper. Does not select the destination; the `otel` block declares endpoints."
+          description = "Enable export of SCE CLI operational logs and traces to the pinned managed OTLP collector. Independent of Agent Trace collection and sync."
           default = false
         }
       }
     }
     ["otel"] = new JsonSchema {
       type = "object"
-      description = "Optional managed OpenTelemetry declaration. Omitting the block or any field keeps the code-owned managed defaults; managed export never lets this block redirect authenticated requests."
+      description = "Optional managed OpenTelemetry declaration reported by `sce config show`. Managed export always uses the pinned code-owned collector endpoints; values here never redirect exported logs or traces."
       additionalProperties = false
       properties {
         ["endpoint"] = new JsonSchema {
@@ -211,12 +211,6 @@ local sceConfigSchema = new JsonSchema {
           description = "OTLP traces endpoint."
           minLength = 1
           default = "https://otel.crocoderlab.dev/v1/traces"
-        }
-        ["metrics_endpoint"] = new JsonSchema {
-          type = "string"
-          description = "Reserved OTLP metrics endpoint for the later metrics pipeline."
-          minLength = 1
-          default = "https://otel.crocoderlab.dev/v1/metrics"
         }
         ["logs_endpoint"] = new JsonSchema {
           type = "string"
