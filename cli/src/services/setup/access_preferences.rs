@@ -13,16 +13,11 @@ use super::config_file_write::{read_optional, write_guarded, ConfigLayer, Guarde
 
 const AUTH_KEY: &str = "auth";
 const AUTH_MODE_KEY: &str = "mode";
-const TELEMETRY_KEY: &str = "telemetry";
-const TELEMETRY_ENABLED_KEY: &str = "enabled";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum AccessPreferences {
     Missing,
-    Valid {
-        auth_mode: Option<AuthMode>,
-        telemetry_enabled: Option<bool>,
-    },
+    Valid { auth_mode: Option<AuthMode> },
     Invalid,
 }
 
@@ -100,16 +95,14 @@ fn read_access_preferences(path: &Path, layer: ConfigLayer) -> anyhow::Result<Ac
 
     Ok(AccessPreferences::Valid {
         auth_mode: config.auth_mode.map(|setting| setting.value),
-        telemetry_enabled: config.telemetry_enabled.map(|setting| setting.value),
     })
 }
 
 pub(crate) fn persist_repository_access_preferences(
     path: &Path,
     auth_mode: Option<AuthMode>,
-    telemetry_enabled: Option<bool>,
 ) -> Result<AccessWriteOutcome, RepositoryAccessPreferencesError> {
-    persist_repository_access_preferences_with(path, auth_mode, telemetry_enabled, |path| {
+    persist_repository_access_preferences_with(path, auth_mode, |path| {
         read_optional(path, ConfigLayer::Repository)
     })
 }
@@ -117,51 +110,44 @@ pub(crate) fn persist_repository_access_preferences(
 fn persist_repository_access_preferences_with<R>(
     path: &Path,
     auth_mode: Option<AuthMode>,
-    telemetry_enabled: Option<bool>,
     reread: R,
 ) -> Result<AccessWriteOutcome, RepositoryAccessPreferencesError>
 where
     R: FnOnce(&Path) -> anyhow::Result<Option<Vec<u8>>>,
 {
-    persist_access_preferences_with(
-        path,
-        ConfigLayer::Repository,
-        auth_mode,
-        telemetry_enabled,
-        reread,
-    )
-    .map_err(|failure| match failure {
-        WriteFailure::Invalid(reason) => {
-            RepositoryAccessPreferencesError::InvalidRepositoryConfig {
-                path: path.to_path_buf(),
-                reason,
+    persist_access_preferences_with(path, ConfigLayer::Repository, auth_mode, reread).map_err(
+        |failure| match failure {
+            WriteFailure::Invalid(reason) => {
+                RepositoryAccessPreferencesError::InvalidRepositoryConfig {
+                    path: path.to_path_buf(),
+                    reason,
+                }
             }
-        }
-        WriteFailure::ConcurrentModification => {
-            RepositoryAccessPreferencesError::ConcurrentModification {
-                path: path.to_path_buf(),
+            WriteFailure::ConcurrentModification => {
+                RepositoryAccessPreferencesError::ConcurrentModification {
+                    path: path.to_path_buf(),
+                }
             }
-        }
-        WriteFailure::SymlinkManaged => RepositoryAccessPreferencesError::SymlinkManaged {
-            path: path.to_path_buf(),
+            WriteFailure::SymlinkManaged => RepositoryAccessPreferencesError::SymlinkManaged {
+                path: path.to_path_buf(),
+            },
+            WriteFailure::Io(error) => RepositoryAccessPreferencesError::Io(error),
         },
-        WriteFailure::Io(error) => RepositoryAccessPreferencesError::Io(error),
-    })
+    )
 }
 
 fn persist_access_preferences_with<R>(
     path: &Path,
     layer: ConfigLayer,
     auth_mode: Option<AuthMode>,
-    telemetry_enabled: Option<bool>,
     reread: R,
 ) -> Result<AccessWriteOutcome, WriteFailure>
 where
     R: FnOnce(&Path) -> anyhow::Result<Option<Vec<u8>>>,
 {
-    if auth_mode.is_none() && telemetry_enabled.is_none() {
+    let Some(mode) = auth_mode else {
         return Ok(AccessWriteOutcome::Unchanged);
-    }
+    };
 
     let original = read_optional(path, layer).map_err(WriteFailure::Io)?;
     let original_value = match &original {
@@ -173,22 +159,12 @@ where
     let object = updated_value
         .as_object_mut()
         .ok_or_else(|| WriteFailure::Invalid("expected a top-level JSON object".to_string()))?;
-    if let Some(mode) = auth_mode {
-        set_nested_value(
-            object,
-            AUTH_KEY,
-            AUTH_MODE_KEY,
-            Value::String(mode.as_str().to_string()),
-        );
-    }
-    if let Some(enabled) = telemetry_enabled {
-        set_nested_value(
-            object,
-            TELEMETRY_KEY,
-            TELEMETRY_ENABLED_KEY,
-            Value::Bool(enabled),
-        );
-    }
+    set_nested_value(
+        object,
+        AUTH_KEY,
+        AUTH_MODE_KEY,
+        Value::String(mode.as_str().to_string()),
+    );
 
     if original.is_some() && updated_value == original_value {
         return Ok(AccessWriteOutcome::Unchanged);
@@ -258,7 +234,7 @@ mod tests {
         let path = repository_config_path(dir.path());
 
         let outcome =
-            persist_repository_access_preferences(&path, Some(AuthMode::Mandatory), None).unwrap();
+            persist_repository_access_preferences(&path, Some(AuthMode::Mandatory)).unwrap();
 
         assert_eq!(outcome, AccessWriteOutcome::Written);
         let written = read_json(&path);
@@ -276,8 +252,7 @@ mod tests {
         assert_eq!(
             read_repository_access_preferences(&path).unwrap(),
             AccessPreferences::Valid {
-                auth_mode: Some(AuthMode::Mandatory),
-                telemetry_enabled: None,
+                auth_mode: Some(AuthMode::Mandatory)
             }
         );
     }
@@ -292,12 +267,12 @@ mod tests {
                 "$schema": sce_config_schema_url(),
                 "agent_trace": { "auto_sync": false },
                 "auth": { "mode": "optional" },
+                "telemetry": { "enabled": true },
             }),
         );
 
         let outcome =
-            persist_repository_access_preferences(&path, Some(AuthMode::Disabled), Some(true))
-                .unwrap();
+            persist_repository_access_preferences(&path, Some(AuthMode::Disabled)).unwrap();
 
         assert_eq!(outcome, AccessWriteOutcome::Written);
         let written = read_json(&path);
@@ -306,14 +281,9 @@ mod tests {
         assert_eq!(written["telemetry"], json!({ "enabled": true }));
 
         let before = fs::read(&path).unwrap();
-        for (auth_mode, telemetry_enabled) in [
-            (Some(AuthMode::Disabled), Some(true)),
-            (Some(AuthMode::Disabled), None),
-            (None, Some(true)),
-            (None, None),
-        ] {
+        for auth_mode in [Some(AuthMode::Disabled), None] {
             assert_eq!(
-                persist_repository_access_preferences(&path, auth_mode, telemetry_enabled).unwrap(),
+                persist_repository_access_preferences(&path, auth_mode).unwrap(),
                 AccessWriteOutcome::Unchanged
             );
             assert_eq!(fs::read(&path).unwrap(), before);
@@ -326,7 +296,7 @@ mod tests {
         let path = repository_config_path(dir.path());
 
         assert_eq!(
-            persist_repository_access_preferences(&path, None, None).unwrap(),
+            persist_repository_access_preferences(&path, None).unwrap(),
             AccessWriteOutcome::Unchanged
         );
         assert!(!path.exists());
@@ -348,9 +318,8 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(&path, &invalid).unwrap();
 
-            let error =
-                persist_repository_access_preferences(&path, Some(AuthMode::Mandatory), Some(true))
-                    .unwrap_err();
+            let error = persist_repository_access_preferences(&path, Some(AuthMode::Mandatory))
+                .unwrap_err();
 
             assert!(matches!(
                 error,
@@ -375,16 +344,12 @@ mod tests {
         write_repository_config(&path, &json!({ "agent_trace": { "auto_sync": true } }));
         let concurrent = b"{\"agent_trace\": {\"auto_sync\": false}}\n".to_vec();
 
-        let error = persist_repository_access_preferences_with(
-            &path,
-            Some(AuthMode::Mandatory),
-            None,
-            |path| {
+        let error =
+            persist_repository_access_preferences_with(&path, Some(AuthMode::Mandatory), |path| {
                 fs::write(path, &concurrent).unwrap();
                 Ok(Some(fs::read(path).unwrap()))
-            },
-        )
-        .unwrap_err();
+            })
+            .unwrap_err();
 
         assert_eq!(
             error.to_string(),
@@ -410,8 +375,7 @@ mod tests {
         symlink(&target, &path).unwrap();
 
         let error =
-            persist_repository_access_preferences(&path, Some(AuthMode::Mandatory), Some(false))
-                .unwrap_err();
+            persist_repository_access_preferences(&path, Some(AuthMode::Mandatory)).unwrap_err();
 
         assert!(matches!(
             error,
@@ -435,7 +399,7 @@ mod tests {
         write_repository_config(&path, &json!({ "agent_trace": { "auto_sync": true } }));
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
 
-        persist_repository_access_preferences(&path, None, Some(true)).unwrap();
+        persist_repository_access_preferences(&path, Some(AuthMode::Mandatory)).unwrap();
 
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
@@ -446,6 +410,6 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(entries, vec![std::ffi::OsString::from("config.json")]);
-        assert_eq!(read_json(&path)["telemetry"], json!({ "enabled": true }));
+        assert_eq!(read_json(&path)["auth"], json!({ "mode": "mandatory" }));
     }
 }

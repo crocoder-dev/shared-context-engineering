@@ -236,7 +236,6 @@ pub enum SetupDispatch {
         agent_trace_auto_sync: Option<bool>,
         attribution_hooks_enabled: Option<bool>,
         auth_mode: Option<AuthMode>,
-        telemetry_enabled: Option<bool>,
         login_intent: SetupLoginIntent,
         prompts_suppressed: bool,
     },
@@ -479,7 +478,6 @@ pub struct PersistedSetupConfirmations {
     pub agent_trace_auto_sync: Option<bool>,
     pub attribution_hooks_enabled: Option<bool>,
     pub auth_mode: Option<AuthMode>,
-    pub telemetry_enabled: Option<bool>,
     pub repository_config_invalid: bool,
 }
 
@@ -492,14 +490,7 @@ impl PersistedSetupConfirmations {
 
         match preferences {
             AccessPreferences::Missing => self,
-            AccessPreferences::Valid {
-                auth_mode,
-                telemetry_enabled,
-            } => Self {
-                auth_mode,
-                telemetry_enabled,
-                ..self
-            },
+            AccessPreferences::Valid { auth_mode } => Self { auth_mode, ..self },
             AccessPreferences::Invalid => Self {
                 repository_config_invalid: true,
                 ..self
@@ -1042,7 +1033,6 @@ pub trait SetupTargetPrompter {
     fn prompt_agent_trace_auto_sync(&self, default: bool) -> Result<Option<bool>>;
     fn prompt_attribution_hooks_enabled(&self, default: bool) -> Result<Option<bool>>;
     fn prompt_auth_mode(&self, default: AuthMode) -> Result<Option<AuthMode>>;
-    fn prompt_telemetry_consent(&self, default: bool) -> Result<Option<bool>>;
     fn prompt_login(&self) -> Result<Option<bool>>;
 }
 
@@ -1071,10 +1061,6 @@ impl SetupTargetPrompter for InquireSetupTargetPrompter {
 
     fn prompt_auth_mode(&self, default: AuthMode) -> Result<Option<AuthMode>> {
         prompt::prompt_auth_mode(default)
-    }
-
-    fn prompt_telemetry_consent(&self, default: bool) -> Result<Option<bool>> {
-        prompt::prompt_telemetry_consent(default)
     }
 
     fn prompt_login(&self) -> Result<Option<bool>> {
@@ -1160,7 +1146,6 @@ where
                 agent_trace_auto_sync: Some(agent_trace_auto_sync),
                 attribution_hooks_enabled: Some(attribution_hooks_enabled),
                 auth_mode: access.auth_mode,
-                telemetry_enabled: access.telemetry_enabled,
                 login_intent: access.login_intent,
                 prompts_suppressed: behavior_prompts_suppressed || access.prompts_suppressed,
             })
@@ -1172,7 +1157,6 @@ where
             agent_trace_auto_sync: None,
             attribution_hooks_enabled: None,
             auth_mode: None,
-            telemetry_enabled: None,
             login_intent: SetupLoginIntent::NotOffered,
             prompts_suppressed: false,
         }),
@@ -1196,12 +1180,10 @@ where
 }
 
 const FIRST_RUN_AUTH_MODE_DEFAULT: AuthMode = AuthMode::Optional;
-const FIRST_RUN_TELEMETRY_CONSENT_DEFAULT: bool = false;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct SetupAccessChoices {
     auth_mode: Option<AuthMode>,
-    telemetry_enabled: Option<bool>,
     login_intent: SetupLoginIntent,
     prompts_suppressed: bool,
 }
@@ -1217,7 +1199,6 @@ where
 {
     let mut choices = SetupAccessChoices {
         auth_mode: None,
-        telemetry_enabled: None,
         login_intent: SetupLoginIntent::NotOffered,
         prompts_suppressed: false,
     };
@@ -1248,26 +1229,9 @@ where
                 AuthMode::Optional
             });
 
-    if prospective_mode == AuthMode::Disabled {
-        return Ok(Some(choices));
-    }
-
-    if repository_writable && (reconfigure || persisted.telemetry_enabled.is_none()) {
-        let default = persisted
-            .telemetry_enabled
-            .unwrap_or(FIRST_RUN_TELEMETRY_CONSENT_DEFAULT);
-        let Some(consent) = prompter.prompt_telemetry_consent(default)? else {
-            return Ok(None);
-        };
-        choices.telemetry_enabled = Some(consent);
-    } else if repository_writable {
-        choices.prompts_suppressed = true;
-    }
-
-    let access_prompted = choices.auth_mode.is_some() || choices.telemetry_enabled.is_some();
     let login_offered = prospective_mode == AuthMode::Optional
         && !gate.mandatory_locked
-        && (access_prompted || !gate.auth_db_present);
+        && (choices.auth_mode.is_some() || !gate.auth_db_present);
 
     if login_offered {
         let Some(accepted) = prompter.prompt_login()? else {

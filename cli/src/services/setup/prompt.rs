@@ -103,8 +103,6 @@ const AUTH_MODE_MANDATORY_LABEL: &str = "Mandatory: require an SCE login when se
 const AUTH_MODE_DISABLED_LABEL: &str =
     "Disabled: local only; no SCE login, cloud sync, or telemetry";
 
-const TELEMETRY_CONSENT_PROMPT_LABEL: &str = "Share SCE diagnostic telemetry?\n(Sends SCE CLI operational logs and traces to SCE servers using your SCE login.\nIndependent of Agent Trace collection and sync. Applies only to this repository.)";
-
 const LOGIN_PROMPT_LABEL: &str = "Log in to SCE now?\n(Opens a device login in your browser. An existing login on this machine is\nreused. You can log in later with 'sce auth login'.)";
 
 const LOGIN_PROMPT_DEFAULT: bool = true;
@@ -151,10 +149,6 @@ pub(super) fn prompt_auth_mode(default: AuthMode) -> Result<Option<AuthMode>> {
         .prompt();
 
     interactive_prompt_result(selection.map(|row| row.0))
-}
-
-pub(super) fn prompt_telemetry_consent(default: bool) -> Result<Option<bool>> {
-    prompt_confirmation(TELEMETRY_CONSENT_PROMPT_LABEL, default)
 }
 
 pub(super) fn prompt_login() -> Result<Option<bool>> {
