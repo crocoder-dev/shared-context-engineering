@@ -83,10 +83,6 @@ impl From<GuardedWriteError> for WriteFailure {
     }
 }
 
-pub(crate) fn read_global_access_preferences(path: &Path) -> anyhow::Result<AccessPreferences> {
-    read_access_preferences(path, ConfigLayer::Global)
-}
-
 pub(crate) fn read_repository_access_preferences(path: &Path) -> anyhow::Result<AccessPreferences> {
     read_access_preferences(path, ConfigLayer::Repository)
 }

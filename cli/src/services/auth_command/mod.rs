@@ -168,17 +168,6 @@ where
     render_telemetry_headers(Ok(credential))
 }
 
-pub(crate) async fn repository_telemetry_authorized(repository_root: &Path) -> bool {
-    authorized_repository_credential_with(
-        repository_root.to_path_buf(),
-        managed_telemetry::auth_db_present,
-        repository_id_for,
-        telemetry_credential_storage::load_repository_telemetry_credential,
-    )
-    .await
-    .is_some()
-}
-
 pub(crate) async fn authorized_repository_credential_with<P, R, L, Fut>(
     working_dir: PathBuf,
     auth_db_probe: P,
