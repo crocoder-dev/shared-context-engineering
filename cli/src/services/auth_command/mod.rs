@@ -14,11 +14,8 @@ use crate::services::auth::{self, AuthError, DeviceAuthFlowResult};
 use crate::services::config::{self, AuthMode, ResolvedAccessPolicy, ResolvedAuthRuntimeConfig};
 use crate::services::db::encryption_key::CredentialAccess;
 use crate::services::error::{AuthStorageFailure, CliError, UserError};
-use crate::services::managed_telemetry::claude_helper::{
-    repository_id_for, visible_destination_conflict,
-};
-use crate::services::managed_telemetry::{self, run_with_deadline, CREDENTIAL_LOOKUP_DEADLINE};
 use crate::services::output_format::OutputFormat;
+use crate::services::repository_identity::resolve::repository_id_for;
 use crate::services::style::{label, prompt_label, prompt_value, value};
 use crate::services::telemetry_credential_storage;
 use crate::services::token_storage::{self, StoredTokens, TokenStorageError};
@@ -31,7 +28,6 @@ const TELEMETRY_PROVISIONING_WARNING: &str =
     "Telemetry credential provisioning was unavailable. Retry with `sce auth login`.";
 const TELEMETRY_PROVISIONING_SUCCESS: &str = "Telemetry credential provisioned.";
 const TELEMETRY_PROVISIONING_DISABLED: &str = "Telemetry credential provisioning is disabled by SCE config. Set `telemetry.enabled: true` in the global SCE config to enable it.";
-const TELEMETRY_HEADERS_UNAVAILABLE: &str = "Telemetry credential is unavailable.";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum TelemetryProvisioningResult {
@@ -69,7 +65,6 @@ pub enum AuthSubcommand {
     Login { format: AuthFormat },
     Logout { format: AuthFormat },
     Whoami { format: AuthFormat },
-    TelemetryHeaders,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -78,140 +73,11 @@ pub struct AuthRequest {
 }
 
 pub async fn run_auth_subcommand(request: AuthRequest) -> Result<String, CliError> {
-    run_auth_subcommand_with(
-        request,
-        run_login,
-        run_logout,
-        run_whoami,
-        run_telemetry_headers,
-    )
-    .await
-}
-
-async fn run_auth_subcommand_with<L, O, S, H, LF, OF, SF, HF>(
-    request: AuthRequest,
-    login: L,
-    logout: O,
-    whoami: S,
-    telemetry_headers: H,
-) -> Result<String, CliError>
-where
-    H: FnOnce() -> HF,
-    HF: Future<Output = Result<String, CliError>>,
-    L: FnOnce(AuthFormat) -> LF,
-    LF: Future<Output = Result<String, CliError>>,
-    O: FnOnce(AuthFormat) -> OF,
-    OF: Future<Output = Result<String, CliError>>,
-    S: FnOnce(AuthFormat) -> SF,
-    SF: Future<Output = Result<String, CliError>>,
-{
     match request.subcommand {
-        AuthSubcommand::Login { format } => login(format).await,
-        AuthSubcommand::Logout { format } => logout(format).await,
-        AuthSubcommand::Whoami { format } => whoami(format).await,
-        AuthSubcommand::TelemetryHeaders => telemetry_headers().await,
+        AuthSubcommand::Login { format } => run_login(format).await,
+        AuthSubcommand::Logout { format } => run_logout(format).await,
+        AuthSubcommand::Whoami { format } => run_whoami(format).await,
     }
-}
-
-async fn run_telemetry_headers() -> Result<String, CliError> {
-    let working_dir = std::env::current_dir().ok();
-    let telemetry_enabled = working_dir.as_deref().is_some_and(telemetry_enabled_for);
-    telemetry_headers_with(
-        working_dir,
-        telemetry_enabled,
-        visible_destination_conflict(|key| std::env::var(key).ok()),
-        managed_telemetry::auth_db_present,
-        repository_id_for,
-        telemetry_credential_storage::load_repository_telemetry_credential,
-    )
-    .await
-}
-
-fn telemetry_enabled_for(working_dir: &Path) -> bool {
-    config::resolve_auth_runtime_config(working_dir)
-        .is_ok_and(|config| config.access_policy.telemetry_enabled())
-}
-
-pub(crate) async fn telemetry_headers_with<P, R, L, Fut>(
-    working_dir: Option<PathBuf>,
-    telemetry_enabled: bool,
-    destination_conflict: bool,
-    auth_db_probe: P,
-    resolve_repository: R,
-    lookup: L,
-) -> Result<String, CliError>
-where
-    P: FnOnce() -> bool,
-    R: FnOnce(&Path) -> Option<String> + Send + 'static,
-    L: FnOnce(String) -> Fut + Send + 'static,
-    Fut: Future<
-            Output = Result<
-                Option<telemetry_credential_storage::TelemetryCredential>,
-                TokenStorageError,
-            >,
-        > + Send
-        + 'static,
-{
-    if !telemetry_enabled || destination_conflict {
-        return Err(telemetry_headers_unavailable());
-    }
-    let Some(working_dir) = working_dir else {
-        return Err(telemetry_headers_unavailable());
-    };
-    let credential = authorized_repository_credential_with(
-        working_dir,
-        auth_db_probe,
-        resolve_repository,
-        lookup,
-    )
-    .await;
-    render_telemetry_headers(Ok(credential))
-}
-
-pub(crate) async fn authorized_repository_credential_with<P, R, L, Fut>(
-    working_dir: PathBuf,
-    auth_db_probe: P,
-    resolve_repository: R,
-    lookup: L,
-) -> Option<telemetry_credential_storage::TelemetryCredential>
-where
-    P: FnOnce() -> bool,
-    R: FnOnce(&Path) -> Option<String> + Send + 'static,
-    L: FnOnce(String) -> Fut + Send + 'static,
-    Fut: Future<
-            Output = Result<
-                Option<telemetry_credential_storage::TelemetryCredential>,
-                TokenStorageError,
-            >,
-        > + Send
-        + 'static,
-{
-    if !auth_db_probe() {
-        return None;
-    }
-    run_with_deadline(CREDENTIAL_LOOKUP_DEADLINE, async move {
-        let repository_id = resolve_repository(&working_dir)?;
-        lookup(repository_id).await.ok().flatten()
-    })
-    .await
-    .flatten()
-}
-
-pub(crate) fn render_telemetry_headers(
-    loaded: Result<Option<telemetry_credential_storage::TelemetryCredential>, TokenStorageError>,
-) -> Result<String, CliError> {
-    let Ok(Some(credential)) = loaded else {
-        return Err(telemetry_headers_unavailable());
-    };
-
-    serde_json::to_string(&json!({
-        "Authorization": format!("Bearer {}", credential.token),
-    }))
-    .map_err(|_| telemetry_headers_unavailable())
-}
-
-fn telemetry_headers_unavailable() -> CliError {
-    CliError::runtime(anyhow!(TELEMETRY_HEADERS_UNAVAILABLE))
 }
 
 fn current_auth_working_dir() -> Result<PathBuf, CliError> {
@@ -892,30 +758,6 @@ mod tests {
         TokenStorageError::Database("failed".to_string())
     }
 
-    fn telemetry_credential(token: &str) -> telemetry_credential_storage::TelemetryCredential {
-        telemetry_credential_storage::TelemetryCredential {
-            token: token.to_string(),
-            accessor: "fixture-accessor".to_string(),
-            expires_at_unix_seconds: 4_000_000_000,
-            identity: telemetry_credential_storage::TelemetryIdentity {
-                user_id: "user_a".to_string(),
-                workspace_id: "workspace_a".to_string(),
-            },
-        }
-    }
-
-    #[test]
-    fn telemetry_headers_render_only_authorization_bearer_and_follow_replacement() {
-        let first = render_telemetry_headers(Ok(Some(telemetry_credential("tok-one"))))
-            .expect("valid credential should render");
-        assert_eq!(first, r#"{"Authorization":"Bearer tok-one"}"#);
-        assert!(!first.contains("fixture-accessor"));
-
-        let second = render_telemetry_headers(Ok(Some(telemetry_credential("tok-two"))))
-            .expect("replacement should render");
-        assert_eq!(second, r#"{"Authorization":"Bearer tok-two"}"#);
-    }
-
     #[tokio::test]
     async fn new_session_invalidates_previous_telemetry_credential_before_saving() {
         let order = std::sync::Mutex::new(Vec::new());
@@ -980,121 +822,6 @@ mod tests {
         if keychain_guidance {
             assert!(message.contains("Running login again does not help until"));
             assert!(!message.contains("Run `sce auth login` in an interactive terminal."));
-        }
-    }
-
-    #[tokio::test]
-    async fn telemetry_headers_fail_closed_before_lookup_without_repository_or_on_conflict() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::Arc;
-
-        let working_dir = Some(PathBuf::from("/workspace/repo"));
-        let cases = [
-            (
-                "policy disabled",
-                working_dir.clone(),
-                false,
-                false,
-                true,
-                Some("repo-a"),
-            ),
-            (
-                "no auth db",
-                working_dir.clone(),
-                true,
-                false,
-                false,
-                Some("repo-a"),
-            ),
-            (
-                "destination conflict",
-                working_dir.clone(),
-                true,
-                true,
-                true,
-                Some("repo-a"),
-            ),
-            ("no working dir", None, true, false, true, Some("repo-a")),
-            (
-                "no repository",
-                working_dir.clone(),
-                true,
-                false,
-                true,
-                None,
-            ),
-        ];
-        for (case, dir, telemetry_enabled, conflict, auth_db, repository) in cases {
-            let probed = Arc::new(AtomicBool::new(false));
-            let resolved = Arc::new(AtomicBool::new(false));
-            let looked_up = Arc::new(AtomicBool::new(false));
-            let error = telemetry_headers_with(
-                dir,
-                telemetry_enabled,
-                conflict,
-                {
-                    let probed = Arc::clone(&probed);
-                    move || {
-                        probed.store(true, Ordering::SeqCst);
-                        auth_db
-                    }
-                },
-                {
-                    let resolved = Arc::clone(&resolved);
-                    move |_: &Path| {
-                        resolved.store(true, Ordering::SeqCst);
-                        repository.map(str::to_string)
-                    }
-                },
-                {
-                    let looked_up = Arc::clone(&looked_up);
-                    move |_repository_id: String| async move {
-                        looked_up.store(true, Ordering::SeqCst);
-                        Ok(Some(telemetry_credential("tok-scoped")))
-                    }
-                },
-            )
-            .await
-            .expect_err(case);
-            assert_eq!(error.to_string(), TELEMETRY_HEADERS_UNAVAILABLE, "{case}");
-            assert!(!looked_up.load(Ordering::SeqCst), "{case}: lookup ran");
-            if !telemetry_enabled {
-                assert!(!probed.load(Ordering::SeqCst), "{case}: auth.db probed");
-            }
-            if !telemetry_enabled || !auth_db {
-                assert!(
-                    !resolved.load(Ordering::SeqCst),
-                    "{case}: repository resolved"
-                );
-            }
-        }
-
-        let headers = telemetry_headers_with(
-            working_dir,
-            true,
-            false,
-            || true,
-            |dir: &Path| (dir == Path::new("/workspace/repo")).then(|| "repo-a".to_string()),
-            |repository_id: String| async move {
-                assert_eq!(repository_id, "repo-a");
-                Ok(Some(telemetry_credential("tok-scoped")))
-            },
-        )
-        .await
-        .expect("authorized repository should render");
-        assert_eq!(headers, r#"{"Authorization":"Bearer tok-scoped"}"#);
-    }
-
-    #[test]
-    fn telemetry_headers_failures_use_fixed_secret_free_diagnostic() {
-        let missing = render_telemetry_headers(Ok(None)).expect_err("missing should fail");
-        let storage =
-            render_telemetry_headers(Err(TokenStorageError::Database("tok-secret".to_string())))
-                .expect_err("storage failure should fail");
-
-        for error in [missing, storage] {
-            assert_eq!(error.class(), crate::services::error::FailureClass::Runtime);
-            assert_eq!(error.to_string(), TELEMETRY_HEADERS_UNAVAILABLE);
         }
     }
 
