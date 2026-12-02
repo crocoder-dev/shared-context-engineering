@@ -1,8 +1,6 @@
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-use crate::services::managed_telemetry::{MANAGED_OTLP_ENDPOINT, MANAGED_OTLP_PROTOCOL};
-
 const CLAUDE_SCE_HOOK_MARKER: &str = "run-sce-or-show-install-guidance.sh";
 const LEGACY_CLAUDE_AGENT_TRACE_PLUGIN: &str = ".claude/plugins/sce-agent-trace.ts";
 
@@ -202,6 +200,10 @@ pub(crate) fn opencode_config_fragment_is_current(
 const CLAUDE_OTEL_HEADERS_HELPER_COMMAND: &str = "sce auth telemetry-headers";
 const CLAUDE_OTEL_HEADERS_HELPER_KEY: &str = "otelHeadersHelper";
 const CLAUDE_OTEL_HEADERS_DEBOUNCE_MS: &str = "300000";
+// Frozen values that earlier setups wrote; ownership detection must not follow
+// future changes to the operational export endpoints.
+const LEGACY_CLAUDE_OTLP_ENDPOINT: &str = "https://otel.crocoderlab.dev";
+const LEGACY_CLAUDE_OTLP_PROTOCOL: &str = "http/protobuf";
 
 const CLAUDE_OTEL_ENDPOINT_KEYS: [&str; 4] = [
     "OTEL_EXPORTER_OTLP_ENDPOINT",
@@ -264,8 +266,8 @@ fn claude_telemetry_env_entries() -> Vec<(&'static str, &'static str)> {
         ("OTEL_TRACES_EXPORTER", "otlp"),
         ("OTEL_METRICS_EXPORTER", "otlp"),
         ("OTEL_LOGS_EXPORTER", "otlp"),
-        ("OTEL_EXPORTER_OTLP_PROTOCOL", MANAGED_OTLP_PROTOCOL),
-        ("OTEL_EXPORTER_OTLP_ENDPOINT", MANAGED_OTLP_ENDPOINT),
+        ("OTEL_EXPORTER_OTLP_PROTOCOL", LEGACY_CLAUDE_OTLP_PROTOCOL),
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", LEGACY_CLAUDE_OTLP_ENDPOINT),
         (
             "CLAUDE_CODE_OTEL_HEADERS_HELPER_DEBOUNCE_MS",
             CLAUDE_OTEL_HEADERS_DEBOUNCE_MS,
@@ -360,7 +362,7 @@ pub(crate) fn remove_claude_telemetry_settings(
                 .as_ref()
                 .and_then(|env| env.get("OTEL_EXPORTER_OTLP_ENDPOINT"))
                 .and_then(Value::as_str)
-                == Some(MANAGED_OTLP_ENDPOINT);
+                == Some(LEGACY_CLAUDE_OTLP_ENDPOINT);
             return Ok(if sce_endpoint {
                 ClaudeTelemetryRemovalMerge::HelperMissing
             } else {

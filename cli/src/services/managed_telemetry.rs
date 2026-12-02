@@ -15,15 +15,9 @@ use crate::services::telemetry_credential_storage::{
 };
 use crate::services::token_storage::TokenStorageError;
 
-pub const MANAGED_OTLP_ENDPOINT: &str = "https://otel.crocoderlab.dev";
-pub const MANAGED_OTLP_PROTOCOL: &str = "http/protobuf";
-pub const MANAGED_OTLP_TRACES_ENDPOINT: &str = "https://otel.crocoderlab.dev/v1/traces";
-pub const MANAGED_OTLP_LOGS_ENDPOINT: &str = "https://otel.crocoderlab.dev/v1/logs";
+const MANAGED_OTLP_TRACES_ENDPOINT: &str = "https://otel.crocoderlab.dev/v1/traces";
+const MANAGED_OTLP_LOGS_ENDPOINT: &str = "https://otel.crocoderlab.dev/v1/logs";
 
-#[cfg(test)]
-const TRACES_PATH: &str = "/v1/traces";
-#[cfg(test)]
-const LOGS_PATH: &str = "/v1/logs";
 const REDACTED: &str = "<redacted>";
 const TELEMETRY_FALLBACK_EVENT_ID: &str = "sce.telemetry.fallback";
 const TELEMETRY_FALLBACK_MESSAGE: &str =
@@ -33,23 +27,14 @@ const FALLBACK_ERROR_FIELD: &str = "error";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ManagedOtlpEndpoints {
-    pub endpoint: &'static str,
-    pub protocol: &'static str,
     pub traces_endpoint: &'static str,
     pub logs_endpoint: &'static str,
 }
 
 pub const MANAGED_OTLP_DEFAULTS: ManagedOtlpEndpoints = ManagedOtlpEndpoints {
-    endpoint: MANAGED_OTLP_ENDPOINT,
-    protocol: MANAGED_OTLP_PROTOCOL,
     traces_endpoint: MANAGED_OTLP_TRACES_ENDPOINT,
     logs_endpoint: MANAGED_OTLP_LOGS_ENDPOINT,
 };
-
-#[cfg(test)]
-pub fn derive_signal_endpoint(base: &str, path: &str) -> String {
-    format!("{}{path}", base.trim_end_matches('/'))
-}
 
 #[derive(Clone, Eq, PartialEq)]
 pub struct ManagedBearerToken(String);
@@ -398,29 +383,12 @@ mod tests {
     #[test]
     fn managed_defaults_match_canonical_collector_contract() {
         assert_eq!(
-            MANAGED_OTLP_DEFAULTS.endpoint,
-            "https://otel.crocoderlab.dev"
-        );
-        assert_eq!(MANAGED_OTLP_DEFAULTS.protocol, "http/protobuf");
-        assert_eq!(
             MANAGED_OTLP_DEFAULTS.traces_endpoint,
             "https://otel.crocoderlab.dev/v1/traces"
         );
         assert_eq!(
             MANAGED_OTLP_DEFAULTS.logs_endpoint,
             "https://otel.crocoderlab.dev/v1/logs"
-        );
-    }
-
-    #[test]
-    fn signal_endpoints_derive_from_base_endpoint() {
-        assert_eq!(
-            derive_signal_endpoint(MANAGED_OTLP_ENDPOINT, TRACES_PATH),
-            MANAGED_OTLP_TRACES_ENDPOINT
-        );
-        assert_eq!(
-            derive_signal_endpoint("https://otel.crocoderlab.dev/", LOGS_PATH),
-            MANAGED_OTLP_LOGS_ENDPOINT
         );
     }
 

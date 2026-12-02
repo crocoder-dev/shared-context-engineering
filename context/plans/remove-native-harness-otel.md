@@ -91,6 +91,21 @@ Verified against main during planning (2026-12-02).
   - Context impact: localized — `config show` note semantics, removed `otel.metrics_endpoint` and its compatibility implication, and the renamed setup prompt.
   - Context synchronization: synced
 
+- [x] T05: `Remove the inert otel configuration surface` (status:done)
+  - Task ID: T05
+  - Goal: `telemetry.enabled` is the only operational telemetry configuration; no configurable OTEL endpoint or protocol remains.
+  - Boundaries: In - the `otel` Pkl schema block, its DTO/parsed/resolved types, parsing, validation, resolution, layer merge, provenance, `config show` text/JSON rendering, obsolete tests, managed endpoint fields/helpers without consumers, legacy Claude cleanup constants, current-state context. Out - `telemetry.enabled` and consent semantics, operational trace/log export and its pinned endpoints, credential handling, authentication, Agent Trace, published `schema/v*/config.json` snapshots, historical plans/ADRs. This task deliberately supersedes the scope invariant above that kept the `otel` config: inspection shows no runtime consumer of `RuntimeConfig.otel`.
+  - Implementation: Delete the surface; no compatibility parser, migration, deprecated type or replacement mechanism. `otel` falls under the existing strict unknown-key validation. Remove `ManagedOtlpEndpoints.endpoint`/`protocol`, `MANAGED_OTLP_ENDPOINT`/`MANAGED_OTLP_PROTOCOL` and the test-only `derive_signal_endpoint`, whose only consumers were the config resolver and legacy cleanup. Freeze the endpoint/protocol that legacy Claude settings cleanup matches as local constants in `setup/config_merge.rs`.
+  - Done when: no `otel` key in schema, types, resolver or `config show`; exporter keeps the same pinned trace/log endpoints; legacy cleanup still removes exact-owned settings; generated schema matches Pkl; `nix flake check` passes.
+  - Completed: 2026-12-02
+  - Files changed: `cli/src/services/config/schema.rs`, `cli/src/services/config/resolver.rs`, `cli/src/services/config/render.rs`, `cli/src/services/managed_telemetry.rs`, `cli/src/services/managed_telemetry/trace_export.rs`, `cli/src/services/setup/config_merge.rs`, `config/pkl/base/sce-config-schema.pkl`, `context/cli/access-policy.md`, `context/cli/config-precedence-contract.md`, `context/sce/telemetry-credential.md`, `context/plans/remove-native-harness-otel.md`
+  - Result: Removed `ParsedOtelConfigDocument`, `OtelFileConfig`, `map_otel_config`, `otel` from the allowed top-level keys, `ResolvedOtelConfig`, `resolve_otel_value`/`resolve_otel_config`, `merge_otel_layer`, `RuntimeConfig.otel` and `otel_fields`/`format_otel_text`/`format_otel_json`; `config show` no longer emits `otel.*` lines or `result.resolved.otel`. The Pkl `otel` block is deleted. `ManagedOtlpEndpoints` now holds only `traces_endpoint`/`logs_endpoint` (the fields `trace_export.rs` reads), and the signal endpoint constants are module-private. Legacy cleanup uses `LEGACY_CLAUDE_OTLP_ENDPOINT = "https://otel.crocoderlab.dev"` and `LEGACY_CLAUDE_OTLP_PROTOCOL = "http/protobuf"`. Six obsolete OTEL tests removed (3 schema, 2 resolver, 1 endpoint derivation); one added (`rejects_removed_otel_block`). Diff: 10 code/context files, +25/−281 before the plan update.
+  - Compatibility: a config file containing an `otel` block fails schema validation (`Additional properties are not allowed ('otel' was unexpected)`). A default-discovered file is skipped with a warning and telemetry becomes `disabled (reason: invalid_config)`; an explicit `--config`/`SCE_CONFIG_FILE` file is fatal. Setup never wrote `otel`; users must delete hand-added blocks. Documented in `context/cli/config-precedence-contract.md`. Published release schema snapshots are untouched.
+  - Verify: `cargo fmt --check`, `clippy --all-targets -D warnings`, full `cli` suite (905 + 2 + 1 passed) and `build` via `nix develop -c ./scripts/run-cli-cargo.sh`. `nix flake check` passed ("running 9 flake checks... all checks passed!", x86_64-linux only; other systems omitted by default). `git diff --check` clean. Build-generated `sce-config.schema.json` has no `"otel"` key. Built binary in scratch repos: clean `config show` has no `otel` text line or JSON key; repo-local `{"otel":{…}}` → `config validate` reports the unexpected-`otel` error and skip warning, `config show` reports `telemetry.effective: disabled (reason: invalid_config)`; explicit `--config` with `otel` exits 4 with the logged cause `'otel' was unexpected`. `sce setup --claude --non-interactive` against a legacy SCE-owned `CLAUDE_CONFIG_DIR/settings.json` removed the helper and the owned `env` entries, kept `model` and an unrelated `env` key, and a second run left the file byte-identical. Symbol sweep for `ParsedOtel|OtelFileConfig|ResolvedOtel|resolve_otel|merge_otel|format_otel|MANAGED_OTLP_ENDPOINT|MANAGED_OTLP_PROTOCOL|derive_signal_endpoint|"otel"` over `cli`/`config` matches only the new regression test.
+  - Deviations/assumptions: An invalid explicit config prints the generic `An unexpected error occurred` (exit 4) rather than the validation message; this is pre-existing for any unknown key (reproduced with `{"bogus":1}`) and is left unchanged.
+  - Context impact: localized — `otel` is no longer a config key; `telemetry.enabled` is the only operational telemetry setting; legacy cleanup values are frozen.
+  - Context synchronization: synced
+
 ## Acceptance criteria
 
 - [x] AC1: Fresh setup never installs native OTEL or an SCE bearer helper for any supported harness, regardless of access policy.
@@ -102,6 +117,7 @@ Verified against main during planning (2026-12-02).
 - [x] AC7: Agent Trace schema/migrations, capture, attribution, sync streams and control-plane protocol remain unchanged.
 - [x] AC8: Current-state context matches the result and identifies native remote metric discontinuity; historical context is not rewritten as current architecture.
 - [x] AC9: Final repository checks pass, or any unavailable checks are accurately reported with evidence. No new database, replacement collector, service, dependency or control-plane change.
+- [x] AC10: No configurable OTEL endpoint or protocol remains; `telemetry.enabled` is the only operational telemetry configuration; operational export and legacy Claude settings cleanup are unchanged in behavior; generated schema is consistent with Pkl. (T05)
 
 ## Validation Report
 
@@ -129,6 +145,13 @@ Verified against main during planning (2026-12-02).
 - [x] AC7: Agent Trace schema/migrations, capture, attribution, sync streams and control-plane protocol remain unchanged. -> Diff since `aab53505` touches no migration, sync, agent_trace or Cargo file.
 - [x] AC8: Current-state context matches the result and identifies native remote metric discontinuity; historical context is not rewritten as current architecture. -> `context/sce/telemetry-credential.md:101` records the discontinuity and follow-up; `context/decisions/2026-12-02-retire-native-claude-telemetry-setup.md` supersedes the withdrawal-only ADR, which remains as history.
 - [x] AC9: Final repository checks pass, or any unavailable checks are accurately reported with evidence. No new database, replacement collector, service, dependency or control-plane change. -> `nix flake check` and full cargo test passed; no dependency/migration changes.
+
+### T05 re-validation (2026-12-02)
+
+- `nix flake check` -> exit 0 (9 checks, x86_64-linux)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml` -> exit 0 (905 + 2 + 1 passed)
+- `clippy --all-targets -- -D warnings`, `fmt --check` -> exit 0
+- [x] AC10 -> see T05 Verify: no `otel` symbols remain, generated schema has no `otel`, binary smoke tests for `config show`/`validate` and legacy Claude cleanup passed.
 
 ### Failed checks and follow-ups
 

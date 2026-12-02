@@ -33,7 +33,7 @@ Every consumer goes through this one resolver, so running from the repository ro
 
 `--config` / `SCE_CONFIG_FILE` select one explicit file. The loaded paths are, in order: the global file (if present), the repository file (if present), then the explicit file.
 
-- **Ordinary keys** (logging, Agent Trace, `otel`, `policies`, `integrations`, `workos_client_id`, `control_plane_base_url`) come only from the explicit file, as before. The discovered files contribute nothing to them.
+- **Ordinary keys** (logging, Agent Trace, `policies`, `integrations`, `workos_client_id`, `control_plane_base_url`) come only from the explicit file, as before. The discovered files contribute nothing to them.
 - **Access-policy keys** (`auth.mode`, `telemetry.enabled`) are read from every loaded layer. The explicit layer can add a restriction or grant consent, but cannot lift a global or repository restriction.
 - An invalid explicit file stays fatal. An invalid discovered file is skipped and degrades the policy exactly as without an explicit file, so an unreadable global opt-out can never be bypassed by `--config`.
 
@@ -103,7 +103,7 @@ Each string is a `WARNING_*` constant in `resolver.rs`. The skipped file's own e
 
 `sce config show` reports the policy (`cli/src/services/config/render.rs`).
 
-- **Text:** four lines directly after `agent_trace.auto_sync` and before `otel.*`:
+- **Text:** four lines directly after `agent_trace.auto_sync` and before `policies.*`:
   - `- auth.mode: <mode> (source: …[, config_source: …])` (the effective mode and its deciding layer)
   - `- telemetry.enabled: <bool> (source: …[, config_source: …])` (the deciding layer's configured value)
   - `- telemetry.effective: enabled`, or `- telemetry.effective: disabled (reason: <reason>)`
