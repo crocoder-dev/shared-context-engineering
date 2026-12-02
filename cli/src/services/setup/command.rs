@@ -227,7 +227,6 @@ enum PreparedSetup {
 struct SetupAccessSave {
     repository_config_path: PathBuf,
     auth_mode: Option<AuthMode>,
-    telemetry_enabled: Option<bool>,
     outcome: AccessWriteOutcome,
     prompts_suppressed: bool,
 }
@@ -275,19 +274,18 @@ where
     )
     .map_err(unexpected_failure)?;
 
-    let (auth_mode, telemetry_enabled, prompts_suppressed) = match &dispatch {
+    let (auth_mode, prompts_suppressed) = match &dispatch {
         setup::SetupDispatch::Cancelled => return Ok(InteractiveSetup::Cancelled),
         setup::SetupDispatch::Proceed {
             auth_mode,
-            telemetry_enabled,
             prompts_suppressed,
             ..
-        } => (*auth_mode, *telemetry_enabled, *prompts_suppressed),
+        } => (*auth_mode, *prompts_suppressed),
     };
 
     let access_save = SetupAccessSave {
         prompts_suppressed,
-        ..persist_setup_access_preferences(&repository_config_path, auth_mode, telemetry_enabled)?
+        ..persist_setup_access_preferences(&repository_config_path, auth_mode)?
     };
 
     Ok(InteractiveSetup::Ready {
@@ -299,16 +297,13 @@ where
 fn persist_setup_access_preferences(
     repository_config_path: &Path,
     auth_mode: Option<AuthMode>,
-    telemetry_enabled: Option<bool>,
 ) -> Result<SetupAccessSave, CliError> {
-    let outcome =
-        persist_repository_access_preferences(repository_config_path, auth_mode, telemetry_enabled)
-            .map_err(|source| repository_access_write_failure(repository_config_path, &source))?;
+    let outcome = persist_repository_access_preferences(repository_config_path, auth_mode)
+        .map_err(|source| repository_access_write_failure(repository_config_path, &source))?;
 
     Ok(SetupAccessSave {
         repository_config_path: repository_config_path.to_path_buf(),
         auth_mode,
-        telemetry_enabled,
         outcome,
         prompts_suppressed: false,
     })
@@ -448,20 +443,12 @@ fn render_setup_access_section(
     let repository_config_path = access_save.repository_config_path.display();
     let mut lines = vec![SCE_ACCESS_HEADING.to_string()];
 
-    let saved_values = [
-        access_save
-            .auth_mode
-            .map(|mode| ("auth.mode", mode.as_str().to_string())),
-        access_save
-            .telemetry_enabled
-            .map(|enabled| ("telemetry.enabled", enabled.to_string())),
-    ];
-    if access_save.outcome == AccessWriteOutcome::Written {
-        lines.extend(saved_values.into_iter().flatten().map(|(key, saved)| {
-            format!(
-                "- {key}: {saved} (saved to repository SCE config '{repository_config_path}'; {SAVED_ACCESS_SCOPE})"
-            )
-        }));
+    if let (AccessWriteOutcome::Written, Some(mode)) = (access_save.outcome, access_save.auth_mode)
+    {
+        lines.push(format!(
+            "- auth.mode: {} (saved to repository SCE config '{repository_config_path}'; {SAVED_ACCESS_SCOPE})",
+            mode.as_str()
+        ));
     } else {
         lines.push(format!(
             "- saved access preferences: unchanged (repository SCE config '{repository_config_path}')"
@@ -473,13 +460,6 @@ fn render_setup_access_section(
         policy.auth_mode.value.as_str(),
         format_policy_source(policy.auth_mode.source)
     ));
-    lines.push(match policy.telemetry.disabled_reason() {
-        Some(reason) => format!(
-            "- effective telemetry: disabled (reason: {})",
-            reason.as_str()
-        ),
-        None => "- effective telemetry: enabled".to_string(),
-    });
 
     if let Some(file) = setup::SetupAccessGate::from_policy(policy, auth_db_present).auth_locked_by
     {
@@ -680,7 +660,6 @@ mod tests {
     struct FakePrompter {
         targets: Option<Vec<ConcreteSetupTarget>>,
         auth_mode: Option<AuthMode>,
-        telemetry_consent: bool,
         asked: std::cell::RefCell<Vec<String>>,
     }
 
@@ -689,15 +668,13 @@ mod tests {
             Self {
                 targets,
                 auth_mode: None,
-                telemetry_consent: false,
                 asked: std::cell::RefCell::default(),
             }
         }
 
-        fn answering(auth_mode: Option<AuthMode>, telemetry_consent: bool) -> Self {
+        fn answering(auth_mode: Option<AuthMode>) -> Self {
             Self {
                 auth_mode,
-                telemetry_consent,
                 ..Self::with_targets(Some(Vec::new()))
             }
         }
@@ -732,13 +709,6 @@ mod tests {
                 .borrow_mut()
                 .push(format!("auth.mode={}", default.as_str()));
             Ok(Some(self.auth_mode.unwrap_or(default)))
-        }
-
-        fn prompt_telemetry_consent(&self, default: bool) -> Result<Option<bool>> {
-            self.asked
-                .borrow_mut()
-                .push(format!("telemetry.enabled={default}"));
-            Ok(Some(self.telemetry_consent))
         }
 
         fn prompt_login(&self) -> Result<Option<bool>> {
@@ -819,8 +789,10 @@ mod tests {
     #[test]
     fn interactive_setup_saves_access_answers_to_repository_config_only() {
         let fixture = AccessFixture::new();
-        fixture.write_repo_config(r#"{"agent_trace":{"auto_sync":false}}"#);
-        let prompter = FakePrompter::answering(Some(AuthMode::Mandatory), true);
+        fixture.write_repo_config(
+            r#"{"agent_trace":{"auto_sync":false},"telemetry":{"enabled":true}}"#,
+        );
+        let prompter = FakePrompter::answering(Some(AuthMode::Mandatory));
 
         let access_save = ready_access_save(fixture.prepare(&prompter, false).unwrap());
 
@@ -844,14 +816,12 @@ mod tests {
             format!(
                 "SCE access:\n\
                  - auth.mode: mandatory (saved to repository SCE config '{path}'; applies only to this repository)\n\
-                 - telemetry.enabled: true (saved to repository SCE config '{path}'; applies only to this repository)\n\
                  - effective auth.mode: mandatory (source: config_file, config_source: default_discovered_local)\n\
-                 - effective telemetry: enabled\n\
                  {RECONFIGURE_HINT_LINE}"
             )
         );
 
-        let rerun = FakePrompter::answering(Some(AuthMode::Optional), false);
+        let rerun = FakePrompter::answering(Some(AuthMode::Optional));
         let unchanged = ready_access_save(fixture.prepare(&rerun, false).unwrap());
         let (section, _) =
             setup_access_report(&fixture.repo, &unchanged, fixture.resolve_policy(), false)
@@ -885,14 +855,14 @@ mod tests {
                 Some(r#"{"auth":{"mode":"optional"},"telemetry":{"enabled":true}}"#),
                 None,
                 false,
-                &["auth.mode=optional", "telemetry.enabled=false", "login"],
+                &["auth.mode=optional", "login"],
             ),
             (
                 "reconfigure defaults to repository answers",
                 Some(r#"{"auth":{"mode":"optional"},"telemetry":{"enabled":false}}"#),
                 Some(r#"{"auth":{"mode":"mandatory"},"telemetry":{"enabled":true}}"#),
                 true,
-                &["auth.mode=mandatory", "telemetry.enabled=true"],
+                &["auth.mode=mandatory"],
             ),
             (
                 "repository disabled is only a prompt default",
@@ -913,7 +883,7 @@ mod tests {
                 Some(r#"{"auth":{"mode":"mandatory"}}"#),
                 None,
                 false,
-                &["auth.mode=optional", "telemetry.enabled=false"],
+                &["auth.mode=optional"],
             ),
         ];
         for (name, global_json, repo_json, reconfigure, expected) in cases {
@@ -925,7 +895,7 @@ mod tests {
                 fixture.write_repo_config(json);
             }
             let global_before = fs::read(&fixture.global).ok();
-            let prompter = FakePrompter::answering(None, false);
+            let prompter = FakePrompter::answering(None);
 
             fixture.prepare(&prompter, reconfigure).unwrap();
 
@@ -936,7 +906,7 @@ mod tests {
         let fixture = AccessFixture::new();
         let invalid = br#"{"unknown_key":true}"#;
         fixture.write_repo_config(std::str::from_utf8(invalid).unwrap());
-        let prompter = FakePrompter::answering(None, false);
+        let prompter = FakePrompter::answering(None);
         let access_save = ready_access_save(fixture.prepare(&prompter, false).unwrap());
         assert_eq!(prompter.asked(), ["login"]);
         assert_eq!(access_save.outcome, AccessWriteOutcome::Unchanged);
@@ -1008,7 +978,7 @@ mod tests {
         let target_before = fs::read(&target).unwrap();
         fs::create_dir_all(fixture.repo.join(".sce")).unwrap();
         std::os::unix::fs::symlink(&target, fixture.repo_config_path()).unwrap();
-        let prompter = FakePrompter::answering(Some(AuthMode::Mandatory), true);
+        let prompter = FakePrompter::answering(Some(AuthMode::Mandatory));
 
         let error = fixture.prepare(&prompter, false).unwrap_err();
 
@@ -1275,7 +1245,7 @@ mod tests {
             SetupAccessGate::from_policy(&fixture.policy(), false).auth_locked_by,
             Some(AuthPolicyConfigFile::Global)
         );
-        let prompter = FakePrompter::answering(None, false);
+        let prompter = FakePrompter::answering(None);
         fixture.prepare(&prompter, false).unwrap();
         assert!(prompter.asked().is_empty(), "{:?}", prompter.asked());
     }
@@ -1300,7 +1270,7 @@ mod tests {
             setup::persisted_optional_workflows(&fixture.repo),
             ["brownfield"]
         );
-        let prompter = FakePrompter::answering(None, false);
+        let prompter = FakePrompter::answering(None);
         let access_save = ready_access_save(fixture.prepare(&prompter, false).unwrap());
         assert_eq!(prompter.asked(), ["login"]);
         assert_eq!(access_save.outcome, AccessWriteOutcome::Unchanged);
@@ -1345,7 +1315,7 @@ mod tests {
             fs::read_to_string(fixture.repo_config_path()).unwrap(),
             local
         );
-        let prompter = FakePrompter::answering(None, false);
+        let prompter = FakePrompter::answering(None);
         let access_save = ready_access_save(fixture.prepare(&prompter, false).unwrap());
         assert_eq!(prompter.asked(), ["login"]);
         assert_eq!(access_save.outcome, AccessWriteOutcome::Unchanged);

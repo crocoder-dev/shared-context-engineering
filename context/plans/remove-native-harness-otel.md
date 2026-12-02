@@ -106,6 +106,20 @@ Verified against main during planning (2026-12-02).
   - Context impact: localized — `otel` is no longer a config key; `telemetry.enabled` is the only operational telemetry setting; legacy cleanup values are frozen.
   - Context synchronization: synced
 
+- [x] T06: `Remove SCE diagnostic telemetry from interactive setup` (status:done)
+  - Task ID: T06
+  - Goal: Interactive setup and `sce setup --reconfigure` never ask about SCE diagnostic telemetry and never write or change `telemetry.enabled`.
+  - Boundaries: In - the `Share SCE diagnostic telemetry?` prompt and `TELEMETRY_CONSENT_PROMPT_LABEL`, `SetupTargetPrompter::prompt_telemetry_consent` and its implementations, telemetry fields on `SetupDispatch`, `PersistedSetupConfirmations`, `SetupAccessChoices`, `AccessPreferences` and `SetupAccessSave`, setup's `telemetry.enabled` persistence, telemetry lines in the `SCE access` report, obsolete tests, current-state context. Out - `telemetry.enabled` as a config key and its default, the access-policy resolver and consent rules, operational OTLP export and pinned endpoints, credential provisioning/storage, doctor health, legacy Claude settings cleanup, Agent Trace, account mode selection and login.
+  - Implementation: Deletion only; no replacement prompt, default or mechanism. `persist_repository_access_preferences` takes only `auth_mode` and leaves every other key, including an existing `telemetry` section, untouched.
+  - Done when: no setup path prompts about or writes `telemetry.enabled`; existing values stay effective; `nix flake check` passes.
+  - Completed: 2026-12-02
+  - Files changed: `cli/src/services/setup/{prompt.rs,mod.rs,access_preferences.rs,command.rs}`, `context/sce/setup-repo-local-config-bootstrap.md`, `context/cli/{access-policy.md,cli-command-surface.md,config-precedence-contract.md}`, `context/{overview.md,architecture.md,context-map.md}`, `context/decisions/2026-12-02-setup-does-not-configure-diagnostic-telemetry.md` (new), `context/plans/remove-native-harness-otel.md`
+  - Result: Interactive order is now targets, optional workflows, `Automatically sync Agent Traces?`, `Record SCE involvement in Git commits?`, `SCE account mode for this repository`, then the login offer when applicable. Removed the prompt label and function, the trait method and both implementations (inquire and test fake), `FIRST_RUN_TELEMETRY_CONSENT_DEFAULT`, the telemetry fields listed above, the `TELEMETRY_KEY`/`TELEMETRY_ENABLED_KEY` writer path and the `telemetry.enabled` saved line and `effective telemetry` line from the `SCE access` report. `resolve_setup_access_choices` lost its telemetry branch and the now-redundant `disabled` early return (a `disabled` mode never reaches the login offer). Tests were updated rather than kept for removed behavior: the access writer tests now check that an existing `telemetry` section is preserved and that a bootstrapped file has none, and the setup test asserts a repository `telemetry.enabled: true` survives an interactive run. Diff: 4 code files, +70/−178.
+  - Verify: `cargo fmt`, `clippy --all-targets -- -D warnings` clean; full `cli` suite via `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml` passed (905 + 2 + 1). `nix flake check` passed ("running 5 flake checks... all checks passed!", including `cli-tests`, `cli-clippy`, `cli-fmt`, `setup-schema-upgrade-check`; x86_64-linux only, other systems omitted by default). `git diff --check` clean. Built debug binary contains 0 occurrences of `Share SCE diagnostic telemetry` and still contains the account-mode and attribution prompts. Sweep of `cli/src` and current-state context for `prompt_telemetry_consent|TELEMETRY_CONSENT_PROMPT_LABEL|telemetry consent|effective telemetry:` finds no setup reference.
+  - Deviations/assumptions: The login offer previously also fired when only the telemetry question was asked (saved `auth.mode`, missing `telemetry.enabled`, existing `auth.db`). With the question gone, the offer depends only on the account-mode prompt being asked or `auth.db` being absent; every other account-mode and login rule is unchanged. Recorded in the new ADR, which partially supersedes `2026-10-22-setup-writes-access-answers-to-repository-config.md` for `telemetry.enabled` only (ADRs are immutable, so the old one is not edited).
+  - Context impact: localized — setup no longer has a telemetry prompt, persistence or report; `telemetry.enabled` is configured only by editing config.
+  - Context synchronization: synced
+
 ## Acceptance criteria
 
 - [x] AC1: Fresh setup never installs native OTEL or an SCE bearer helper for any supported harness, regardless of access policy.
@@ -118,6 +132,7 @@ Verified against main during planning (2026-12-02).
 - [x] AC8: Current-state context matches the result and identifies native remote metric discontinuity; historical context is not rewritten as current architecture.
 - [x] AC9: Final repository checks pass, or any unavailable checks are accurately reported with evidence. No new database, replacement collector, service, dependency or control-plane change.
 - [x] AC10: No configurable OTEL endpoint or protocol remains; `telemetry.enabled` is the only operational telemetry configuration; operational export and legacy Claude settings cleanup are unchanged in behavior; generated schema is consistent with Pkl. (T05)
+- [x] AC11: Interactive setup and `--reconfigure` never ask about diagnostic telemetry and never write or change `telemetry.enabled`; existing values stay effective; operational telemetry, account mode and login behavior are otherwise unchanged; current-state context describes the simplified setup. (T06)
 
 ## Validation Report
 
@@ -152,6 +167,13 @@ Verified against main during planning (2026-12-02).
 - `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml` -> exit 0 (905 + 2 + 1 passed)
 - `clippy --all-targets -- -D warnings`, `fmt --check` -> exit 0
 - [x] AC10 -> see T05 Verify: no `otel` symbols remain, generated schema has no `otel`, binary smoke tests for `config show`/`validate` and legacy Claude cleanup passed.
+
+### T06 re-validation (2026-12-02)
+
+- `nix flake check` -> exit 0 (5 checks, x86_64-linux)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml` -> exit 0 (905 + 2 + 1 passed)
+- `clippy --all-targets -- -D warnings`, `fmt` -> exit 0; `git diff --check` -> exit 0
+- [x] AC11 -> see T06 Verify: no prompt symbol or label remains, the built binary lacks the question, and tests assert existing `telemetry` values are preserved.
 
 ### Failed checks and follow-ups
 
