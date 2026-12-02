@@ -1,4 +1,6 @@
 import "workflow-content.pkl" as model
+import "context-evidence.pkl" as evidence
+import "context-writing.pkl" as contextWriting
 
 local COMMAND = """
     ---
@@ -106,41 +108,20 @@ local renderSkillBody = (mode: model.WorkflowRenderMode, argumentsReference: Str
     #### 2.1 Current code first
 
     Read the repository's current source before anything that describes it.
-    Establish:
-
-    - Entry points, executables, and published interfaces.
-    - Module and package boundaries, and the dependency direction between them.
-    - Data shapes, persistence, and external integrations.
-    - Error handling, configuration surfaces, and observable behavior.
+    \(evidence.implementationDiscovery)
 
     Current code is the highest-authority evidence class. Nothing later in this order
     overrides it.
 
     #### 2.2 Tests, schemas, migrations, build and runtime configuration
 
-    Read, when present:
-
-    - Test suites, for intended behavior, invariants, and edge cases the code alone
-      does not state.
-    - Schemas and migrations, for the data model and its history.
-    - Build, packaging, and dependency manifests, for the artifact set and toolchain.
-    - Runtime and deployment configuration, for environments, services, and
-      operational behavior.
+    \(evidence.executableDiscovery)
 
     This class is executable truth. Treat it as second only to current code.
 
     #### 2.3 Discover documentation explicitly
 
-    Do not assume a README is the only documentation. Sweep the repository for it:
-
-    - Repository-root Markdown and plain-text documents.
-    - `docs/`, `doc/`, `documentation/`, `wiki/`, `adr/`, `decisions/`, `rfcs/`,
-      `design/`, and `notes/` directories, at any depth.
-    - Per-package or per-module `README`, `CONTRIBUTING`, `ARCHITECTURE`, and
-      `CHANGELOG` files.
-    - Comment blocks that document a whole module rather than a single line.
-    - Issue, pull-request, and agent-instruction files committed to the repository,
-      such as `AGENTS.md` or equivalent.
+    \(evidence.documentationDiscovery)
 
     Record what the sweep found and what it did not. Documentation describes intent
     and may be stale; it never outranks code.
@@ -158,24 +139,14 @@ local renderSkillBody = (mode: model.WorkflowRenderMode, argumentsReference: Str
 
     Read no less than three months of history measured back from the current date.
 
-    Use it for:
-
-    - When and why current structure arrived.
-    - Migrations, renames, deletions, and reversals.
-    - Recurring risk areas and repeatedly repaired code.
-
-    Read older history only when recent evidence points at a still-relevant
-    architectural decision, migration, rename, deletion, or recurring risk. Follow
-    that thread as far back as it stays relevant, and no further.
+    \(evidence.historyDiscovery)
 
     History explains change. It is the weakest evidence class for current truth: a
     commit message describes an intention at a moment, not the state of the code now.
 
     #### 2.6 No network access
 
-    This workflow performs no network access. Do not fetch a URL, search the web,
-    query a package registry, call a remote API, or read any external documentation
-    source. Evidence is the local repository plus argument-supplied local paths, and
+    \(evidence.localOnly) Evidence is the local repository plus argument-supplied local paths, and
     nothing else.
 
     When local evidence is insufficient, that is a gap or a clarification question.
@@ -184,11 +155,9 @@ local renderSkillBody = (mode: model.WorkflowRenderMode, argumentsReference: Str
     ### 3. Score every important fact
 
     An important fact is any statement that would be written into `context/` as
-    durable truth. Maintain an internal ledger with one entry per important fact:
-    the statement, its supporting evidence, its status, and a confidence score from
-    `1` to `100`.
+    durable truth. \(evidence.ledger)
 
-    Assign the score from the evidence, not from how plausible the statement sounds:
+    \(evidence.scorePrinciple)
 
     - `90`–`100` **Verified** — directly observable in current code or executable
       configuration.
@@ -290,11 +259,7 @@ local renderSkillBody = (mode: model.WorkflowRenderMode, argumentsReference: Str
       `context/`.
     - Never attribute a statement to this workflow, this session, or its evidence
       gathering.
-    - One topic per file, at most 250 lines, relative Markdown links between context
-      files.
-    - A Mermaid diagram where structure, boundaries, or flows are complex enough that
-      prose alone would not carry them; concrete code examples only where they
-      clarify non-trivial behavior.
+    \(contextWriting.fileHygiene)
     - Add a glossary entry for domain language the repository uses and the glossary
       does not define.
 
