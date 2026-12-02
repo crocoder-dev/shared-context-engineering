@@ -1,0 +1,427 @@
+import "workflow-content.pkl" as model
+import "context-evidence.pkl" as evidence
+import "context-writing.pkl" as writing
+import "controlled-english.pkl" as controlledEnglish
+
+local skillBody = (argumentsReference: String, invocationExample: String) -> """
+# SCE Context Audit
+
+\(model.executionContract.apply("standard"))
+
+Audit and reconcile durable repository context. Decisions explain why the system
+is designed as it is. Approved intent establishes expected behavior.
+Implementation establishes actual behavior. Do not silently substitute one for
+another. Repair context, not implementation.
+
+## Input
+
+`\(argumentsReference)` must be empty. This workflow has no modes or path
+arguments. Reject non-empty arguments using the **Invalid usage** layout in
+`references/output.md` without investigating or writing.
+
+\(model.invocationExampleParagraph.apply(invocationExample))## Workflow
+
+### 1. Establish boundaries
+
+Confirm the repository root and that `context/` exists before investigation.
+If absent, render the **Missing context bootstrap gate** layout from `references/output.md`
+and stop. Never create the root; `sce setup --bootstrap-context` owns that.
+
+Read repository instructions and read `references/context-writing.md` before
+classifying context. Record the initial staged, unstaged, and untracked state,
+including both sides of renames. Preserve exact contents of pre-existing
+uncommitted files and their index state. Do not stage, unstage, stash, reset,
+commit, or push. Never edit, rename, delete, or overwrite a dirty or untracked
+pre-existing file, even inside context.
+
+The only permitted writes are durable current-state Markdown files under
+`context/`. Treat `context/plans/`, `context/handovers/`,
+`context/decisions/`, and `context/tmp/` as read-only evidence. Never follow
+a symlink or use a rename to escape this boundary. Do not modify application
+code, tests, schemas, migrations, configuration, or deployment artifacts.
+Do not create or supersede an ADR.
+
+### 2. Gather evidence
+
+Read `references/evidence.md` and follow its discovery and authority rules.
+Investigate implementation independently of current-state context. Cover all
+material domains, approved intent, accepted decisions, and available history.
+Record coverage and evidence gaps. Keep the claim ledger internal.
+
+### 3. Audit semantic correctness and completeness
+
+Read every durable current-state context document, including all five canonical
+root documents listed in `references/context-writing.md`. Record the material
+claims and compare them against the three evidence dimensions. Independently
+check the reverse direction: every material implemented feature, applicable
+decision, and durable intent must have a canonical representation reachable
+from the context map.
+
+Classify each discrepancy: stale, incorrect, incomplete, unsupported, obsolete,
+or ambiguous context; duplicated context; intent drift; decision violation;
+missing rationale. Distinguish documentation defects from implementation
+deviations. Do not treat a completed task marker as proof of acceptance criteria.
+
+Score and investigate all material contradictions using `references/evidence.md`.
+When local evidence cannot resolve a material fact, use the **Clarification gate**
+layout in `references/output.md`, naming evidence, plausible interpretations, and
+why the answer matters. Ask grouped concrete questions before speculative edits.
+Resume this same invocation after answers. If the user cannot establish the fact,
+record it as unresolved. Do not repeat investigation or re-ask answered questions
+without new evidence. Never write an unsupported fact as established truth.
+
+### 4. Reconcile context
+
+Read `references/controlled-english.md` before making any edits. Apply the
+content and structural rules in `references/context-writing.md` to every
+current-state file, not just files with semantic defects.
+
+Record the proposed repairs and original line counts. Make the smallest
+coherent changes supported by evidence. Preserve applicable decisions and
+approved intent; correct actual-behavior claims and report deviations instead
+of changing the expected contract. Do not invent rationale.
+
+Create, edit, move, rename, or consolidate only permitted current-state files.
+Delete a redundant file only when every useful durable fact has been preserved
+in its canonical owner and all affected references have been repaired. If a
+repair would require editing a pre-existing dirty file, skip the repair and
+report the resulting gap. Never delete useful knowledge to satisfy a line limit.
+
+### 5. Verify reconciliation
+
+Perform an independent pass over all audited current-state documents and all
+material implementation domains. Check semantic accuracy, completeness,
+decision/intent separation, structural rules, relative links, map reachability,
+terminology, and preservation of knowledge. Account for all five roots,
+including missing or untouched roots. Use local deterministic checks where
+possible: count physical lines (including a final unterminated line), enumerate
+links and map reachability, inspect the Git diff, and compare the final staged,
+unstaged, untracked and protected-file state against the baseline. Verify content
+preservation, not just unchanged status labels.
+
+Repair unambiguous failures within the permitted boundary and rerun affected
+checks. If a material check remains unverified or a safe repair is impossible,
+report the gap. Do not run full application or plan validation. Do not claim a
+check passed unless it ran.
+
+### 6. Report and stop
+
+Render the **Audit report** layout in `references/output.md`. Disclose every
+material contradiction, including resolved ones, coverage gaps, semantic and
+structural findings, implementation deviations, changed paths and verification
+outcomes. Select Accurate, Reconciled, Incomplete, or Blocked using the report
+contract. Do not commit or push, select or execute tasks, modify plan state,
+redesign the system, or run another workflow.
+
+Execute this audit once per invocation. A repeated audit of an unchanged,
+correctly documented repository must make no modifications. Stop after the
+report.
+"""
+
+local evidenceReference = """
+# Evidence and authority
+
+\(evidence.localOnly)
+Use only local repository evidence. Record unavailable or shallow history and
+other unavailable evidence as coverage gaps; do not fetch to fill gaps.
+
+## Implementation discovery
+
+Read the current source, not its current-state documentation, first.
+
+\(evidence.implementationDiscovery)
+
+\(evidence.executableDiscovery)
+
+Trace reachable execution paths, business invariants, security, authorization,
+isolation, feature flags, defaults, errors, failure semantics, background
+processing, and orchestration. Distinguish reachable behavior from disabled,
+incomplete, obsolete, and unreachable code. Deployment configuration establishes
+configured behavior, not observed production behavior.
+
+## Decisions and intent
+
+\(evidence.documentationDiscovery)
+
+Inspect accepted decision records, applicability, constraints, rationale,
+trade-offs, and explicit supersession. Never infer supersession merely because
+code violates an ADR. Distinguish historical decisions from applicable ones.
+
+Read approved plans, acceptance criteria, requirements, specifications, recorded
+user instructions, task completion and validation evidence, and tests expressing
+expected behavior. Distinguish approved intent from proposals, abandoned work,
+and assumptions. A completion marker alone does not establish satisfaction.
+
+Read at least three months of available local Git history, or all available
+history if the repository has less. Explain any history gap in coverage.
+
+\(evidence.historyDiscovery)
+
+History explains change; it never overrides current implementation evidence of
+actual behavior.
+
+## Evidence authority
+
+For actual behavior, prefer reachable implementation, then executable
+configuration, schemas, migrations and tests, then documentation and history.
+For decisions, prefer explicitly accepted records and their recorded
+supersession relationships. For intent, prefer approved requirements, explicit
+user decisions and approved acceptance criteria. Apply authority within each
+dimension; do not silently override another dimension. Existing current-state
+context supplies claims to verify, not independent proof of those claims.
+
+## Evidence ledger
+
+\(evidence.ledger)
+Include the claim's dimension, source paths or commands, supporting and
+contradicting evidence, and resolution.
+
+\(evidence.scorePrinciple)
+
+- 90–100 **Verified** — directly established by authoritative evidence.
+- 70–89 **Strongly supported** — consistent across independent evidence sources.
+- 50–69 **Inferred** — supported, but not directly established.
+- 1–49 **Unresolved** — unsupported, ambiguous, or materially contradictory.
+
+Score against the appropriate authority. Never write a claim below 50 as
+established truth. Require direct evidence for critical correctness, security,
+persistence, and consistency guarantees. Label inferences and limitations
+rather than presenting them as verified facts. Resolve material contradictions
+only when evidence establishes the resolution; disclose all material
+contradictions in the report, including resolved ones. Keep confidence and
+investigation metadata out of durable current-state context.
+"""
+
+local writingReference = """
+# Context writing and reconciliation
+
+## Durable knowledge
+
+\(writing.durableKnowledge)
+
+Include intentional limitations and established rationale. Prefer extending an
+existing authoritative document to creating a parallel description. Do not
+document obvious implementation detail, generic engineering practices,
+temporary debugging information, execution transcripts, file-by-file change
+narratives, raw test output, or speculative future work as current behavior.
+
+\(writing.canonicalFact)
+Describe resulting behavior, not the investigation. Do not write confidence
+scores, audit metadata, investigation narratives, commit hashes, or execution
+timestamps in durable current-state context.
+
+## Mandatory root audit
+
+Inspect these five documents independently, whether or not a modification
+appears necessary. Report missing roots as gaps; create a missing root document
+only if local evidence supports its content and the context root already exists.
+
+\(writing.rootDocuments)
+
+- Overview: purpose, major capabilities, essential cross-cutting behavior.
+- Architecture: system boundaries, ownership, dependency direction and relations.
+- Patterns: established repository-wide conventions and reusable patterns.
+- Glossary: concise canonical terminology; remove obsolete terms and duplicates.
+- Context map: concise relative links and descriptions; use domain indexes
+  where necessary without losing discoverability.
+
+Move feature-specific behavior, subsystem architecture, domain-specific patterns
+and extensive terminology explanations to their owning domain files. Retain
+concise cross-cutting summaries or definitions and relative pointers.
+
+## Structural invariants
+
+Apply these to all durable current-state files, including unmodified files:
+
+\(writing.fileHygiene)
+\(writing.canonicalFact)
+
+All canonical documents must be reachable through the context map, directly or
+through authoritative domain indexes. Keep root files concise and put
+domain-specific detail under `context/{domain}/`. Use consistent terminology.
+Verify every implemented feature has a canonical description.
+
+\(writing.domainPlacement)
+
+### Oversized root files
+
+For each root file over 250 physical lines, identify domain-owned knowledge.
+Move it into existing authoritative domain files when possible or create focused
+domain files when no owner exists. Keep concise cross-cutting summaries and
+relative links in the root. Update the context map and affected references.
+Verify that all affected files are at most 250 physical lines. Never split root
+documents into arbitrary numbered continuation files.
+
+### Oversized or multi-topic domain files
+
+For each oversized or multi-topic domain file, including multi-topic files
+under 250 lines, split into cohesive, meaningfully named files in the owning
+domain. Split by responsibility, behavior or concept, not arbitrary line
+ranges. Retain an introductory document or index where useful. Update the
+context map and affected references and verify each resulting line count.
+
+### Duplicated, orphaned and misplaced knowledge
+
+Select the authoritative owner for duplicate knowledge and consolidate there.
+Replace other descriptions with concise references. Restore discoverability
+for orphaned canonical documents and move misplaced knowledge into its owning
+domain. Update links on addition, movement, rename, or consolidation. Do not
+introduce a new domain hierarchy unless the implementation establishes a
+meaningful ownership boundary. Preserve all useful knowledge.
+"""
+
+local outputReference = """
+# SCE Context Audit output
+
+Use only the applicable layout. Populate every section from actual evidence;
+use an explicit none when a section has no findings. Do not emit raw internal
+state. The report is terminal, not a persisted context document.
+
+## Invalid usage
+
+# SCE Context Audit Report
+
+**Verdict:** Blocked
+
+Expected `/audit-context` or its explicit skill invocation without arguments.
+State the unexpected input. No investigation or mutation performed.
+
+## Missing context bootstrap gate
+
+# SCE Context Audit Report
+
+**Verdict:** Blocked
+
+`context/` is absent. Run `sce setup --bootstrap-context` and invoke the audit
+again. No context was created or modified.
+
+## Clarification gate
+
+# SCE Context Audit — clarification required
+
+For each unresolved material fact, state the affected context/implementation
+paths, evidence, plausible interpretations (including freeform clarification),
+and why the answer matters. Do not write speculative repairs while waiting.
+
+## Audit report
+
+# SCE Context Audit Report
+
+**Verdict:** {Accurate | Reconciled | Incomplete | Blocked}
+
+### Coverage
+
+{Implementation domains, decisions, intent sources, history range, context
+documents and each of the five root documents inspected; excluded areas and
+evidence gaps.}
+
+### Semantic findings
+
+{For each material finding: classification, context path, existing claim,
+relevant decision or intent, actual implementation evidence, confidence and
+resolution. Disclose resolved contradictions as well as unresolved ones.}
+
+### Structural findings
+
+{Oversized roots and domains, multi-topic files, duplicate knowledge, orphaned
+documents, broken links and missing glossary entries. For each affected file
+give original and final physical line counts and extracted/consolidated paths.}
+
+### Implementation deviations
+
+{Every material discrepancy between approved intent, accepted decisions and
+actual implementation. Separate documentation defects from implementation
+defects. Record deviations without repairing implementation.}
+
+### Updated files
+
+{Each created, modified, moved, renamed or deleted current-state file and reason.}
+
+### Unresolved questions
+
+{Unresolved contradictions, missing evidence or rationale, protected-file
+blockers, and required user decisions.}
+
+### Verification
+
+{Each check actually performed and its outcome, including semantic coverage,
+all roots, line counts, topic coherence, duplicate knowledge, links, map
+reachability, terminology, diagrams, protected boundaries and preservation of
+pre-existing changes. Name checks not performed.}
+
+## Verdict rules
+
+- Accurate: no material discrepancies or coverage gaps; no mutations needed;
+  verification passed.
+- Reconciled: documentation discrepancies repaired, with verification passed
+  and no unresolved evidence or coverage gaps. Disclose established
+  implementation deviations rather than treating them as repaired.
+- Incomplete: unresolved evidence, implementation coverage, or context
+  verification gaps remain; safe repairs may have completed.
+- Blocked: safe reconciliation cannot be completed, including an unavailable
+  repository or a mutation boundary that prevents the required repair.
+
+Do not claim success when evidence or verification is insufficient. Report
+every material finding, even when no file was modified.
+"""
+
+local structuredCommand = new model.StructuredWorkflowDocument {
+  path = "sce-audit-context"
+  frontmatter = new model.WorkflowFrontmatter {
+    lines = (mode: model.WorkflowRenderMode) -> new Listing {
+      "name: sce-audit-context"
+      "description: Audit and reconcile durable repository context"
+    }
+  }
+  body = new model.WorkflowBody {
+    render = (mode: model.WorkflowRenderMode) -> skillBody.apply("$ARGUMENTS", "")
+  }
+}
+
+local command = """
+---
+description: "Audit and reconcile durable repository context"
+argument-hint: ""
+---
+
+Invoke the `sce-audit-context` skill exactly once with $ARGUMENTS.
+The skill owns the complete workflow, including all waits and same-session resume
+behavior. Do not invoke any phase skill or sequence workflow steps in this command.
+"""
+
+structuredComposite = new model.StructuredCompositeSource {
+  command = structuredCommand
+  compositeSkillBody = skillBody
+  referenceDocuments = new Listing {
+    model.makeDocument.apply("references/evidence.md", evidenceReference)
+    model.makeDocument.apply("references/context-writing.md", writingReference)
+    model.makeDocument.apply("references/controlled-english.md", controlledEnglish.reference)
+    model.makeDocument.apply("references/output.md", outputReference)
+  }
+  phases = new Listing {}
+  internalDocuments = new Listing {}
+  outputDocuments = new Listing {
+    model.makeDocument.apply("Audit output layouts", outputReference)
+  }
+}
+
+workflow = new model.WorkflowPackage {
+  slug = "audit-context"
+  command = new model.WorkflowCommand {
+    slug = "audit-context"
+    title = "SCE Context Audit"
+    document = model.makeDocument.apply("audit-context.md", command)
+  }
+  skills = new Mapping {
+    ["sce-audit-context"] = new model.SkillPackage {
+      slug = "sce-audit-context"
+      title = "SCE Context Audit"
+      documents = model.packageDocuments.apply(new Listing {
+        model.makeDocument.apply("SKILL.md", structuredCommand.render.apply("package", "").text)
+        for (document in structuredComposite.referenceDocuments) {
+          document
+        }
+      })
+    }
+  }
+}
