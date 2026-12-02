@@ -4,6 +4,9 @@ use services::command_registry::RuntimeCommand;
 use services::error::{CliError, FailureClass};
 use services::observability::traits::Logger as LoggerTrait;
 
+const RETIRED_AUTH_TELEMETRY_HEADERS: &str = "telemetry-headers";
+const RETIRED_AUTH_TELEMETRY_HEADERS_MESSAGE: &str = "Command 'sce auth telemetry-headers' has been removed; SCE no longer provides native harness telemetry credentials. Try: remove the 'otelHeadersHelper' setting that invokes it from your Claude settings.";
+
 pub fn parse_runtime_command<I>(
     args: I,
     logger: Option<&dyn LoggerTrait>,
@@ -65,6 +68,9 @@ fn handle_clap_error(args: &[String], error: &clap::Error) -> Result<RuntimeComm
     }
 
     if error.kind() == clap::error::ErrorKind::InvalidSubcommand {
+        if is_retired_auth_telemetry_headers(args, error) {
+            return Err(CliError::parse(RETIRED_AUTH_TELEMETRY_HEADERS_MESSAGE));
+        }
         if let Some((name, text)) = render_unknown_subcommand_help(args, error) {
             return Ok(RuntimeCommand::HelpText(
                 services::help::command::HelpTextCommand { name, text },
@@ -124,6 +130,21 @@ fn render_unknown_subcommand_help(
     let command_path = command_path_from_args(args, unknown_index);
 
     render_help_for_command_path(&command_path)
+}
+
+// Stale native harness settings may still invoke the retired helper; it must fail
+// without stdout instead of falling back to help text on success.
+fn is_retired_auth_telemetry_headers(args: &[String], error: &clap::Error) -> bool {
+    let Some(unknown) = extract_quoted_value(&error.to_string()) else {
+        return false;
+    };
+    if unknown != RETIRED_AUTH_TELEMETRY_HEADERS {
+        return false;
+    }
+    let Some(unknown_index) = args.iter().skip(1).position(|arg| arg == &unknown) else {
+        return false;
+    };
+    command_path_from_args(args, unknown_index + 1) == [services::auth_command::NAME]
 }
 
 fn render_help_for_command_path(command_path: &[String]) -> Option<(String, String)> {
@@ -397,9 +418,6 @@ fn convert_auth_subcommand(
         }
         cli_schema::AuthSubcommand::Whoami { format } => {
             services::auth_command::AuthSubcommand::Whoami { format }
-        }
-        cli_schema::AuthSubcommand::TelemetryHeaders => {
-            services::auth_command::AuthSubcommand::TelemetryHeaders
         }
     };
 
@@ -848,19 +866,34 @@ mod tests {
     }
 
     #[test]
-    fn telemetry_headers_parses_and_is_hidden_from_help() {
-        let command = parse(&["sce", "auth", "telemetry-headers"]);
-
-        let RuntimeCommand::Auth(command) = command else {
-            panic!("expected auth command");
-        };
-        assert_eq!(
-            command.request.subcommand,
-            services::auth_command::AuthSubcommand::TelemetryHeaders
-        );
+    fn retired_telemetry_headers_command_fails_instead_of_rendering_help() {
+        for args in [
+            &["sce", "auth", "telemetry-headers"][..],
+            &["sce", "auth", "telemetry-headers", "--format", "json"][..],
+        ] {
+            let Err(error) = parse_runtime_command(args.iter().map(|arg| (*arg).to_string()), None)
+            else {
+                panic!("retired helper must not parse to a successful command");
+            };
+            assert_ne!(error.class().exit_code(), 0);
+            assert!(error.to_string().contains("has been removed"));
+            assert!(!error.to_string().contains("Bearer"));
+        }
 
         assert!(!cli_schema::auth_help_text().contains("telemetry-headers"));
         assert!(!services::help::help_text().contains("telemetry-headers"));
+    }
+
+    #[test]
+    fn telemetry_headers_outside_auth_keeps_unknown_subcommand_help() {
+        assert_eq!(
+            help_payload(parse(&["sce", "hooks", "telemetry-headers"])),
+            help_payload(parse(&["sce", "hooks", "--help"]))
+        );
+        assert_eq!(
+            help_payload(parse(&["sce", "auth", "telemetry-header"])),
+            cli_schema::auth_help_text()
+        );
     }
 
     #[test]

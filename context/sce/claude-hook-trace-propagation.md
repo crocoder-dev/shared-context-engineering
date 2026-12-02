@@ -191,7 +191,7 @@ A later live run expected 15 SCE hook spans and Dash0 received 8. Claude Code ru
 
 This is manual, uses real credentials, Claude Code, and Dash0, and is never part of CI.
 
-1. Confirm a stored credential without printing it: `out=$(sce auth telemetry-headers 2>/dev/null); [ -n "$out" ] && echo present`.
+1. Confirm a stored credential without printing it: `sce doctor` must report `[PASS] Managed telemetry: enabled for this repository` with no warning.
 2. Build the branch: `nix develop -c ./scripts/run-cli-cargo.sh build --manifest-path cli/Cargo.toml`.
 3. Run `cli/target/debug/sce doctor`, and note the UTC time.
 4. Optionally, add a scratchpad-only probe hook through `--settings` that records only `hook_event_name`, `tool_use_id`, and the trace ID and parent span ID parsed from `TRACEPARENT`. This captures the expected Claude trace ID.

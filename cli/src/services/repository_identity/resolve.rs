@@ -3,6 +3,9 @@ use std::process::Command;
 
 use anyhow::{bail, Context, Result};
 
+use crate::services::config;
+use crate::services::default_paths::enclosing_repository_root;
+
 use super::{
     repository_identity_from_explicit, repository_identity_from_remote_url, RepositoryIdentity,
     RepositoryIdentityError,
@@ -148,6 +151,17 @@ pub fn lookup_remote_url_strict(
     Ok(Some(url))
 }
 
+pub fn repository_id_for(working_dir: &Path) -> Option<String> {
+    let root = enclosing_repository_root(working_dir)?;
+    let storage_config = config::resolve_agent_trace_storage_runtime_config(root).ok()?;
+    resolve_repository_identity(
+        root,
+        storage_config.repository_id.as_deref(),
+        &storage_config.repository_remote,
+    )
+    .ok()
+    .map(|resolved| resolved.identity.repository_id)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -346,6 +360,31 @@ mod tests {
                 remote_name: "origin".to_string(),
             }
         );
+
+        std::fs::remove_dir_all(&dir).expect("clean up temp dir");
+    }
+
+    #[test]
+    fn repository_id_for_resolves_from_nested_launch_directory() {
+        let dir = unique_temp_dir("repository-id-for");
+        let first = dir.join("first");
+        let second = dir.join("second");
+        let without_remote = dir.join("no-remote");
+        for repo in [&first, &second, &without_remote] {
+            std::fs::create_dir_all(repo.join("src").join("module")).expect("create repo dirs");
+            init_git_repo(repo);
+        }
+        add_remote(&first, "origin", "git@github.com:acme/first.git");
+        add_remote(&second, "origin", "https://github.com/acme/second");
+
+        let root_id = repository_id_for(&first).expect("repository identity");
+        assert_eq!(
+            repository_id_for(&first.join("src").join("module")),
+            Some(root_id.clone())
+        );
+        assert_ne!(repository_id_for(&second), Some(root_id));
+        assert_eq!(repository_id_for(&dir.join("not-a-repo")), None);
+        assert_eq!(repository_id_for(&without_remote), None);
 
         std::fs::remove_dir_all(&dir).expect("clean up temp dir");
     }

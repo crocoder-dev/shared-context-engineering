@@ -2,7 +2,6 @@ use std::fmt;
 use std::future::Future;
 use std::time::Duration;
 
-pub(crate) mod claude_helper;
 pub mod log_export;
 pub mod trace_export;
 
