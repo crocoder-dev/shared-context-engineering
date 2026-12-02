@@ -38,13 +38,12 @@ pub(crate) const TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
     "agent_trace",
     "auth",
     "telemetry",
-    "otel",
     "policies",
     "integrations",
 ];
 
 pub(crate) const TOP_LEVEL_CONFIG_KEYS_DESCRIPTION: &str =
-    "$schema, log_level, log_format, log_to_file, workos_client_id, control_plane_base_url, agent_trace, auth, telemetry, otel, policies, integrations, log_dir, log_file_retention_limit";
+    "$schema, log_level, log_format, log_to_file, workos_client_id, control_plane_base_url, agent_trace, auth, telemetry, policies, integrations, log_dir, log_file_retention_limit";
 
 const PER_DB_RETRY_KEYS: &[&str] = &["connection_open", "query"];
 const PER_DB_RETRY_KEYS_DESCRIPTION: &str = "connection_open, query";
@@ -89,7 +88,6 @@ pub(crate) struct ParsedFileConfigDocument {
     pub(crate) agent_trace: Option<ParsedAgentTraceConfigDocument>,
     pub(crate) auth: Option<ParsedAuthConfigDocument>,
     pub(crate) telemetry: Option<ParsedTelemetryConfigDocument>,
-    pub(crate) otel: Option<ParsedOtelConfigDocument>,
     pub(crate) policies: Option<ParsedPoliciesConfigDocument>,
     pub(crate) integrations: Option<ParsedIntegrationsConfigDocument>,
 }
@@ -109,14 +107,6 @@ pub(crate) struct ParsedAuthConfigDocument {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 pub(crate) struct ParsedTelemetryConfigDocument {
     pub(crate) enabled: Option<bool>,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
-pub(crate) struct ParsedOtelConfigDocument {
-    pub(crate) endpoint: Option<String>,
-    pub(crate) protocol: Option<String>,
-    pub(crate) traces_endpoint: Option<String>,
-    pub(crate) logs_endpoint: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -193,14 +183,6 @@ pub(crate) struct FileConfigValue<T> {
     pub(crate) source: ConfigPathSource,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct OtelFileConfig {
-    pub(crate) endpoint: Option<FileConfigValue<String>>,
-    pub(crate) protocol: Option<FileConfigValue<String>>,
-    pub(crate) traces_endpoint: Option<FileConfigValue<String>>,
-    pub(crate) logs_endpoint: Option<FileConfigValue<String>>,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct FileConfig {
     pub(crate) log_level: Option<FileConfigValue<LogLevel>>,
@@ -216,7 +198,6 @@ pub(crate) struct FileConfig {
     pub(crate) agent_trace_auto_sync: Option<FileConfigValue<bool>>,
     pub(crate) auth_mode: Option<FileConfigValue<AuthMode>>,
     pub(crate) telemetry_enabled: Option<FileConfigValue<bool>>,
-    pub(crate) otel: OtelFileConfig,
     pub(crate) bash_policy_presets: Option<FileConfigValue<Vec<String>>>,
     pub(crate) bash_policy_custom: Option<FileConfigValue<Vec<CustomBashPolicyEntry>>>,
     pub(crate) database_retry: Option<FileConfigValue<DatabaseRetryConfig>>,
@@ -385,7 +366,6 @@ pub(crate) fn parse_file_config(
         map_agent_trace_config(typed.agent_trace.as_ref(), object, path, source)?;
     let auth_mode = map_auth_config(typed.auth.as_ref(), object, path, source)?;
     let telemetry_enabled = map_telemetry_config(typed.telemetry.as_ref(), object, path, source)?;
-    let otel = map_otel_config(typed.otel.as_ref(), object, path, source)?;
     let (attribution_hooks_enabled, bash_policy_presets, bash_policy_custom, database_retry) =
         map_policies_config(typed.policies.as_ref(), object, path, source)?;
     let integrations = map_integrations_config(typed.integrations.as_ref(), object, path, source)?;
@@ -404,7 +384,6 @@ pub(crate) fn parse_file_config(
         agent_trace_auto_sync,
         auth_mode,
         telemetry_enabled,
-        otel,
         bash_policy_presets,
         bash_policy_custom,
         database_retry,
@@ -864,46 +843,6 @@ fn map_telemetry_config(
         .map(|value| FileConfigValue { value, source }))
 }
 
-fn map_otel_config(
-    typed: Option<&ParsedOtelConfigDocument>,
-    object: &serde_json::Map<String, Value>,
-    path: &Path,
-    source: ConfigPathSource,
-) -> Result<OtelFileConfig> {
-    let Some(otel_value) = object.get("otel") else {
-        return Ok(OtelFileConfig::default());
-    };
-
-    let otel_object = otel_value.as_object().with_context(|| {
-        format!(
-            "Config key 'otel' in '{}' must be an object.",
-            path.display()
-        )
-    })?;
-
-    validate_object_keys(
-        otel_object,
-        path,
-        Some("otel"),
-        &["endpoint", "protocol", "traces_endpoint", "logs_endpoint"],
-        "endpoint, protocol, traces_endpoint, logs_endpoint",
-    )?;
-
-    let field = |select: fn(&ParsedOtelConfigDocument) -> Option<&String>| {
-        typed.and_then(select).map(|value| FileConfigValue {
-            value: value.clone(),
-            source,
-        })
-    };
-
-    Ok(OtelFileConfig {
-        endpoint: field(|doc| doc.endpoint.as_ref()),
-        protocol: field(|doc| doc.protocol.as_ref()),
-        traces_endpoint: field(|doc| doc.traces_endpoint.as_ref()),
-        logs_endpoint: field(|doc| doc.logs_endpoint.as_ref()),
-    })
-}
-
 fn map_integrations_config(
     typed: Option<&ParsedIntegrationsConfigDocument>,
     object: &serde_json::Map<String, Value>,
@@ -1031,22 +970,12 @@ mod agent_trace_config_tests {
     }
 
     #[test]
-    fn omitted_otel_block_parses_as_unset() {
-        let config = parse("{}").unwrap();
-        assert_eq!(config.otel, super::OtelFileConfig::default());
-    }
+    fn rejects_removed_otel_block() {
+        let error = parse(r#"{"otel":{"endpoint":"https://otel.crocoderlab.dev"}}"#)
+            .unwrap_err()
+            .to_string();
 
-    #[test]
-    fn parses_optional_otel_fields_independently() {
-        let config = parse(r#"{"otel":{"protocol":"http/protobuf"}}"#).unwrap();
-        assert_eq!(config.otel.protocol.unwrap().value, "http/protobuf");
-        assert!(config.otel.endpoint.is_none());
-        assert!(config.otel.logs_endpoint.is_none());
-    }
-
-    #[test]
-    fn rejects_unknown_otel_key() {
-        assert!(parse(r#"{"otel":{"headers":"x"}}"#).is_err());
+        assert!(error.contains("failed schema validation"), "{error}");
     }
 
     #[test]

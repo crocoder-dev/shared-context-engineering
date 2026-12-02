@@ -189,37 +189,6 @@ local sceConfigSchema = new JsonSchema {
         }
       }
     }
-    ["otel"] = new JsonSchema {
-      type = "object"
-      description = "Optional managed OpenTelemetry declaration reported by `sce config show`. Managed export always uses the pinned code-owned collector endpoints; values here never redirect exported logs or traces."
-      additionalProperties = false
-      properties {
-        ["endpoint"] = new JsonSchema {
-          type = "string"
-          description = "Managed OTLP collector base URL."
-          minLength = 1
-          default = "https://otel.crocoderlab.dev"
-        }
-        ["protocol"] = new JsonSchema {
-          type = "string"
-          description = "OTLP transport protocol."
-          enum = new { "http/protobuf" }
-          default = "http/protobuf"
-        }
-        ["traces_endpoint"] = new JsonSchema {
-          type = "string"
-          description = "OTLP traces endpoint."
-          minLength = 1
-          default = "https://otel.crocoderlab.dev/v1/traces"
-        }
-        ["logs_endpoint"] = new JsonSchema {
-          type = "string"
-          description = "OTLP logs endpoint."
-          minLength = 1
-          default = "https://otel.crocoderlab.dev/v1/logs"
-        }
-      }
-    }
     ["policies"] = new JsonSchema {
       type = "object"
       description = "Policy configuration for SCE runtime and bash-tool enforcement."

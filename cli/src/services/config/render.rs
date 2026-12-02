@@ -10,7 +10,7 @@ use super::resolver::{
 use super::types::{
     AgentTraceDbRetryConfig, DatabaseRetryConfig, ResolvedAccessPolicy, TelemetryDisabledReason,
 };
-use super::{ConfigPathSource, ReportFormat, ResolvedOptionalValue, ResolvedValue, ValueSource};
+use super::{ConfigPathSource, ReportFormat, ResolvedOptionalValue, ValueSource};
 
 const TELEMETRY_NOT_ENABLED_NOTE: &str =
     "Set telemetry.enabled: true in the repository SCE config to enable SCE telemetry for this repository.";
@@ -55,7 +55,6 @@ pub(super) fn format_show_output(runtime: &RuntimeConfig, report_format: ReportF
                     runtime.agent_trace_auto_sync.source,
                 ),
                 format_access_policy_text(&runtime.access_policy),
-                format_otel_text(runtime),
                 format_bash_policies_text(&runtime.bash_policies),
                 format_database_retry_text(&runtime.database_retry),
                 format_validation_warnings_text(&warnings),
@@ -103,7 +102,6 @@ pub(super) fn format_show_output(runtime: &RuntimeConfig, report_format: ReportF
                         },
                         "auth": format_auth_policy_json(&runtime.access_policy),
                         "telemetry": format_telemetry_policy_json(&runtime.access_policy),
-                        "otel": format_otel_json(runtime),
                         "policies": {
                             "bash": format_bash_policies_json(&runtime.bash_policies),
                             "database_retry": format_database_retry_json(&runtime.database_retry),
@@ -180,37 +178,6 @@ fn format_telemetry_policy_json(policy: &ResolvedAccessPolicy) -> Value {
 fn telemetry_policy_note(policy: &ResolvedAccessPolicy) -> Option<&'static str> {
     (policy.telemetry.disabled_reason() == Some(TelemetryDisabledReason::NotEnabled))
         .then_some(TELEMETRY_NOT_ENABLED_NOTE)
-}
-
-fn otel_fields(runtime: &RuntimeConfig) -> [(&'static str, &ResolvedValue<String>); 4] {
-    let otel = &runtime.otel;
-    [
-        ("endpoint", &otel.endpoint),
-        ("protocol", &otel.protocol),
-        ("traces_endpoint", &otel.traces_endpoint),
-        ("logs_endpoint", &otel.logs_endpoint),
-    ]
-}
-
-fn format_otel_text(runtime: &RuntimeConfig) -> String {
-    otel_fields(runtime)
-        .iter()
-        .map(|(key, field)| {
-            format_resolved_value_text(&format!("otel.{key}"), &field.value, field.source)
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn format_otel_json(runtime: &RuntimeConfig) -> Value {
-    let mut fields = serde_json::Map::new();
-    for (key, field) in otel_fields(runtime) {
-        fields.insert(
-            key.to_string(),
-            format_resolved_value_json(field.value.as_str(), field.source),
-        );
-    }
-    Value::Object(fields)
 }
 
 pub(super) fn format_validate_output(
@@ -665,6 +632,7 @@ fn format_database_retry_json(value: &ResolvedOptionalValue<DatabaseRetryConfig>
 mod tests {
     use super::*;
     use crate::services::config::types::{AuthMode, TelemetryPolicyState};
+    use crate::services::config::ResolvedValue;
 
     fn policy_with(telemetry: TelemetryPolicyState) -> ResolvedAccessPolicy {
         ResolvedAccessPolicy {

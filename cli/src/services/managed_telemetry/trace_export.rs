@@ -420,7 +420,7 @@ pub(crate) mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
-    use crate::services::managed_telemetry::{ManagedTelemetryMode, MANAGED_OTLP_DEFAULTS};
+    use crate::services::managed_telemetry::ManagedTelemetryMode;
 
     pub(crate) struct CapturedRequest {
         pub(crate) head: String,
@@ -661,7 +661,6 @@ pub(crate) mod tests {
         let endpoints = ManagedOtlpEndpoints {
             traces_endpoint,
             logs_endpoint,
-            ..MANAGED_OTLP_DEFAULTS
         };
         let mode = crate::services::managed_telemetry::select_mode(
             Some(
