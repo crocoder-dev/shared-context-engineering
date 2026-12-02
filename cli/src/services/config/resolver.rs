@@ -75,7 +75,6 @@ pub(super) struct ResolvedOtelConfig {
     pub(super) endpoint: ResolvedValue<String>,
     pub(super) protocol: ResolvedValue<String>,
     pub(super) traces_endpoint: ResolvedValue<String>,
-    pub(super) metrics_endpoint: ResolvedValue<String>,
     pub(super) logs_endpoint: ResolvedValue<String>,
 }
 
@@ -101,10 +100,6 @@ fn resolve_otel_config(file_config: schema::OtelFileConfig) -> ResolvedOtelConfi
         endpoint: resolve_otel_value(file_config.endpoint, defaults.endpoint),
         protocol: resolve_otel_value(file_config.protocol, defaults.protocol),
         traces_endpoint: resolve_otel_value(file_config.traces_endpoint, defaults.traces_endpoint),
-        metrics_endpoint: resolve_otel_value(
-            file_config.metrics_endpoint,
-            defaults.metrics_endpoint,
-        ),
         logs_endpoint: resolve_otel_value(file_config.logs_endpoint, defaults.logs_endpoint),
     }
 }
@@ -840,9 +835,6 @@ fn merge_otel_layer(target: &mut schema::OtelFileConfig, layer: schema::OtelFile
     if layer.traces_endpoint.is_some() {
         target.traces_endpoint = layer.traces_endpoint;
     }
-    if layer.metrics_endpoint.is_some() {
-        target.metrics_endpoint = layer.metrics_endpoint;
-    }
     if layer.logs_endpoint.is_some() {
         target.logs_endpoint = layer.logs_endpoint;
     }
@@ -1178,10 +1170,6 @@ mod tests {
         assert_eq!(
             runtime.otel.traces_endpoint.value,
             "https://otel.crocoderlab.dev/v1/traces"
-        );
-        assert_eq!(
-            runtime.otel.metrics_endpoint.value,
-            "https://otel.crocoderlab.dev/v1/metrics"
         );
         assert_eq!(
             runtime.otel.logs_endpoint.value,

@@ -18,7 +18,6 @@ use crate::services::token_storage::TokenStorageError;
 pub const MANAGED_OTLP_ENDPOINT: &str = "https://otel.crocoderlab.dev";
 pub const MANAGED_OTLP_PROTOCOL: &str = "http/protobuf";
 pub const MANAGED_OTLP_TRACES_ENDPOINT: &str = "https://otel.crocoderlab.dev/v1/traces";
-pub const MANAGED_OTLP_METRICS_ENDPOINT: &str = "https://otel.crocoderlab.dev/v1/metrics";
 pub const MANAGED_OTLP_LOGS_ENDPOINT: &str = "https://otel.crocoderlab.dev/v1/logs";
 
 #[cfg(test)]
@@ -37,7 +36,6 @@ pub struct ManagedOtlpEndpoints {
     pub endpoint: &'static str,
     pub protocol: &'static str,
     pub traces_endpoint: &'static str,
-    pub metrics_endpoint: &'static str,
     pub logs_endpoint: &'static str,
 }
 
@@ -45,7 +43,6 @@ pub const MANAGED_OTLP_DEFAULTS: ManagedOtlpEndpoints = ManagedOtlpEndpoints {
     endpoint: MANAGED_OTLP_ENDPOINT,
     protocol: MANAGED_OTLP_PROTOCOL,
     traces_endpoint: MANAGED_OTLP_TRACES_ENDPOINT,
-    metrics_endpoint: MANAGED_OTLP_METRICS_ENDPOINT,
     logs_endpoint: MANAGED_OTLP_LOGS_ENDPOINT,
 };
 
@@ -408,10 +405,6 @@ mod tests {
         assert_eq!(
             MANAGED_OTLP_DEFAULTS.traces_endpoint,
             "https://otel.crocoderlab.dev/v1/traces"
-        );
-        assert_eq!(
-            MANAGED_OTLP_DEFAULTS.metrics_endpoint,
-            "https://otel.crocoderlab.dev/v1/metrics"
         );
         assert_eq!(
             MANAGED_OTLP_DEFAULTS.logs_endpoint,

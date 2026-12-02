@@ -116,7 +116,6 @@ pub(crate) struct ParsedOtelConfigDocument {
     pub(crate) endpoint: Option<String>,
     pub(crate) protocol: Option<String>,
     pub(crate) traces_endpoint: Option<String>,
-    pub(crate) metrics_endpoint: Option<String>,
     pub(crate) logs_endpoint: Option<String>,
 }
 
@@ -199,7 +198,6 @@ pub(crate) struct OtelFileConfig {
     pub(crate) endpoint: Option<FileConfigValue<String>>,
     pub(crate) protocol: Option<FileConfigValue<String>>,
     pub(crate) traces_endpoint: Option<FileConfigValue<String>>,
-    pub(crate) metrics_endpoint: Option<FileConfigValue<String>>,
     pub(crate) logs_endpoint: Option<FileConfigValue<String>>,
 }
 
@@ -887,14 +885,8 @@ fn map_otel_config(
         otel_object,
         path,
         Some("otel"),
-        &[
-            "endpoint",
-            "protocol",
-            "traces_endpoint",
-            "metrics_endpoint",
-            "logs_endpoint",
-        ],
-        "endpoint, protocol, traces_endpoint, metrics_endpoint, logs_endpoint",
+        &["endpoint", "protocol", "traces_endpoint", "logs_endpoint"],
+        "endpoint, protocol, traces_endpoint, logs_endpoint",
     )?;
 
     let field = |select: fn(&ParsedOtelConfigDocument) -> Option<&String>| {
@@ -908,7 +900,6 @@ fn map_otel_config(
         endpoint: field(|doc| doc.endpoint.as_ref()),
         protocol: field(|doc| doc.protocol.as_ref()),
         traces_endpoint: field(|doc| doc.traces_endpoint.as_ref()),
-        metrics_endpoint: field(|doc| doc.metrics_endpoint.as_ref()),
         logs_endpoint: field(|doc| doc.logs_endpoint.as_ref()),
     })
 }

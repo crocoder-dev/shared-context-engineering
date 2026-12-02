@@ -12,8 +12,8 @@ use super::types::{
 };
 use super::{ConfigPathSource, ReportFormat, ResolvedOptionalValue, ResolvedValue, ValueSource};
 
-const TELEMETRY_DISABLED_CLAUDE_SETTINGS_NOTE: &str = "Claude Code telemetry settings written by sce setup are removed by the next sce setup run after the global SCE config sets telemetry.enabled to false or auth.mode to disabled; repository-level opt-outs leave them in place.";
-const TELEMETRY_NOT_ENABLED_NOTE: &str = "Set telemetry.enabled: true in the repository SCE config to enable SCE telemetry for this repository. Claude Code telemetry settings written by sce setup are removed by the next sce setup run after the global SCE config sets telemetry.enabled to false or auth.mode to disabled; repository-level opt-outs leave them in place.";
+const TELEMETRY_NOT_ENABLED_NOTE: &str =
+    "Set telemetry.enabled: true in the repository SCE config to enable SCE telemetry for this repository.";
 
 #[allow(clippy::too_many_lines)]
 pub(super) fn format_show_output(runtime: &RuntimeConfig, report_format: ReportFormat) -> String {
@@ -178,22 +178,16 @@ fn format_telemetry_policy_json(policy: &ResolvedAccessPolicy) -> Value {
 }
 
 fn telemetry_policy_note(policy: &ResolvedAccessPolicy) -> Option<&'static str> {
-    policy
-        .telemetry
-        .disabled_reason()
-        .map(|reason| match reason {
-            TelemetryDisabledReason::NotEnabled => TELEMETRY_NOT_ENABLED_NOTE,
-            _ => TELEMETRY_DISABLED_CLAUDE_SETTINGS_NOTE,
-        })
+    (policy.telemetry.disabled_reason() == Some(TelemetryDisabledReason::NotEnabled))
+        .then_some(TELEMETRY_NOT_ENABLED_NOTE)
 }
 
-fn otel_fields(runtime: &RuntimeConfig) -> [(&'static str, &ResolvedValue<String>); 5] {
+fn otel_fields(runtime: &RuntimeConfig) -> [(&'static str, &ResolvedValue<String>); 4] {
     let otel = &runtime.otel;
     [
         ("endpoint", &otel.endpoint),
         ("protocol", &otel.protocol),
         ("traces_endpoint", &otel.traces_endpoint),
-        ("metrics_endpoint", &otel.metrics_endpoint),
         ("logs_endpoint", &otel.logs_endpoint),
     ]
 }
@@ -688,29 +682,21 @@ mod tests {
     }
 
     #[test]
-    fn telemetry_note_points_at_repository_config_when_not_enabled() {
-        let policy = policy_with(TelemetryPolicyState::Disabled(
+    fn telemetry_note_is_present_only_when_not_enabled() {
+        let not_enabled = policy_with(TelemetryPolicyState::Disabled(
             TelemetryDisabledReason::NotEnabled,
         ));
-
         assert_eq!(
-            format_telemetry_policy_json(&policy)["note"],
+            format_telemetry_policy_json(&not_enabled)["note"],
             json!(TELEMETRY_NOT_ENABLED_NOTE)
         );
-        assert!(TELEMETRY_NOT_ENABLED_NOTE.starts_with(
-            "Set telemetry.enabled: true in the repository SCE config to enable SCE telemetry for this repository."
-        ));
-    }
 
-    #[test]
-    fn telemetry_note_keeps_claude_settings_note_for_opt_outs_and_is_absent_when_enabled() {
         let opted_out = policy_with(TelemetryPolicyState::Disabled(
             TelemetryDisabledReason::RepositoryOptOut,
         ));
-
         assert_eq!(
-            telemetry_policy_note(&opted_out),
-            Some(TELEMETRY_DISABLED_CLAUDE_SETTINGS_NOTE)
+            format_telemetry_policy_json(&opted_out)["note"],
+            Value::Null
         );
         assert_eq!(
             telemetry_policy_note(&policy_with(TelemetryPolicyState::Enabled)),
