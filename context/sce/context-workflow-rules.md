@@ -14,8 +14,8 @@ The workflow lifecycle is described in
 ## Bootstrap boundary
 
 When `sce-context-load` reports that `context/` is absent — or when
-`/brownfield` finds it absent in its own pre-investigation check — the active
-workflow stops. It does not create durable context. The user bootstraps it with:
+`/brownfield` or `/audit-context` finds it absent in its own pre-investigation
+check — the active workflow stops. It does not create durable context. The user bootstraps it with:
 
 `sce setup --bootstrap-context`
 
@@ -68,12 +68,16 @@ continues with the original request.
 
 - Context-maintenance phases may create, edit, move, rename, or delete files
   under `context/`.
-- `/brownfield` is the only other authorized writer of durable context, under a
-  narrower boundary: additive by default (missing files and missing domains
-  only), rewrite authority only when its literal `rebuild` token was passed, and
-  no deletion in either mode. It never touches `context/plans/`,
-  `context/handovers/`, `context/decisions/`, or `context/tmp/`. See
-  [Brownfield workflow](brownfield-workflow.md).
+- `/brownfield` and `/audit-context` are the only other authorized writers of
+  durable context. Neither touches `context/plans/`, `context/handovers/`,
+  `context/decisions/`, or `context/tmp/`.
+  - `/brownfield` is additive by default (missing files and missing domains
+    only), gains rewrite authority only when its literal `rebuild` token was
+    passed, and never deletes. See [Brownfield workflow](brownfield-workflow.md).
+  - `/audit-context` may create, edit, move, rename, consolidate, or delete
+    current-state files when evidence supports the repair, but never touches a
+    file that was dirty or untracked before the run and never creates or
+    supersedes an ADR. See [Context audit workflow](audit-context-workflow.md).
 - New top-level context domains may be created when durable knowledge needs one.
 - Do not delete a context file with uncommitted changes.
 - Planning reads durable context but does not modify it outside an authored plan.
@@ -101,6 +105,8 @@ Ongoing context maintenance is owned by task context synchronization after
 successful `/next-task` execution. `/brownfield` writes durable context outside
 this lifecycle, but only as a cold-start and gap-fill reconstruction; it is not a
 drift-repair or maintenance path and never substitutes for synchronization.
+`/audit-context` is the on-demand, repository-wide drift audit and repair path;
+it complements task synchronization rather than replacing it.
 
 Task synchronization shares the canonical rules in
 `config/pkl/base/workflow-context-sync.pkl` with the retained plan-sync source,
@@ -179,3 +185,4 @@ plan's validation evidence.
 - `config/pkl/base/workflow-validate.pkl`
 - `config/pkl/base/workflow-context-sync.pkl`
 - `config/pkl/base/workflow-brownfield.pkl`
+- `config/pkl/base/workflow-audit-context.pkl`

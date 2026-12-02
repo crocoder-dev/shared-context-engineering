@@ -2,7 +2,7 @@
 
 ## Scope and method
 
-- Canonical workflow sources: `config/pkl/base/workflow-{change-to-plan,next-task,validate,commit,handover,brownfield}.pkl`.
+- Canonical workflow sources: `config/pkl/base/workflow-{change-to-plan,next-task,validate,commit,handover,brownfield,audit-context}.pkl`.
 - Canonical standalone decision-skill source: `config/pkl/base/decision-skill.pkl`.
 - Shared package model: `config/pkl/base/workflow-content.pkl`.
 - Shared synchronization source: `config/pkl/base/workflow-context-sync.pkl`.
@@ -42,7 +42,7 @@
 - Keep task and retained plan synchronization policy in the one shared Pkl skeleton; only task synchronization is composed into a current workflow.
 - Keep SCE workflow control flow inside the owning workflow skill. Relevant non-SCE skills may assist as in-step helpers that return control to the active step; `sce-decision` remains the sole SCE sibling-skill exception, usable only from successful task synchronization's decision gate, once per qualifying decision.
 - Do not reintroduce the removed `/validate` plan-context-sync handoff, legacy context-sync, or automated-profile Markdown ownership.
-- Do not reintroduce phase skills as a generated surface. Workflow behavior belongs in the canonical modules and installation belongs to the six command-routed workflow packages (see [Atomic commit workflow](atomic-commit-workflow.md) for `/commit`). The standalone `sce-decision` package is a separate internal surface, not a generated phase package or user-facing workflow.
+- Do not reintroduce phase skills as a generated surface. Workflow behavior belongs in the canonical modules and installation belongs to the seven command-routed workflow packages (see [Atomic commit workflow](atomic-commit-workflow.md) for `/commit`). The standalone `sce-decision` package is a separate internal surface, not a generated phase package or user-facing workflow.
 
 ## Workflow language conventions
 

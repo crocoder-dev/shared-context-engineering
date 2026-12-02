@@ -53,6 +53,12 @@ local phaseReferencePathsByWorkflow = new Mapping {
     "references/output.md"
   }
   ["brownfield"] = new Listing { "references/output.md" }
+  ["audit-context"] = new Listing {
+    "references/evidence.md"
+    "references/context-writing.md"
+    "references/controlled-english.md"
+    "references/output.md"
+  }
 }
 
 local expectedSkillDocumentPaths = new Mapping {
