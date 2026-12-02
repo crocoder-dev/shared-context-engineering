@@ -61,22 +61,68 @@ Verified against main during planning (2026-12-02).
   - Context impact: important — the hidden native header helper and repository-scoped credential handoff no longer exist and stale invocations fail with a parse error; affects `context/sce/telemetry-credential.md`, `context/cli/access-policy.md`, `context/sce/cli-observability-contract.md` and `context/sce/claude-hook-trace-propagation.md` (current-state rewrite owned by T03).
   - Context synchronization: synced
 
-- [ ] T03: `Synchronize current-state context and validate native OTEL retirement` (status:pending)
+- [x] T03: `Synchronize current-state context and validate native OTEL retirement` (status:done)
   - Task ID: T03
   - Goal: Current-state context and validation describe the implemented system with no native managed export.
   - Boundaries: In - affected current-state context, context map and CLI docs, focused remaining integration regressions, final repository checks. Out - editing historical plans/ADRs to pretend the old behavior never existed, unrelated code changes, new collection or release work.
   - Implementation: Remove obsolete native install, helper, credential handoff and global-withdrawal-only claims from current-state docs; explicitly supersede the earlier withdrawal-only decision with the permanent cleanup rule. Document that user-owned native configuration is left alone, unsupported stale helper settings require manual cleanup, operational OTLP and its consent/auth semantics remain, and the Agent Trace database/sync protocol is unchanged. Record the temporary loss of remote native harness execution observations and the separate follow-up needed for local capture and sync. Keep existing historical evidence clearly historical.
   - Done when: AC1–AC9 are verified and the plan records concrete checks/results. No new schema or transport has been introduced; the diff is dominated by native integration deletion and necessary cleanup.
   - Verification: run `nix flake check`; inspect `git diff --stat`, `git diff --check`, generated parity if relevant, and remaining production references. Report actual failures/blockers rather than declaring unrun checks passed.
+  - Completed: 2026-12-02
+  - Files changed: `context/cli/access-policy.md`, `context/sce/telemetry-credential.md`, `context/sce/cli-observability-contract.md`, `context/plans/remove-native-harness-otel.md`
+  - Result: Earlier task syncs had already rewritten the current-state docs, and `context/decisions/2026-12-02-retire-native-claude-telemetry-setup.md` already supersedes the withdrawal-only ADR, which stays unmodified as history. T03 removed the stale `read_global_access_preferences` claim from `access-policy.md`. It added explicit statements to `telemetry-credential.md` and `cli-observability-contract.md`: user/organization-owned native settings are left alone; operational OTLP, its consent/auth rules, the Agent Trace schema, capture, attribution and sync protocol are unchanged; remote native metrics are discontinuous; and local capture and sync is a separate follow-up. Historical evidence in `claude-hook-trace-propagation.md` and older ADRs/plans was kept as history.
+  - Verify: `nix flake check` passed (13 checks, including `cli-tests`, `cli-clippy`, `cli-fmt`, `pkl-generated-check`, `codex-hook-command-check`, `setup-schema-upgrade-check`; x86_64-linux only, other systems omitted by default). `git diff --check` clean. `git diff --stat` for T03: 3 context files, +5/−1. Since plan base `aab53505`, `cli/` shows 12 files, +334/−2019 (deletion-dominated); no migration, `Cargo.toml`/`Cargo.lock`, Pkl, sync or Agent Trace file changed (the only "schema" path is the clap `cli_schema.rs` command removal). Reference sweep of `cli/src` for `TelemetryHeaders|telemetry-headers|otelHeadersHelper|CLAUDE_CODE_ENABLE_TELEMETRY|OTEL_EXPORTER_OTLP`: matches only in setup cleanup ownership data (`setup/config_merge.rs`, `setup/claude_telemetry.rs`), removal-only guards (`parse/command_runtime.rs`, `app.rs`), and the `#[cfg(test)]` ambient-OTLP isolation test in `managed_telemetry/trace_export.rs`. No match in generated harness config under `config/`.
+  - Deviations/assumptions: `sce config show` still emits a `telemetry.note` (`cli/src/services/config/render.rs`) claiming setup removes Claude settings only after global withdrawal. Fixing it changes the public JSON `telemetry.note` value (string to `null` for non-`not_enabled` reasons), which this plan does not decide; it remains documented as inaccurate in `access-policy.md` and is a follow-up.
+  - Context impact: localized — current-state docs now state preserved surfaces and the native metric discontinuity; no new architecture or terminology.
+  - Context synchronization: synced
 
 ## Acceptance criteria
 
-- [ ] AC1: Fresh setup never installs native OTEL or an SCE bearer helper for any supported harness, regardless of access policy.
-- [ ] AC2: Accepted setup invocations reconcile exact SCE-owned legacy Claude settings without opening auth DB or performing network requests, including when telemetry consent is enabled or later login fails. Repeated cleanup is idempotent and never creates a missing file.
-- [ ] AC3: User/organization-owned settings, modified/conflicting legacy configurations, unrelated keys, managed settings and symlink/read-only/malformed/concurrently changed files are preserved under the existing safety rules. Where automated cleanup cannot safely proceed, setup reports manual remediation.
-- [ ] AC4: No active native installer, exporter configuration producer, or reinstallation path remains; existing ordinary integration setup and mutation/Agent Trace hooks are unchanged.
-- [ ] AC5: The hidden native header helper and its dispatch/lookup/export paths are removed. A stale call cannot disclose the bearer. Removal-only references are allowed.
-- [ ] AC6: WorkOS authentication, required repository enrollment, consent, shared operational credential lifecycle, managed OTLP traces/logs and local logging continue to function with their current contracts.
-- [ ] AC7: Agent Trace schema/migrations, capture, attribution, sync streams and control-plane protocol remain unchanged.
-- [ ] AC8: Current-state context matches the result and identifies native remote metric discontinuity; historical context is not rewritten as current architecture.
-- [ ] AC9: Final repository checks pass, or any unavailable checks are accurately reported with evidence. No new database, replacement collector, service, dependency or control-plane change.
+- [x] AC1: Fresh setup never installs native OTEL or an SCE bearer helper for any supported harness, regardless of access policy.
+- [x] AC2: Accepted setup invocations reconcile exact SCE-owned legacy Claude settings without opening auth DB or performing network requests, including when telemetry consent is enabled or later login fails. Repeated cleanup is idempotent and never creates a missing file.
+- [x] AC3: User/organization-owned settings, modified/conflicting legacy configurations, unrelated keys, managed settings and symlink/read-only/malformed/concurrently changed files are preserved under the existing safety rules. Where automated cleanup cannot safely proceed, setup reports manual remediation.
+- [x] AC4: No active native installer, exporter configuration producer, or reinstallation path remains; existing ordinary integration setup and mutation/Agent Trace hooks are unchanged.
+- [x] AC5: The hidden native header helper and its dispatch/lookup/export paths are removed. A stale call cannot disclose the bearer. Removal-only references are allowed.
+- [x] AC6: WorkOS authentication, required repository enrollment, consent, shared operational credential lifecycle, managed OTLP traces/logs and local logging continue to function with their current contracts.
+- [x] AC7: Agent Trace schema/migrations, capture, attribution, sync streams and control-plane protocol remain unchanged.
+- [x] AC8: Current-state context matches the result and identifies native remote metric discontinuity; historical context is not rewritten as current architecture.
+- [x] AC9: Final repository checks pass, or any unavailable checks are accurately reported with evidence. No new database, replacement collector, service, dependency or control-plane change.
+
+## Validation Report
+
+**Status:** validated  
+**Date:** 2026-12-02
+
+### Commands run
+
+- `nix flake check` -> exit 0 (all checks passed on x86_64-linux; other systems omitted by default)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml` -> exit 0 (911 + 2 + 1 tests passed, 0 failed)
+- `git diff --check aab53505` -> exit 0 (no whitespace errors)
+- `git diff --stat aab53505 -- cli` -> exit 0 (12 files, +334/−2019; deletion-dominated)
+- `git diff --name-only aab53505 | grep -Ei 'migrat|Cargo\.(toml|lock)|\.pkl|sync|agent_trace'` -> exit 1 (no matches: no migration, dependency, Pkl, sync or Agent Trace change)
+- `grep -rnE 'TelemetryHeaders|telemetry-headers|otelHeadersHelper|CLAUDE_CODE_ENABLE_TELEMETRY|OTEL_EXPORTER_OTLP' cli/src config` -> exit 0 (matches only in `setup/config_merge.rs`, `setup/claude_telemetry.rs`, `parse/command_runtime.rs`, `app.rs`, `managed_telemetry/trace_export.rs`; none in `config/`)
+- `cli/target/debug/sce auth telemetry-headers` -> exit 2 (0 stdout bytes, no bearer)
+
+### Success-criteria verification
+
+- [x] AC1: Fresh setup never installs native OTEL or an SCE bearer helper for any supported harness, regardless of access policy. -> `install_claude_telemetry`, `merge_claude_telemetry_settings`, `ClaudeTelemetryAction` have 0 references in `cli/src`; no native OTEL producer under `config/`; setup tests pass.
+- [x] AC2: Accepted setup invocations reconcile exact SCE-owned legacy Claude settings without opening auth DB or performing network requests, including when telemetry consent is enabled or later login fails. Repeated cleanup is idempotent and never creates a missing file. -> Inspection: `reconcile_retired_claude_telemetry` (`setup/claude_telemetry.rs:63`) only resolves paths and does filesystem reads/writes, and is called unconditionally at `setup/command.rs:126` before the access/login step; missing file returns `NotInstalled`; idempotence/no-create tests pass in the suite.
+- [x] AC3: User/organization-owned settings, modified/conflicting legacy configurations, unrelated keys, managed settings and symlink/read-only/malformed/concurrently changed files are preserved under the existing safety rules. Where automated cleanup cannot safely proceed, setup reports manual remediation. -> Removal outcomes `PreservedModified/HelperMissing/Invalid/Symlink/ReadOnly` and managed-settings note present; covering tests pass.
+- [x] AC4: No active native installer, exporter configuration producer, or reinstallation path remains; existing ordinary integration setup and mutation/Agent Trace hooks are unchanged. -> Reference sweep shows only cleanup ownership data; no Agent Trace/hook file in diff; `nix flake check` (incl. pkl-generated and codex-hook checks) passed.
+- [x] AC5: The hidden native header helper and its dispatch/lookup/export paths are removed. A stale call cannot disclose the bearer. Removal-only references are allowed. -> Built binary `sce auth telemetry-headers` exits 2 with 0 stdout bytes; remaining references are removal-only guards.
+- [x] AC6: WorkOS authentication, required repository enrollment, consent, shared operational credential lifecycle, managed OTLP traces/logs and local logging continue to function with their current contracts. -> Full CLI suite (auth, managed telemetry, app lifecycle telemetry tests) passed.
+- [x] AC7: Agent Trace schema/migrations, capture, attribution, sync streams and control-plane protocol remain unchanged. -> Diff since `aab53505` touches no migration, sync, agent_trace or Cargo file.
+- [x] AC8: Current-state context matches the result and identifies native remote metric discontinuity; historical context is not rewritten as current architecture. -> `context/sce/telemetry-credential.md:101` records the discontinuity and follow-up; `context/decisions/2026-12-02-retire-native-claude-telemetry-setup.md` supersedes the withdrawal-only ADR, which remains as history.
+- [x] AC9: Final repository checks pass, or any unavailable checks are accurately reported with evidence. No new database, replacement collector, service, dependency or control-plane change. -> `nix flake check` and full cargo test passed; no dependency/migration changes.
+
+### Failed checks and follow-ups
+
+- None.
+
+### Residual risks
+
+- `sce config show` still emits a `telemetry.note` describing withdrawal-only removal (`cli/src/services/config/render.rs`); documented as inaccurate in `context/cli/access-policy.md` and left as a follow-up.
+- No end-to-end execute test covers reconciliation followed by a failing login; ordering verified by inspection.
+- `nix flake check` covered x86_64-linux only.
+
+Notes: The plan has no `Full validation` list or per-criterion `Validate:` lines; validation used the repository-primary checks named in task verification (`nix flake check`, full CLI cargo tests) plus authorized inspections.

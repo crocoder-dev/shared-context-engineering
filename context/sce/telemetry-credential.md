@@ -96,5 +96,8 @@ SCE no longer configures Claude Code's native OpenTelemetry export. `sce setup` 
 - No-op cases: a missing file is never created. Files with no SCE-owned entries, user-owned helpers, and already-clean files are not rewritten, and setup prints no Claude telemetry line for them. Repeated setup is byte-idempotent.
 - Isolation: reconciliation never opens `auth.db` or the credential store, never runs login, and makes no network request. Managed Claude settings are never written; when they also configure telemetry, a note line says so.
 - Stale helper calls: user-owned or unremovable settings that still call `sce auth telemetry-headers` receive the parse failure described in [Retired header helper](#retired-header-helper). Such settings need manual removal.
+- User-owned configuration: setup never disables, overwrites, or removes native telemetry settings that SCE did not write, including user and organization-managed settings.
+- Unchanged surfaces: the retirement does not change the SCE-CLI managed OTLP traces and logs, their consent and authentication rules, the Agent Trace database schema and migrations, Agent Trace capture and attribution, or the sync protocol.
+- Metric discontinuity: remote native Claude execution metrics can be incomplete from the first upgraded setup run until a replacement ships. Local capture of native harness observations into the Agent Trace database, and their sync, is a separate follow-up change. No replacement collector exists.
 
 See also: [auth-db.md](auth-db.md), [cli-observability-contract.md](cli-observability-contract.md), [../context-map.md](../context-map.md)
