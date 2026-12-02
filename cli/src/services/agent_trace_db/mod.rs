@@ -286,6 +286,7 @@ pub enum PartType {
     Reasoning,
     Patch,
     Question,
+    McpTool,
 }
 
 impl std::fmt::Display for PartType {
@@ -295,6 +296,7 @@ impl std::fmt::Display for PartType {
             Self::Reasoning => write!(f, "reasoning"),
             Self::Patch => write!(f, "patch"),
             Self::Question => write!(f, "question"),
+            Self::McpTool => write!(f, "mcp_tool"),
         }
     }
 }

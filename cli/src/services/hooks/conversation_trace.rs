@@ -11,9 +11,11 @@ use crate::services::patch::{load_patch_from_json, parse_patch as parse_patch_fr
 
 use super::claude_model_resolver;
 use super::claude_transforms::{
-    claude_patch_evidence, transform_claude_post_tool_use, transform_claude_stop,
-    transform_claude_user_prompt_submit, ClaudePatchEnrichment, ClaudePatchEvidence,
+    claude_patch_evidence, transform_claude_post_tool_use, transform_claude_post_tool_use_failure,
+    transform_claude_stop, transform_claude_user_prompt_submit, ClaudePatchEnrichment,
+    ClaudePatchEvidence,
 };
+use super::mcp_tool_part::McpToolPart;
 use super::runtime::{
     open_agent_trace_db_for_hook_runtime, prefixed_conversation_trace_session_id, read_hook_stdin,
     PayloadValidationError, CLAUDE_TOOL_NAME, NORMALIZED_CONVERSATION_TRACE_TOOL_NAMES,
@@ -405,8 +407,9 @@ pub(crate) fn conversation_trace_payload_from_request(
             "PostToolUse" => {
                 transform_claude_post_tool_use(payload, claude_patch_enrichment.unwrap_or_default())?
             },
+            "PostToolUseFailure" => transform_claude_post_tool_use_failure(payload)?,
             _ => bail!(conversation_trace_validation_error(&format!(
-                "unsupported Claude hook event '{event_name}': supported events are 'UserPromptSubmit', 'Stop' and 'PostToolUse'"
+                "unsupported Claude hook event '{event_name}': supported events are 'UserPromptSubmit', 'Stop', 'PostToolUse' and 'PostToolUseFailure'"
             ))),
         };
         return Ok(parse_conversation_trace_payloads(&items, CLAUDE_TOOL_NAME));
@@ -594,6 +597,7 @@ pub(crate) fn parse_message_part_updated_item(
         }
         PartType::Text | PartType::Reasoning => raw_text,
         PartType::Question => validate_question_part_text(raw_text)?,
+        PartType::McpTool => validate_mcp_tool_part_text(raw_text)?,
     };
 
     Ok(InsertPartInsert {
@@ -634,8 +638,9 @@ pub(crate) fn parse_part_type(payload: &serde_json::Map<String, Value>) -> Resul
         "reasoning" => Ok(PartType::Reasoning),
         "patch" => Ok(PartType::Patch),
         "question" => Ok(PartType::Question),
+        "mcp_tool" => Ok(PartType::McpTool),
         _ => bail!(conversation_trace_validation_error(
-            "field 'part_type' must be one of 'text', 'reasoning', 'patch' or 'question'"
+            "field 'part_type' must be one of 'text', 'reasoning', 'patch', 'question' or 'mcp_tool'"
         )),
     }
 }
@@ -665,6 +670,15 @@ pub(crate) fn validate_question_part_text(raw_text: String) -> Result<String> {
     bail!(conversation_trace_validation_error(
         "field 'text' for question part must be a JSON array of objects with string 'question' and 'answer' fields"
     ))
+}
+
+pub(crate) fn validate_mcp_tool_part_text(raw_text: String) -> Result<String> {
+    McpToolPart::parse(&raw_text).map_err(|error| {
+        anyhow!(conversation_trace_validation_error(&format!(
+            "field 'text' for mcp_tool part does not match the mcp_tool contract: {error}"
+        )))
+    })?;
+    Ok(raw_text)
 }
 
 pub(crate) fn conversation_trace_validation_error(detail: &str) -> String {
@@ -794,11 +808,15 @@ mod tests {
     use serde_json::Value;
 
     use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
-    use crate::services::agent_trace_db::{ClaudeModelStateObservation, ObservationKind};
+    use crate::services::agent_trace_db::{
+        ClaudeModelStateObservation, InsertMessageInsert, InsertPartInsert, ObservationKind,
+        PartType,
+    };
     use crate::services::observability::traits::NoopLogger;
 
     use super::{
-        conversation_trace_payload_with_db, parse_conversation_trace_request,
+        conversation_trace_payload_with_db, parse_conversation_trace_payloads,
+        parse_conversation_trace_request,
         persist_conversation_trace_payload_to_agent_trace_db_with,
     };
 
@@ -1060,5 +1078,235 @@ mod tests {
                 "parent_tool_use_id": null
             })
         );
+    }
+
+    fn mcp_tool_text() -> String {
+        serde_json::json!({
+            "tool_use_id": "toolu_mcp_1",
+            "tool_name": "mcp__dash0__getSpans",
+            "server": "dash0",
+            "tool": "getSpans",
+            "status": "success",
+            "input": {"service": "api"},
+            "response": {"spans": []},
+            "truncated": false,
+            "original_bytes": 12
+        })
+        .to_string()
+    }
+
+    fn part_item(message_id: &str, part_type: &str, text: &str) -> Value {
+        serde_json::json!({
+            "type": "message.part",
+            "session_id": SESSION,
+            "message_id": message_id,
+            "part_type": part_type,
+            "text": text,
+            "generated_at_unix_ms": 1_000
+        })
+    }
+
+    #[tokio::test]
+    async fn conversation_trace_mixed_batch_persists_valid_mcp_tool_and_skips_malformed() {
+        let valid_mcp_tool = mcp_tool_text();
+        let mut malformed: Value = serde_json::from_str(&valid_mcp_tool).unwrap();
+        malformed["tool_name"] = Value::from("Bash");
+        let payloads = vec![
+            serde_json::json!({
+                "type": "message",
+                "session_id": SESSION,
+                "message_id": "msg_1",
+                "role": "assistant",
+                "generated_at_unix_ms": 1_000
+            }),
+            part_item("msg_1", "mcp_tool", &valid_mcp_tool),
+            part_item("msg_1", "mcp_tool", &malformed.to_string()),
+            part_item("msg_1", "mcp_tool", "not json"),
+            part_item("msg_1", "text", "sibling text"),
+        ];
+
+        let trace = parse_conversation_trace_payloads(&payloads, "opencode");
+
+        let skipped = &trace.message_part_updated.skipped;
+        assert_eq!(
+            skipped.iter().map(|item| item.index).collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+        assert!(skipped.iter().all(|item| item
+            .reason
+            .contains("field 'text' for mcp_tool part does not match the mcp_tool contract")));
+
+        let mut persisted_parts = Vec::new();
+        let summary = persist_conversation_trace_payload_to_agent_trace_db_with(
+            trace,
+            None::<&NoopLogger>,
+            async |inserts: Vec<InsertMessageInsert>| Ok(inserts.len() as u64),
+            async |inserts: Vec<InsertPartInsert>| {
+                let count = inserts.len() as u64;
+                persisted_parts = inserts;
+                Ok(count)
+            },
+        )
+        .await;
+
+        assert_eq!(
+            summary.render(),
+            "conversation-trace hook persisted mixed payload batch to AgentTraceDb: attempted=5, persisted_messages=1, persisted_parts=2, skipped=2."
+        );
+        assert_eq!(persisted_parts.len(), 2);
+        assert_eq!(persisted_parts[0].part_type, PartType::McpTool);
+        assert_eq!(persisted_parts[0].text, valid_mcp_tool);
+        assert_eq!(persisted_parts[0].part_type.to_string(), "mcp_tool");
+        assert_eq!(persisted_parts[1].part_type, PartType::Text);
+    }
+
+    #[tokio::test]
+    async fn conversation_trace_mcp_tool_part_persists_to_agent_trace_db() {
+        let fixture = Fixture::new().await;
+        let payloads = vec![
+            serde_json::json!({
+                "type": "message",
+                "session_id": SESSION,
+                "message_id": "msg_1",
+                "role": "assistant",
+                "generated_at_unix_ms": 1_000
+            }),
+            part_item("msg_1", "mcp_tool", &mcp_tool_text()),
+        ];
+
+        let summary = persist_conversation_trace_payload_to_agent_trace_db_with(
+            parse_conversation_trace_payloads(&payloads, "opencode"),
+            None::<&NoopLogger>,
+            async |inserts| fixture.db.insert_messages(inserts).await,
+            async |inserts| fixture.db.insert_parts(inserts).await,
+        )
+        .await;
+
+        assert!(
+            summary.render().contains("persisted_parts=1, skipped=0"),
+            "{}",
+            summary.render()
+        );
+    }
+
+    #[tokio::test]
+    async fn conversation_trace_claude_mcp_post_tool_use_persists_assistant_mcp_tool_part() {
+        let fixture = Fixture::new().await;
+        let raw_event = serde_json::json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": SESSION,
+            "tool_use_id": "toolu_mcp_1",
+            "tool_name": "mcp__dash0__getSpans",
+            "tool_input": {"service": "api"},
+            "tool_response": {"spans": []},
+        });
+
+        let request = parse_conversation_trace_request(&raw_event.to_string()).unwrap();
+        let trace = conversation_trace_payload_with_db(&fixture.db, &request, None::<&NoopLogger>)
+            .await
+            .expect("Claude MCP PostToolUse builds a conversation trace");
+
+        let messages = &trace.message_updated.inserts;
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].session_id, CANONICAL_SESSION);
+        assert_eq!(messages[0].role.to_string(), "assistant");
+        let parts = trace.message_part_updated.inserts.clone();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].session_id, CANONICAL_SESSION);
+        assert_eq!(parts[0].message_id, messages[0].message_id);
+        assert_eq!(parts[0].part_type, PartType::McpTool);
+        let text: Value = serde_json::from_str(&parts[0].text).expect("mcp_tool text is JSON");
+        assert_eq!(text["server"], "dash0");
+        assert_eq!(text["tool"], "getSpans");
+        assert_eq!(text["status"], "success");
+        assert_eq!(text["input"], serde_json::json!({"service": "api"}));
+        assert_eq!(text["response"], serde_json::json!({"spans": []}));
+
+        let summary = persist_conversation_trace_payload_to_agent_trace_db_with(
+            trace,
+            None::<&NoopLogger>,
+            async |inserts| fixture.db.insert_messages(inserts).await,
+            async |inserts| fixture.db.insert_parts(inserts).await,
+        )
+        .await;
+
+        assert!(
+            summary
+                .render()
+                .contains("persisted_messages=1, persisted_parts=1, skipped=0"),
+            "{}",
+            summary.render()
+        );
+    }
+
+    #[tokio::test]
+    async fn conversation_trace_claude_mcp_post_tool_use_failure_persists_error_mcp_tool_part() {
+        let fixture = Fixture::new().await;
+        let raw_event = serde_json::json!({
+            "hook_event_name": "PostToolUseFailure",
+            "session_id": SESSION,
+            "tool_use_id": "toolu_mcp_2",
+            "tool_name": "mcp__dash0__getSpans",
+            "tool_input": {"service": "api"},
+            "error": "upstream timeout",
+        });
+
+        let request = parse_conversation_trace_request(&raw_event.to_string()).unwrap();
+        let trace = conversation_trace_payload_with_db(&fixture.db, &request, None::<&NoopLogger>)
+            .await
+            .expect("Claude MCP PostToolUseFailure builds a conversation trace");
+
+        let messages = &trace.message_updated.inserts;
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].session_id, CANONICAL_SESSION);
+        assert_eq!(messages[0].role.to_string(), "assistant");
+        let parts = trace.message_part_updated.inserts.clone();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].session_id, CANONICAL_SESSION);
+        assert_eq!(parts[0].message_id, messages[0].message_id);
+        assert_eq!(parts[0].part_type, PartType::McpTool);
+        let text: Value = serde_json::from_str(&parts[0].text).expect("mcp_tool text is JSON");
+        assert_eq!(text["status"], "error");
+        assert_eq!(text["input"], serde_json::json!({"service": "api"}));
+        assert_eq!(text["error"], "upstream timeout");
+        assert!(text.get("response").is_none());
+
+        let summary = persist_conversation_trace_payload_to_agent_trace_db_with(
+            trace,
+            None::<&NoopLogger>,
+            async |inserts| fixture.db.insert_messages(inserts).await,
+            async |inserts| fixture.db.insert_parts(inserts).await,
+        )
+        .await;
+
+        assert!(
+            summary
+                .render()
+                .contains("persisted_messages=1, persisted_parts=1, skipped=0"),
+            "{}",
+            summary.render()
+        );
+    }
+
+    #[tokio::test]
+    async fn conversation_trace_claude_non_mcp_post_tool_use_failure_persists_nothing() {
+        let fixture = Fixture::new().await;
+        let raw_event = serde_json::json!({
+            "hook_event_name": "PostToolUseFailure",
+            "session_id": SESSION,
+            "tool_use_id": "toolu_bash_1",
+            "tool_name": "Bash",
+            "tool_input": {"command": "false"},
+            "error": "exit status 1",
+        });
+
+        let request = parse_conversation_trace_request(&raw_event.to_string()).unwrap();
+        let trace = conversation_trace_payload_with_db(&fixture.db, &request, None::<&NoopLogger>)
+            .await
+            .expect("Claude non-MCP PostToolUseFailure is accepted");
+
+        assert!(trace.message_updated.inserts.is_empty());
+        assert!(trace.message_part_updated.inserts.is_empty());
+        assert!(trace.skipped.is_empty());
     }
 }
