@@ -1,0 +1,68 @@
+# Plan: remove-native-harness-otel
+
+## Change summary
+
+Remove SCE-managed native harness OpenTelemetry configuration and credential handoff from the current main branch. This is a deletion-only architectural cutover (except for necessary upgrade reconciliation and focused regression coverage). Do not add a replacement collector, change Agent Trace persistence, or import the unmerged Claude telemetry stack. SCE's own managed OTLP traces and logs are a separate operational observability capability and remain supported.
+
+Native harness observations will be collected into the repository Agent Trace database in a later change. This change intentionally stops new SCE-managed native Claude execution telemetry after setup/upgrade; remote usage metrics can become incomplete until a replacement is deployed. Release coordination is outside this plan.
+
+## Current implementation findings
+
+Verified against main during planning (2026-12-02).
+
+- `cli/src/services/setup/command.rs`: `dispatch_targets_claude`, `ClaudeTelemetryAction`, `global_consent_withdrawn`, `claude_telemetry_action`, `non_interactive_claude_telemetry_action`, and the rendering/authorization stage choose installation, removal on global withdrawal, or skipping. Removal currently runs before setup login when triggered by global withdrawal; installation may check repository authorization after login.
+- `cli/src/services/setup/claude_telemetry.rs`: `install_claude_telemetry`, its install outcome/report and `remove_claude_telemetry` with existing path resolution, ownership-safe removal, filesystem checks, and remediation reports.
+- `cli/src/services/setup/config_merge.rs`: `merge_claude_telemetry_settings`, `remove_claude_telemetry_settings`, `claude_telemetry_env_entries`, `claude_telemetry_conflict` and `settings_configure_claude_telemetry` own installation, exact-value matching and conflict detection. Do not remove ordinary Claude settings/hook merge functions.
+- The user-level Claude settings file resolves via `CLAUDE_CONFIG_DIR/settings.json` or `~/.claude/settings.json`. The current ownership anchor is `otelHeadersHelper == "sce auth telemetry-headers"`. The existing removal code conservatively preserves modified/conflicting configurations, unowned fields, managed settings, malformed files, symlinks, and read-only files. Reuse that behavior, not a new ownership registry.
+- `cli/src/services/auth_command/mod.rs`: hidden `TelemetryHeaders` command, `run_telemetry_headers`, `telemetry_headers_with`, `render_telemetry_headers`, `repository_telemetry_authorized` and `authorized_repository_credential_with` support native Claude credential handoff and setup checks. The command is declared in `cli/src/cli_schema.rs` and mapped in `cli/src/services/parse/command_runtime.rs`; inspect `cli/src/app.rs` for dispatch, startup and deadline tests.
+- `cli/src/services/managed_telemetry/claude_helper.rs`: `visible_destination_conflict` is a native exporter helper tripwire, but `repository_id_for` is also used by login enrollment in `auth_command/mod.rs`. Do not delete the latter or enrollment blindly; retain/move the existing function to its natural owner if it still has a consumer.
+- `cli/src/services/managed_telemetry.rs`, `log_export.rs`, `trace_export.rs`, `telemetry_credential_storage.rs` and doctor managed telemetry checks have operational telemetry consumers. Their existence is not evidence that native harness telemetry remains. Retain the credential provisioning/storage, telemetry consent and endpoint policy required by those consumers. Do not rewrite applied auth DB migrations.
+- The Codex native telemetry PR #360 is closed and was not merged. No Codex native installer was identified in the main-branch inventory. Check the actual code and generated configuration for every supported harness before deleting anything else; no speculative Codex removal, no changes to unmerged branches.
+- Current-state contracts: `context/sce/telemetry-credential.md` (hidden header helper and Claude-native telemetry), `context/cli/access-policy.md`, `context/sce/cli-observability-contract.md`, `context/sce/claude-hook-trace-propagation.md`, `context/sce/setup-repo-local-config-bootstrap.md`, and `context/decisions/2026-10-21-claude-telemetry-removal-on-global-withdrawal.md`. Follow actual references to find additional current-state consumers. The older plans and ADRs are historical evidence, not instructions to reintroduce the old architecture.
+
+## Scope and invariants
+
+- Start from main; #365, #366 and #368 are not dependencies. Do not cherry-pick those PRs.
+- No new observation records, transcript parser, database tables/migrations, remote sync changes, generic exporters, services, dependencies, flags or replacement telemetry paths.
+- Preserve Agent Trace capture, attribution, mutation hooks, repository routing, WorkOS auth, existing sync and SCE operational telemetry. Do not remove the shared `telemetry.enabled` policy or `otel` config merely because of their names.
+- Remove only SCE-managed native configuration. Never disable or overwrite unrelated user/organization-managed telemetry. Do not write managed Claude settings, user shell configuration or external provisioning sources.
+- Prefer deletion, small concrete functions, static dispatch and explicit errors. Keep the existing filesystem safety and fail-open cleanup behavior. No hot-path migrations or network calls for cleanup.
+- One coherent commit per task; no control-plane, deployment, release, or GitHub operations in the task stack.
+
+## Task stack
+
+- [ ] T01: `Retire native harness settings installation and reconcile previously managed settings` (status:pending)
+  - Task ID: T01
+  - Goal: Setup never installs SCE-managed native OTEL, and upgrading through setup safely removes previously written native settings.
+  - Boundaries: In - setup dispatch/reconciliation, Claude native settings merge/install/remove/report paths, any verified native configuration producer in renderers/templates and generated artifacts, focused setup tests. Out - ordinary Claude settings/hook merge, SCE auth and operational export, other integration settings, Agent Trace.
+  - Implementation: First inventory production references to native harness OTEL, helper, exporter environment variables and generated configuration. Delete native installation, installation-only conflict/report/authorization logic and consent-dependent install/remove action selection. Retain a single unconditional upgrade reconciliation stage on accepted setup invocations, including interactive, non-interactive, non-Claude target and telemetry-enabled/disabled configurations; run before login can fail. A cancelled setup is not an accepted invocation. No Claude file is created by cleanup. Use the existing path resolver and exact-value ownership removal; do not broaden ownership to a bare endpoint or general OTEL keys. Preserve the existing conservative manual remediation for modified or ambiguous ownership, invalid JSON, symlink, read-only and concurrent-change cases. Preserve unrelated keys and file permissions; do not rewrite absent/unowned/already-clean files. Update the cleanup message to describe permanent native integration retirement rather than consent withdrawal. Keep necessary constants and conflict detection only for removal.
+  - Done when: AC1–AC4 hold; cleanup works without auth DB, token lookup or network access; no install or re-install path remains even if consent changes; focused tests cover fresh setup, exact-owned cleanup, second-run byte idempotence, non-Claude setup and preserved/unsafe files. Remove old installation tests.
+  - Verification: inspect setup command paths and generated config; run focused setup/config-merge regression tests via `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml setup`. If Pkl inputs are touched, regenerate canonical artifacts using the existing generation workflow and verify parity.
+
+- [ ] T02: `Remove native credential handoff and dead supporting code` (status:pending)
+  - Task ID: T02
+  - Goal: No SCE command or runtime path can hand a managed bearer to a native harness exporter.
+  - Boundaries: In - hidden auth subcommand, dispatch/schema/parser, native credential lookup and destination tripwire, obsolete native-only tests/dependencies and reporting. Out - WorkOS auth, operational OTLP traces/logs, shared credential lifecycle and policy, enrollment and sync unless a specific symbol is proved to be native-only and unused.
+  - Implementation: Remove `auth telemetry-headers` from the command schema, parser/runtime dispatch and implementation; remove the now-unused native setup authorization helpers and native-only credential lookup helpers where call-site inspection proves they have no remaining consumers. Delete the destination-conflict tripwire and the native helper module if no consumers remain; preserve the repository identity function used by login enrollment (reuse the existing repository identity layer if moving it is necessary). Preserve shared runtime credential lookup, issuance/refresh/invalidation, login/logout behavior, enrollment, access policy, managed doctor health, operational OTLP transport, local logging and trace propagation. Remove only dependencies that are actually unused; regenerate Cargo.lock only if necessary. Keep applied migrations intact. Stale external configurations that still call the removed command must receive a failure and no bearer/stdout, not a compatibility exporter or token handoff; report manual remediation for unowned settings in T01.
+  - Done when: AC5–AC7 hold; actual production references demonstrate that the only remaining native keys/helper strings are cleanup ownership data, not a provider path. Old invocation returns a non-success status without a token; shared auth/operational telemetry tests still pass. Delete obsolete helper/installation-specific tests rather than keeping disabled implementations.
+  - Verification: focused auth/parser/app/managed telemetry checks with the repository's Nix cargo wrapper; inspect all remaining references to `TelemetryHeaders`, `telemetry-headers`, `otelHeadersHelper`, `CLAUDE_CODE_ENABLE_TELEMETRY` and native exporter variables, distinguishing removal/test literals from active code.
+
+- [ ] T03: `Synchronize current-state context and validate native OTEL retirement` (status:pending)
+  - Task ID: T03
+  - Goal: Current-state context and validation describe the implemented system with no native managed export.
+  - Boundaries: In - affected current-state context, context map and CLI docs, focused remaining integration regressions, final repository checks. Out - editing historical plans/ADRs to pretend the old behavior never existed, unrelated code changes, new collection or release work.
+  - Implementation: Remove obsolete native install, helper, credential handoff and global-withdrawal-only claims from current-state docs; explicitly supersede the earlier withdrawal-only decision with the permanent cleanup rule. Document that user-owned native configuration is left alone, unsupported stale helper settings require manual cleanup, operational OTLP and its consent/auth semantics remain, and the Agent Trace database/sync protocol is unchanged. Record the temporary loss of remote native harness execution observations and the separate follow-up needed for local capture and sync. Keep existing historical evidence clearly historical.
+  - Done when: AC1–AC9 are verified and the plan records concrete checks/results. No new schema or transport has been introduced; the diff is dominated by native integration deletion and necessary cleanup.
+  - Verification: run `nix flake check`; inspect `git diff --stat`, `git diff --check`, generated parity if relevant, and remaining production references. Report actual failures/blockers rather than declaring unrun checks passed.
+
+## Acceptance criteria
+
+- [ ] AC1: Fresh setup never installs native OTEL or an SCE bearer helper for any supported harness, regardless of access policy.
+- [ ] AC2: Accepted setup invocations reconcile exact SCE-owned legacy Claude settings without opening auth DB or performing network requests, including when telemetry consent is enabled or later login fails. Repeated cleanup is idempotent and never creates a missing file.
+- [ ] AC3: User/organization-owned settings, modified/conflicting legacy configurations, unrelated keys, managed settings and symlink/read-only/malformed/concurrently changed files are preserved under the existing safety rules. Where automated cleanup cannot safely proceed, setup reports manual remediation.
+- [ ] AC4: No active native installer, exporter configuration producer, or reinstallation path remains; existing ordinary integration setup and mutation/Agent Trace hooks are unchanged.
+- [ ] AC5: The hidden native header helper and its dispatch/lookup/export paths are removed. A stale call cannot disclose the bearer. Removal-only references are allowed.
+- [ ] AC6: WorkOS authentication, required repository enrollment, consent, shared operational credential lifecycle, managed OTLP traces/logs and local logging continue to function with their current contracts.
+- [ ] AC7: Agent Trace schema/migrations, capture, attribution, sync streams and control-plane protocol remain unchanged.
+- [ ] AC8: Current-state context matches the result and identifies native remote metric discontinuity; historical context is not rewritten as current architecture.
+- [ ] AC9: Final repository checks pass, or any unavailable checks are accurately reported with evidence. No new database, replacement collector, service, dependency or control-plane change.
