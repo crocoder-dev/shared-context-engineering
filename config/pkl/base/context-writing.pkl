@@ -1,0 +1,38 @@
+rootDocuments = """
+  - `context/overview.md`
+  - `context/architecture.md`
+  - `context/glossary.md`
+  - `context/patterns.md`
+  - `context/context-map.md`
+  """
+
+durableKnowledge = """
+  Durable context includes non-obvious repository knowledge such as:
+
+  - User-visible or externally observable behavior.
+  - Architecture, boundaries, ownership, and dependency direction.
+  - Public interfaces, data contracts, and persistence behavior.
+  - Operational procedures and important failure modes.
+  - Security or privacy behavior.
+  - Shared terminology.
+  - Intentional limitations and meaningful design decisions.
+  """
+
+fileHygiene = """
+  - One topic per file.
+  - At most 250 lines. When an edit would push a file past 250 lines, split it
+    into focused files and link them rather than letting it grow.
+  - Relative paths in every link to another context file.
+  - A Mermaid diagram where structure, boundaries, or flows are complex enough
+    that prose alone would not carry them.
+  - Concrete code examples only where they clarify non-trivial behavior.
+  """
+
+canonicalFact = """
+  - Keep one authoritative statement for each durable fact.
+  """
+
+domainPlacement = """
+  When detail outgrows a shared file, migrate it into `context/{domain}/`, leave a
+  concise pointer behind, and link the new file from `context/context-map.md`.
+  """
