@@ -4,6 +4,7 @@ import "../base/workflow-validate.pkl" as validate
 import "../base/workflow-commit.pkl" as commit
 import "../base/workflow-handover.pkl" as handover
 import "../base/workflow-brownfield.pkl" as brownfield
+import "../base/workflow-audit-context.pkl" as auditContext
 import "../base/workflow-catalog.pkl" as catalog
 import "../base/workflow-content.pkl" as model
 
@@ -198,6 +199,17 @@ local brownfieldWorkflow = new CompositeWorkflow {
   }.join("\n\n")
 }
 
+local auditContextWorkflow = new CompositeWorkflow {
+  identity = catalog.workflows["audit-context"]
+  command = auditContext.workflow.command.document
+  structuredSource = auditContext.structuredComposite
+  outputText = new Listing {
+    for (document in auditContext.structuredComposite.outputDocuments) {
+      document.text
+    }
+  }.join("\n\n")
+}
+
 workflows = new Mapping {
   [changeWorkflow.slug] = changeWorkflow
   [nextWorkflow.slug] = nextWorkflow
@@ -205,6 +217,7 @@ workflows = new Mapping {
   [commitWorkflow.slug] = commitWorkflow
   [handoverWorkflow.slug] = handoverWorkflow
   [brownfieldWorkflow.slug] = brownfieldWorkflow
+  [auditContextWorkflow.slug] = auditContextWorkflow
 }
 
 hidden skillDocuments = (extraSkillFrontmatterLines: String, argumentsReference: String, invocationExample: (String) -> String) -> new Mapping {

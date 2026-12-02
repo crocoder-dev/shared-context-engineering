@@ -2,17 +2,17 @@
 
 ## Scope reviewed
 
-- Canonical packages: `config/pkl/base/workflow-{change-to-plan,next-task,validate,commit,handover,brownfield}.pkl`
+- Canonical packages: `config/pkl/base/workflow-{change-to-plan,next-task,validate,commit,handover,brownfield,audit-context}.pkl`
 - Shared synchronization skeleton: `config/pkl/base/workflow-context-sync.pkl`
 - Generated OpenCode routing agents and workflow commands in ephemeral target payloads
-- Eight canonical phase modules, composed into six workflow skills for every target; phase modules are not rendered as packages
+- Eight canonical phase modules, composed into seven workflow skills for every target; phase modules are not rendered as packages
 
 ## Overlap matrix
 
 | Surface | Shared reusable content | Surface-specific content | Ownership rule |
 | --- | --- | --- | --- |
 | Shared Context Plan agent | References the planning workflow | Routes Plan work to `/change-to-plan` | Keep routing-only; command and skills own behavior |
-| Shared Context Code agent | References implementation lifecycle | Routes Code work to `/next-task`, `/validate`, `/commit`, `/handover`, and `/brownfield` | Keep routing-only; command and skills own behavior |
+| Shared Context Code agent | References implementation lifecycle | Routes Code work to `/next-task`, `/validate`, `/commit`, `/handover`, `/brownfield`, and `/audit-context` | Keep routing-only; command and skills own behavior |
 | `/change-to-plan` | Thin routing to one workflow skill | Routes to `sce-change-to-plan` | The skill runs the context-load and plan-authoring phases internally |
 | `/next-task` | Thin routing to one workflow skill | Routes to `sce-next-task` | The skill runs review, one-task execution, task sync, and continuation internally |
 | `/validate` | Thin routing to one workflow skill | Routes to `sce-validate` | The skill runs final validation, writes the Validation Report, and reports its status |

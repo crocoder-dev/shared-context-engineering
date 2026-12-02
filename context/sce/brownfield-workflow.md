@@ -14,7 +14,7 @@ Its catalog record assigns the existing `shared-context-code` OpenCode routing
 role, so the Code agent's derived permission list gains `"sce-brownfield":
 allow` and no third routing role exists.
 
-It is also the only catalog record with `optional = true`. That flag is an
+Its catalog record sets `optional = true`, as does `/audit-context`'s. That flag is an
 install-time statement carried out of Pkl through the generated
 `config/optional-workflows.json` manifest; it does not condition generation, so
 `/brownfield` is still generated for all three targets and still counted by the

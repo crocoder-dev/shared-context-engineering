@@ -14,6 +14,7 @@ local invocationExamplesBySkillSlug = new Mapping {
   ["sce-commit"] = "$sce-commit oneshot"
   ["sce-handover"] = "$sce-handover context/handovers/2026-08-24-session.md"
   ["sce-brownfield"] = "$sce-brownfield rebuild docs/"
+  ["sce-audit-context"] = "$sce-audit-context"
 }
 
 local invocationExampleForSkillSlug = (skillSlug: String) ->

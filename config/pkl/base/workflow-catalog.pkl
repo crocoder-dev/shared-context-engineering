@@ -66,4 +66,14 @@ workflows: Mapping<String, WorkflowRecord> = new Mapping {
     claudeAllowedTools = "Read, Glob, Grep, Edit, Write, Question, Skill, Bash"
     optional = true
   }
+  ["audit-context"] = new WorkflowRecord {
+    commandSlug = "audit-context"
+    skillSlug = "sce-audit-context"
+    title = "SCE Context Audit"
+    description = "Audit and reconcile durable repository context"
+    argumentHint = ""
+    openCodeAgentSlug = "shared-context-code"
+    claudeAllowedTools = "Read, Glob, Grep, Edit, Write, Question, Skill, Bash"
+    optional = true
+  }
 }

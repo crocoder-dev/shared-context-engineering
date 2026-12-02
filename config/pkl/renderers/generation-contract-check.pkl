@@ -210,6 +210,14 @@ local brownfieldSkillDocuments = new Mapping {
   }
 }
 
+local auditContextSkillDocuments = new Mapping {
+  for (path, text in workflowDocuments) {
+    when (path.endsWith("/skills/sce-audit-context/SKILL.md")) {
+      [path] = text
+    }
+  }
+}
+
 local isDecisionInvokingWorkflowDocument = (path: String) ->
   path.contains("/skills/sce-next-task/")
 
@@ -348,7 +356,7 @@ local forbiddenHandoverSkillCompletenessTokens = new Listing {
 }
 
 local compactWorkflowSlugs = new Listing {
-  "change-to-plan"; "next-task"; "commit"; "validate"; "handover"
+  "change-to-plan"; "next-task"; "commit"; "validate"; "handover"; "audit-context"
 }
 
 hidden isCompactWorkflowPath = (path: String) ->
@@ -456,6 +464,18 @@ local requiredBrownfieldSkillTokens = new Listing {
   "When the literal `rebuild` token was supplied, rewrite authority extends to"
 }
 
+local requiredAuditContextSkillTokens = new Listing {
+  "**Missing context bootstrap gate**"
+  "Never create the root; `sce setup --bootstrap-context` owns that."
+  "The only permitted writes are durable current-state Markdown files under"
+  "Do not create or supersede an ADR."
+  "Never edit, rename, delete, or overwrite a dirty or untracked"
+  "**Clarification gate**"
+  "Never write an unsupported fact as established truth."
+  "### 5. Verify reconciliation"
+  "Select Accurate, Reconciled, Incomplete, or Blocked"
+}
+
 local requiredPhaseReferencesBySkill = new Mapping {
   ["sce-change-to-plan"] = new Listing {
     "references/context-load.md"
@@ -498,7 +518,7 @@ local forbiddenWorkflowReferenceTokens = new Listing {
   "references/validation-result.md"
 }
 
-local expectedArtifactPathCount = 157
+local expectedArtifactPathCount = 181
 
 local assertExactArtifactPaths = (actual: Mapping) ->
   if (
@@ -708,6 +728,15 @@ local assertBrownfieldContent = (documents: Mapping) ->
     )
   ) "generated brownfield package content: covers gate, evidence, confidence, contradictions, writes"
   else throw("generated sce-brownfield SKILL.md is missing a required bootstrap, documentation, confidence, contradiction, or write-mode rule")
+
+local assertAuditContextContent = (documents: Mapping) ->
+  if (
+    documents.length == 4
+    && documents.every((_, text) ->
+      requiredAuditContextSkillTokens.every((token) -> text.contains(token))
+    )
+  ) "generated audit-context package content: covers gate, write boundary, clarification, verification, verdicts"
+  else throw("generated sce-audit-context SKILL.md is missing a required bootstrap, write-boundary, clarification, verification, or verdict rule")
 
 hidden fencedBlocksIn = (text: String) ->
   text.split("```").filterIndexed((index, _) -> index.isOdd).map((block) -> "```\(block)```")
@@ -1309,6 +1338,7 @@ contractChecks {
   ["handover-package-content"] = assertHandoverContent.apply(handoverSkillDocuments)
   ["handover-schema-completeness-ownership"] = assertHandoverSchemaCompletenessOwnership.apply(workflowDocuments)
   ["brownfield-package-content"] = assertBrownfieldContent.apply(brownfieldSkillDocuments)
+  ["audit-context-package-content"] = assertAuditContextContent.apply(auditContextSkillDocuments)
   ["no-blank-line-runs"] = assertNoBlankLineRuns.apply(workflowDocuments)
   ["output-dedup"] = assertOutputNotDuplicated.apply(workflowDocuments)
   ["layout-references"] = assertLayoutReferences.apply(workflowDocuments)
