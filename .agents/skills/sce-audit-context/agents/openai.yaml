@@ -1,0 +1,6 @@
+interface:
+  display_name: "SCE Context Audit"
+  short_description: "Audit and reconcile durable repository context"
+  default_prompt: "Audit and reconcile this repository's durable SCE context."
+policy:
+  allow_implicit_invocation: false
