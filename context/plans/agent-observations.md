@@ -115,22 +115,22 @@ None.
 
 - `nix develop -c ./scripts/run-cli-cargo.sh fmt --manifest-path cli/Cargo.toml -- --check` -> exit 0 (no formatting diffs)
 - `nix develop -c ./scripts/run-cli-cargo.sh clippy --manifest-path cli/Cargo.toml --all-targets -- -D warnings` -> exit 0 (no warnings)
-- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml` -> exit 0 (944 + 2 + 1 tests passed, 0 failed)
-- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_observation` -> exit 0 (5 passed)
-- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_model_state` -> exit 0 (12 passed)
-- `rg -n 'agent_observations' cli/src` -> exit 0 (matches only `INSERT_AGENT_OBSERVATION_SQL` and `#[cfg(test)]` code)
-- `rg -n 'agent_observations' cli/src/services/agent_trace_export cli/src/services/sync` -> exit 1 (no match); `cli/src/services/agent_trace_sync` also has no match
-- `nix flake check` (working tree) -> exit 1 (the flake's git-filtered source leaves out the two untracked new files, so `cargo fmt` cannot resolve `mod agent_observation_tests`)
-- `nix flake check` (scratch copy of the same tree with the two new files staged) -> exit 0 (all checks passed, including `setup-schema-upgrade-check`)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml` -> exit 0 (936 + 2 + 1 tests passed, 0 failed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_observation` -> exit 0 (2 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_model_state` -> exit 0 (7 passed)
+- `rg -n 'agent_observations' cli/src` (via `nix run nixpkgs#ripgrep`) -> exit 0 (matches only `INSERT_AGENT_OBSERVATION_SQL` and `#[cfg(test)]` code)
+- `rg -n 'agent_observations' cli/src/services/agent_trace_export cli/src/services/sync cli/src/services/agent_trace_sync` -> exit 1 (no match)
+- `rg -n -i '(update|delete).*agent_observations' cli/src cli/migrations` -> exit 1 (no match)
+- `nix flake check` -> exit 0 (all checks passed; working tree clean, all files tracked)
 
 ### Success-criteria verification
 
-- [x] AC1: `agent_observations` table with the required columns under migration `009_agent_observations` -> `agent_observation_table_exists_on_fresh_database_under_migration_009` and `agent_observations_setup_upgrades_pre_009_database_and_preserves_rows` passed
-- [x] AC2: payload round-trips as tagged serde JSON -> `agent_observation_payload_round_trips_as_tagged_json` passed
-- [x] AC3: `SessionStart` (with model, model-less, bridge-inherited) and `PostModelSwitch` append the expected rows -> the matching `claude_model_state` hook tests passed
-- [x] AC4: a replay appends a second row and keeps the state row; the bridge path is unchanged -> `claude_model_state_replay_appends_second_observation_and_keeps_state_row` and `claude_model_state_bridge_inherited_state_is_not_stored_in_observation` passed
-- [x] AC5: upsert runs before append; the writes are independent and fail open -> the `upsert_is_attempted_before_observation_append`, `observation_write_failure_keeps_upsert`, and `upsert_failure_still_appends_observation` tests passed
-- [x] AC6: no update or delete path, and no export or sync reader -> the rg checks above; no `UPDATE`/`DELETE` statement targets `agent_observations` in `cli/src` or `cli/migrations`
+- [x] AC1: `agent_observations` table with the required columns under migration `009_agent_observations` -> `agent_observation_table_round_trips_tagged_json_payloads` (column and ledger checks) and `agent_observations_setup_adds_table_to_pre_009_database` passed
+- [x] AC2: payload round-trips as tagged serde JSON -> `agent_observation_table_round_trips_tagged_json_payloads` passed
+- [x] AC3: `SessionStart` (with model, model-less) and `PostModelSwitch` append the expected rows with `harness = 'claude'` and `cc_session-1` -> `claude_model_state_records_observation_and_state_and_replay_appends` and `claude_model_state_bridge_inherited_state_is_not_stored_in_observation` passed
+- [x] AC4: a replay appends a second row and keeps the state row; the bridge path is unchanged -> `claude_model_state_records_observation_and_state_and_replay_appends` and `claude_model_state_bridge_inherited_state_is_not_stored_in_observation` passed
+- [x] AC5: upsert runs before append; the writes are independent, fail open, and return empty output -> `claude_model_state_writes_are_ordered_and_fail_independently` passed (the fixture asserts empty hook output on every run)
+- [x] AC6: no update or delete path, and no export or sync reader -> the rg checks above
 
 ### Failed checks and follow-ups
 
@@ -138,6 +138,4 @@ None.
 
 ### Residual risks
 
-- `cli/migrations/agent-trace-repository/009_agent_observations.sql` and `cli/src/services/agent_trace_db/agent_observation_tests.rs` are untracked. `nix flake check` passes only after they are staged, so they must be included in the commit.
 - Existing repositories must rerun `sce setup` before hooks write again (Migration-009 ledger parity), as documented.
-

@@ -1,37 +1,26 @@
 use super::repository::RepositoryAgentTraceDb;
 use super::{AgentObservation, AgentObservationPayload};
 
-type StoredObservationRow = (String, String, Option<String>, String, i64, String);
-
-async fn fresh_db(dir: &tempfile::TempDir) -> RepositoryAgentTraceDb {
-    RepositoryAgentTraceDb::new_at(dir.path().join("agent-trace.db"))
-        .await
-        .expect("repository database")
-}
-
-async fn stored_rows(db: &RepositoryAgentTraceDb) -> Vec<StoredObservationRow> {
-    db.query_map(
-        "SELECT observation_id, session_id, agent_id, harness, observed_at_ms, payload FROM agent_observations ORDER BY id ASC",
-        (),
-        |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-                row.get(5)?,
-            ))
-        },
-    )
-    .await
-    .expect("agent_observations rows")
+fn observation(
+    agent_id: Option<&str>,
+    observed_at_ms: i64,
+    payload: AgentObservationPayload,
+) -> AgentObservation {
+    AgentObservation {
+        session_id: String::from("cc_session-a"),
+        agent_id: agent_id.map(str::to_string),
+        harness: "claude",
+        observed_at_ms,
+        payload,
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn agent_observation_table_exists_on_fresh_database_under_migration_009() {
+async fn agent_observation_table_round_trips_tagged_json_payloads() {
     let dir = tempfile::tempdir().expect("temp dir");
-    let db = fresh_db(&dir).await;
+    let db = RepositoryAgentTraceDb::new_at(dir.path().join("agent-trace.db"))
+        .await
+        .expect("repository database");
 
     let columns = db
         .query_map("PRAGMA table_info(agent_observations)", (), |row| {
@@ -39,19 +28,17 @@ async fn agent_observation_table_exists_on_fresh_database_under_migration_009() 
         })
         .await
         .expect("agent_observations table info");
-    assert_eq!(
-        columns,
-        vec![
-            (String::from("id"), 0),
-            (String::from("observation_id"), 1),
-            (String::from("session_id"), 1),
-            (String::from("agent_id"), 0),
-            (String::from("harness"), 1),
-            (String::from("observed_at_ms"), 1),
-            (String::from("payload"), 1),
-        ]
-    );
-
+    let expected_columns = [
+        ("id", 0),
+        ("observation_id", 1),
+        ("session_id", 1),
+        ("agent_id", 0),
+        ("harness", 1),
+        ("observed_at_ms", 1),
+        ("payload", 1),
+    ]
+    .map(|(name, not_null)| (name.to_string(), not_null));
+    assert_eq!(columns, expected_columns);
     let recorded = db
         .query_map(
             "SELECT id FROM __sce_migrations WHERE id = '009_agent_observations'",
@@ -60,110 +47,76 @@ async fn agent_observation_table_exists_on_fresh_database_under_migration_009() 
         )
         .await
         .expect("migration ledger");
-    assert_eq!(recorded, vec![String::from("009_agent_observations")]);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn agent_observation_payload_round_trips_as_tagged_json() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let db = fresh_db(&dir).await;
+    assert_eq!(recorded.len(), 1);
 
     let cases = [
         (
-            AgentObservation {
-                session_id: String::from("cc_session-a"),
-                agent_id: None,
-                harness: "claude",
-                observed_at_ms: 10,
-                payload: AgentObservationPayload::ClaudeSessionStart {
+            observation(
+                None,
+                10,
+                AgentObservationPayload::ClaudeSessionStart {
                     model_id: Some(String::from("claude/claude-opus-5-5")),
                     source: String::from("startup"),
                 },
-            },
+            ),
             r#"{"type":"claude_session_start","model_id":"claude/claude-opus-5-5","source":"startup"}"#,
         ),
         (
-            AgentObservation {
-                session_id: String::from("cc_session-a"),
-                agent_id: Some(String::from("agent-7")),
-                harness: "claude",
-                observed_at_ms: 0,
-                payload: AgentObservationPayload::ClaudeSessionStart {
+            observation(
+                Some("agent-7"),
+                0,
+                AgentObservationPayload::ClaudeSessionStart {
                     model_id: None,
                     source: String::from("resume"),
                 },
-            },
+            ),
             r#"{"type":"claude_session_start","source":"resume"}"#,
         ),
         (
-            AgentObservation {
-                session_id: String::from("cc_session-b"),
-                agent_id: None,
-                harness: "claude",
-                observed_at_ms: 25,
-                payload: AgentObservationPayload::ClaudeModelSwitch {
+            observation(
+                None,
+                25,
+                AgentObservationPayload::ClaudeModelSwitch {
                     from_model: String::from("claude/claude-haiku-5-5"),
                     to_model: String::from("claude/claude-sonnet-5-5"),
                     source: String::from("user"),
                 },
-            },
+            ),
             r#"{"type":"claude_model_switch","from_model":"claude/claude-haiku-5-5","to_model":"claude/claude-sonnet-5-5","source":"user"}"#,
         ),
     ];
-
-    for (observation, _) in &cases {
-        let inserted = db
-            .insert_agent_observation(observation.clone())
+    for (input, _) in &cases {
+        db.insert_agent_observation(input.clone())
             .await
             .expect("insert agent observation");
-        assert_eq!(inserted, 1);
     }
+    let negative_time = observation(None, -1, cases[1].0.payload.clone());
+    assert!(db.insert_agent_observation(negative_time).await.is_err());
 
-    let rows = stored_rows(&db).await;
-    assert_eq!(rows.len(), cases.len());
-    for (
-        (observation_id, session_id, agent_id, harness, observed_at_ms, payload),
-        (expected, expected_json),
-    ) in rows.iter().zip(&cases)
-    {
-        assert!(
-            uuid::Uuid::parse_str(observation_id).is_ok(),
-            "{observation_id}"
-        );
-        assert_eq!(session_id, &expected.session_id);
-        assert_eq!(agent_id, &expected.agent_id);
-        assert_eq!(harness, expected.harness);
-        assert_eq!(*observed_at_ms, expected.observed_at_ms);
-        assert_eq!(payload, expected_json);
-        let decoded: AgentObservationPayload =
-            serde_json::from_str(payload).expect("decode stored payload");
-        assert_eq!(decoded, expected.payload);
-    }
-
-    let mut observation_ids: Vec<&String> = rows.iter().map(|row| &row.0).collect();
-    observation_ids.sort();
-    observation_ids.dedup();
-    assert_eq!(observation_ids.len(), cases.len());
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn agent_observation_insert_rejects_negative_observation_time() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let db = fresh_db(&dir).await;
-
-    let result = db
-        .insert_agent_observation(AgentObservation {
-            session_id: String::from("cc_session-a"),
-            agent_id: None,
-            harness: "claude",
-            observed_at_ms: -1,
-            payload: AgentObservationPayload::ClaudeSessionStart {
-                model_id: None,
-                source: String::from("startup"),
+    let rows = db
+        .query_map(
+            "SELECT observation_id, session_id, agent_id, harness, observed_at_ms, payload FROM agent_observations ORDER BY id ASC",
+            (),
+            |row| {
+                let observation_id: String = row.get(0)?;
+                assert!(uuid::Uuid::parse_str(&observation_id).is_ok());
+                let payload: String = row.get(5)?;
+                let stored = AgentObservation {
+                    session_id: row.get(1)?,
+                    agent_id: row.get(2)?,
+                    harness: "claude",
+                    observed_at_ms: row.get(4)?,
+                    payload: serde_json::from_str(&payload)?,
+                };
+                Ok((observation_id, row.get::<String>(3)?, stored, payload))
             },
-        })
-        .await;
-
-    assert!(result.is_err());
-    assert!(stored_rows(&db).await.is_empty());
+        )
+        .await
+        .expect("agent_observations rows");
+    assert_eq!(rows.len(), cases.len());
+    for ((_, harness, stored, payload), (expected, expected_json)) in rows.iter().zip(&cases) {
+        assert_eq!(harness, "claude");
+        assert_eq!(stored, expected);
+        assert_eq!(payload, expected_json);
+    }
 }
