@@ -242,6 +242,10 @@ mod tests {
     const PRE_REMOVAL_REPOSITORY_ID: &str = "intersection-removal-repo";
     const PRE_REMOVAL_SOURCE_INSTANCE_ID: &str = "pre-008-source-instance";
     const PRE_REMOVAL_PATCH: &str = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n";
+    const AGENT_OBSERVATIONS_MIGRATION: &str = "009_agent_observations";
+    const AGENT_OBSERVATIONS_TABLE: &str = "agent_observations";
+    const PRE_AGENT_OBSERVATIONS_REPOSITORY_ID: &str = "agent-observations-repo";
+    const PRE_AGENT_OBSERVATIONS_SOURCE_INSTANCE_ID: &str = "pre-009-source-instance";
 
     struct Pre007RepositoryAgentTraceDbSpec;
 
@@ -274,6 +278,24 @@ mod tests {
 
         fn migrations() -> &'static [(&'static str, &'static str)] {
             migrations_before(REMOVE_INTERSECTIONS_MIGRATION)
+        }
+
+        const KIND: DatabaseKind = DatabaseKind::AgentTrace;
+    }
+
+    struct Pre009RepositoryAgentTraceDbSpec;
+
+    impl DbSpec for Pre009RepositoryAgentTraceDbSpec {
+        fn db_name() -> &'static str {
+            "pre-009 repository Agent Trace DB"
+        }
+
+        fn db_path() -> anyhow::Result<PathBuf> {
+            anyhow::bail!("pre-009 fixture uses explicit paths")
+        }
+
+        fn migrations() -> &'static [(&'static str, &'static str)] {
+            migrations_before(AGENT_OBSERVATIONS_MIGRATION)
         }
 
         const KIND: DatabaseKind = DatabaseKind::AgentTrace;
@@ -692,6 +714,84 @@ mod tests {
             .iter()
             .any(|id| id == REMOVE_INTERSECTIONS_MIGRATION));
         assert!(table_exists(&db, RETIRED_INTERSECTIONS_TABLE).await);
+    }
+
+    async fn create_pre_agent_observations_db(path: &Path) {
+        let db = TursoDb::<Pre009RepositoryAgentTraceDbSpec>::new_at(path)
+            .await
+            .expect("pre-009 database");
+        db.execute(
+            "INSERT INTO repository_metadata (id, repository_id, source_instance_id) VALUES (1, ?1, ?2)",
+            (
+                PRE_AGENT_OBSERVATIONS_REPOSITORY_ID,
+                PRE_AGENT_OBSERVATIONS_SOURCE_INSTANCE_ID,
+            ),
+        )
+        .await
+        .expect("seed metadata");
+        db.execute(
+            "INSERT INTO diff_traces (id, time_ms, session_id, patch, model_id, payload_type) VALUES (17, 1000, 'session-17', ?1, 'model-17', 'patch')",
+            (PRE_REMOVAL_PATCH,),
+        )
+        .await
+        .expect("seed diff trace");
+        assert!(!table_exists(&db, AGENT_OBSERVATIONS_TABLE).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agent_observations_setup_upgrades_pre_009_database_and_preserves_rows() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("agent-trace.db");
+        create_pre_agent_observations_db(&path).await;
+
+        for _ in 0..2 {
+            let (db, metadata) =
+                open_repository_db_concurrently_safe(&path, PRE_AGENT_OBSERVATIONS_REPOSITORY_ID)
+                    .await
+                    .expect("setup open");
+
+            assert_eq!(
+                metadata.source_instance_id,
+                PRE_AGENT_OBSERVATIONS_SOURCE_INSTANCE_ID
+            );
+            assert!(table_exists(&db, AGENT_OBSERVATIONS_TABLE).await);
+            assert!(applied_migration_ids(&db)
+                .await
+                .iter()
+                .any(|id| id == AGENT_OBSERVATIONS_MIGRATION));
+            assert_eq!(applied_migration_ids(&db).await, expected_migration_ids());
+            assert_eq!(
+                diff_trace_rows(&db).await,
+                vec![pre_removal_diff_trace_row()]
+            );
+            db.ensure_schema_ready_for_hooks()
+                .await
+                .expect("upgraded schema is hook-ready");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agent_observations_hook_runtime_refuses_pre_009_database() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("agent-trace.db");
+        create_pre_agent_observations_db(&path).await;
+
+        let Err(hook_error) =
+            open_repository_db_for_hook_runtime(&path, PRE_AGENT_OBSERVATIONS_REPOSITORY_ID).await
+        else {
+            panic!("hook runtime must not open a pre-009 database");
+        };
+        let hook_message = format!("{hook_error:#}");
+        assert!(hook_message.contains("Run 'sce setup'."), "{hook_message}");
+        assert!(
+            hook_message.contains(AGENT_OBSERVATIONS_MIGRATION),
+            "{hook_message}"
+        );
+
+        let db = RepositoryAgentTraceDb::open_existing_without_migrations_at(&path)
+            .await
+            .expect("read-only open");
+        assert!(!table_exists(&db, AGENT_OBSERVATIONS_TABLE).await);
     }
 
     #[tokio::test(flavor = "multi_thread")]

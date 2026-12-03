@@ -52,6 +52,18 @@ The `parts` migration creates:
 - `created_at TEXT NOT NULL DEFAULT (...)`
 - `updated_at TEXT NOT NULL DEFAULT (...)`
 
+Migration `009_agent_observations` creates the append-only `agent_observations` table:
+
+- `id INTEGER PRIMARY KEY`
+- `observation_id TEXT NOT NULL UNIQUE` — UUID v7 generated at write time
+- `session_id TEXT NOT NULL` — harness-prefixed session ID, for example `cc_<session_id>`
+- `agent_id TEXT` (nullable) — `NULL` for the main agent
+- `harness TEXT NOT NULL` — producing harness, for example `claude`
+- `observed_at_ms INTEGER NOT NULL CHECK (observed_at_ms >= 0)`
+- `payload TEXT NOT NULL` — serde JSON of `AgentObservationPayload` with a `type` variant tag
+
+The table has no secondary index.
+
 No foreign keys exist between `messages` and `parts`; rows may be written out of order. The data model uses natural identifiers (`session_id`, `message_id`) for joins rather than DB-level referential integrity.
 
 Lookup indexes created by the baseline migration set:
