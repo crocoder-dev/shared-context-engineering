@@ -13,7 +13,7 @@ use super::{
     insert_diff_trace_with, insert_messages_with, insert_parts_with,
     recent_diff_trace_patches_with, upsert_claude_model_state_with, AgentTraceInsert,
     ClaudeModelStateObservation, CommitTimeCutoff, DiffTraceInsert, InsertMessageInsert,
-    InsertPartInsert, RecentDiffTracePatches,
+    InsertPartInsert, ParsedDiffTracePatch,
 };
 
 const REPOSITORY_AGENT_TRACE_SCHEMA_SETUP_GUIDANCE: &str = "Run 'sce setup'.";
@@ -365,7 +365,7 @@ impl RepositoryAgentTraceDb {
         &self,
         cutoff_time_ms: i64,
         end_time_ms: i64,
-    ) -> Result<RecentDiffTracePatches> {
+    ) -> Result<Vec<ParsedDiffTracePatch>> {
         recent_diff_trace_patches_with(self, cutoff_time_ms, end_time_ms).await
     }
 
@@ -373,7 +373,7 @@ impl RepositoryAgentTraceDb {
         &self,
         lower_time_ms: i64,
         cutoff: CommitTimeCutoff,
-    ) -> Result<RecentDiffTracePatches> {
+    ) -> Result<Vec<ParsedDiffTracePatch>> {
         diff_trace_patches_before_commit_with(self, lower_time_ms, cutoff).await
     }
 

@@ -14,7 +14,6 @@
 - `upsert_claude_model_state()`: guarded latest-locally-observed register write. Strictly older observations are ignored; equal timestamps prefer `PostModelSwitch`, then use deterministic model/source lexical tie-breaks for same-kind observations, making identical replays no-ops.
 - `claude_model_state_by_session_and_agent()`: exact `(session_id, agent_id)` lookup returning the typed observation or no row; it does not broaden the scope to another agent.
 - `insert_diff_trace()`: domain-specific insert helper using parameterized SQL.
-- `RecentDiffTracePatches`: parsed recent `diff_traces` query result containing valid parsed patches plus skipped-row reports.
 - `recent_diff_trace_patches(cutoff_time_ms, end_time_ms)`: chronological `diff_traces` read helper for rows in the inclusive window `time_ms >= cutoff_time_ms AND time_ms <= end_time_ms`; parses raw patch text through `parse_patch` and skips malformed rows without failing the query.
 - `CommitTimeCutoff` / `recent_diff_trace_patches_before_commit(lower_time_ms, cutoff)`: the post-commit direct-evidence reader; same row parsing, but restricted to the commit-time cutoff (see [Recent patch reads](#recent-patch-reads)).
 - `AgentTraceInsert<'a>`: insert payload for built Agent Trace rows with `commit_id`, `commit_time_ms`, serialized `trace_json`, `agent_trace_id`, non-null `url`, required `remote_url: &'a str` (Rust-API-only; DB column stays nullable), and `commit_patch_id: Option<&'a str>` bound to the nullable `agent_traces.commit_patch_id` column in the same insert (`None` persists `NULL`). The post-commit writer passes a best-effort canonical Git patch ID for the captured commit, or `None` when it is unavailable (see [agent-trace-hooks-command-routing.md](agent-trace-hooks-command-routing.md)).
@@ -180,7 +179,7 @@ Row handling for both readers:
   - `AbsoluteOnly` — `structured` rows whose `cwd` is missing, empty, blank, non-string, or relative: absolute `file_path`s still resolve, but a relative `file_path` has no established coordinate system and is never reinterpreted as repository-relative.
 
   Such rows are still loaded (not skipped); they simply cannot contribute direct attribution for a path whose file identity cannot be established. No column was added; the origin is derived from the stored payload.
-- Malformed recent row patches (invalid unified-diff text, invalid structured JSON, unsupported payload types, or unsupported Claude structured payloads) are returned as `SkippedDiffTracePatch` records with deterministic parse-error or derivation-skip reasons; malformed historical rows do not fail the operation.
+- Malformed recent row patches (invalid unified-diff text, invalid structured JSON, unsupported payload types, or unsupported Claude structured payloads) are excluded from the returned `Vec<ParsedDiffTracePatch>` without being recorded; malformed historical rows do not fail the operation, while query and row-decoding failures still propagate.
 
 ## Export reader (read-only)
 
