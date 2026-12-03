@@ -85,7 +85,7 @@ async fn persist_with(
         prefixed_conversation_trace_session_id(CODEX_TOOL_NAME, validated.session_id);
     let message_id = format!("cx:{}:assistant", validated.turn_id);
 
-    db.insert_conversation_text_event(
+    db.insert_conversation_event(
         InsertMessageInsert {
             session_id: prefixed_session_id.clone(),
             message_id: message_id.clone(),

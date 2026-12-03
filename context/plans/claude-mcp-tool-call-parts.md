@@ -4,15 +4,15 @@
 
 `sce hooks conversation-trace` drops every Claude Code `PostToolUse` event whose `tool_name` is not `Write` or `Edit`. The drop happens in `transform_claude_post_tool_use_with` (`cli/src/services/hooks/claude_transforms.rs`), so MCP tool calls (`tool_name` starting with `mcp__`) leave no conversation part. In session `cc_674ba6d8-486a-4ac9-8f97-ad291197c0fb`, about 20 `mcp__dash0__*` calls produced no `parts` rows between the prompt and the `Stop`.
 
-This plan extends existing behavior. It adds an `mcp_tool` conversation part type with a validated JSON text contract. Each successful Claude MCP call (`PostToolUse`) and each failed one (`PostToolUseFailure`) persists one assistant `message` plus one `mcp_tool` `message.part`. The part keeps the full tool input. It truncates the response, or the error text, to a fixed byte budget and records that it did so. The control-plane session detail page in crocoder/control-plane can then render these parts as cards in later work. Today control-plane ignores part types it does not know (`RENDERABLE_SESSION_PART_TYPES` = `text|question|patch`), so syncing the new type is safe before control-plane adds support. The existing `Write`/`Edit` patch path and all other non-MCP tools are unchanged.
+This plan extends existing behavior. It adds an `mcp_tool` conversation part type with a typed JSON text contract. Each Claude MCP completion, successful (`PostToolUse`) or failed (`PostToolUseFailure`), is one conversation event: one assistant message plus one `mcp_tool` part, persisted atomically through the existing `RepositoryAgentTraceDb::insert_conversation_event` primitive (renamed from `insert_conversation_text_event`, shared with Codex) under the deterministic message ID `cc:mcp:<tool_use_id>`, so replays write nothing. The input and the response or error are each captured within a fixed byte budget, with truncation recorded. The control-plane session detail page in crocoder/control-plane can then render these parts as cards in later work. Today control-plane ignores part types it does not know (`RENDERABLE_SESSION_PART_TYPES` = `text|question|patch`), so syncing the new type is safe before control-plane adds support. The existing `Write`/`Edit` patch path and all other non-MCP tools are unchanged.
 
 ## Acceptance criteria
 
-- [x] AC1: A raw Claude `PostToolUse` event with `tool_name: "mcp__dash0__getSpans"` persists exactly one `assistant` message and one `mcp_tool` part, with a `cc_`-prefixed session ID. The part text is JSON carrying `tool_use_id`, `tool_name`, `server: "dash0"`, `tool: "getSpans"`, `status: "success"`, the unchanged `tool_input` as `input`, and the `tool_response` as `response`.
+- [x] AC1: A raw Claude `PostToolUse` event with `tool_name: "mcp__dash0__getSpans"` persists exactly one `assistant` message and one `mcp_tool` part, with a `cc_`-prefixed session ID. The part text is JSON carrying `tool_use_id`, `tool_name`, `status: "success"`, the unchanged `tool_input` as `input`, and the `tool_response` as `response`. The message ID is `cc:mcp:<tool_use_id>`.
   - Validate: `nix flake check` (`checks.cli-tests` runs the `services::hooks` conversation-trace tests for the successful MCP transform and persistence)
 - [x] AC2: A raw Claude `PostToolUseFailure` event for an `mcp__` tool persists one `assistant` message and one `mcp_tool` part with `status: "error"`, the unchanged input, and the event's error text. A `PostToolUseFailure` event for a non-MCP tool persists nothing and still returns hook success.
   - Validate: `nix flake check` (`checks.cli-tests` covering MCP and non-MCP `PostToolUseFailure` intake)
-- [x] AC3: A response (or error text) whose serialized size is over the byte budget is stored truncated at a UTF-8 boundary, with `truncated: true` and the original byte length. A response within the budget is stored unchanged as its JSON value, with `truncated: false`.
+- [x] AC3: The input and the response (or error text) are each captured independently: a payload whose serialized JSON exceeds 16 KiB is replaced by a string prefix cut at a UTF-8 boundary whose own JSON encoding fits 16 KiB, with `input_truncated`/`truncated: true` and the original serialized byte size in `input_original_bytes`/`original_bytes`. A payload within the budget is stored unchanged as its JSON value.
   - Validate: `nix flake check` (`checks.cli-tests` boundary tests: under budget, exactly at budget, over budget, and multibyte content at the cut point)
 - [x] AC4: Non-MCP `PostToolUse` events behave as before: `Write`/`Edit` still produce `patch` parts, and `Read`, `Bash`, and other built-in tools still produce zero items.
   - Validate: `nix flake check` (existing and added `checks.cli-tests` conversation-trace tests)
@@ -22,6 +22,10 @@ This plan extends existing behavior. It adds an `mcp_tool` conversation part typ
   - Validate: `nix run .#pkl-check-generated`, then inspect the generated Claude `settings.json` `PostToolUseFailure` entry
 - [x] AC7: Running a real Claude Code session that makes at least one MCP call writes `mcp_tool` rows to the repository Agent Trace DB for that session.
   - Validate: after a rebuilt `sce` and regenerated settings, run `SELECT type, count(*) FROM parts WHERE session_id = 'cc_<session>' GROUP BY type;` against `~/.local/state/sce/repos/<hash>/agent-trace.db` and confirm the `mcp_tool` count is greater than 0
+- [x] AC8: Each MCP completion is persisted atomically through `insert_conversation_event`; replaying it, or delivering the other outcome for the same `tool_use_id`, writes no rows; distinct `tool_use_id`s and the same `tool_use_id` in different sessions are separate events; a failure before the part insert rolls back the message.
+  - Validate: `nix flake check` (`conversation_trace` entry-point tests and `agent_trace_db::transaction_tests`), plus end-to-end hook replay against a repository-scoped Agent Trace DB
+- [x] AC9: The `mcp_tool` contract makes invalid outcome combinations unrepresentable (`McpToolOutcome` tagged by `status`), rejects contradictory and unknown fields on ingest, and round-trips a JSON `null` success response.
+  - Validate: `nix flake check` (`mcp_tool_part` contract tests)
 
 ### Full validation
 
@@ -55,12 +59,12 @@ Persist this field in every plan; this is durable plan state, not chat state:
 
 ## Assumptions
 
-- Part type name is `mcp_tool`. Text is a JSON object `{ tool_use_id, tool_name, server, tool, status, input, response?, error?, truncated, original_bytes }`. `status` is `success` or `error`. `response` is present on success and `error` on failure (user confirmed the name and core fields; `status`/`error`/`truncated`/`original_bytes` extend it for failures and truncation).
-- `server` and `tool` come from stripping `mcp__` and splitting the remainder at its first `__`. A name with no further `__` keeps the whole remainder as `server`, and `tool` is an empty string.
-- The byte budget is 16 KiB (16384 bytes) on the serialized response or error text, a fixed crate constant (user chose option (b)). Within budget, `response` keeps its original JSON value. Over budget, `response` becomes the serialized JSON cut at a UTF-8 char boundary and stored as a string. `input` is never truncated.
-- `tool_use_id` is required from the event, because control-plane needs it to match cards with Claude Code's OTel `tool_result` logs. An MCP event without a non-empty `session_id` or `tool_use_id` produces zero items, logged through the existing fail-open path. A missing `tool_input` is stored as `null`.
-- `PostToolUseFailure` error text comes from the event's `error` field. A missing or empty `error` is stored as an empty string and does not drop the call.
-- Each MCP call gets its own assistant `message` with a UUIDv7 `message_id` and a hook-time `generated_at_unix_ms`, matching the existing Write/Edit patch shape.
+- Part type name is `mcp_tool`. Text is the JSON object `{ tool_use_id, tool_name, input, input_truncated, input_original_bytes, status, response | error, truncated, original_bytes }`, the serde form of `McpToolPart` with a flattened `McpToolOutcome` tagged by `status` (`success` carries `response`, `error` carries `error`). `server` and `tool` are not stored. They derive from `tool_name` (strip `mcp__`, split at the first `__`), and both must be non-empty. A malformed MCP name is an invalid event that fails open.
+- The budget is 16 KiB (16384 bytes), a fixed crate constant, applied independently to `input` and to the response or error. Within budget a payload keeps its JSON value. Over budget it becomes a string prefix whose own JSON encoding fits the budget, so a part's text stays at most about 32 KiB plus identifiers regardless of JSON escaping.
+- `tool_use_id` is required, because it is both the event identity (`cc:mcp:<tool_use_id>`, scoped by the canonical `cc_` session) and the control-plane join key for Claude Code's OTel `tool_result` logs. Claude tool-use IDs are API-generated per call, including subagent calls under the parent session, so no other identity field is needed. A missing `session_id` or `tool_use_id` is an invalid event that fails open with a diagnostic. A missing `tool_input` or `tool_response` is stored as `null`.
+- `PostToolUseFailure` error text comes from the event's `error` field. A missing or non-string `error` is stored as an empty string and does not drop the call.
+- `generated_at_unix_ms` is hook time and is not part of the identity. The first persisted completion for a `tool_use_id` wins, and later deliveries, including the other outcome, write nothing.
+- MCP inputs and responses are recorded without redaction. No capture or redaction policy exists for conversation parts (prompt and assistant text are recorded verbatim too). Whether MCP payloads need redaction or opt-out before sync is an open policy decision.
 
 ## Task stack
 
@@ -106,37 +110,45 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Deviations: AC7 was exercised by running the rebuilt binary with Claude-shaped hook payloads in a setup-initialized scratch repo, not by a live interactive Claude Code session. A true end-to-end check needs the rebuilt `sce` installed and settings regenerated in a real repo.
   - Context synchronization: synced
 
+- [x] T04: `Persist Claude MCP completions atomically and simplify the mcp_tool contract` (status:done)
+  - Task ID: T04
+  - Scope: In — rename `insert_conversation_text_event` to `insert_conversation_event` (helper, operation name, Codex callers, tests) with a message/part identity check; build each Claude MCP completion as one typed message/part pair with message ID `cc:mcp:<tool_use_id>` and persist it through `insert_conversation_event`; replace `McpToolStatus` + optional fields with the tagged `McpToolOutcome`; drop the stored `server`/`tool`; capture `input` as well as the response/error under an escape-aware budget; consolidate tests. Out — migrating other conversation producers, sync batching, control-plane.
+  - Dependencies: T03
+  - Completed: 2026-12-03
+  - Files changed: `cli/src/services/agent_trace_db/{mod.rs,repository.rs,transaction_tests.rs}`, `cli/src/services/db/transaction_cancellation_tests.rs`, `cli/src/services/sync/sync.rs`, `cli/src/services/hooks/codex/{stop.rs,user_prompt_submit.rs}`, `cli/src/services/hooks/{mcp_tool_part.rs,conversation_trace.rs}`, `cli/src/services/hooks/claude_transforms.rs` (restored to `main`)
+  - Result: `persist_conversation_trace_request` (called by `run_conversation_trace_subcommand_from_payload` after the DB opens) first asks `claude_mcp_tool_event` for an MCP completion. When there is one, it calls `db.insert_conversation_event(message, part)` and reports inserted or replayed. Otherwise the unchanged batch path runs. Removed: `McpToolStatus`, `McpToolPartError`, `BoundedPayload`, `McpToolPart::{success, failure, new, parse, validate, to_part_text}`, `split_mcp_tool_name`, `bound_mcp_tool_response`/`bound_mcp_tool_error`, `transform_claude_post_tool_use_failure[_with]`, `claude_mcp_tool_items`, and the UUIDv7 MCP message IDs. The JSON `null` success response now round-trips. Serde strictness was verified by tests: `deny_unknown_fields` on the flattened, internally tagged enum rejects unknown and contradictory fields, and `deserialize_with` on `response` makes a missing response an error rather than `null`.
+  - Verify: `nix flake check` passed (8 checks, x86_64-linux); `nix run .#pkl-check-generated` passed (181 files); end-to-end hook replay passed (see Validation Report).
+  - Context impact: `context/sce/agent-trace-hooks-command-routing.md`, `context/sce/agent-trace-db.md`, `context/sce/codex-integration-runtime.md`, `context/sce/config-generation.md`, `context/context-map.md`, `context/glossary.md`.
+  - Deviations: The wire contract changed. `server`/`tool` were removed, and `input_truncated`/`input_original_bytes` were added. `original_bytes` is now the serialized JSON size for errors as well, and an oversized string payload is truncated from its raw text rather than from its serialized form. Control-plane does not consume `mcp_tool` yet.
+  - Context synchronization: synced
+
 ## Open questions
 
-- Is a single 16 KiB cap enough to keep `sce sync` uploads reasonable? A batch of 100 `mcp_tool` parts could still reach about 1.6 MB of part text. This plan keeps the fixed cap and leaves byte-aware sync batching out of scope. If control-plane rejects large ingestion bodies, the budget or the sync batching will need revisiting.
+- Sync batching is not byte-aware. One `mcp_tool` part is bounded to about 32 KiB plus identifiers, so a 100-part `sce sync` batch could reach about 3.3 MB of part text. If control-plane rejects bodies that large, sync batching (or the budget) needs revisiting.
+- MCP inputs and responses are recorded and synced without redaction, like other conversation text. A redaction or opt-out policy for MCP payloads is an unresolved product decision.
 
 ## Validation Report
 
-**Status:** validated  
-**Date:** 2026-12-02
+**Status:** validated (T04 re-validation)
+**Date:** 2026-12-03
 
 ### Commands run
 
-- `nix flake check` -> exit 0 (all checks passed on x86_64-linux; check derivations were already built for the current source, including `checks.cli-tests` with the `mcp_tool_part`, `claude_transforms` MCP, and conversation-trace MCP tests)
-- `nix run .#pkl-check-generated` -> exit 0 (ephemeral Pkl generation passed: 157 files)
-- `sqlite3 ~/.local/state/sce/repos/7866725237a8…/agent-trace.db "SELECT type, count(*) FROM parts WHERE session_id='cc_e2ec69cb-6ce4-496a-bf47-8dcb82511173' GROUP BY type;"` -> exit 0 (returned `mcp_tool|1` and `text|1` after one live `mcp__claude_ai_Claude_Docs__guide` call)
+- `nix flake check` -> exit 0 (all 8 checks on x86_64-linux, including `cli-tests`, `cli-clippy`, `cli-fmt`, `pkl-generated-check`)
+- `nix run .#pkl-check-generated` -> exit 0 (181 files)
+- End-to-end: rebuilt `cli/target/debug/sce`, scratch git repo with an isolated `XDG_STATE_HOME`, `sce setup --claude --non-interactive --hooks`, then raw hook payloads piped through the generated `.claude/hooks/run-sce-or-show-install-guidance.sh sce hooks conversation-trace` with the rebuilt binary first on `PATH`. Same success payload twice -> `messages: 1`, `mcp_tool parts: 1` (second run: "already persisted; nothing written"). A second `tool_use_id` (JSON `null` response) -> `2`/`2`. Failure payload, its replay, and a failure for the already-succeeded first `tool_use_id` -> `3`/`3`. Payload without `tool_use_id` -> "intake failed open", exit 0, counts unchanged. Stored message IDs were `cc:mcp:toolu_e2e_{1,2,3}` under session `cc_e2e`.
+- `tool_use_id` scope check: across 926 tool-use IDs in 17 local Claude sessions with subagent transcripts, the only cross-file repeat was the same API message copied into a forked subagent transcript, not a distinct call.
 
 ### Success-criteria verification
 
-- [x] AC1: successful MCP `PostToolUse` persists one assistant message and one `mcp_tool` part -> `claude_transforms::tests::mcp_post_tool_use_emits_assistant_message_and_mcp_tool_part` and `conversation_trace::tests::conversation_trace_claude_mcp_post_tool_use_persists_assistant_mcp_tool_part` in `checks.cli-tests`; `nix flake check` passed
-- [x] AC2: MCP `PostToolUseFailure` persists an `error` part; non-MCP failure persists nothing -> MCP and non-MCP failure transform and intake tests in `checks.cli-tests`; `nix flake check` passed
-- [x] AC3: truncation at a UTF-8 boundary with `truncated`/`original_bytes` -> under-, at-, over-budget and multibyte-cut `bound_response_*` / `bound_error_*` tests plus both transform truncation tests; `nix flake check` passed
-- [x] AC4: non-MCP `PostToolUse` unchanged -> `write_and_edit_still_produce_patch_parts`, `built_in_non_mutating_tools_produce_no_items`, and the existing conversation-trace suite; `nix flake check` passed
-- [x] AC5: `mcp_tool` accepted only with a valid contract; malformed items skipped while siblings persist -> `conversation_trace_mixed_batch_persists_valid_mcp_tool_and_skips_malformed` and `mcp_tool_part` parse tests; `nix flake check` passed
-- [x] AC6: generated Claude settings register `conversation-trace` on `PostToolUseFailure` -> `nix run .#pkl-check-generated` passed; inspected `.claude/settings.json`: `PostToolUseFailure` lists `sce hooks conversation-trace`, then `sce hooks claude-mutation-scope`
-- [x] AC7: a real Claude Code session with an MCP call writes `mcp_tool` rows -> with `sce` on PATH resolving to the local branch build `result-sce/bin/sce`, a live `mcp__claude_ai_Claude_Docs__guide` call in session `cc_e2ec69cb-6ce4-496a-bf47-8dcb82511173` wrote one `mcp_tool` row (`status: "success"`, `server: "claude_ai_Claude_Docs"`, `tool: "guide"`, matching `tool_use_id`)
-
-### Failed checks and follow-ups
-
-- None.
+- [x] AC1/AC2/AC8/AC9: `conversation_trace::tests::claude_mcp_completion_persists_one_atomic_replay_safe_event` (success with a `null` response, failure, exact stored text, replay and cross-outcome replay with DB row counts), `claude_mcp_event_identity_is_scoped_by_tool_use_id_and_session`, `agent_trace_db::transaction_tests::{conversation_event_replay_writes_nothing, conversation_event_failure_before_part_rolls_back_message, conversation_event_rejects_part_of_another_message}`, plus end-to-end replay
+- [x] AC3: `mcp_tool_part::tests::{capture_keeps_payloads_within_budget_and_cuts_larger_ones_at_char_boundaries, oversized_input_and_response_keep_part_text_bounded}`
+- [x] AC4: unchanged Write/Edit patch tests in `conversation_trace::tests`; `claude_invalid_mcp_events_error_and_non_mcp_tools_are_ignored_without_writes` (non-MCP `PostToolUse`/`PostToolUseFailure` write nothing)
+- [x] AC5: `mcp_tool_part::tests::part_text_validation_accepts_the_contract_and_rejects_contradictions`
+- [x] AC6: `nix run .#pkl-check-generated`; the setup-generated `.claude/settings.json` lists `conversation-trace` under `PostToolUseFailure`
+- [~] AC7: confirmed live on 2026-12-02 for the previous implementation. Not re-run live for T04, because this machine's Claude hooks resolve `sce` from the Nix profile, not the branch build. T04 was validated only by synthetic hook replay, not a live Claude session.
 
 ### Residual risks
 
-- The plan's open question stands: a 100-part `sce sync` batch of `mcp_tool` parts could approach ~1.6 MB of part text.
-- `nix flake check` covered x86_64-linux only; darwin and aarch64 systems were omitted.
-- AC7 was confirmed with the local `result-sce` build first on PATH; the npm-installed `sce` (`/home/gloria/.nvm/.../bin/sce`) does not yet contain this change.
+- `nix flake check` covered x86_64-linux only.
+- Open questions above (sync body size, MCP payload redaction policy).

@@ -1407,7 +1407,7 @@ mod contract_tests {
     async fn sync_uploads_only_three_streams_and_skips_local_diff_traces() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut db = open(&dir.path().join("agent-trace.db")).await;
-        db.insert_conversation_text_event(message("m1"), part("m1"))
+        db.insert_conversation_event(message("m1"), part("m1"))
             .await
             .expect("insert message and part");
         db.insert_agent_trace(AgentTraceInsert {

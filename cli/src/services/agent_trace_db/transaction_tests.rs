@@ -57,7 +57,7 @@ async fn write_contention_retries_whole_transaction_once_and_persists_one_pair()
     });
 
     let inserted = writer
-        .insert_conversation_text_event(message("contended"), part("contended"))
+        .insert_conversation_event(message("contended"), part("contended"))
         .await
         .unwrap();
     release.await.unwrap();
@@ -75,7 +75,7 @@ async fn write_contention_exhausts_bounded_attempts_without_persisting_rows() {
 
     holder.execute("BEGIN IMMEDIATE", ()).await.unwrap();
     let error = writer
-        .insert_conversation_text_event(message("exhausted"), part("exhausted"))
+        .insert_conversation_event(message("exhausted"), part("exhausted"))
         .await
         .unwrap_err()
         .to_string();
@@ -85,7 +85,55 @@ async fn write_contention_exhausts_bounded_attempts_without_persisting_rows() {
     assert!(error.contains("under write contention"), "{error}");
     assert_eq!(pair_counts(&writer, "exhausted").await, (0, 0));
     assert!(writer
-        .insert_conversation_text_event(message("after"), part("after"))
+        .insert_conversation_event(message("after"), part("after"))
         .await
         .unwrap());
+}
+
+#[tokio::test]
+async fn conversation_event_replay_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = open(&dir.path().join("agent-trace.db")).await;
+
+    assert!(db
+        .insert_conversation_event(message("replayed"), part("replayed"))
+        .await
+        .unwrap());
+    assert!(!db
+        .insert_conversation_event(message("replayed"), part("replayed"))
+        .await
+        .unwrap());
+
+    assert_eq!(pair_counts(&db, "replayed").await, (1, 1));
+}
+
+#[tokio::test]
+async fn conversation_event_failure_before_part_rolls_back_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = open(&dir.path().join("agent-trace.db")).await;
+
+    super::insert_conversation_event_with(&mut db, message("failed"), part("failed"), true)
+        .await
+        .unwrap_err();
+
+    assert_eq!(pair_counts(&db, "failed").await, (0, 0));
+    assert!(db
+        .insert_conversation_event(message("failed"), part("failed"))
+        .await
+        .unwrap());
+}
+
+#[tokio::test]
+async fn conversation_event_rejects_part_of_another_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = open(&dir.path().join("agent-trace.db")).await;
+
+    let error = db
+        .insert_conversation_event(message("owner"), part("other"))
+        .await
+        .unwrap_err();
+
+    assert!(error.to_string().contains("does not belong"), "{error}");
+    assert_eq!(pair_counts(&db, "owner").await, (0, 0));
+    assert_eq!(pair_counts(&db, "other").await, (0, 0));
 }

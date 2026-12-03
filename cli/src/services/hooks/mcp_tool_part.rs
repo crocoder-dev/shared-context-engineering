@@ -1,292 +1,207 @@
-use serde::{Deserialize, Serialize};
+use anyhow::{anyhow, bail, Context, Result};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-pub(crate) const MCP_TOOL_NAME_PREFIX: &str = "mcp__";
-const MCP_TOOL_NAME_SEPARATOR: &str = "__";
+use crate::services::agent_trace_db::{
+    InsertMessageInsert, InsertPartInsert, MessageRole, PartType,
+};
 
-pub(crate) const MCP_TOOL_PAYLOAD_BYTE_BUDGET: usize = 16 * 1024;
+use super::conversation_trace::{
+    conversation_trace_validation_error, required_non_empty_string_field,
+};
+use super::runtime::{prefixed_conversation_trace_session_id, CLAUDE_TOOL_NAME};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum McpToolStatus {
-    Success,
-    Error,
-}
+pub(crate) const MCP_TOOL_CAPTURE_BUDGET_BYTES: usize = 16 * 1024;
 
-/// Text contract of an `mcp_tool` conversation part.
-///
-/// `response` is present only for `success` and `error` only for `error`.
-/// When `truncated` is true, the payload field holds the serialized original cut
-/// to [`MCP_TOOL_PAYLOAD_BYTE_BUDGET`] bytes, and `original_bytes` is the
-/// serialized size before the cut.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct McpToolPart {
-    pub tool_use_id: String,
-    pub tool_name: String,
-    pub server: String,
-    pub tool: String,
-    pub status: McpToolStatus,
-    pub input: Value,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub response: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    pub truncated: bool,
-    pub original_bytes: u64,
+    tool_use_id: String,
+    tool_name: String,
+    input: Value,
+    input_truncated: bool,
+    input_original_bytes: usize,
+    #[serde(flatten)]
+    outcome: McpToolOutcome,
+    truncated: bool,
+    original_bytes: usize,
 }
 
-#[derive(Debug)]
-pub(crate) enum McpToolPartError {
-    InvalidJson(serde_json::Error),
-    EmptyToolUseId,
-    NotAnMcpToolName {
-        tool_name: String,
-    },
-    ServerToolMismatch {
-        tool_name: String,
-        server: String,
-        tool: String,
-    },
-    MissingResponse,
-    MissingError,
-    UnexpectedResponse,
-    UnexpectedError,
-    TruncatedPayloadNotString,
-}
-
-impl std::fmt::Display for McpToolPartError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::InvalidJson(error) => {
-                write!(f, "mcp_tool part text is not a valid mcp_tool JSON object: {error}")
-            }
-            Self::EmptyToolUseId => write!(f, "mcp_tool part 'tool_use_id' must be non-empty"),
-            Self::NotAnMcpToolName { tool_name } => write!(
-                f,
-                "mcp_tool part 'tool_name' '{tool_name}' must start with '{MCP_TOOL_NAME_PREFIX}'"
-            ),
-            Self::ServerToolMismatch {
-                tool_name,
-                server,
-                tool,
-            } => write!(
-                f,
-                "mcp_tool part 'server' '{server}' and 'tool' '{tool}' do not match 'tool_name' '{tool_name}'"
-            ),
-            Self::MissingResponse => {
-                write!(f, "mcp_tool part with status 'success' must carry 'response'")
-            }
-            Self::MissingError => write!(f, "mcp_tool part with status 'error' must carry 'error'"),
-            Self::UnexpectedResponse => {
-                write!(f, "mcp_tool part with status 'error' must not carry 'response'")
-            }
-            Self::UnexpectedError => {
-                write!(f, "mcp_tool part with status 'success' must not carry 'error'")
-            }
-            Self::TruncatedPayloadNotString => write!(
-                f,
-                "mcp_tool part with 'truncated' true must carry its 'response' as a string"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for McpToolPartError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::InvalidJson(error) => Some(error),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct BoundedPayload<T> {
-    pub value: T,
-    pub truncated: bool,
-    pub original_bytes: u64,
-}
-
-impl McpToolPart {
-    pub(crate) fn success(
-        tool_use_id: String,
-        tool_name: String,
-        input: Value,
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+enum McpToolOutcome {
+    Success {
+        #[serde(deserialize_with = "required_value")]
         response: Value,
-    ) -> Result<Self, McpToolPartError> {
-        let bounded = bound_mcp_tool_response(response);
-        Self::new(
-            tool_use_id,
-            tool_name,
-            McpToolStatus::Success,
-            input,
-            (Some(bounded.value), None),
-            bounded.truncated,
-            bounded.original_bytes,
-        )
-    }
-
-    pub(crate) fn failure(
-        tool_use_id: String,
-        tool_name: String,
-        input: Value,
+    },
+    Error {
         error: String,
-    ) -> Result<Self, McpToolPartError> {
-        let bounded = bound_mcp_tool_error(error);
-        Self::new(
-            tool_use_id,
-            tool_name,
-            McpToolStatus::Error,
-            input,
-            (None, Some(bounded.value)),
-            bounded.truncated,
-            bounded.original_bytes,
-        )
-    }
+    },
+}
 
-    fn new(
-        tool_use_id: String,
-        tool_name: String,
-        status: McpToolStatus,
-        input: Value,
-        (response, error): (Option<Value>, Option<String>),
-        truncated: bool,
-        original_bytes: u64,
-    ) -> Result<Self, McpToolPartError> {
-        let (server, tool) =
-            split_mcp_tool_name(&tool_name).ok_or_else(|| McpToolPartError::NotAnMcpToolName {
-                tool_name: tool_name.clone(),
-            })?;
-        let part = Self {
-            server: server.to_owned(),
-            tool: tool.to_owned(),
-            tool_use_id,
-            tool_name,
-            status,
-            input,
-            response,
-            error,
-            truncated,
-            original_bytes,
+fn required_value<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Value, D::Error> {
+    Value::deserialize(deserializer)
+}
+
+struct Captured<T> {
+    value: T,
+    truncated: bool,
+    original_bytes: usize,
+}
+
+pub(crate) fn claude_mcp_tool_event(
+    payload: &serde_json::Map<String, Value>,
+    generated_at_unix_ms: i64,
+) -> Result<Option<(InsertMessageInsert, InsertPartInsert)>> {
+    let tool_name = payload
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let event_name = payload.get("hook_event_name").and_then(Value::as_str);
+    let is_completion = matches!(event_name, Some("PostToolUse" | "PostToolUseFailure"));
+    if !is_completion || !tool_name.starts_with("mcp__") {
+        return Ok(None);
+    }
+    if !is_mcp_tool_name(tool_name) {
+        bail!(conversation_trace_validation_error(&format!(
+            "MCP tool_name '{tool_name}' must have the form 'mcp__<server>__<tool>'"
+        )));
+    }
+    let session_id = required_non_empty_string_field(
+        payload,
+        "session_id",
+        conversation_trace_validation_error,
+    )?;
+    let tool_use_id = required_non_empty_string_field(
+        payload,
+        "tool_use_id",
+        conversation_trace_validation_error,
+    )?;
+
+    let input = capture_value(payload.get("tool_input").cloned().unwrap_or_default());
+    let (outcome, truncated, original_bytes) = if event_name == Some("PostToolUse") {
+        let response = capture_value(payload.get("tool_response").cloned().unwrap_or_default());
+        let outcome = McpToolOutcome::Success {
+            response: response.value,
         };
-        part.validate()?;
-        Ok(part)
-    }
+        (outcome, response.truncated, response.original_bytes)
+    } else {
+        let error = payload
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let error = capture_text(error);
+        let outcome = McpToolOutcome::Error { error: error.value };
+        (outcome, error.truncated, error.original_bytes)
+    };
 
-    pub(crate) fn parse(text: &str) -> Result<Self, McpToolPartError> {
-        let part: Self = serde_json::from_str(text).map_err(McpToolPartError::InvalidJson)?;
-        part.validate()?;
-        Ok(part)
-    }
+    let session_id = prefixed_conversation_trace_session_id(CLAUDE_TOOL_NAME, &session_id);
+    let message_id = format!("cc:mcp:{tool_use_id}");
+    let text = serde_json::to_string(&McpToolPart {
+        tool_use_id,
+        tool_name: tool_name.to_owned(),
+        input: input.value,
+        input_truncated: input.truncated,
+        input_original_bytes: input.original_bytes,
+        outcome,
+        truncated,
+        original_bytes,
+    })
+    .context("Failed to serialize mcp_tool part.")?;
 
-    pub(crate) fn to_part_text(&self) -> Result<String, McpToolPartError> {
-        serde_json::to_string(self).map_err(McpToolPartError::InvalidJson)
-    }
-
-    fn validate(&self) -> Result<(), McpToolPartError> {
-        if self.tool_use_id.trim().is_empty() {
-            return Err(McpToolPartError::EmptyToolUseId);
-        }
-
-        let (server, tool) = split_mcp_tool_name(&self.tool_name).ok_or_else(|| {
-            McpToolPartError::NotAnMcpToolName {
-                tool_name: self.tool_name.clone(),
-            }
-        })?;
-        if server != self.server || tool != self.tool {
-            return Err(McpToolPartError::ServerToolMismatch {
-                tool_name: self.tool_name.clone(),
-                server: self.server.clone(),
-                tool: self.tool.clone(),
-            });
-        }
-
-        match self.status {
-            McpToolStatus::Success => {
-                if self.error.is_some() {
-                    return Err(McpToolPartError::UnexpectedError);
-                }
-                let response = self
-                    .response
-                    .as_ref()
-                    .ok_or(McpToolPartError::MissingResponse)?;
-                if self.truncated && !response.is_string() {
-                    return Err(McpToolPartError::TruncatedPayloadNotString);
-                }
-            }
-            McpToolStatus::Error => {
-                if self.response.is_some() {
-                    return Err(McpToolPartError::UnexpectedResponse);
-                }
-                if self.error.is_none() {
-                    return Err(McpToolPartError::MissingError);
-                }
-            }
-        }
-
-        Ok(())
-    }
+    Ok(Some((
+        InsertMessageInsert {
+            session_id: session_id.clone(),
+            message_id: message_id.clone(),
+            role: MessageRole::Assistant,
+            generated_at_unix_ms,
+        },
+        InsertPartInsert {
+            part_type: PartType::McpTool,
+            text,
+            session_id,
+            message_id,
+            generated_at_unix_ms,
+        },
+    )))
 }
 
-/// Splits `mcp__<server>__<tool>` at the first `__` after the prefix.
-///
-/// A name without a further `__` keeps the whole remainder as the server and
-/// an empty tool. Returns `None` for names without the `mcp__` prefix.
-pub(crate) fn split_mcp_tool_name(tool_name: &str) -> Option<(&str, &str)> {
-    let remainder = tool_name.strip_prefix(MCP_TOOL_NAME_PREFIX)?;
-    Some(
-        remainder
-            .split_once(MCP_TOOL_NAME_SEPARATOR)
-            .unwrap_or((remainder, "")),
-    )
+pub(crate) fn validate_mcp_tool_part_text(text: &str) -> Result<()> {
+    let invalid = |detail: String| {
+        anyhow!(conversation_trace_validation_error(&format!(
+            "field 'text' for mcp_tool part does not match the mcp_tool contract: {detail}"
+        )))
+    };
+    let part: McpToolPart =
+        serde_json::from_str(text).map_err(|error| invalid(error.to_string()))?;
+    if part.tool_use_id.trim().is_empty() {
+        return Err(invalid("'tool_use_id' must be non-empty".to_owned()));
+    }
+    if !is_mcp_tool_name(&part.tool_name) {
+        return Err(invalid(
+            "'tool_name' must have the form 'mcp__<server>__<tool>'".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
-pub(crate) fn bound_mcp_tool_response(response: Value) -> BoundedPayload<Value> {
-    let serialized = response.to_string();
-    let original_bytes = byte_count(&serialized);
-    if serialized.len() <= MCP_TOOL_PAYLOAD_BYTE_BUDGET {
-        return BoundedPayload {
-            value: response,
+fn is_mcp_tool_name(tool_name: &str) -> bool {
+    tool_name
+        .strip_prefix("mcp__")
+        .and_then(|name| name.split_once("__"))
+        .is_some_and(|(server, tool)| !server.is_empty() && !tool.is_empty())
+}
+
+fn capture_value(value: Value) -> Captured<Value> {
+    if let Value::String(text) = value {
+        let captured = capture_text(&text);
+        return Captured {
+            value: Value::String(captured.value),
+            truncated: captured.truncated,
+            original_bytes: captured.original_bytes,
+        };
+    }
+    let serialized = value.to_string();
+    let original_bytes = serialized.len();
+    if original_bytes <= MCP_TOOL_CAPTURE_BUDGET_BYTES {
+        return Captured {
+            value,
             truncated: false,
             original_bytes,
         };
     }
-
-    BoundedPayload {
-        value: Value::String(prefix_within_byte_budget(&serialized).to_owned()),
+    Captured {
+        value: Value::String(json_string_prefix(&serialized).to_owned()),
         truncated: true,
         original_bytes,
     }
 }
 
-pub(crate) fn bound_mcp_tool_error(error: String) -> BoundedPayload<String> {
-    let original_bytes = byte_count(&error);
-    if error.len() <= MCP_TOOL_PAYLOAD_BYTE_BUDGET {
-        return BoundedPayload {
-            value: error,
-            truncated: false,
-            original_bytes,
-        };
-    }
-
-    BoundedPayload {
-        value: prefix_within_byte_budget(&error).to_owned(),
-        truncated: true,
-        original_bytes,
+fn capture_text(text: &str) -> Captured<String> {
+    let prefix = json_string_prefix(text);
+    Captured {
+        value: prefix.to_owned(),
+        truncated: prefix.len() < text.len(),
+        original_bytes: 2 + text.chars().map(json_escaped_len).sum::<usize>(),
     }
 }
 
-fn prefix_within_byte_budget(text: &str) -> &str {
-    let mut end = MCP_TOOL_PAYLOAD_BYTE_BUDGET.min(text.len());
-    while !text.is_char_boundary(end) {
-        end -= 1;
+fn json_string_prefix(text: &str) -> &str {
+    let mut encoded = 2;
+    for (index, character) in text.char_indices() {
+        encoded += json_escaped_len(character);
+        if encoded > MCP_TOOL_CAPTURE_BUDGET_BYTES {
+            return &text[..index];
+        }
     }
-    &text[..end]
+    text
 }
 
-fn byte_count(text: &str) -> u64 {
-    u64::try_from(text.len()).unwrap_or(u64::MAX)
+fn json_escaped_len(character: char) -> usize {
+    match character {
+        '"' | '\\' | '\u{08}' | '\u{0C}' | '\n' | '\r' | '\t' => 2,
+        '\u{00}'..='\u{1F}' => 6,
+        _ => character.len_utf8(),
+    }
 }
 
 #[cfg(test)]
@@ -294,254 +209,118 @@ mod tests {
     use serde_json::{json, Value};
 
     use super::{
-        bound_mcp_tool_error, bound_mcp_tool_response, split_mcp_tool_name, McpToolPart,
-        McpToolPartError, McpToolStatus, MCP_TOOL_PAYLOAD_BYTE_BUDGET,
+        capture_text, capture_value, claude_mcp_tool_event, validate_mcp_tool_part_text,
+        MCP_TOOL_CAPTURE_BUDGET_BYTES,
     };
 
-    fn json_string_of_serialized_len(len: usize) -> Value {
-        Value::String("a".repeat(len - 2))
-    }
+    const BUDGET: usize = MCP_TOOL_CAPTURE_BUDGET_BYTES;
+
+    type Edit = fn(&mut serde_json::Map<String, Value>);
 
     #[test]
-    fn split_mcp_tool_name_splits_server_and_tool() {
+    fn capture_keeps_payloads_within_budget_and_cuts_larger_ones_at_char_boundaries() {
+        let at_budget = Value::String("a".repeat(BUDGET - 2));
+        let captured = capture_value(at_budget.clone());
         assert_eq!(
-            split_mcp_tool_name("mcp__dash0__getSpans"),
-            Some(("dash0", "getSpans"))
+            (captured.value, captured.truncated, captured.original_bytes),
+            (at_budget, false, BUDGET)
         );
+
+        for text in [
+            format!("{}é", "a".repeat(BUDGET - 3)),
+            "€".repeat(BUDGET),
+            "\"".repeat(BUDGET),
+            "\u{01}".repeat(BUDGET),
+        ] {
+            let captured = capture_text(&text);
+            assert!(captured.truncated);
+            assert_eq!(
+                captured.original_bytes,
+                Value::from(text.as_str()).to_string().len()
+            );
+            assert!(text.starts_with(&captured.value));
+            assert!(Value::from(captured.value).to_string().len() <= BUDGET);
+        }
+
+        let object = json!({"blob": "\"€\n".repeat(BUDGET)});
+        let captured = capture_value(object.clone());
+        assert!(captured.truncated);
+        assert_eq!(captured.original_bytes, object.to_string().len());
+        assert!(object
+            .to_string()
+            .starts_with(captured.value.as_str().unwrap()));
+        assert!(captured.value.to_string().len() <= BUDGET);
     }
 
     #[test]
-    fn split_mcp_tool_name_splits_at_first_separator_only() {
-        assert_eq!(
-            split_mcp_tool_name("mcp__claude_ai_Claude_Docs__batch__v2"),
-            Some(("claude_ai_Claude_Docs", "batch__v2"))
-        );
-    }
-
-    #[test]
-    fn split_mcp_tool_name_without_tool_keeps_remainder_as_server() {
-        assert_eq!(split_mcp_tool_name("mcp__dash0"), Some(("dash0", "")));
-    }
-
-    #[test]
-    fn split_mcp_tool_name_rejects_non_mcp_names() {
-        assert_eq!(split_mcp_tool_name("Write"), None);
-        assert_eq!(split_mcp_tool_name("mcp_dash0__getSpans"), None);
-    }
-
-    #[test]
-    fn bound_response_under_budget_keeps_original_value() {
-        let response = json!({"spans": [1, 2, 3]});
-        let bounded = bound_mcp_tool_response(response.clone());
-        assert_eq!(bounded.value, response);
-        assert!(!bounded.truncated);
-        assert_eq!(bounded.original_bytes, 17);
-    }
-
-    #[test]
-    fn bound_response_exactly_at_budget_keeps_original_value() {
-        let response = json_string_of_serialized_len(MCP_TOOL_PAYLOAD_BYTE_BUDGET);
-        let bounded = bound_mcp_tool_response(response.clone());
-        assert_eq!(bounded.value, response);
-        assert!(!bounded.truncated);
-        assert_eq!(bounded.original_bytes, 16_384);
-    }
-
-    #[test]
-    fn bound_response_over_budget_stores_cut_serialized_string() {
-        let response = json_string_of_serialized_len(MCP_TOOL_PAYLOAD_BYTE_BUDGET + 1);
-        let serialized = response.to_string();
-        let bounded = bound_mcp_tool_response(response);
-        assert!(bounded.truncated);
-        assert_eq!(bounded.original_bytes, 16_385);
-        let Value::String(stored) = bounded.value else {
-            panic!("truncated response must be stored as a string");
-        };
-        assert_eq!(stored.len(), MCP_TOOL_PAYLOAD_BYTE_BUDGET);
-        assert_eq!(stored, serialized[..MCP_TOOL_PAYLOAD_BYTE_BUDGET]);
-    }
-
-    #[test]
-    fn bound_error_cuts_multibyte_text_at_char_boundary() {
-        let error = format!("{}é", "a".repeat(MCP_TOOL_PAYLOAD_BYTE_BUDGET - 1));
-        assert_eq!(error.len(), MCP_TOOL_PAYLOAD_BYTE_BUDGET + 1);
-
-        let bounded = bound_mcp_tool_error(error);
-
-        assert!(bounded.truncated);
-        assert_eq!(bounded.original_bytes, 16_385);
-        assert_eq!(bounded.value.len(), MCP_TOOL_PAYLOAD_BYTE_BUDGET - 1);
-        assert!(bounded.value.chars().all(|character| character == 'a'));
-    }
-
-    #[test]
-    fn bound_response_cuts_multibyte_serialization_at_char_boundary() {
-        let response = Value::String(format!("{}€", "a".repeat(MCP_TOOL_PAYLOAD_BYTE_BUDGET - 2)));
-        let bounded = bound_mcp_tool_response(response);
-
-        assert!(bounded.truncated);
-        let Value::String(stored) = bounded.value else {
-            panic!("truncated response must be stored as a string");
-        };
-        assert_eq!(stored.len(), MCP_TOOL_PAYLOAD_BYTE_BUDGET - 1);
-        assert!(!stored.contains('€'));
-    }
-
-    #[test]
-    fn bound_error_within_budget_is_unchanged() {
-        let bounded = bound_mcp_tool_error(String::from("upstream timeout"));
-        assert_eq!(bounded.value, "upstream timeout");
-        assert!(!bounded.truncated);
-        assert_eq!(bounded.original_bytes, 16);
-    }
-
-    #[test]
-    fn success_part_round_trips_through_parse() {
-        let part = McpToolPart::success(
-            String::from("toolu_1"),
-            String::from("mcp__dash0__getSpans"),
-            json!({"service": "api"}),
-            json!({"spans": []}),
-        )
-        .expect("valid success part");
-
-        assert_eq!(part.server, "dash0");
-        assert_eq!(part.tool, "getSpans");
-        assert_eq!(part.status, McpToolStatus::Success);
-
-        let text = part.to_part_text().expect("serializes");
-        let value: Value = serde_json::from_str(&text).expect("JSON");
-        assert!(value.get("error").is_none());
-        assert_eq!(value["status"], "success");
-        assert_eq!(McpToolPart::parse(&text).expect("parses"), part);
-    }
-
-    #[test]
-    fn failure_part_carries_error_and_no_response() {
-        let part = McpToolPart::failure(
-            String::from("toolu_2"),
-            String::from("mcp__dash0__getSpans"),
-            Value::Null,
-            String::new(),
-        )
-        .expect("valid failure part");
-
-        let value: Value =
-            serde_json::from_str(&part.to_part_text().expect("serializes")).expect("JSON");
-        assert_eq!(value["status"], "error");
-        assert_eq!(value["error"], "");
-        assert!(value.get("response").is_none());
-    }
-
-    #[test]
-    fn constructors_reject_non_mcp_tool_names() {
-        let error = McpToolPart::success(
-            String::from("toolu_3"),
-            String::from("Read"),
-            Value::Null,
-            Value::Null,
-        )
-        .expect_err("non-MCP name");
-        assert!(matches!(error, McpToolPartError::NotAnMcpToolName { .. }));
-    }
-
-    fn valid_text() -> Value {
-        json!({
+    fn oversized_input_and_response_keep_part_text_bounded() {
+        let payload = json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "s",
             "tool_use_id": "toolu_1",
             "tool_name": "mcp__dash0__getSpans",
-            "server": "dash0",
-            "tool": "getSpans",
+            "tool_input": {"query": "\"".repeat(4 * BUDGET)},
+            "tool_response": "\u{01}".repeat(4 * BUDGET),
+        });
+
+        let (_, part) = claude_mcp_tool_event(payload.as_object().unwrap(), 1)
+            .unwrap()
+            .unwrap();
+
+        let text: Value = serde_json::from_str(&part.text).unwrap();
+        assert_eq!(text["input_truncated"], true);
+        assert_eq!(text["truncated"], true);
+        assert!(part.text.len() <= 2 * BUDGET + 512, "{}", part.text.len());
+        validate_mcp_tool_part_text(&part.text).unwrap();
+    }
+
+    #[test]
+    fn part_text_validation_accepts_the_contract_and_rejects_contradictions() {
+        let valid = json!({
+            "tool_use_id": "toolu_1",
+            "tool_name": "mcp__dash0__getSpans",
+            "input": {},
+            "input_truncated": false,
+            "input_original_bytes": 2,
             "status": "success",
-            "input": {"service": "api"},
-            "response": {"spans": []},
+            "response": null,
             "truncated": false,
-            "original_bytes": 12
-        })
-    }
+            "original_bytes": 4
+        });
+        validate_mcp_tool_part_text(&valid.to_string()).unwrap();
 
-    fn parse_with(edit: impl FnOnce(&mut serde_json::Map<String, Value>)) -> McpToolPartError {
-        let mut value = valid_text();
-        edit(value.as_object_mut().expect("object"));
-        McpToolPart::parse(&value.to_string()).expect_err("malformed mcp_tool text")
-    }
-
-    #[test]
-    fn parse_accepts_valid_text() {
-        assert!(McpToolPart::parse(&valid_text().to_string()).is_ok());
-    }
-
-    #[test]
-    fn parse_rejects_malformed_text() {
-        assert!(matches!(
-            McpToolPart::parse("not json"),
-            Err(McpToolPartError::InvalidJson(_))
-        ));
-        assert!(matches!(
-            parse_with(|object| {
-                object.remove("tool_use_id");
+        let cases: [(&str, Edit); 7] = [
+            ("success with error", |part| {
+                part.insert("error".into(), "boom".into());
             }),
-            McpToolPartError::InvalidJson(_)
-        ));
-        assert!(matches!(
-            parse_with(|object| {
-                object.insert("extra".into(), Value::Bool(true));
+            ("success without response", |part| {
+                part.remove("response");
             }),
-            McpToolPartError::InvalidJson(_)
-        ));
-        assert!(matches!(
-            parse_with(|object| {
-                object.insert("status".into(), "pending".into());
+            ("error with response", |part| {
+                part.insert("status".into(), "error".into());
+                part.insert("error".into(), "boom".into());
             }),
-            McpToolPartError::InvalidJson(_)
-        ));
-        assert!(matches!(
-            parse_with(|object| {
-                object.insert("tool_use_id".into(), " ".into());
+            ("error without error", |part| {
+                part.insert("status".into(), "error".into());
+                part.remove("response");
             }),
-            McpToolPartError::EmptyToolUseId
-        ));
-        assert!(matches!(
-            parse_with(|object| {
-                object.insert("tool_name".into(), "Bash".into());
+            ("unknown field", |part| {
+                part.insert("server".into(), "dash0".into());
             }),
-            McpToolPartError::NotAnMcpToolName { .. }
-        ));
-        assert!(matches!(
-            parse_with(|object| {
-                object.insert("server".into(), "other".into());
+            ("malformed tool name", |part| {
+                part.insert("tool_name".into(), "mcp__dash0".into());
             }),
-            McpToolPartError::ServerToolMismatch { .. }
-        ));
-        assert!(matches!(
-            parse_with(|object| {
-                object.remove("response");
+            ("empty tool_use_id", |part| {
+                part.insert("tool_use_id".into(), " ".into());
             }),
-            McpToolPartError::MissingResponse
-        ));
-        assert!(matches!(
-            parse_with(|object| {
-                object.insert("error".into(), "boom".into());
-            }),
-            McpToolPartError::UnexpectedError
-        ));
-        assert!(matches!(
-            parse_with(|object| {
-                object.insert("status".into(), "error".into());
-            }),
-            McpToolPartError::UnexpectedResponse
-        ));
-        assert!(matches!(
-            parse_with(|object| {
-                object.insert("status".into(), "error".into());
-                object.remove("response");
-            }),
-            McpToolPartError::MissingError
-        ));
-        assert!(matches!(
-            parse_with(|object| {
-                object.insert("truncated".into(), Value::Bool(true));
-            }),
-            McpToolPartError::TruncatedPayloadNotString
-        ));
+        ];
+        for (case, edit) in cases {
+            let mut part = valid.clone();
+            edit(part.as_object_mut().unwrap());
+            assert!(
+                validate_mcp_tool_part_text(&part.to_string()).is_err(),
+                "{case} must be rejected"
+            );
+        }
     }
 }

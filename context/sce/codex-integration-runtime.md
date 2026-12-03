@@ -134,7 +134,7 @@ capture" below for the other two). Both follow the same shape:
 - `UserPromptSubmit` persists one `role = "user"` row with a `part_type = "text"`
   part (`text = prompt`); `Stop` persists one `role = "assistant"` row with a
   `part_type = "text"` part (`text = last_assistant_message`). Both call
-  `RepositoryAgentTraceDb::insert_conversation_text_event`, which runs the
+  `RepositoryAgentTraceDb::insert_conversation_event`, which runs the
   existence check plus both inserts inside one `BEGIN IMMEDIATE` transaction
   (`TursoDb::execute_transactional_insert_pair_if_absent` in
   `cli/src/services/db/mod.rs`): a replayed or concurrent duplicate delivery is
@@ -142,8 +142,9 @@ capture" below for the other two). Both follow the same shape:
   parent message row that the plain `messages` table's own `ON CONFLICT
   (session_id, message_id) DO NOTHING` constraint alone would guarantee. This
   is one shared transactional primitive for both arms, not a Codex-specific DB
-  adapter; OpenCode/Claude/Pi's conversation-trace writers still use the
-  separate `insert_messages`/`insert_parts` calls unchanged.
+  adapter; Claude MCP tool completions use the same primitive, while
+  OpenCode/Pi batches and the other Claude conversation-trace events still use
+  the separate `insert_messages`/`insert_parts` calls unchanged.
 - The DB is opened per invocation through the same
   `open_agent_trace_db_for_hook_runtime` repository-storage resolution the
   other hook intakes use.
