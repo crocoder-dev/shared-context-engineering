@@ -1,248 +1,207 @@
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Result};
-use serde_json::{json, Value};
+use serde::Serialize;
+use serde_json::{Map, Value};
 
+use crate::services::agent_trace_db::{
+    InsertMessageInsert, InsertPartInsert, MessageRole, PartType,
+};
 use crate::services::patch::{ParsedPatch, PatchAttribution};
 use crate::services::structured_patch::{build_claude_post_tool_use_patch, PatchBuildResult};
 
 use super::claude_model_resolver::ClaudeModelEvidence;
 use super::conversation_trace::{
     conversation_trace_validation_error, non_empty_string, required_non_empty_string_field,
-    CONVERSATION_TRACE_MESSAGE_PART_UPDATED, CONVERSATION_TRACE_MESSAGE_UPDATED,
 };
 use super::diff_trace::extract_direct_claude_model_id;
-use super::runtime::{
-    current_unix_time_ms, prefixed_conversation_trace_session_id, CLAUDE_TOOL_NAME,
-};
+use super::runtime::{prefixed_conversation_trace_session_id, CLAUDE_TOOL_NAME};
+use super::tool_call_part::{claude_mcp_tool_event, claude_tool_failure_event};
 
-pub(crate) fn transform_claude_user_prompt_submit(
-    payload: &serde_json::Map<String, Value>,
-) -> Result<Vec<Value>> {
-    transform_claude_user_prompt_submit_with(
-        payload,
-        || {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default();
-            let ts = uuid::Timestamp::from_unix(uuid::NoContext, now.as_secs(), now.subsec_nanos());
-            uuid::Uuid::new_v7(ts)
-        },
-        || current_unix_time_ms().unwrap_or(0),
-    )
+/// One Claude conversation event: a message and its single part, sharing the
+/// canonical session ID, message ID, and generation timestamp.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct ConversationEvent {
+    message: InsertMessageInsert,
+    part: InsertPartInsert,
 }
 
-pub(crate) fn transform_claude_user_prompt_submit_with<G, T>(
-    payload: &serde_json::Map<String, Value>,
-    generate_message_id: G,
-    generate_timestamp_ms: T,
-) -> Result<Vec<Value>>
-where
-    G: FnOnce() -> uuid::Uuid,
-    T: FnOnce() -> i64,
-{
-    let event_name = required_non_empty_string_field(
-        payload,
-        "hook_event_name",
-        conversation_trace_validation_error,
-    )?;
-
-    if event_name != "UserPromptSubmit" {
-        let raw_content = serde_json::to_string(payload).unwrap_or_default();
-        bail!(conversation_trace_validation_error(&format!(
-            "unsupported Claude hook event '{event_name}': only 'UserPromptSubmit' is supported. Raw event: {raw_content}"
-        )));
-    }
-
-    let session_id = required_non_empty_string_field(
-        payload,
-        "session_id",
-        conversation_trace_validation_error,
-    )?;
-    let prompt =
-        required_non_empty_string_field(payload, "prompt", conversation_trace_validation_error)?;
-
-    let message_id = generate_message_id().to_string();
-    let generated_at_unix_ms = generate_timestamp_ms();
-
-    Ok(vec![
-        json!({
-            "type": CONVERSATION_TRACE_MESSAGE_UPDATED,
-            "session_id": session_id,
-            "message_id": message_id,
-            "role": "user",
-            "generated_at_unix_ms": generated_at_unix_ms,
-        }),
-        json!({
-            "type": CONVERSATION_TRACE_MESSAGE_PART_UPDATED,
-            "session_id": session_id,
-            "message_id": message_id,
-            "part_type": "text",
-            "text": prompt,
-            "generated_at_unix_ms": generated_at_unix_ms,
-        }),
-    ])
-}
-
-pub(crate) fn transform_claude_stop(
-    payload: &serde_json::Map<String, Value>,
-) -> Result<Vec<Value>> {
-    transform_claude_stop_with(
-        payload,
-        || {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default();
-            let ts = uuid::Timestamp::from_unix(uuid::NoContext, now.as_secs(), now.subsec_nanos());
-            uuid::Uuid::new_v7(ts)
-        },
-        || current_unix_time_ms().unwrap_or(0),
-    )
-}
-
-pub(crate) fn transform_claude_stop_with<G, T>(
-    payload: &serde_json::Map<String, Value>,
-    generate_message_id: G,
-    generate_timestamp_ms: T,
-) -> Result<Vec<Value>>
-where
-    G: FnOnce() -> uuid::Uuid,
-    T: FnOnce() -> i64,
-{
-    let event_name = required_non_empty_string_field(
-        payload,
-        "hook_event_name",
-        conversation_trace_validation_error,
-    )?;
-
-    if event_name != "Stop" {
-        let raw_content = serde_json::to_string(payload).unwrap_or_default();
-        bail!(conversation_trace_validation_error(&format!(
-            "unsupported Claude hook event '{event_name}': only 'Stop' is supported. Raw event: {raw_content}"
-        )));
-    }
-
-    let session_id = required_non_empty_string_field(
-        payload,
-        "session_id",
-        conversation_trace_validation_error,
-    )?;
-    let last_assistant_message = required_non_empty_string_field(
-        payload,
-        "last_assistant_message",
-        conversation_trace_validation_error,
-    )?;
-
-    let message_id = generate_message_id().to_string();
-    let generated_at_unix_ms = generate_timestamp_ms();
-
-    Ok(vec![
-        json!({
-            "type": CONVERSATION_TRACE_MESSAGE_UPDATED,
-            "session_id": session_id,
-            "message_id": message_id,
-            "role": "assistant",
-            "generated_at_unix_ms": generated_at_unix_ms,
-        }),
-        json!({
-            "type": CONVERSATION_TRACE_MESSAGE_PART_UPDATED,
-            "session_id": session_id,
-            "message_id": message_id,
-            "part_type": "text",
-            "text": last_assistant_message,
-            "generated_at_unix_ms": generated_at_unix_ms,
-        }),
-    ])
-}
-pub(crate) fn transform_claude_post_tool_use(
-    payload: &serde_json::Map<String, Value>,
-    enrichment: ClaudePatchEnrichment,
-) -> Result<Vec<Value>> {
-    transform_claude_post_tool_use_with(
-        payload,
-        enrichment,
-        || {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default();
-            let ts = uuid::Timestamp::from_unix(uuid::NoContext, now.as_secs(), now.subsec_nanos());
-            uuid::Uuid::new_v7(ts)
-        },
-        || current_unix_time_ms().unwrap_or(0),
-    )
-}
-
-pub(crate) fn transform_claude_post_tool_use_with<G, T>(
-    payload: &serde_json::Map<String, Value>,
-    enrichment: ClaudePatchEnrichment,
-    generate_message_id: G,
-    generate_timestamp_ms: T,
-) -> Result<Vec<Value>>
-where
-    G: FnOnce() -> uuid::Uuid,
-    T: FnOnce() -> i64,
-{
-    let event_name = required_non_empty_string_field(
-        payload,
-        "hook_event_name",
-        conversation_trace_validation_error,
-    )?;
-
-    if event_name != "PostToolUse" {
-        let raw_content = serde_json::to_string(payload).unwrap_or_default();
-        bail!(conversation_trace_validation_error(&format!(
-            "unsupported Claude hook event '{event_name}': only 'PostToolUse' is supported. Raw event: {raw_content}"
-        )));
-    }
-
-    let tool_name = payload
-        .get("tool_name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    if tool_name != "Write" && tool_name != "Edit" {
-        return Ok(vec![]);
-    }
-
-    let session_id = required_non_empty_string_field(
-        payload,
-        "session_id",
-        conversation_trace_validation_error,
-    )?;
-
-    let message_id = generate_message_id().to_string();
-    let generated_at_unix_ms = generate_timestamp_ms();
-
-    match build_claude_post_tool_use_patch(payload) {
-        PatchBuildResult::Built(mut parsed_patch) => {
-            attribute_claude_patch(
-                &mut parsed_patch,
-                &prefixed_conversation_trace_session_id(CLAUDE_TOOL_NAME, &session_id),
-                enrichment,
-            );
-            let text = serde_json::to_string(&parsed_patch)?;
-            let items = vec![
-                json!({
-                    "type": CONVERSATION_TRACE_MESSAGE_UPDATED,
-                    "session_id": session_id,
-                    "message_id": message_id,
-                    "role": "assistant",
-                    "generated_at_unix_ms": generated_at_unix_ms,
-                }),
-                json!({
-                    "type": CONVERSATION_TRACE_MESSAGE_PART_UPDATED,
-                    "session_id": session_id,
-                    "message_id": message_id,
-                    "part_type": "patch",
-                    "text": text,
-                    "generated_at_unix_ms": generated_at_unix_ms,
-                }),
-            ];
-            Ok(items)
+impl ConversationEvent {
+    /// `claude_session_id` is the raw Claude session ID; it is stored under the
+    /// canonical `cc_` session prefix.
+    pub(super) fn new(
+        claude_session_id: &str,
+        message_id: String,
+        role: MessageRole,
+        part_type: PartType,
+        text: String,
+        generated_at_unix_ms: i64,
+    ) -> Self {
+        let session_id =
+            prefixed_conversation_trace_session_id(CLAUDE_TOOL_NAME, claude_session_id);
+        Self {
+            message: InsertMessageInsert {
+                session_id: session_id.clone(),
+                message_id: message_id.clone(),
+                role,
+                generated_at_unix_ms,
+            },
+            part: InsertPartInsert {
+                part_type,
+                text,
+                session_id,
+                message_id,
+                generated_at_unix_ms,
+            },
         }
-        PatchBuildResult::Skipped(_) => Ok(vec![]),
+    }
+
+    pub(crate) fn into_inserts(self) -> (InsertMessageInsert, InsertPartInsert) {
+        (self.message, self.part)
     }
 }
+
+/// Transforms one raw Claude hook event into at most one conversation event.
+///
+/// `Ok(None)` means the event is supported but produces no conversation
+/// records (a successful non-captured tool, or a skipped patch).
+pub(crate) fn transform_claude_event(
+    payload: &Map<String, Value>,
+    enrichment: ClaudePatchEnrichment,
+    generated_at_unix_ms: i64,
+) -> Result<Option<ConversationEvent>> {
+    let event_name = required_non_empty_string_field(
+        payload,
+        "hook_event_name",
+        conversation_trace_validation_error,
+    )?;
+    let tool_name = non_empty_string(payload.get("tool_name"));
+
+    match (event_name.as_str(), tool_name) {
+        ("UserPromptSubmit", _) => {
+            text_event(payload, "prompt", MessageRole::User, generated_at_unix_ms).map(Some)
+        }
+        ("Stop", _) => text_event(
+            payload,
+            "last_assistant_message",
+            MessageRole::Assistant,
+            generated_at_unix_ms,
+        )
+        .map(Some),
+        ("PostToolUse", Some("Write" | "Edit")) => {
+            patch_event(payload, enrichment, generated_at_unix_ms)
+        }
+        ("StopFailure", _) => turn_failure_event(payload, generated_at_unix_ms).map(Some),
+        ("PostToolUse" | "PostToolUseFailure", Some(tool_name)) if tool_name.starts_with("mcp__") => {
+            let succeeded = event_name == "PostToolUse";
+            claude_mcp_tool_event(payload, succeeded, tool_name, generated_at_unix_ms).map(Some)
+        }
+        ("PostToolUseFailure", Some(tool_name)) => {
+            claude_tool_failure_event(payload, tool_name, generated_at_unix_ms).map(Some)
+        }
+        ("PostToolUseFailure", None) => bail!(conversation_trace_validation_error(
+            "field 'tool_name' must be a non-empty string"
+        )),
+        ("PostToolUse", _) => Ok(None),
+        _ => bail!(conversation_trace_validation_error(&format!(
+            "unsupported Claude hook event '{event_name}': supported events are 'UserPromptSubmit', 'Stop', 'StopFailure', 'PostToolUse' and 'PostToolUseFailure'"
+        ))),
+    }
+}
+
+#[derive(Serialize)]
+struct TurnFailurePart<'a> {
+    error: &'a str,
+    error_details: Option<&'a str>,
+    message: Option<&'a str>,
+}
+
+fn turn_failure_event(
+    payload: &Map<String, Value>,
+    generated_at_unix_ms: i64,
+) -> Result<ConversationEvent> {
+    let session_id = required_non_empty_string_field(
+        payload,
+        "session_id",
+        conversation_trace_validation_error,
+    )?;
+    let error =
+        required_non_empty_string_field(payload, "error", conversation_trace_validation_error)?;
+    let text = serde_json::to_string(&TurnFailurePart {
+        error: &error,
+        error_details: payload.get("error_details").and_then(Value::as_str),
+        message: payload
+            .get("last_assistant_message")
+            .and_then(Value::as_str),
+    })?;
+
+    Ok(ConversationEvent::new(
+        &session_id,
+        uuid::Uuid::now_v7().to_string(),
+        MessageRole::Assistant,
+        PartType::TurnFailure,
+        text,
+        generated_at_unix_ms,
+    ))
+}
+
+fn text_event(
+    payload: &Map<String, Value>,
+    text_field: &str,
+    role: MessageRole,
+    generated_at_unix_ms: i64,
+) -> Result<ConversationEvent> {
+    let session_id = required_non_empty_string_field(
+        payload,
+        "session_id",
+        conversation_trace_validation_error,
+    )?;
+    let text =
+        required_non_empty_string_field(payload, text_field, conversation_trace_validation_error)?;
+
+    Ok(ConversationEvent::new(
+        &session_id,
+        uuid::Uuid::now_v7().to_string(),
+        role,
+        PartType::Text,
+        text,
+        generated_at_unix_ms,
+    ))
+}
+
+fn patch_event(
+    payload: &Map<String, Value>,
+    enrichment: ClaudePatchEnrichment,
+    generated_at_unix_ms: i64,
+) -> Result<Option<ConversationEvent>> {
+    let session_id = required_non_empty_string_field(
+        payload,
+        "session_id",
+        conversation_trace_validation_error,
+    )?;
+    let PatchBuildResult::Built(mut patch) = build_claude_post_tool_use_patch(payload) else {
+        return Ok(None);
+    };
+    attribute_claude_patch(
+        &mut patch,
+        &prefixed_conversation_trace_session_id(CLAUDE_TOOL_NAME, &session_id),
+        enrichment,
+    );
+    let message_id = match non_empty_string(payload.get("tool_use_id")) {
+        Some(tool_use_id) => format!("cc:patch:{tool_use_id}"),
+        None => uuid::Uuid::now_v7().to_string(),
+    };
+
+    Ok(Some(ConversationEvent::new(
+        &session_id,
+        message_id,
+        MessageRole::Assistant,
+        PartType::Patch,
+        serde_json::to_string(&patch)?,
+        generated_at_unix_ms,
+    )))
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ClaudePatchEnrichment {
     pub(crate) model_id: Option<String>,
@@ -255,9 +214,7 @@ pub(crate) struct ClaudePatchEvidence {
     pub(crate) agent_type: Option<String>,
 }
 
-pub(crate) fn claude_patch_evidence(
-    payload: &serde_json::Map<String, Value>,
-) -> Option<ClaudePatchEvidence> {
+pub(crate) fn claude_patch_evidence(payload: &Map<String, Value>) -> Option<ClaudePatchEvidence> {
     if non_empty_string(payload.get("hook_event_name")) != Some("PostToolUse") {
         return None;
     }
@@ -303,4 +260,184 @@ fn attribute_claude_patch(
         }
     }
     patch.attribution = Some(enrichment.attribution);
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{json, Map, Value};
+
+    use crate::services::agent_trace_db::{MessageRole, PartType};
+
+    use super::{transform_claude_event, ClaudePatchEnrichment};
+
+    const NOW: i64 = 1_700_000_000_000;
+
+    fn transform(event: &Value) -> anyhow::Result<Option<super::ConversationEvent>> {
+        transform_claude_event(
+            event.as_object().expect("event object"),
+            ClaudePatchEnrichment::default(),
+            NOW,
+        )
+    }
+
+    fn write_event(edit: impl FnOnce(&mut Map<String, Value>)) -> Value {
+        let mut event: Value = serde_json::from_str(include_str!(
+            "../structured_patch/fixtures/write_create_simple/claude-post-tool-use.json"
+        ))
+        .expect("fixture JSON");
+        let object = event.as_object_mut().expect("fixture object");
+        object.insert("session_id".into(), "s1".into());
+        edit(object);
+        event
+    }
+
+    #[test]
+    fn text_events_build_one_canonical_message_and_text_part() {
+        for (event, role, text) in [
+            (
+                json!({"hook_event_name": "UserPromptSubmit", "session_id": "s1", "prompt": "hi"}),
+                MessageRole::User,
+                "hi",
+            ),
+            (
+                json!({"hook_event_name": "Stop", "session_id": "s1", "last_assistant_message": "done"}),
+                MessageRole::Assistant,
+                "done",
+            ),
+        ] {
+            let (message, part) = transform(&event).unwrap().unwrap().into_inserts();
+
+            assert_eq!(message.session_id, "cc_s1");
+            assert_eq!(message.role, role);
+            assert_eq!(message.generated_at_unix_ms, NOW);
+            assert_eq!(
+                uuid::Uuid::parse_str(&message.message_id)
+                    .unwrap()
+                    .get_version_num(),
+                7
+            );
+            assert_eq!(
+                (
+                    part.session_id,
+                    part.message_id,
+                    part.part_type,
+                    part.text,
+                    part.generated_at_unix_ms
+                ),
+                (
+                    message.session_id,
+                    message.message_id,
+                    PartType::Text,
+                    text.to_owned(),
+                    NOW
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn patch_message_id_derives_from_tool_use_id_with_uuid_fallback() {
+        let identified = write_event(|event| {
+            event.insert("tool_use_id".into(), "toolu_w1".into());
+        });
+        let (message, part) = transform(&identified).unwrap().unwrap().into_inserts();
+        assert_eq!(
+            (
+                message.session_id.as_str(),
+                message.message_id.as_str(),
+                message.role
+            ),
+            ("cc_s1", "cc:patch:toolu_w1", MessageRole::Assistant)
+        );
+        assert_eq!(part.part_type, PartType::Patch);
+        assert_eq!(part.message_id, message.message_id);
+
+        let unidentified = write_event(|event| {
+            event.remove("tool_use_id");
+        });
+        let (message, _) = transform(&unidentified).unwrap().unwrap().into_inserts();
+        assert!(uuid::Uuid::parse_str(&message.message_id).is_ok());
+    }
+
+    #[test]
+    fn failures_build_tool_failure_and_turn_failure_parts() {
+        let tool_failure = json!({
+            "hook_event_name": "PostToolUseFailure", "session_id": "s1", "tool_name": "Bash",
+            "tool_use_id": "toolu_b1", "tool_input": {"command": "npm test"},
+            "error": "Exit code 1\nboom", "is_interrupt": false,
+        });
+        let (message, part) = transform(&tool_failure).unwrap().unwrap().into_inserts();
+        assert_eq!(
+            (message.message_id.as_str(), message.role, part.part_type),
+            (
+                "cc:tool:toolu_b1",
+                MessageRole::Assistant,
+                PartType::ToolFailure
+            )
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&part.text).unwrap(),
+            json!({
+                "tool_use_id": "toolu_b1", "tool_name": "Bash",
+                "input": {"command": "npm test"}, "input_truncated": false, "input_original_bytes": 22,
+                "status": "error", "error": "Exit code 1\nboom", "truncated": false, "original_bytes": 19,
+            })
+        );
+
+        let mut interrupted = tool_failure.clone();
+        interrupted["is_interrupt"] = true.into();
+        let (_, part) = transform(&interrupted).unwrap().unwrap().into_inserts();
+        assert_eq!(
+            serde_json::from_str::<Value>(&part.text).unwrap()["is_interrupt"],
+            true
+        );
+
+        let turn_failure = json!({
+            "hook_event_name": "StopFailure", "session_id": "s1", "error": "rate_limit",
+            "error_details": "429 Too Many Requests", "last_assistant_message": "API Error: Rate limit reached",
+        });
+        let (message, part) = transform(&turn_failure).unwrap().unwrap().into_inserts();
+        assert_eq!(
+            (message.session_id.as_str(), message.role, part.part_type),
+            ("cc_s1", MessageRole::Assistant, PartType::TurnFailure)
+        );
+        assert!(uuid::Uuid::parse_str(&message.message_id).is_ok());
+        assert_eq!(
+            serde_json::from_str::<Value>(&part.text).unwrap(),
+            json!({
+                "error": "rate_limit", "error_details": "429 Too Many Requests",
+                "message": "API Error: Rate limit reached",
+            })
+        );
+    }
+
+    #[test]
+    fn successful_uncaptured_tools_are_ignored_and_malformed_events_are_rejected() {
+        let ignored = [
+            json!({"hook_event_name": "PostToolUse", "session_id": "s1", "tool_name": "Bash"}),
+            json!({"hook_event_name": "PostToolUse", "session_id": "s1"}),
+        ];
+        for event in ignored {
+            assert_eq!(transform(&event).unwrap(), None, "{event}");
+        }
+
+        let rejected = [
+            json!({"session_id": "s1", "prompt": "hi"}),
+            json!({"hook_event_name": "SessionStart", "session_id": "s1"}),
+            json!({"hook_event_name": "UserPromptSubmit", "prompt": "hi"}),
+            json!({"hook_event_name": "UserPromptSubmit", "session_id": "s1", "prompt": " "}),
+            json!({"hook_event_name": "Stop", "session_id": "s1"}),
+            json!({"hook_event_name": "StopFailure", "session_id": "s1"}),
+            write_event(|event| {
+                event.remove("session_id");
+            }),
+            json!({"hook_event_name": "PostToolUse", "session_id": "s1", "tool_name": "mcp__dash0"}),
+            json!({"hook_event_name": "PostToolUse", "session_id": "s1", "tool_name": "mcp__dash0__getSpans"}),
+            json!({"hook_event_name": "PostToolUseFailure", "session_id": "s1", "tool_use_id": "t"}),
+            json!({"hook_event_name": "PostToolUseFailure", "session_id": "s1", "tool_name": "Bash"}),
+        ];
+        for event in rejected {
+            assert!(transform(&event).is_err(), "{event}");
+        }
+    }
 }

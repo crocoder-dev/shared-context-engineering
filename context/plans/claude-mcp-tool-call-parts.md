@@ -16,16 +16,26 @@ This plan extends existing behavior. It adds an `mcp_tool` conversation part typ
   - Validate: `nix flake check` (`checks.cli-tests` boundary tests: under budget, exactly at budget, over budget, and multibyte content at the cut point)
 - [x] AC4: Non-MCP `PostToolUse` events behave as before: `Write`/`Edit` still produce `patch` parts, and `Read`, `Bash`, and other built-in tools still produce zero items.
   - Validate: `nix flake check` (existing and added `checks.cli-tests` conversation-trace tests)
-- [x] AC5: The shared `message.part` parser accepts `part_type: "mcp_tool"` only when the text matches the `mcp_tool` JSON contract. Malformed `mcp_tool` text is skipped through the existing per-item validation path, and valid sibling items still persist.
-  - Validate: `nix flake check` (`checks.cli-tests` mixed-batch parser tests for valid and malformed `mcp_tool` items)
+- [x] AC5 (revised by T05): The normalized OpenCode/Pi `message.part` parser rejects `part_type: "mcp_tool"` through the existing per-item validation path, and valid sibling items still persist. `mcp_tool` parts are written only by the Claude typed event path.
+  - Validate: `nix flake check` (`conversation_trace::tests::normalized_batches_still_persist_and_reject_mcp_tool_parts`)
 - [x] AC6: Generated Claude settings register `sce hooks conversation-trace` on `PostToolUseFailure`, alongside the existing `claude-mutation-scope` registration.
   - Validate: `nix run .#pkl-check-generated`, then inspect the generated Claude `settings.json` `PostToolUseFailure` entry
 - [x] AC7: Running a real Claude Code session that makes at least one MCP call writes `mcp_tool` rows to the repository Agent Trace DB for that session.
   - Validate: after a rebuilt `sce` and regenerated settings, run `turso --experimental-multiprocess-wal --readonly ~/.local/state/sce/repos/<hash>/agent-trace.db "SELECT type, count(*) FROM parts WHERE session_id = 'cc_<session>' GROUP BY type;"` and confirm the `mcp_tool` count is greater than 0. Read the Agent Trace DB only with `turso` 0.8.x in multiprocess WAL mode (matching `sce`), never `sqlite3`, which breaks SCE hook access to the live database
 - [x] AC8: Each MCP completion is persisted atomically through `insert_conversation_event`; replaying it, or delivering the other outcome for the same `tool_use_id`, writes no rows; distinct `tool_use_id`s and the same `tool_use_id` in different sessions are separate events; a failure before the part insert rolls back the message.
   - Validate: `nix flake check` (`conversation_trace` entry-point tests and `agent_trace_db::transaction_tests`), plus end-to-end hook replay against a repository-scoped Agent Trace DB
-- [x] AC9: The `mcp_tool` contract makes invalid outcome combinations unrepresentable (`McpToolOutcome` tagged by `status`), rejects contradictory and unknown fields on ingest, and round-trips a JSON `null` success response.
-  - Validate: `nix flake check` (`mcp_tool_part` contract tests)
+- [x] AC9 (revised by T05): The `mcp_tool` contract makes invalid outcome combinations unrepresentable (`McpToolOutcome` tagged by `status`) and persists a JSON `null` success response. With no ingest path left for `mcp_tool` text, the contract is serialize-only.
+  - Validate: `nix flake check` (`conversation_trace::tests::claude_mcp_completion_persists_the_structured_part`)
+- [x] AC10: Every captured Claude conversation event (`UserPromptSubmit`, `Stop`, `PostToolUse` Write/Edit, MCP `PostToolUse`/`PostToolUseFailure`) is transformed into one typed `ConversationEvent` and persisted through `insert_conversation_event`. Claude builds no intermediate JSON message envelopes and never uses `insert_messages`/`insert_parts`.
+  - Validate: `nix flake check` (`claude_transforms::tests`, `conversation_trace::tests::claude_text_events_persist_one_message_and_text_part_each`, patch attribution tests), plus end-to-end hook runs
+- [x] AC11: Write/Edit patch events with a `tool_use_id` use message ID `cc:patch:<tool_use_id>` and are replay-safe. Without one, they fall back to UUIDv7. Distinct tool calls and the same `tool_use_id` in different sessions stay distinct.
+  - Validate: `nix flake check` (`claude_tool_event_replays_write_nothing`, `claude_tool_event_identity_is_scoped_by_tool_use_id_and_session`, `patch_message_id_derives_from_tool_use_id_with_uuid_fallback`)
+- [x] AC13: Every Claude `PostToolUseFailure` is recorded. MCP tools keep the `mcp_tool` part. Every other tool produces one `assistant` message plus one `tool_failure` part (same `ToolCallPart` contract, `status: "error"`, `is_interrupt` when set), with replay-safe message ID `cc:tool:<tool_use_id>`.
+  - Validate: `nix flake check` (`failures_build_tool_failure_and_turn_failure_parts`, `claude_failures_persist_tool_failure_and_turn_failure_rows`, the tool-failure rows of the replay and scope tables), plus end-to-end hook runs
+- [x] AC14: Generated Claude settings route `StopFailure` to `sce hooks conversation-trace`. Each `StopFailure` persists one `assistant` message plus one `turn_failure` part `{ error, error_details, message }`.
+  - Validate: `nix run .#pkl-check-generated`; setup-generated `.claude/settings.json`; the same tests and end-to-end run
+- [x] AC12: OpenCode/Pi batch persistence, Codex behavior, and the database schema are unchanged.
+  - Validate: `nix flake check`; `git diff` touches no migration, `agent_trace_db`, `db`, or Codex file
 
 ### Full validation
 
@@ -122,6 +132,30 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Deviations: The wire contract changed. `server`/`tool` were removed, and `input_truncated`/`input_original_bytes` were added. `original_bytes` is now the serialized JSON size for errors as well, and an oversized string payload is truncated from its raw text rather than from its serialized form. Control-plane does not consume `mcp_tool` yet.
   - Context synchronization: synced
 
+- [x] T05: `Persist every Claude conversation event as one typed atomic message/part pair` (status:done)
+  - Task ID: T05
+  - Scope: In — a minimal `ConversationEvent` (private `InsertMessageInsert` + `InsertPartInsert`, one constructor applying the canonical `cc_` prefix); `transform_claude_event(payload, enrichment, generated_at_unix_ms) -> Result<Option<ConversationEvent>>` dispatching `UserPromptSubmit`, `Stop`, `PostToolUse` Write/Edit, and MCP `PostToolUse`/`PostToolUseFailure`; splitting `persist_conversation_trace_request` into the Claude path (`insert_conversation_event`) and the unchanged normalized batch path; `cc:patch:<tool_use_id>` patch identity with UUIDv7 fallback; outcome messages for inserted, replayed, and ignored events; tests on typed events and DB rows. Out — OpenCode/Pi/Codex behavior, schema, sync, diff-trace, mutation scope, new captured tools. The `insert_conversation_event` rename and the tagged `McpToolOutcome` already landed in T04.
+  - Dependencies: T04
+  - Completed: 2026-12-03
+  - Files changed: `cli/src/services/hooks/{claude_transforms.rs,conversation_trace.rs,mcp_tool_part.rs}`
+  - Result: Claude flow is now raw hook JSON → `transform_claude_event` → `Option<ConversationEvent>` → `insert_conversation_event` (one `BEGIN IMMEDIATE` transaction). Removed: `transform_claude_user_prompt_submit[_with]`, `transform_claude_stop[_with]`, `transform_claude_post_tool_use[_with]` (and their ID/clock closures), `conversation_trace_payload_with_db`, the Claude branch of `conversation_trace_payload_from_request` (now `normalized_conversation_trace_payload`), `validate_mcp_tool_part_text`, `Deserialize` on `McpToolPart`/`McpToolOutcome` plus `deny_unknown_fields` and the `required_value` helper, the redundant completion guard in `claude_mcp_tool_event`, and the crate-visible `CONVERSATION_TRACE_MESSAGE_*` constants (now private). Unsupported-event errors no longer embed the raw event. The serialized `mcp_tool` wire format is unchanged. Production lines in the three files went from 1331 to 1185. Test lines went from 554 to 717 (new text-event, patch-identity, replay, scope, and normalized regression coverage).
+  - Verify: `nix flake check` passed (5 checks on x86_64-linux: build, `cli-clippy`, `cli-fmt`, `cli-tests`, `setup-schema-upgrade-check`); `nix run .#pkl-check-generated` passed (181 files); end-to-end hook run passed (see Validation Report).
+  - Context impact: `context/sce/agent-trace-hooks-command-routing.md` (Claude typed event path, identity/replay guarantees, outcomes, `mcp_tool` contract moved from mixed-batch to the Claude path), `context/sce/agent-trace-db.md` (`insert_conversation_event` callers, atomicity vs replay safety, batch helpers now OpenCode/Pi only), `context/glossary.md`, `context/sce/codex-integration-runtime.md`, `context/sce/claude-raw-hook-capture.md`.
+  - Deviations: The normalized parser now rejects `mcp_tool` parts instead of validating them (AC5/AC9 revised). No producer other than Claude emits them, and Claude no longer uses that parser. Claude hook success text changed from the mixed-batch summary to per-event outcome text. A DB write failure on the Claude path now fails open through `sce.hooks.conversation_trace.error` instead of the batch-only `agent_trace_db_batch_failed` warning.
+  - Context synchronization: synced
+
+- [x] T06: `Record every failed Claude tool call and API-error turn ending` (status:done)
+  - Task ID: T06
+  - Scope: In — `PartType::{ToolFailure, TurnFailure}` (`tool_failure`, `turn_failure`); generalizing the MCP builder into a shared tool-call builder (`mcp_tool_part.rs` renamed to `tool_call_part.rs`; `McpToolPart`/`McpToolOutcome` renamed to `ToolCallPart`/`ToolCallOutcome`; budget constant renamed to `TOOL_CALL_CAPTURE_BUDGET_BYTES`); a `PostToolUseFailure` arm for non-MCP tools; a `StopFailure` arm; the `StopFailure` → `conversation-trace` registration in `config/pkl/renderers/claude-content.pkl`; the normalized parser rejecting the new Claude-only types; tests. Out — recording successful non-Write/Edit built-in tools, `PermissionDenied`, control-plane rendering, and schema.
+  - Dependencies: T05
+  - Completed: 2026-12-03
+  - Files changed: `cli/src/services/agent_trace_db/mod.rs` (two `PartType` variants), `cli/src/services/hooks/{claude_transforms.rs,conversation_trace.rs,tool_call_part.rs (renamed from mcp_tool_part.rs),mod.rs}`, `config/pkl/renderers/claude-content.pkl`
+  - Result: A failed built-in tool call becomes `cc:tool:<tool_use_id>` + `tool_failure`, with the same JSON shape as an `mcp_tool` error. `is_interrupt` is added to the error outcome only when `true`, so stored MCP payloads stay byte-identical. `StopFailure` becomes a UUIDv7 assistant message + `turn_failure` `{ error, error_details, message }`. A `PostToolUseFailure` with no `tool_name`, or a `StopFailure` with no `error`, is a validation error that fails open. Successful built-in tools other than Write/Edit are still ignored.
+  - Verify: `nix flake check` passed (exit 0, x86_64-linux); `nix run .#pkl-check-generated` passed (181 files); synthetic end-to-end run: after `sce setup --claude --hooks`, generated `StopFailure` hooks include `sce hooks conversation-trace`. Bash failure → `tool_failure` 1/1, its replay → "already persisted" 1/1, Edit failure 2/2, MCP failure → `mcp_tool` 3/3, interrupted Read → `tool_failure` with `is_interrupt: true` 4/4, `StopFailure` with details 5/5, bare `StopFailure` (`error_details`/`message` null) 6/6, and a failure without `tool_name` → failed open with only the validation message logged, 6/6. All exits were 0.
+  - Context impact: `context/sce/agent-trace-hooks-command-routing.md`, `context/sce/agent-trace-db.md`, `context/glossary.md`, `context/sce/claude-raw-hook-capture.md`.
+  - Deviations: The `mcp_tool` text now uses `ToolCallPart` naming internally; its wire format is unchanged except that an interrupted MCP failure, if Claude reports one, carries `is_interrupt: true`. Control-plane ignores the new part types until it adds support. Not validated in a live Claude session; real `StopFailure` and interrupt payloads were not observed, only the documented shapes.
+  - Context synchronization: synced
+
 ## Open questions
 
 - Sync batching is not byte-aware. One `mcp_tool` part is bounded to about 32 KiB plus identifiers, so a 100-part `sce sync` batch could reach about 3.3 MB of part text. If control-plane rejects bodies that large, sync batching (or the budget) needs revisiting.
@@ -129,10 +163,17 @@ Persist this field in every plan; this is durable plan state, not chat state:
 
 ## Validation Report
 
-**Status:** validated (T04 re-validation)
+**Status:** validated (T05 re-validation)
 **Date:** 2026-12-03
 
-### Commands run
+### T05 commands run
+
+- `nix flake check` -> exit 0 ("all checks passed", 5 checks on x86_64-linux)
+- `nix run .#pkl-check-generated` -> exit 0 (181 files)
+- Synthetic end-to-end hook run (not a live Claude session): rebuilt `cli/target/debug/sce`, scratch git repo with a remote and an isolated `XDG_STATE_HOME`, `sce setup --claude --non-interactive --hooks`, then raw payloads piped through `bash .claude/hooks/run-sce-or-show-install-guidance.sh sce hooks conversation-trace`, with rows read through `turso --experimental-multiprocess-wal --readonly`. Session `cc_e2e-sess` (messages/parts after each step): `UserPromptSubmit` 1/1; `Stop` 2/2; Write 3/3; Write replay "already persisted" 3/3; MCP success 4/4; its replay 4/4; MCP failure for the same `tool_use_id` 4/4 (first completion wins); MCP failure for a new ID 5/5; its replay 5/5; `PostToolUse` Bash "ignored" 5/5; MCP without `tool_use_id` "failed open" 5/5; `SessionStart` "failed open" 5/5. All exits were 0. Message IDs: two UUIDv7s, `cc:patch:toolu_e2e_write`, `cc:mcp:toolu_e2e_mcp1`, `cc:mcp:toolu_e2e_mcp2`. Orphan parts: 0; at most one part per message. Fail-open log lines held only the validation message, with no payload content.
+- Live Claude session: not run for T05. This session's hooks use the installed `sce`, not the branch build.
+
+### T04 commands run
 
 - `nix flake check` -> exit 0 (all 8 checks on x86_64-linux, including `cli-tests`, `cli-clippy`, `cli-fmt`, `pkl-generated-check`)
 - `nix run .#pkl-check-generated` -> exit 0 (181 files)
@@ -143,12 +184,16 @@ Persist this field in every plan; this is durable plan state, not chat state:
 
 - [x] AC1/AC2/AC8/AC9: `conversation_trace::tests::claude_mcp_completion_persists_one_atomic_replay_safe_event` (success with a `null` response, failure, exact stored text, replay and cross-outcome replay with DB row counts), `claude_mcp_event_identity_is_scoped_by_tool_use_id_and_session`, `agent_trace_db::transaction_tests::{conversation_event_replay_writes_nothing, conversation_event_failure_before_part_rolls_back_message, conversation_event_rejects_part_of_another_message}`, plus end-to-end replay
 - [x] AC3: `mcp_tool_part::tests::{capture_keeps_payloads_within_budget_and_cuts_larger_ones_at_char_boundaries, oversized_input_and_response_keep_part_text_bounded}`
-- [x] AC4: unchanged Write/Edit patch tests in `conversation_trace::tests`; `claude_invalid_mcp_events_error_and_non_mcp_tools_are_ignored_without_writes` (non-MCP `PostToolUse`/`PostToolUseFailure` write nothing)
-- [x] AC5: `mcp_tool_part::tests::part_text_validation_accepts_the_contract_and_rejects_contradictions`
+- [x] AC4: Write/Edit patch attribution tests in `conversation_trace::tests` (now through the entry point and DB rows); `claude_invalid_events_error_and_ignored_events_write_nothing` (non-MCP `PostToolUse`/`PostToolUseFailure` write nothing)
+- [x] AC5 (T05): `conversation_trace::tests::normalized_batches_still_persist_and_reject_mcp_tool_parts`
+- [x] AC10/AC11 (T05): `claude_transforms::tests::*`, `conversation_trace::tests::{claude_text_events_persist_one_message_and_text_part_each, claude_tool_event_replays_write_nothing, claude_tool_event_identity_is_scoped_by_tool_use_id_and_session}`, plus the T05 end-to-end run
+- [x] AC12 (T05): `git diff` touches only the three hooks files and context; the `agent_trace_db::transaction_tests` rollback/replay tests and the Codex tests pass unchanged
 - [x] AC6: `nix run .#pkl-check-generated`; the setup-generated `.claude/settings.json` lists `conversation-trace` under `PostToolUseFailure`
 - [x] AC7: re-run live for T04 with the branch-built `sce` on 2026-12-03. A real `mcp__claude_ai_Claude_Docs__guide` call in session `cc_5ae74e35-d1e5-4133-8054-43e7b2bfa2b1` wrote exactly one message `cc:mcp:toolu_012FBardM7XV4YwMpHXyrbSB` (`assistant`) with one `mcp_tool` part (`status: "success"`, `input: {"items":["refusal.access"]}`, `truncated: false`, `original_bytes: 3243`). Verified with `turso --experimental-multiprocess-wal --readonly`.
 
 ### Residual risks
 
 - `nix flake check` covered x86_64-linux only.
+- `UserPromptSubmit`, `Stop`, and Write/Edit events without a `tool_use_id` use generated UUIDv7 IDs. They are atomic but not replay-safe: a redelivered prompt or response is stored again.
+- T05 was validated with synthetic hook payloads, not a live Claude session.
 - Open questions above (sync body size, MCP payload redaction policy).

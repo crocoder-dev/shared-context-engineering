@@ -11,18 +11,16 @@ use crate::services::patch::{load_patch_from_json, parse_patch as parse_patch_fr
 
 use super::claude_model_resolver;
 use super::claude_transforms::{
-    claude_patch_evidence, transform_claude_post_tool_use, transform_claude_stop,
-    transform_claude_user_prompt_submit, ClaudePatchEnrichment, ClaudePatchEvidence,
+    claude_patch_evidence, transform_claude_event, ClaudePatchEnrichment, ClaudePatchEvidence,
 };
-use super::mcp_tool_part::{claude_mcp_tool_event, validate_mcp_tool_part_text};
 use super::runtime::{
     current_unix_time_ms, open_agent_trace_db_for_hook_runtime,
     prefixed_conversation_trace_session_id, read_hook_stdin, PayloadValidationError,
-    CLAUDE_TOOL_NAME, NORMALIZED_CONVERSATION_TRACE_TOOL_NAMES,
+    NORMALIZED_CONVERSATION_TRACE_TOOL_NAMES,
 };
 
-pub(crate) const CONVERSATION_TRACE_MESSAGE_UPDATED: &str = "message";
-pub(crate) const CONVERSATION_TRACE_MESSAGE_PART_UPDATED: &str = "message.part";
+const CONVERSATION_TRACE_MESSAGE_UPDATED: &str = "message";
+const CONVERSATION_TRACE_MESSAGE_PART_UPDATED: &str = "message.part";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConversationTracePayload {
@@ -140,19 +138,11 @@ pub(crate) async fn persist_conversation_trace_request<
     request: &serde_json::Map<String, Value>,
     logger: Option<&L>,
 ) -> Result<String> {
-    if let Some((message, part)) = claude_mcp_tool_event(request, current_unix_time_ms()?)? {
-        let inserted = db
-            .insert_conversation_event(message, part)
-            .await
-            .context("Failed to persist Claude MCP tool event to AgentTraceDb.")?;
-        return Ok(String::from(if inserted {
-            "conversation-trace hook persisted mcp_tool event to AgentTraceDb."
-        } else {
-            "conversation-trace hook found mcp_tool event already persisted; nothing written."
-        }));
+    if request.contains_key("hook_event_name") {
+        return persist_claude_conversation_event(db, request, logger).await;
     }
 
-    let payload = conversation_trace_payload_with_db(db, request, logger).await?;
+    let payload = normalized_conversation_trace_payload(request)?;
     let summary = persist_conversation_trace_payload_to_agent_trace_db_with(
         payload,
         logger,
@@ -164,18 +154,35 @@ pub(crate) async fn persist_conversation_trace_request<
     Ok(summary.render())
 }
 
-pub(crate) async fn conversation_trace_payload_with_db<
-    L: crate::services::observability::traits::Logger,
->(
-    db: &RepositoryAgentTraceDb,
+async fn persist_claude_conversation_event<L: crate::services::observability::traits::Logger>(
+    db: &mut RepositoryAgentTraceDb,
     request: &serde_json::Map<String, Value>,
     logger: Option<&L>,
-) -> Result<ConversationTracePayload> {
-    let claude_patch_enrichment = match claude_patch_evidence(request) {
-        Some(evidence) => Some(resolve_claude_patch_enrichment(db, &evidence, logger).await),
-        None => None,
+) -> Result<String> {
+    let enrichment = match claude_patch_evidence(request) {
+        Some(evidence) => resolve_claude_patch_enrichment(db, &evidence, logger).await,
+        None => ClaudePatchEnrichment::default(),
     };
-    conversation_trace_payload_from_request(request, claude_patch_enrichment)
+    let Some(event) = transform_claude_event(request, enrichment, current_unix_time_ms()?)? else {
+        return Ok(String::from(
+            "conversation-trace hook ignored Claude event; nothing written.",
+        ));
+    };
+
+    let (message, part) = event.into_inserts();
+    let part_type = part.part_type;
+    let inserted = db
+        .insert_conversation_event(message, part)
+        .await
+        .with_context(|| format!("Failed to persist Claude {part_type} event to AgentTraceDb."))?;
+
+    Ok(if inserted {
+        format!("conversation-trace hook persisted Claude {part_type} event to AgentTraceDb.")
+    } else {
+        format!(
+            "conversation-trace hook found Claude {part_type} event already persisted; nothing written."
+        )
+    })
 }
 
 async fn resolve_claude_patch_enrichment<L: crate::services::observability::traits::Logger>(
@@ -412,31 +419,9 @@ pub(crate) fn parse_conversation_trace_request(
     }
 }
 
-pub(crate) fn conversation_trace_payload_from_request(
+pub(crate) fn normalized_conversation_trace_payload(
     payload: &serde_json::Map<String, Value>,
-    claude_patch_enrichment: Option<ClaudePatchEnrichment>,
 ) -> Result<ConversationTracePayload> {
-    if payload.contains_key("hook_event_name") {
-        let event_name = required_non_empty_string_field(
-            payload,
-            "hook_event_name",
-            conversation_trace_validation_error,
-        )?;
-
-        let items = match event_name.as_str() {
-            "UserPromptSubmit" => transform_claude_user_prompt_submit(payload)?,
-            "Stop" => transform_claude_stop(payload)?,
-            "PostToolUse" => {
-                transform_claude_post_tool_use(payload, claude_patch_enrichment.unwrap_or_default())?
-            },
-            "PostToolUseFailure" => Vec::new(),
-            _ => bail!(conversation_trace_validation_error(&format!(
-                "unsupported Claude hook event '{event_name}': supported events are 'UserPromptSubmit', 'Stop', 'PostToolUse' and 'PostToolUseFailure'"
-            ))),
-        };
-        return Ok(parse_conversation_trace_payloads(&items, CLAUDE_TOOL_NAME));
-    }
-
     let tool_name =
         required_non_empty_string_field(payload, "tool_name", conversation_trace_validation_error)?;
     if !NORMALIZED_CONVERSATION_TRACE_TOOL_NAMES.contains(&tool_name.as_str()) {
@@ -619,9 +604,10 @@ pub(crate) fn parse_message_part_updated_item(
         }
         PartType::Text | PartType::Reasoning => raw_text,
         PartType::Question => validate_question_part_text(raw_text)?,
-        PartType::McpTool => {
-            validate_mcp_tool_part_text(&raw_text)?;
-            raw_text
+        PartType::McpTool | PartType::ToolFailure | PartType::TurnFailure => {
+            bail!(conversation_trace_validation_error(&format!(
+                "part_type '{part_type}' is only accepted from Claude hook events"
+            )))
         }
     };
 
@@ -821,17 +807,13 @@ pub(crate) fn required_field<'a>(
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use serde_json::Value;
+    use serde_json::{json, Value};
 
     use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
     use crate::services::agent_trace_db::{ClaudeModelStateObservation, ObservationKind};
     use crate::services::observability::traits::NoopLogger;
 
-    use super::{
-        conversation_trace_payload_with_db, parse_conversation_trace_request,
-        persist_conversation_trace_payload_to_agent_trace_db_with,
-        persist_conversation_trace_request,
-    };
+    use super::{parse_conversation_trace_request, persist_conversation_trace_request};
 
     const SESSION: &str = "3c9d7e1f-1111-4222-8333-944445555666";
     const CANONICAL_SESSION: &str = "cc_3c9d7e1f-1111-4222-8333-944445555666";
@@ -886,14 +868,9 @@ mod tests {
                 .expect("seed state");
         }
 
-        async fn patch_part(&self, overrides: &[(&str, &str)]) -> Value {
-            let mut payload: Value = serde_json::from_str(include_str!(
-                "../structured_patch/fixtures/write_create_simple/claude-post-tool-use.json"
-            ))
-            .expect("fixture JSON");
-            let object = payload.as_object_mut().expect("fixture object");
-            object.insert("session_id".into(), SESSION.into());
-            object.insert("tool_use_id".into(), TOOL_USE.into());
+        fn write_event(&self, overrides: &[(&str, &str)]) -> Value {
+            let mut event = write_event(SESSION, TOOL_USE);
+            let object = event.as_object_mut().expect("fixture object");
             object.insert(
                 "transcript_path".into(),
                 self.main_transcript().display().to_string().into(),
@@ -901,30 +878,81 @@ mod tests {
             for (key, value) in overrides {
                 object.insert((*key).into(), (*value).into());
             }
+            event
+        }
 
-            let request = parse_conversation_trace_request(&payload.to_string()).unwrap();
-            let trace = conversation_trace_payload_with_db(&self.db, &request, None::<&NoopLogger>)
-                .await
-                .expect("Claude PostToolUse builds a conversation trace");
-            let parts = trace.message_part_updated.inserts.clone();
-            assert_eq!(parts.len(), 1, "one patch part per Write");
-            assert_eq!(parts[0].session_id, CANONICAL_SESSION);
+        async fn patch_part(&mut self, overrides: &[(&str, &str)]) -> Value {
+            let event = self.write_event(overrides);
+            let output = hook(&mut self.db, &event).await.expect("Write persists");
+            assert!(output.contains("persisted Claude patch event"), "{output}");
 
-            let summary = persist_conversation_trace_payload_to_agent_trace_db_with(
-                trace,
-                None::<&NoopLogger>,
-                async |inserts| self.db.insert_messages(inserts).await,
-                async |inserts| self.db.insert_parts(inserts).await,
+            let parts = rows(
+                &self.db,
+                "SELECT session_id, message_id, type, text FROM parts",
             )
             .await;
-            assert!(
-                summary.render().contains("persisted_parts=1"),
-                "patch part must persist: {}",
-                summary.render()
+            assert_eq!(parts.len(), 1, "one patch part per Write");
+            assert_eq!(
+                parts[0][..3],
+                [CANONICAL_SESSION, &format!("cc:patch:{TOOL_USE}"), "patch"]
             );
-
-            serde_json::from_str(&parts[0].text).expect("patch part text is JSON")
+            serde_json::from_str(&parts[0][3]).expect("patch part text is JSON")
         }
+    }
+
+    fn write_event(session_id: &str, tool_use_id: &str) -> Value {
+        let mut event: Value = serde_json::from_str(include_str!(
+            "../structured_patch/fixtures/write_create_simple/claude-post-tool-use.json"
+        ))
+        .expect("fixture JSON");
+        event["session_id"] = session_id.into();
+        event["tool_use_id"] = tool_use_id.into();
+        event
+    }
+
+    fn mcp_completion(hook_event_name: &str, session_id: &str, tool_use_id: &str) -> Value {
+        json!({
+            "hook_event_name": hook_event_name,
+            "session_id": session_id,
+            "tool_use_id": tool_use_id,
+            "tool_name": "mcp__dash0__getSpans",
+            "tool_input": {"service": "api"},
+            "tool_response": null,
+            "error": "upstream timeout",
+        })
+    }
+
+    fn bash_failure(session_id: &str, tool_use_id: &str) -> Value {
+        json!({
+            "hook_event_name": "PostToolUseFailure",
+            "session_id": session_id,
+            "tool_use_id": tool_use_id,
+            "tool_name": "Bash",
+            "tool_input": {"command": "npm test"},
+            "error": "Exit code 1\nboom",
+        })
+    }
+
+    async fn hook(db: &mut RepositoryAgentTraceDb, event: &Value) -> anyhow::Result<String> {
+        let request = parse_conversation_trace_request(&event.to_string())?;
+        persist_conversation_trace_request(db, &request, None::<&NoopLogger>).await
+    }
+
+    async fn rows(db: &RepositoryAgentTraceDb, sql: &str) -> Vec<Vec<String>> {
+        db.query_map(sql, (), |row| {
+            (0..row.column_count())
+                .map(|index| row.get::<String>(index).map_err(Into::into))
+                .collect()
+        })
+        .await
+        .expect("query rows")
+    }
+
+    async fn row_counts(db: &RepositoryAgentTraceDb) -> (usize, usize) {
+        (
+            rows(db, "SELECT message_id FROM messages").await.len(),
+            rows(db, "SELECT message_id FROM parts").await.len(),
+        )
     }
 
     fn write(path: &Path, contents: &str) {
@@ -934,7 +962,7 @@ mod tests {
     fn tool_use_record(tool_use_id: &str, model: &str) -> String {
         format!(
             "{}\n",
-            serde_json::json!({
+            json!({
                 "type": "assistant",
                 "message": {
                     "role": "assistant",
@@ -946,7 +974,7 @@ mod tests {
     }
 
     fn meta(agent_type: &str, parent_tool_use_id: &str) -> String {
-        serde_json::json!({"agentType": agent_type, "toolUseId": parent_tool_use_id}).to_string()
+        json!({"agentType": agent_type, "toolUseId": parent_tool_use_id}).to_string()
     }
 
     fn hunk_models(patch: &Value) -> Vec<Value> {
@@ -982,8 +1010,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn claude_text_events_persist_one_message_and_text_part_each() {
+        let mut fixture = Fixture::new().await;
+        let events = [
+            json!({"hook_event_name": "UserPromptSubmit", "session_id": SESSION, "prompt": "hi"}),
+            json!({"hook_event_name": "Stop", "session_id": SESSION, "last_assistant_message": "done"}),
+        ];
+        for event in &events {
+            let output = hook(&mut fixture.db, event).await.expect("text event");
+            assert!(output.contains("persisted Claude text event"), "{output}");
+        }
+
+        let joined = rows(
+            &fixture.db,
+            "SELECT m.session_id, m.role, p.type, p.text FROM messages m \
+             JOIN parts p ON p.session_id = m.session_id AND p.message_id = m.message_id \
+             ORDER BY m.role DESC",
+        )
+        .await;
+        assert_eq!(
+            joined,
+            [
+                [CANONICAL_SESSION, "user", "text", "hi"],
+                [CANONICAL_SESSION, "assistant", "text", "done"],
+            ]
+        );
+        assert_eq!(row_counts(&fixture.db).await, (2, 2));
+    }
+
+    #[tokio::test]
     async fn conversation_trace_claude_main_agent_patch_carries_session_model_and_null_agent() {
-        let fixture = Fixture::new().await;
+        let mut fixture = Fixture::new().await;
         fixture
             .seed_main_agent_state("claude/claude-opus-5-5")
             .await;
@@ -1003,7 +1060,7 @@ mod tests {
         );
         assert_eq!(
             patch["attribution"],
-            serde_json::json!({
+            json!({
                 "agent_id": null,
                 "agent_type": null,
                 "tool_use_id": TOOL_USE,
@@ -1015,7 +1072,7 @@ mod tests {
 
     #[tokio::test]
     async fn conversation_trace_claude_subagent_patch_uses_subagent_record_and_meta() {
-        let fixture = Fixture::new().await;
+        let mut fixture = Fixture::new().await;
         fixture
             .seed_main_agent_state("claude/claude-opus-5-5")
             .await;
@@ -1043,7 +1100,7 @@ mod tests {
         );
         assert_eq!(
             patch["attribution"],
-            serde_json::json!({
+            json!({
                 "agent_id": AGENT,
                 "agent_type": "general-purpose",
                 "tool_use_id": TOOL_USE,
@@ -1055,7 +1112,7 @@ mod tests {
 
     #[tokio::test]
     async fn conversation_trace_claude_subagent_event_agent_type_wins_over_meta() {
-        let fixture = Fixture::new().await;
+        let mut fixture = Fixture::new().await;
         write(
             &fixture.subagent_file("meta.json"),
             &meta("general-purpose", PARENT_TOOL_USE),
@@ -1071,7 +1128,7 @@ mod tests {
 
     #[tokio::test]
     async fn conversation_trace_claude_subagent_missing_files_yield_nulls_and_still_persist() {
-        let fixture = Fixture::new().await;
+        let mut fixture = Fixture::new().await;
         fixture
             .seed_main_agent_state("claude/claude-opus-5-5")
             .await;
@@ -1084,7 +1141,7 @@ mod tests {
             .all(|session| session == CANONICAL_SESSION));
         assert_eq!(
             patch["attribution"],
-            serde_json::json!({
+            json!({
                 "agent_id": AGENT,
                 "agent_type": null,
                 "tool_use_id": TOOL_USE,
@@ -1093,62 +1150,27 @@ mod tests {
         );
     }
 
-    type Edit = fn(&mut serde_json::Map<String, Value>);
-
-    fn mcp_completion(hook_event_name: &str, session_id: &str, tool_use_id: &str) -> Value {
-        serde_json::json!({
-            "hook_event_name": hook_event_name,
-            "session_id": session_id,
-            "tool_use_id": tool_use_id,
-            "tool_name": "mcp__dash0__getSpans",
-            "tool_input": {"service": "api"},
-            "tool_response": null,
-            "error": "upstream timeout",
-        })
-    }
-
-    async fn hook(db: &mut RepositoryAgentTraceDb, event: &Value) -> anyhow::Result<String> {
-        let request = parse_conversation_trace_request(&event.to_string())?;
-        persist_conversation_trace_request(db, &request, None::<&NoopLogger>).await
-    }
-
-    async fn rows(db: &RepositoryAgentTraceDb, sql: &str) -> Vec<Vec<String>> {
-        db.query_map(sql, (), |row| {
-            (0..row.column_count())
-                .map(|index| row.get::<String>(index).map_err(Into::into))
-                .collect()
-        })
-        .await
-        .expect("query rows")
-    }
-
-    async fn row_counts(db: &RepositoryAgentTraceDb) -> (usize, usize) {
-        (
-            rows(db, "SELECT message_id FROM messages").await.len(),
-            rows(db, "SELECT message_id FROM parts").await.len(),
-        )
-    }
-
     #[tokio::test]
-    async fn claude_mcp_completion_persists_one_atomic_replay_safe_event() {
+    async fn claude_mcp_completion_persists_the_structured_part() {
         let cases = [
             (
                 "PostToolUse",
-                "PostToolUseFailure",
-                serde_json::json!({"status": "success", "response": null, "original_bytes": 4}),
+                json!({"status": "success", "response": null, "original_bytes": 4}),
             ),
             (
                 "PostToolUseFailure",
-                "PostToolUse",
-                serde_json::json!({"status": "error", "error": "upstream timeout", "original_bytes": 18}),
+                json!({"status": "error", "error": "upstream timeout", "original_bytes": 18}),
             ),
         ];
-        for (event_name, other_event_name, outcome) in cases {
+        for (event_name, outcome) in cases {
             let mut fixture = Fixture::new().await;
             let event = mcp_completion(event_name, SESSION, "toolu_mcp_1");
 
             let output = hook(&mut fixture.db, &event).await.expect(event_name);
-            assert!(output.contains("persisted mcp_tool event"), "{output}");
+            assert!(
+                output.contains("persisted Claude mcp_tool event"),
+                "{output}"
+            );
 
             assert_eq!(
                 rows(
@@ -1156,11 +1178,7 @@ mod tests {
                     "SELECT session_id, message_id, role FROM messages"
                 )
                 .await,
-                vec![vec![
-                    CANONICAL_SESSION.to_owned(),
-                    "cc:mcp:toolu_mcp_1".to_owned(),
-                    "assistant".to_owned()
-                ]]
+                [[CANONICAL_SESSION, "cc:mcp:toolu_mcp_1", "assistant"]]
             );
             let parts = rows(
                 &fixture.db,
@@ -1172,7 +1190,7 @@ mod tests {
                 parts[0][..3],
                 [CANONICAL_SESSION, "cc:mcp:toolu_mcp_1", "mcp_tool"]
             );
-            let mut expected = serde_json::json!({
+            let mut expected = json!({
                 "tool_use_id": "toolu_mcp_1",
                 "tool_name": "mcp__dash0__getSpans",
                 "input": {"service": "api"},
@@ -1188,66 +1206,183 @@ mod tests {
                 serde_json::from_str::<Value>(&parts[0][3]).unwrap(),
                 expected
             );
-            super::validate_mcp_tool_part_text(&parts[0][3]).expect("stored text round-trips");
-
-            for replay in [
-                event.clone(),
-                mcp_completion(other_event_name, SESSION, "toolu_mcp_1"),
-            ] {
-                let output = hook(&mut fixture.db, &replay).await.expect("replay");
-                assert!(output.contains("already persisted"), "{output}");
-            }
-            assert_eq!(row_counts(&fixture.db).await, (1, 1), "{event_name}");
         }
     }
 
     #[tokio::test]
-    async fn claude_mcp_event_identity_is_scoped_by_tool_use_id_and_session() {
-        let mut fixture = Fixture::new().await;
-
-        for (session_id, tool_use_id, expected) in [
-            (SESSION, "toolu_mcp_1", (1, 1)),
-            (SESSION, "toolu_mcp_2", (2, 2)),
-            ("other-session", "toolu_mcp_1", (3, 3)),
-        ] {
-            hook(
-                &mut fixture.db,
-                &mcp_completion("PostToolUse", session_id, tool_use_id),
-            )
-            .await
-            .expect("distinct event persists");
-            assert_eq!(row_counts(&fixture.db).await, expected);
-        }
-    }
-
-    #[tokio::test]
-    async fn claude_invalid_mcp_events_error_and_non_mcp_tools_are_ignored_without_writes() {
-        let mut fixture = Fixture::new().await;
-        let invalid: [(&str, Edit); 3] = [
-            ("missing tool_use_id", |event| {
-                event.remove("tool_use_id");
-            }),
-            ("missing session_id", |event| {
-                event.remove("session_id");
-            }),
-            ("malformed tool name", |event| {
-                event.insert("tool_name".into(), "mcp__dash0".into());
-            }),
+    async fn claude_tool_event_replays_write_nothing() {
+        let cases = [
+            (
+                "patch",
+                write_event(SESSION, TOOL_USE),
+                vec![write_event(SESSION, TOOL_USE)],
+            ),
+            (
+                "mcp success",
+                mcp_completion("PostToolUse", SESSION, "toolu_mcp_1"),
+                vec![
+                    mcp_completion("PostToolUse", SESSION, "toolu_mcp_1"),
+                    mcp_completion("PostToolUseFailure", SESSION, "toolu_mcp_1"),
+                ],
+            ),
+            (
+                "mcp failure",
+                mcp_completion("PostToolUseFailure", SESSION, "toolu_mcp_1"),
+                vec![
+                    mcp_completion("PostToolUseFailure", SESSION, "toolu_mcp_1"),
+                    mcp_completion("PostToolUse", SESSION, "toolu_mcp_1"),
+                ],
+            ),
+            (
+                "tool failure",
+                bash_failure(SESSION, "toolu_bash_1"),
+                vec![bash_failure(SESSION, "toolu_bash_1")],
+            ),
         ];
-        for (case, edit) in invalid {
-            let mut event = mcp_completion("PostToolUse", SESSION, "toolu_mcp_1");
-            edit(event.as_object_mut().unwrap());
-            assert!(hook(&mut fixture.db, &event).await.is_err(), "{case}");
+        for (case, first, replays) in cases {
+            let mut fixture = Fixture::new().await;
+            hook(&mut fixture.db, &first).await.expect(case);
+            let stored = rows(&fixture.db, "SELECT text FROM parts").await;
+
+            for replay in &replays {
+                let output = hook(&mut fixture.db, replay).await.expect(case);
+                assert!(output.contains("already persisted"), "{case}: {output}");
+            }
+            assert_eq!(row_counts(&fixture.db).await, (1, 1), "{case}");
+            assert_eq!(
+                rows(&fixture.db, "SELECT text FROM parts").await,
+                stored,
+                "{case}: first completion wins"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_tool_event_identity_is_scoped_by_tool_use_id_and_session() {
+        let mut fixture = Fixture::new().await;
+
+        let events = [
+            mcp_completion("PostToolUse", SESSION, "toolu_1"),
+            mcp_completion("PostToolUse", SESSION, "toolu_2"),
+            mcp_completion("PostToolUse", "other-session", "toolu_1"),
+            write_event(SESSION, "toolu_1"),
+            write_event(SESSION, "toolu_2"),
+            write_event("other-session", "toolu_1"),
+            bash_failure(SESSION, "toolu_1"),
+            bash_failure("other-session", "toolu_1"),
+        ];
+        for (index, event) in events.iter().enumerate() {
+            hook(&mut fixture.db, event)
+                .await
+                .expect("distinct event persists");
+            assert_eq!(row_counts(&fixture.db).await, (index + 1, index + 1));
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_invalid_events_error_and_ignored_events_write_nothing() {
+        let mut fixture = Fixture::new().await;
+
+        let mut missing_tool_use_id = mcp_completion("PostToolUse", SESSION, "toolu_mcp_1");
+        missing_tool_use_id
+            .as_object_mut()
+            .unwrap()
+            .remove("tool_use_id");
+        let mut missing_session = mcp_completion("PostToolUse", SESSION, "toolu_mcp_1");
+        missing_session
+            .as_object_mut()
+            .unwrap()
+            .remove("session_id");
+        let mut malformed_mcp_name = mcp_completion("PostToolUse", SESSION, "toolu_mcp_1");
+        malformed_mcp_name["tool_name"] = "mcp__dash0".into();
+        let invalid = [
+            missing_tool_use_id,
+            missing_session,
+            malformed_mcp_name,
+            json!({"hook_event_name": "SessionStart", "session_id": SESSION}),
+            json!({"hook_event_name": "UserPromptSubmit", "session_id": SESSION}),
+        ];
+        for event in &invalid {
+            assert!(hook(&mut fixture.db, event).await.is_err(), "{event}");
         }
 
-        for event_name in ["PostToolUse", "PostToolUseFailure"] {
-            let mut event = mcp_completion(event_name, SESSION, "toolu_bash_1");
-            event["tool_name"] = Value::from("Bash");
-            hook(&mut fixture.db, &event)
-                .await
-                .expect("non-MCP tool is ignored");
-        }
+        let mut bash_success = bash_failure(SESSION, "toolu_bash_1");
+        bash_success["hook_event_name"] = "PostToolUse".into();
+        let output = hook(&mut fixture.db, &bash_success)
+            .await
+            .expect("successful non-captured tool is ignored");
+        assert!(output.contains("ignored Claude event"), "{output}");
 
         assert_eq!(row_counts(&fixture.db).await, (0, 0));
+    }
+
+    #[tokio::test]
+    async fn claude_failures_persist_tool_failure_and_turn_failure_rows() {
+        let mut fixture = Fixture::new().await;
+        let turn_failure = json!({
+            "hook_event_name": "StopFailure", "session_id": SESSION, "error": "rate_limit",
+            "last_assistant_message": "API Error: Rate limit reached",
+        });
+
+        for (event, part_type) in [
+            (bash_failure(SESSION, "toolu_bash_1"), "tool_failure"),
+            (turn_failure, "turn_failure"),
+        ] {
+            let output = hook(&mut fixture.db, &event).await.expect(part_type);
+            assert!(
+                output.contains(&format!("persisted Claude {part_type} event")),
+                "{output}"
+            );
+        }
+
+        let parts = rows(
+            &fixture.db,
+            "SELECT p.session_id, m.role, p.type, p.text FROM parts p JOIN messages m \
+             ON m.session_id = p.session_id AND m.message_id = p.message_id ORDER BY p.type",
+        )
+        .await;
+        assert_eq!(parts.len(), 2);
+        assert_eq!(
+            parts[0][..3],
+            [CANONICAL_SESSION, "assistant", "tool_failure"]
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&parts[0][3]).unwrap()["error"],
+            "Exit code 1\nboom"
+        );
+        assert_eq!(
+            parts[1][..3],
+            [CANONICAL_SESSION, "assistant", "turn_failure"]
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&parts[1][3]).unwrap(),
+            json!({"error": "rate_limit", "error_details": null, "message": "API Error: Rate limit reached"})
+        );
+    }
+
+    #[tokio::test]
+    async fn normalized_batches_still_persist_and_reject_mcp_tool_parts() {
+        let mut fixture = Fixture::new().await;
+        let item = |kind: &str, part_type: &str| {
+            json!({
+                "type": kind, "session_id": "s1", "message_id": "m1", "role": "user",
+                "part_type": part_type, "text": "hi", "generated_at_unix_ms": 1
+            })
+        };
+        let batch = json!({
+            "tool_name": "opencode",
+            "payloads": [item("message", ""), item("message.part", "text"), item("message.part", "mcp_tool")],
+        });
+
+        let output = hook(&mut fixture.db, &batch).await.expect("batch");
+
+        assert!(
+            output.contains("attempted=3, persisted_messages=1, persisted_parts=1, skipped=1"),
+            "{output}"
+        );
+        assert_eq!(
+            rows(&fixture.db, "SELECT session_id, type FROM parts").await,
+            [["oc_s1", "text"]]
+        );
     }
 }

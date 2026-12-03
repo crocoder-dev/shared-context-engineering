@@ -287,6 +287,8 @@ pub enum PartType {
     Patch,
     Question,
     McpTool,
+    ToolFailure,
+    TurnFailure,
 }
 
 impl std::fmt::Display for PartType {
@@ -297,6 +299,8 @@ impl std::fmt::Display for PartType {
             Self::Patch => write!(f, "patch"),
             Self::Question => write!(f, "question"),
             Self::McpTool => write!(f, "mcp_tool"),
+            Self::ToolFailure => write!(f, "tool_failure"),
+            Self::TurnFailure => write!(f, "turn_failure"),
         }
     }
 }
