@@ -206,6 +206,9 @@ without invoking it and record that outcome in synchronization evidence.
 
 Make the smallest coherent documentation change that preserves repository truth.
 
+Read `references/controlled-english.md` before editing context, and apply it to
+new or modified prose.
+
 When editing context:
 
 - Describe the resulting behavior, not the implementation session.
@@ -248,11 +251,11 @@ change that names a new concept still earns its glossary entry.
 Every context file this phase writes must satisfy:
 
 - One topic per file.
-- At most 250 lines. When an edit would push a file past 250 lines, split it into
-  focused files and link them rather than letting it grow.
+- At most 250 lines. When an edit would push a file past 250 lines, split it
+  into focused files and link them rather than letting it grow.
 - Relative paths in every link to another context file.
-- A Mermaid diagram where structure, boundaries, or flows are complex enough that
-  prose alone would not carry them.
+- A Mermaid diagram where structure, boundaries, or flows are complex enough
+  that prose alone would not carry them.
 - Concrete code examples only where they clarify non-trivial behavior.
 
 When detail outgrows a shared file, migrate it into `context/{domain}/`, leave a
