@@ -730,12 +730,7 @@ fn expected_hash(bytes: &[u8]) -> String {
 }
 
 fn accepted_line_count(sources: &[ToolSource], target: &ParsedPatch) -> usize {
-    super::direct_evidence_patch(&direct_sources(sources), target, &test_root())
-        .files
-        .iter()
-        .flat_map(|file| file.hunks.iter())
-        .map(|hunk| hunk.lines.len())
-        .sum()
+    super::evidence::accepted_direct_evidence(&direct_sources(sources), target, &test_root()).len()
 }
 
 #[test]

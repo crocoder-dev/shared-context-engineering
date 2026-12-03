@@ -25,11 +25,13 @@ mod repository_path;
 pub use committed_content::UnverifiedCommittedFiles;
 use committed_content::{content_hash, CommittedFileCache, CommittedLines};
 pub use committed_content::{CommittedFile, CommittedFileReader, GitCommittedFiles};
+#[cfg(test)]
+pub(crate) use evidence::accepted_direct_evidence;
+pub(crate) use evidence::has_direct_evidence;
 pub use evidence::DirectEvidenceSource;
 use evidence::{
     accepted_direct_tool, direct_line_evidence, AcceptedDirectLine, DirectLineEvidence,
 };
-pub(crate) use evidence::{direct_evidence_patch, has_direct_evidence};
 pub use repository_path::RepositoryRoot;
 
 pub const AGENT_TRACE_VERSION: &str = "0.1.0";

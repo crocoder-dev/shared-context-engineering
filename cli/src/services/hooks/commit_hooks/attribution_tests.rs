@@ -8,14 +8,14 @@ use anyhow::{anyhow, Result};
 use serde_json::Value;
 
 use crate::services::agent_trace::{
-    agent_trace_session_url, validate_agent_trace_value, AgentTrace, AgentTraceVcsType,
-    ContributorType, DirectEvidenceSource, LineChangeAttribution, LineChangeCounts, RepositoryRoot,
+    accepted_direct_evidence, agent_trace_session_url, validate_agent_trace_value, AgentTrace,
+    AgentTraceVcsType, ContributorType, DirectEvidenceSource, LineChangeAttribution,
+    LineChangeCounts, RepositoryRoot,
 };
 use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
 use crate::services::agent_trace_db::{
     AgentTraceInsert, CommitTimeCutoff, DiffTraceInsert, DiffTracePathOrigin, ParsedDiffTracePatch,
-    PostCommitPatchIntersectionInsert, RecentDiffTracePatches, PAYLOAD_TYPE_PATCH,
-    PAYLOAD_TYPE_STRUCTURED,
+    RecentDiffTracePatches, PAYLOAD_TYPE_PATCH, PAYLOAD_TYPE_STRUCTURED,
 };
 use crate::services::mutation_trace::attribution::MutationAttributionResult;
 use crate::services::mutation_trace::runtime::GitSnapshotService;
@@ -32,8 +32,8 @@ use crate::services::patch::{parse_patch, ParsedPatch, TouchedLineKind};
 
 use super::{
     capture_post_commit_patch_from_git, capture_staged_patch_from_git,
-    run_post_commit_agent_trace_flow_with, run_post_commit_intersection_flow_with,
-    staged_diff_has_ai_overlap_with, staged_patch_ai_overlap, PostCommitIntersectionFlowResult,
+    collect_post_commit_evidence_with, run_post_commit_agent_trace_flow_with,
+    staged_diff_has_ai_overlap_with, staged_patch_ai_overlap, PostCommitEvidence,
     StagedDiffAiOverlapResult,
 };
 
@@ -360,17 +360,8 @@ fn rows_in_window(rows: &[DiffTraceRow], cutoff_ms: i64, end_ms: i64) -> RecentD
     }
 }
 
-struct PersistedIntersection {
-    loaded: i64,
-    patch: ParsedPatch,
-}
-
-async fn intersection_flow(
-    repo: &HistoryRepo,
-    rows: &[DiffTraceRow],
-) -> (PostCommitIntersectionFlowResult, PersistedIntersection) {
-    let persisted = RefCell::new(None);
-    let flow = run_post_commit_intersection_flow_with(
+async fn post_commit_evidence(repo: &HistoryRepo, rows: &[DiffTraceRow]) -> PostCommitEvidence {
+    collect_post_commit_evidence_with(
         repo.root(),
         capture_post_commit_patch_from_git,
         || Ok(ms(COMMIT_C_TIME_S) + 500),
@@ -378,20 +369,23 @@ async fn intersection_flow(
         async |lower_ms, cutoff: CommitTimeCutoff| {
             Ok(rows_in_window(rows, lower_ms, cutoff.start_ms() - 1))
         },
-        async |insert: PostCommitPatchIntersectionInsert<'_>| -> Result<()> {
-            *persisted.borrow_mut() = Some(PersistedIntersection {
-                loaded: insert.loaded_diff_trace_count,
-                patch: serde_json::from_str(insert.intersection_patch).expect("intersection JSON"),
-            });
-            Ok(())
-        },
     )
     .await
-    .expect("intersection flow");
-    (
-        flow,
-        persisted.into_inner().expect("intersection persisted"),
+    .expect("post-commit evidence")
+}
+
+fn accepted_direct_line_count(evidence: &PostCommitEvidence) -> usize {
+    let sources: Vec<DirectEvidenceSource<'_>> = evidence
+        .direct_traces
+        .iter()
+        .map(DirectEvidenceSource::from)
+        .collect();
+    accepted_direct_evidence(
+        &sources,
+        &evidence.post_commit_data.parsed_patch,
+        &RepositoryRoot::resolve(&evidence.repository_root),
     )
+    .len()
 }
 
 async fn mutation_attribution(
@@ -425,7 +419,7 @@ fn no_mutation() -> MutationAttributionResult {
 }
 
 async fn agent_trace(
-    flow: &PostCommitIntersectionFlowResult,
+    flow: &PostCommitEvidence,
     mutation: &MutationAttributionResult,
 ) -> AgentTrace {
     run_post_commit_agent_trace_flow_with(
@@ -468,10 +462,10 @@ fn touched_line_count(patch: &ParsedPatch) -> usize {
 #[tokio::test]
 async fn stale_sessions_from_already_committed_history_do_not_credit_a_later_commit() {
     let repo = HistoryRepo::new();
-    let (flow, persisted) = intersection_flow(&repo, &stale_rows()).await;
+    let flow = post_commit_evidence(&repo, &stale_rows()).await;
 
-    assert_eq!(persisted.loaded, 0);
-    assert_eq!(touched_line_count(&persisted.patch), 0);
+    assert_eq!(flow.direct_traces.len(), 0);
+    assert_eq!(accepted_direct_line_count(&flow), 0);
 
     let mutation = mutation_attribution(
         &repo,
@@ -513,9 +507,9 @@ async fn stale_sessions_from_already_committed_history_do_not_credit_a_later_com
 async fn causal_mutation_lineage_overrides_a_fresh_exact_direct_match_from_another_session() {
     let repo = HistoryRepo::new();
     let rows = vec![fresh_row(SESSION_X, MODEL_X, EXACT_C_POSITIONS)];
-    let (flow, persisted) = intersection_flow(&repo, &rows).await;
+    let flow = post_commit_evidence(&repo, &rows).await;
 
-    assert_eq!(touched_line_count(&persisted.patch), BOILERPLATE.len());
+    assert_eq!(accepted_direct_line_count(&flow), BOILERPLATE.len());
 
     let mutation = mutation_attribution(
         &repo,
@@ -562,7 +556,7 @@ async fn causal_mutation_lineage_overrides_a_fresh_exact_direct_match_from_anoth
 async fn non_exclusive_mutation_lineage_is_not_overridden_by_a_direct_match() {
     let repo = HistoryRepo::new();
     let rows = vec![fresh_row(SESSION_X, MODEL_X, EXACT_C_POSITIONS)];
-    let (flow, _) = intersection_flow(&repo, &rows).await;
+    let flow = post_commit_evidence(&repo, &rows).await;
 
     let mutation = mutation_attribution(
         &repo,
@@ -601,10 +595,10 @@ async fn non_exclusive_mutation_lineage_is_not_overridden_by_a_direct_match() {
 async fn a_historical_content_match_at_other_positions_does_not_attribute_without_lineage() {
     let repo = HistoryRepo::new();
     let rows = vec![fresh_row(SESSION_X, MODEL_X, COMMIT_B_POSITIONS)];
-    let (flow, persisted) = intersection_flow(&repo, &rows).await;
+    let flow = post_commit_evidence(&repo, &rows).await;
 
-    assert_eq!(persisted.loaded, 1);
-    assert_eq!(touched_line_count(&persisted.patch), 0);
+    assert_eq!(flow.direct_traces.len(), 1);
+    assert_eq!(accepted_direct_line_count(&flow), 0);
 
     let trace = agent_trace(&flow, &no_mutation()).await;
     assert_eq!(
@@ -626,7 +620,7 @@ async fn fresh_exact_direct_evidence_still_attributes_without_mutation_history()
     let repo = HistoryRepo::new();
     let mut rows = stale_rows();
     rows.push(fresh_row(SESSION_C, MODEL_C, EXACT_C_POSITIONS));
-    let (flow, _) = intersection_flow(&repo, &rows).await;
+    let flow = post_commit_evidence(&repo, &rows).await;
 
     let trace = agent_trace(&flow, &no_mutation()).await;
     let conversation = &trace.files[0].conversations[0];
@@ -668,9 +662,9 @@ async fn conflicting_fresh_direct_sessions_fail_closed_without_lineage() {
         fresh_row(SESSION_C, MODEL_C, EXACT_C_POSITIONS),
         fresh_row(SESSION_X, MODEL_X, EXACT_C_POSITIONS),
     ];
-    let (flow, persisted) = intersection_flow(&repo, &rows).await;
+    let flow = post_commit_evidence(&repo, &rows).await;
 
-    assert_eq!(touched_line_count(&persisted.patch), 0);
+    assert_eq!(accepted_direct_line_count(&flow), 0);
     let trace = agent_trace(&flow, &no_mutation()).await;
     assert_eq!(
         trace.files[0].conversations[0]
@@ -859,7 +853,8 @@ struct PersistedTrace {
     value: Value,
     trace: AgentTrace,
     committed: ParsedPatch,
-    intersection_touched_lines: usize,
+    loaded_direct_sessions: Vec<String>,
+    accepted_direct_lines: usize,
 }
 
 async fn persist_trace(
@@ -869,7 +864,7 @@ async fn persist_trace(
 ) -> PersistedTrace {
     insert_mutation_rows(db, mutation_rows).await;
 
-    let flow = run_post_commit_intersection_flow_with(
+    let flow = collect_post_commit_evidence_with(
         repo.root(),
         capture_post_commit_patch_from_git,
         || Ok(ms(COMMIT_C_TIME_S) + 500),
@@ -878,14 +873,9 @@ async fn persist_trace(
             db.recent_diff_trace_patches_before_commit(lower_ms, cutoff)
                 .await
         },
-        async |insert| {
-            db.insert_post_commit_patch_intersection(insert)
-                .await
-                .map(|_| ())
-        },
     )
     .await
-    .expect("intersection flow");
+    .expect("post-commit evidence");
 
     let mutation = {
         let store = MutationTraceStore::new(db);
@@ -915,7 +905,12 @@ async fn persist_trace(
     )
     .await
     .expect("agent trace flow");
-    let intersection_touched_lines = touched_line_count(&flow.intersection_patch);
+    let accepted_direct_lines = accepted_direct_line_count(&flow);
+    let loaded_direct_sessions = flow
+        .direct_traces
+        .iter()
+        .map(|trace| trace.session_id.clone())
+        .collect();
 
     let traces: Vec<String> = db
         .query_map("SELECT trace_json FROM agent_traces", (), |row| {
@@ -926,12 +921,26 @@ async fn persist_trace(
     assert_eq!(traces.len(), 1);
     let value: Value = serde_json::from_str(&traces[0]).expect("trace JSON");
     validate_agent_trace_value(&value).expect("persisted trace validates");
+    let intersection_rows: Vec<i64> = db
+        .query_map(
+            "SELECT COUNT(*) FROM post_commit_patch_intersections",
+            (),
+            |row| Ok(row.get(0)?),
+        )
+        .await
+        .expect("count retired intersection rows");
+    assert_eq!(
+        intersection_rows,
+        vec![0],
+        "post-commit does not write the retired intersection table"
+    );
     PersistedTrace {
         json: traces[0].clone(),
         value,
         trace,
         committed: flow.post_commit_data.parsed_patch,
-        intersection_touched_lines,
+        loaded_direct_sessions,
+        accepted_direct_lines,
     }
 }
 
@@ -950,17 +959,7 @@ async fn persisted_agent_trace_keeps_causal_session_and_drops_stale_sessions() {
     )
     .await;
 
-    let intersections: Vec<(i64, String)> = db
-        .query_map(
-            "SELECT loaded_diff_trace_count, intersection_patch FROM post_commit_patch_intersections",
-            (),
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .await
-        .expect("read intersections");
-    assert_eq!(intersections.len(), 1);
-    assert_eq!(intersections[0].0, 1);
-    assert_contains_none(&intersections[0].1, &[SESSION_A, SESSION_B]);
+    assert_eq!(persisted.loaded_direct_sessions, vec![SESSION_C.to_owned()]);
     assert_contains_none(&persisted.json, &[SESSION_A, SESSION_B, MODEL_A, MODEL_B]);
 
     let conversation = &persisted.value["files"][0]["conversations"][0];
@@ -1198,7 +1197,7 @@ async fn post_commit_direct_evidence_requires_repository_file_identity() {
     let outside = tempfile::tempdir().expect("outside dir");
     for (path, expected) in file_identity_cases(&repo, outside.path()) {
         let rows = [fresh_row_at(&path, SESSION_C, MODEL_C, CLAUDE_TOOL)];
-        let (flow, persisted) = intersection_flow(&repo, &rows).await;
+        let flow = post_commit_evidence(&repo, &rows).await;
         let trace = agent_trace(&flow, &no_mutation()).await;
 
         let (kind, tool, lines) = if expected {
@@ -1220,7 +1219,7 @@ async fn post_commit_direct_evidence_requires_repository_file_identity() {
             tool,
             "{path}"
         );
-        assert_eq!(touched_line_count(&persisted.patch), lines, "{path}");
+        assert_eq!(accepted_direct_line_count(&flow), lines, "{path}");
     }
 }
 
@@ -1323,7 +1322,7 @@ const TWIN_PLAN_PATH: &str = "cli/context/plans/plan.md";
 struct StructuredOutcome {
     contributors: BTreeMap<String, String>,
     tool: Option<Value>,
-    intersection_lines: usize,
+    accepted_direct_lines: usize,
     staged: StagedDiffAiOverlapResult,
 }
 
@@ -1335,8 +1334,8 @@ async fn structured_outcome(repo: &HistoryRepo, payload: &str) -> StructuredOutc
         .recent_diff_trace_patches(ms(COMMIT_C_TIME_S) - 1_000, ms(COMMIT_C_TIME_S))
         .await
         .expect("read structured rows");
-    assert_eq!(parsed.loaded_count(), 1, "structured row is retained");
-    assert_eq!(parsed.skipped_count(), 0);
+    assert_eq!(parsed.patches.len(), 1, "structured row is retained");
+    assert!(parsed.skipped.is_empty());
 
     let staged = parse_patch(
         &boilerplate_patch(EXACT_C_POSITIONS.0, EXACT_C_POSITIONS.1),
@@ -1353,17 +1352,6 @@ async fn structured_outcome(repo: &HistoryRepo, payload: &str) -> StructuredOutc
     .await;
 
     let persisted = persist_trace(repo, &mut db, &[]).await;
-    let intersections: Vec<String> = db
-        .query_map(
-            "SELECT intersection_patch FROM post_commit_patch_intersections",
-            (),
-            |row| Ok(row.get(0)?),
-        )
-        .await
-        .expect("read intersections");
-    assert_eq!(intersections.len(), 1);
-    let intersection: ParsedPatch =
-        serde_json::from_str(&intersections[0]).expect("intersection JSON");
 
     StructuredOutcome {
         contributors: persisted.value["files"]
@@ -1381,7 +1369,7 @@ async fn structured_outcome(repo: &HistoryRepo, payload: &str) -> StructuredOutc
             })
             .collect(),
         tool: persisted.value.get("tool").cloned(),
-        intersection_lines: touched_line_count(&intersection),
+        accepted_direct_lines: persisted.accepted_direct_lines,
         staged,
     }
 }
@@ -1413,7 +1401,7 @@ async fn claude_relative_paths_without_an_absolute_cwd_never_attribute_the_repos
             "{label} cwd"
         );
         assert_eq!(outcome.tool, None, "{label} cwd");
-        assert_eq!(outcome.intersection_lines, 0, "{label} cwd");
+        assert_eq!(outcome.accepted_direct_lines, 0, "{label} cwd");
         assert_eq!(
             outcome.staged,
             StagedDiffAiOverlapResult::NoOverlap,
@@ -1473,7 +1461,7 @@ async fn claude_structured_paths_attribute_only_the_file_their_coordinate_system
         );
         assert_eq!(outcome.tool.is_some(), expected != "none", "{label}");
         assert_eq!(
-            outcome.intersection_lines,
+            outcome.accepted_direct_lines,
             if expected == "none" {
                 0
             } else {
@@ -1521,7 +1509,7 @@ async fn persisted_line_changes(rows: &[DiffTraceRow], lineage: bool) -> LineCha
 
     assert_eq!(touched_line_count(&persisted.committed), BOILERPLATE.len());
     assert_eq!(
-        persisted.intersection_touched_lines,
+        persisted.accepted_direct_lines,
         rows.len() * BOILERPLATE.len()
     );
     let persisted_counts: LineChangeAttribution =
@@ -1651,7 +1639,7 @@ async fn persist_range_trace(root: &Path, db: &RepositoryAgentTraceDb) -> (Agent
         }],
     )
     .await;
-    let flow = run_post_commit_intersection_flow_with(
+    let flow = collect_post_commit_evidence_with(
         root,
         capture_post_commit_patch_from_git,
         || Ok(ms(COMMIT_A_TIME_S) + 500),
@@ -1660,14 +1648,9 @@ async fn persist_range_trace(root: &Path, db: &RepositoryAgentTraceDb) -> (Agent
             db.recent_diff_trace_patches_before_commit(lower_ms, cutoff)
                 .await
         },
-        async |insert| {
-            db.insert_post_commit_patch_intersection(insert)
-                .await
-                .map(|_| ())
-        },
     )
     .await
-    .expect("intersection flow");
+    .expect("post-commit evidence");
     let trace = run_post_commit_agent_trace_flow_with(
         &flow,
         Some(AgentTraceVcsType::Git),
@@ -1921,7 +1904,7 @@ async fn persist_deletion_trace(
     let (_db_dir, mut db) = open_db().await;
     insert_mixed_mutation_rows(&db, rows).await;
 
-    let flow = run_post_commit_intersection_flow_with(
+    let flow = collect_post_commit_evidence_with(
         repo.root(),
         capture_post_commit_patch_from_git,
         || Ok(ms(COMMIT_A_TIME_S) + 500),
@@ -1930,14 +1913,9 @@ async fn persist_deletion_trace(
             db.recent_diff_trace_patches_before_commit(lower_ms, cutoff)
                 .await
         },
-        async |insert| {
-            db.insert_post_commit_patch_intersection(insert)
-                .await
-                .map(|_| ())
-        },
     )
     .await
-    .expect("intersection flow");
+    .expect("post-commit evidence");
 
     repo.stage(&[(DELETION_A_PATH, "moved\n")]);
     repo.commit(COMMIT_B_TIME_S);
@@ -2197,13 +2175,13 @@ async fn commit_bounded_direct_evidence_uses_insertion_time_and_excludes_the_com
         .recent_diff_trace_patches_before_commit(start_ms, cutoff)
         .await
         .expect("empty window");
-    assert_eq!(empty_window.loaded_count(), 0);
+    assert_eq!(empty_window.patches.len(), 0);
 
     let unbounded = db
         .recent_diff_trace_patches(start_ms - 60_000, start_ms + 60_000)
         .await
         .expect("staged preflight query is unchanged");
-    assert_eq!(unbounded.loaded_count(), cases.len());
+    assert_eq!(unbounded.patches.len(), cases.len());
 }
 
 #[test]
@@ -2244,7 +2222,7 @@ fn commit_time_trust_policy_rejects_untrusted_commit_timestamps() {
 }
 
 struct TimedDeletionOutcome {
-    flow: PostCommitIntersectionFlowResult,
+    flow: PostCommitEvidence,
     mutation: MutationAttributionResult,
     unbounded: MutationAttributionResult,
     trace: AgentTrace,
@@ -2263,7 +2241,7 @@ async fn timed_deletion_trace(
     }
     let commit_tree = TreeId(git(repo.root(), &["rev-parse", "HEAD^{tree}"], None));
 
-    let flow = run_post_commit_intersection_flow_with(
+    let flow = collect_post_commit_evidence_with(
         repo.root(),
         capture_post_commit_patch_from_git,
         || Ok(entry_ms),
@@ -2272,14 +2250,9 @@ async fn timed_deletion_trace(
             db.recent_diff_trace_patches_before_commit(lower_ms, cutoff)
                 .await
         },
-        async |insert| {
-            db.insert_post_commit_patch_intersection(insert)
-                .await
-                .map(|_| ())
-        },
     )
     .await
-    .expect("intersection flow");
+    .expect("post-commit evidence");
 
     let mutation = resolve_post_commit_mutation_attribution(
         repo.root(),
@@ -2525,7 +2498,7 @@ async fn direct_evidence_inserted_after_the_commit_cannot_claim_committed_lines(
         ms(COMMIT_C_TIME_S) + 2_000,
     ] {
         let late = direct_trace_created_at(created_ms).await;
-        assert_eq!(late.intersection_touched_lines, 0);
+        assert_eq!(late.accepted_direct_lines, 0);
         assert_eq!(
             late.trace.metadata.sce.line_changes,
             LineChangeAttribution {
@@ -2545,15 +2518,10 @@ async fn untrusted_flow(
     repo: &HistoryRepo,
     entry_ms: i64,
     committer_date_overridden: bool,
-) -> (
-    PostCommitIntersectionFlowResult,
-    PersistedIntersection,
-    bool,
-) {
+) -> (PostCommitEvidence, bool) {
     let rows = [fresh_row(SESSION_C, MODEL_C, EXACT_C_POSITIONS)];
     let queried = RefCell::new(false);
-    let persisted = RefCell::new(None);
-    let flow = run_post_commit_intersection_flow_with(
+    let flow = collect_post_commit_evidence_with(
         repo.root(),
         capture_post_commit_patch_from_git,
         || Ok(entry_ms),
@@ -2562,25 +2530,10 @@ async fn untrusted_flow(
             *queried.borrow_mut() = true;
             Ok(rows_in_window(&rows, lower_ms, cutoff.start_ms() - 1))
         },
-        async |insert: PostCommitPatchIntersectionInsert<'_>| -> Result<()> {
-            assert_eq!(
-                insert.recent_window_cutoff_ms, insert.recent_window_end_ms,
-                "an untrusted commit time persists an empty window"
-            );
-            *persisted.borrow_mut() = Some(PersistedIntersection {
-                loaded: insert.loaded_diff_trace_count,
-                patch: serde_json::from_str(insert.intersection_patch).expect("intersection JSON"),
-            });
-            Ok(())
-        },
     )
     .await
-    .expect("intersection flow");
-    (
-        flow,
-        persisted.into_inner().expect("intersection persisted"),
-        queried.into_inner(),
-    )
+    .expect("post-commit evidence");
+    (flow, queried.into_inner())
 }
 
 #[tokio::test]
@@ -2593,12 +2546,11 @@ async fn untrusted_commit_time_disables_both_evidence_sources_without_failing_th
         (commit_ms - 1, false),
         (commit_ms + super::COMMIT_TIME_MAX_AGE_MILLIS + 1, false),
     ] {
-        let (flow, persisted, queried) = untrusted_flow(&repo, entry_ms, overridden).await;
+        let (flow, queried) = untrusted_flow(&repo, entry_ms, overridden).await;
         assert!(!queried, "no direct evidence query runs");
         assert_eq!(flow.attribution_cutoff, None);
         assert!(flow.direct_traces.is_empty());
-        assert_eq!(persisted.loaded, 0);
-        assert!(persisted.patch.files.is_empty());
+        assert_eq!(accepted_direct_line_count(&flow), 0);
 
         let (_db_dir, mut db) = open_db().await;
         insert_mutation_rows(&db, &mutation_rows).await;
@@ -2631,7 +2583,7 @@ async fn untrusted_commit_time_disables_both_evidence_sources_without_failing_th
 async fn failed_commit_metadata_capture_never_queries_evidence() {
     let repo = HistoryRepo::new();
     let queried = RefCell::new(false);
-    let result = run_post_commit_intersection_flow_with(
+    let result = collect_post_commit_evidence_with(
         repo.root(),
         |_| Err(anyhow!("commit OID unavailable")),
         || Ok(ms(COMMIT_C_TIME_S)),
@@ -2640,7 +2592,6 @@ async fn failed_commit_metadata_capture_never_queries_evidence() {
             *queried.borrow_mut() = true;
             Ok(rows_in_window(&[], 0, 0))
         },
-        async |_insert| Ok(()),
     )
     .await;
     assert!(result.is_err());

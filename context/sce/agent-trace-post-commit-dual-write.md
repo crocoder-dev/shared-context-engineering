@@ -3,7 +3,7 @@
 ## Current status
 
 - This contract is no longer active in runtime.
-- The current `cli/src/services/hooks/mod.rs` has replaced the earlier no-op with an active intersection entrypoint (see `agent-trace-hooks-command-routing.md`).
+- The current `cli/src/services/hooks/mod.rs` has replaced the earlier no-op with the active Agent Trace attribution entrypoint (see `agent-trace-hooks-command-routing.md`).
 
 ## Historical baseline (pre-T04)
 
