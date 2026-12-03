@@ -1,45 +1,40 @@
-use anyhow::{anyhow, bail, Context, Result};
-use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value;
+use anyhow::{bail, Context, Result};
+use serde::Serialize;
+use serde_json::{Map, Value};
 
-use crate::services::agent_trace_db::{
-    InsertMessageInsert, InsertPartInsert, MessageRole, PartType,
-};
+use crate::services::agent_trace_db::{MessageRole, PartType};
 
+use super::claude_transforms::ConversationEvent;
 use super::conversation_trace::{
     conversation_trace_validation_error, required_non_empty_string_field,
 };
-use super::runtime::{prefixed_conversation_trace_session_id, CLAUDE_TOOL_NAME};
 
-pub(crate) const MCP_TOOL_CAPTURE_BUDGET_BYTES: usize = 16 * 1024;
+pub(crate) const TOOL_CALL_CAPTURE_BUDGET_BYTES: usize = 16 * 1024;
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct McpToolPart {
+#[derive(Debug, Serialize)]
+struct ToolCallPart {
     tool_use_id: String,
     tool_name: String,
     input: Value,
     input_truncated: bool,
     input_original_bytes: usize,
     #[serde(flatten)]
-    outcome: McpToolOutcome,
+    outcome: ToolCallOutcome,
     truncated: bool,
     original_bytes: usize,
 }
 
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
-enum McpToolOutcome {
+#[derive(Debug, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum ToolCallOutcome {
     Success {
-        #[serde(deserialize_with = "required_value")]
         response: Value,
     },
     Error {
         error: String,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        is_interrupt: bool,
     },
-}
-
-fn required_value<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Value, D::Error> {
-    Value::deserialize(deserializer)
 }
 
 struct Captured<T> {
@@ -48,24 +43,54 @@ struct Captured<T> {
     original_bytes: usize,
 }
 
-pub(crate) fn claude_mcp_tool_event(
-    payload: &serde_json::Map<String, Value>,
+/// Builds the `mcp_tool` event for a Claude MCP completion. Success and
+/// failure of one tool call share the message ID `cc:mcp:<tool_use_id>`.
+pub(super) fn claude_mcp_tool_event(
+    payload: &Map<String, Value>,
+    succeeded: bool,
+    tool_name: &str,
     generated_at_unix_ms: i64,
-) -> Result<Option<(InsertMessageInsert, InsertPartInsert)>> {
-    let tool_name = payload
-        .get("tool_name")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let event_name = payload.get("hook_event_name").and_then(Value::as_str);
-    let is_completion = matches!(event_name, Some("PostToolUse" | "PostToolUseFailure"));
-    if !is_completion || !tool_name.starts_with("mcp__") {
-        return Ok(None);
-    }
+) -> Result<ConversationEvent> {
     if !is_mcp_tool_name(tool_name) {
         bail!(conversation_trace_validation_error(&format!(
             "MCP tool_name '{tool_name}' must have the form 'mcp__<server>__<tool>'"
         )));
     }
+    tool_call_event(
+        payload,
+        succeeded,
+        tool_name,
+        PartType::McpTool,
+        "cc:mcp",
+        generated_at_unix_ms,
+    )
+}
+
+/// Builds the `tool_failure` event for a failed non-MCP Claude tool call,
+/// with message ID `cc:tool:<tool_use_id>`.
+pub(super) fn claude_tool_failure_event(
+    payload: &Map<String, Value>,
+    tool_name: &str,
+    generated_at_unix_ms: i64,
+) -> Result<ConversationEvent> {
+    tool_call_event(
+        payload,
+        false,
+        tool_name,
+        PartType::ToolFailure,
+        "cc:tool",
+        generated_at_unix_ms,
+    )
+}
+
+fn tool_call_event(
+    payload: &Map<String, Value>,
+    succeeded: bool,
+    tool_name: &str,
+    part_type: PartType,
+    message_id_namespace: &str,
+    generated_at_unix_ms: i64,
+) -> Result<ConversationEvent> {
     let session_id = required_non_empty_string_field(
         payload,
         "session_id",
@@ -78,9 +103,9 @@ pub(crate) fn claude_mcp_tool_event(
     )?;
 
     let input = capture_value(payload.get("tool_input").cloned().unwrap_or_default());
-    let (outcome, truncated, original_bytes) = if event_name == Some("PostToolUse") {
+    let (outcome, truncated, original_bytes) = if succeeded {
         let response = capture_value(payload.get("tool_response").cloned().unwrap_or_default());
-        let outcome = McpToolOutcome::Success {
+        let outcome = ToolCallOutcome::Success {
             response: response.value,
         };
         (outcome, response.truncated, response.original_bytes)
@@ -90,13 +115,15 @@ pub(crate) fn claude_mcp_tool_event(
             .and_then(Value::as_str)
             .unwrap_or_default();
         let error = capture_text(error);
-        let outcome = McpToolOutcome::Error { error: error.value };
+        let outcome = ToolCallOutcome::Error {
+            error: error.value,
+            is_interrupt: payload.get("is_interrupt").and_then(Value::as_bool) == Some(true),
+        };
         (outcome, error.truncated, error.original_bytes)
     };
 
-    let session_id = prefixed_conversation_trace_session_id(CLAUDE_TOOL_NAME, &session_id);
-    let message_id = format!("cc:mcp:{tool_use_id}");
-    let text = serde_json::to_string(&McpToolPart {
+    let message_id = format!("{message_id_namespace}:{tool_use_id}");
+    let text = serde_json::to_string(&ToolCallPart {
         tool_use_id,
         tool_name: tool_name.to_owned(),
         input: input.value,
@@ -106,42 +133,16 @@ pub(crate) fn claude_mcp_tool_event(
         truncated,
         original_bytes,
     })
-    .context("Failed to serialize mcp_tool part.")?;
+    .with_context(|| format!("Failed to serialize {part_type} part."))?;
 
-    Ok(Some((
-        InsertMessageInsert {
-            session_id: session_id.clone(),
-            message_id: message_id.clone(),
-            role: MessageRole::Assistant,
-            generated_at_unix_ms,
-        },
-        InsertPartInsert {
-            part_type: PartType::McpTool,
-            text,
-            session_id,
-            message_id,
-            generated_at_unix_ms,
-        },
-    )))
-}
-
-pub(crate) fn validate_mcp_tool_part_text(text: &str) -> Result<()> {
-    let invalid = |detail: String| {
-        anyhow!(conversation_trace_validation_error(&format!(
-            "field 'text' for mcp_tool part does not match the mcp_tool contract: {detail}"
-        )))
-    };
-    let part: McpToolPart =
-        serde_json::from_str(text).map_err(|error| invalid(error.to_string()))?;
-    if part.tool_use_id.trim().is_empty() {
-        return Err(invalid("'tool_use_id' must be non-empty".to_owned()));
-    }
-    if !is_mcp_tool_name(&part.tool_name) {
-        return Err(invalid(
-            "'tool_name' must have the form 'mcp__<server>__<tool>'".to_owned(),
-        ));
-    }
-    Ok(())
+    Ok(ConversationEvent::new(
+        &session_id,
+        message_id,
+        MessageRole::Assistant,
+        part_type,
+        text,
+        generated_at_unix_ms,
+    ))
 }
 
 fn is_mcp_tool_name(tool_name: &str) -> bool {
@@ -162,7 +163,7 @@ fn capture_value(value: Value) -> Captured<Value> {
     }
     let serialized = value.to_string();
     let original_bytes = serialized.len();
-    if original_bytes <= MCP_TOOL_CAPTURE_BUDGET_BYTES {
+    if original_bytes <= TOOL_CALL_CAPTURE_BUDGET_BYTES {
         return Captured {
             value,
             truncated: false,
@@ -189,7 +190,7 @@ fn json_string_prefix(text: &str) -> &str {
     let mut encoded = 2;
     for (index, character) in text.char_indices() {
         encoded += json_escaped_len(character);
-        if encoded > MCP_TOOL_CAPTURE_BUDGET_BYTES {
+        if encoded > TOOL_CALL_CAPTURE_BUDGET_BYTES {
             return &text[..index];
         }
     }
@@ -209,13 +210,10 @@ mod tests {
     use serde_json::{json, Value};
 
     use super::{
-        capture_text, capture_value, claude_mcp_tool_event, validate_mcp_tool_part_text,
-        MCP_TOOL_CAPTURE_BUDGET_BYTES,
+        capture_text, capture_value, claude_mcp_tool_event, TOOL_CALL_CAPTURE_BUDGET_BYTES,
     };
 
-    const BUDGET: usize = MCP_TOOL_CAPTURE_BUDGET_BYTES;
-
-    type Edit = fn(&mut serde_json::Map<String, Value>);
+    const BUDGET: usize = TOOL_CALL_CAPTURE_BUDGET_BYTES;
 
     #[test]
     fn capture_keeps_payloads_within_budget_and_cuts_larger_ones_at_char_boundaries() {
@@ -255,72 +253,24 @@ mod tests {
     #[test]
     fn oversized_input_and_response_keep_part_text_bounded() {
         let payload = json!({
-            "hook_event_name": "PostToolUse",
             "session_id": "s",
             "tool_use_id": "toolu_1",
-            "tool_name": "mcp__dash0__getSpans",
             "tool_input": {"query": "\"".repeat(4 * BUDGET)},
             "tool_response": "\u{01}".repeat(4 * BUDGET),
         });
 
-        let (_, part) = claude_mcp_tool_event(payload.as_object().unwrap(), 1)
-            .unwrap()
-            .unwrap();
+        let (_, part) = claude_mcp_tool_event(
+            payload.as_object().unwrap(),
+            true,
+            "mcp__dash0__getSpans",
+            1,
+        )
+        .unwrap()
+        .into_inserts();
 
         let text: Value = serde_json::from_str(&part.text).unwrap();
         assert_eq!(text["input_truncated"], true);
         assert_eq!(text["truncated"], true);
         assert!(part.text.len() <= 2 * BUDGET + 512, "{}", part.text.len());
-        validate_mcp_tool_part_text(&part.text).unwrap();
-    }
-
-    #[test]
-    fn part_text_validation_accepts_the_contract_and_rejects_contradictions() {
-        let valid = json!({
-            "tool_use_id": "toolu_1",
-            "tool_name": "mcp__dash0__getSpans",
-            "input": {},
-            "input_truncated": false,
-            "input_original_bytes": 2,
-            "status": "success",
-            "response": null,
-            "truncated": false,
-            "original_bytes": 4
-        });
-        validate_mcp_tool_part_text(&valid.to_string()).unwrap();
-
-        let cases: [(&str, Edit); 7] = [
-            ("success with error", |part| {
-                part.insert("error".into(), "boom".into());
-            }),
-            ("success without response", |part| {
-                part.remove("response");
-            }),
-            ("error with response", |part| {
-                part.insert("status".into(), "error".into());
-                part.insert("error".into(), "boom".into());
-            }),
-            ("error without error", |part| {
-                part.insert("status".into(), "error".into());
-                part.remove("response");
-            }),
-            ("unknown field", |part| {
-                part.insert("server".into(), "dash0".into());
-            }),
-            ("malformed tool name", |part| {
-                part.insert("tool_name".into(), "mcp__dash0".into());
-            }),
-            ("empty tool_use_id", |part| {
-                part.insert("tool_use_id".into(), " ".into());
-            }),
-        ];
-        for (case, edit) in cases {
-            let mut part = valid.clone();
-            edit(part.as_object_mut().unwrap());
-            assert!(
-                validate_mcp_tool_part_text(&part.to_string()).is_err(),
-                "{case} must be rejected"
-            );
-        }
     }
 }

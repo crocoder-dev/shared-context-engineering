@@ -6,7 +6,7 @@ mod commit_hooks;
 mod commit_patch_id;
 mod conversation_trace;
 mod diff_trace;
-mod mcp_tool_part;
+mod tool_call_part;
 
 mod mutation_scope_lock;
 

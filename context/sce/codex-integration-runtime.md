@@ -142,8 +142,8 @@ capture" below for the other two). Both follow the same shape:
   parent message row that the plain `messages` table's own `ON CONFLICT
   (session_id, message_id) DO NOTHING` constraint alone would guarantee. This
   is one shared transactional primitive for both arms, not a Codex-specific DB
-  adapter; Claude MCP tool completions use the same primitive, while
-  OpenCode/Pi batches and the other Claude conversation-trace events still use
+  adapter; every captured Claude conversation-trace event uses the same
+  primitive, while OpenCode/Pi batches still use
   the separate `insert_messages`/`insert_parts` calls unchanged.
 - The DB is opened per invocation through the same
   `open_agent_trace_db_for_hook_runtime` repository-storage resolution the

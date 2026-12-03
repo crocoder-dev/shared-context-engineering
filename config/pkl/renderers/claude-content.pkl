@@ -158,6 +158,14 @@ settings = new common.RenderedTextFile {
         "hooks": [
           {
             "type": "command",
+            "command": "\(sceHookCommand("sce hooks conversation-trace"))"
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
             "command": "\(sceHookCommand("sce hooks claude-mutation-scope"))"
           }
         ]
