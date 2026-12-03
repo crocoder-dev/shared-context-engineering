@@ -21,7 +21,7 @@ This plan extends existing behavior. It adds an `mcp_tool` conversation part typ
 - [x] AC6: Generated Claude settings register `sce hooks conversation-trace` on `PostToolUseFailure`, alongside the existing `claude-mutation-scope` registration.
   - Validate: `nix run .#pkl-check-generated`, then inspect the generated Claude `settings.json` `PostToolUseFailure` entry
 - [x] AC7: Running a real Claude Code session that makes at least one MCP call writes `mcp_tool` rows to the repository Agent Trace DB for that session.
-  - Validate: after a rebuilt `sce` and regenerated settings, run `SELECT type, count(*) FROM parts WHERE session_id = 'cc_<session>' GROUP BY type;` against `~/.local/state/sce/repos/<hash>/agent-trace.db` and confirm the `mcp_tool` count is greater than 0
+  - Validate: after a rebuilt `sce` and regenerated settings, run `turso --experimental-multiprocess-wal --readonly ~/.local/state/sce/repos/<hash>/agent-trace.db "SELECT type, count(*) FROM parts WHERE session_id = 'cc_<session>' GROUP BY type;"` and confirm the `mcp_tool` count is greater than 0. Read the Agent Trace DB only with `turso` 0.8.x in multiprocess WAL mode (matching `sce`), never `sqlite3`, which breaks SCE hook access to the live database
 - [x] AC8: Each MCP completion is persisted atomically through `insert_conversation_event`; replaying it, or delivering the other outcome for the same `tool_use_id`, writes no rows; distinct `tool_use_id`s and the same `tool_use_id` in different sessions are separate events; a failure before the part insert rolls back the message.
   - Validate: `nix flake check` (`conversation_trace` entry-point tests and `agent_trace_db::transaction_tests`), plus end-to-end hook replay against a repository-scoped Agent Trace DB
 - [x] AC9: The `mcp_tool` contract makes invalid outcome combinations unrepresentable (`McpToolOutcome` tagged by `status`), rejects contradictory and unknown fields on ingest, and round-trips a JSON `null` success response.
@@ -146,7 +146,7 @@ Persist this field in every plan; this is durable plan state, not chat state:
 - [x] AC4: unchanged Write/Edit patch tests in `conversation_trace::tests`; `claude_invalid_mcp_events_error_and_non_mcp_tools_are_ignored_without_writes` (non-MCP `PostToolUse`/`PostToolUseFailure` write nothing)
 - [x] AC5: `mcp_tool_part::tests::part_text_validation_accepts_the_contract_and_rejects_contradictions`
 - [x] AC6: `nix run .#pkl-check-generated`; the setup-generated `.claude/settings.json` lists `conversation-trace` under `PostToolUseFailure`
-- [~] AC7: confirmed live on 2026-12-02 for the previous implementation. Not re-run live for T04, because this machine's Claude hooks resolve `sce` from the Nix profile, not the branch build. T04 was validated only by synthetic hook replay, not a live Claude session.
+- [x] AC7: re-run live for T04 with the branch-built `sce` on 2026-12-03. A real `mcp__claude_ai_Claude_Docs__guide` call in session `cc_5ae74e35-d1e5-4133-8054-43e7b2bfa2b1` wrote exactly one message `cc:mcp:toolu_012FBardM7XV4YwMpHXyrbSB` (`assistant`) with one `mcp_tool` part (`status: "success"`, `input: {"items":["refusal.access"]}`, `truncated: false`, `original_bytes: 3243`). Verified with `turso --experimental-multiprocess-wal --readonly`.
 
 ### Residual risks
 

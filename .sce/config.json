@@ -215,6 +215,26 @@
               "nixpkgs#hyperfine"
             ]
           ]
+        },
+        {
+          "id": "use-turso-over-sqlite3",
+          "match": {
+            "argv_prefix": [
+              "sqlite3"
+            ]
+          },
+          "message": "Do not use `sqlite3` on SCE databases: SCE opens them with Turso in multiprocess WAL mode and `sqlite3` breaks hook access to the live database. Use `turso --experimental-multiprocess-wal --readonly <db> \"<sql>\"` instead."
+        },
+        {
+          "id": "use-turso-over-nix-sqlite",
+          "match": {
+            "argv_prefix": [
+              "nix",
+              "run",
+              "nixpkgs#sqlite"
+            ]
+          },
+          "message": "Do not use `sqlite3` on SCE databases: SCE opens them with Turso in multiprocess WAL mode and `sqlite3` breaks hook access to the live database. Use `turso --experimental-multiprocess-wal --readonly <db> \"<sql>\"` instead."
         }
       ],
       "presets": []
