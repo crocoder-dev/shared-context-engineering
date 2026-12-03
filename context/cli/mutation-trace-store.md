@@ -239,8 +239,7 @@ rule, not the store's. See
 The store boundary is covered end to end by adapter regressions: the mutation
 event is written through the protocol tables, scope provenance is read during
 post-commit projection, and only the final Agent Trace row receives the
-combined mutation evidence. The direct `diff_traces` and
-`post_commit_patch_intersections` layers remain separate.
+combined mutation evidence. The direct `diff_traces` layer remains separate.
 
 ## Non-goals
 

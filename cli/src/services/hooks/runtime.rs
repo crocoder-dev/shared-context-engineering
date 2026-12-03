@@ -71,7 +71,7 @@ pub(crate) async fn open_agent_trace_db_for_hook_runtime(
 
 pub(crate) fn current_unix_time_ms() -> Result<i64> {
     i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())
-        .context("Current time exceeds i64 range for post-commit intersection.")
+        .context("Current time exceeds i64 range for post-commit evidence collection.")
 }
 pub(crate) fn read_hook_stdin() -> Result<String> {
     let mut stdin_payload = String::new();

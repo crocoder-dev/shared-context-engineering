@@ -63,17 +63,6 @@ impl CommitTimeCutoff {
     }
 }
 
-pub const INSERT_POST_COMMIT_PATCH_INTERSECTION_SQL: &str =
-    "INSERT INTO post_commit_patch_intersections (
-    commit_id,
-    post_commit_time_ms,
-    recent_window_cutoff_ms,
-    recent_window_end_ms,
-    loaded_diff_trace_count,
-    skipped_diff_trace_count,
-    intersection_patch
-) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
-
 pub const INSERT_AGENT_TRACE_SQL: &str =
     "INSERT INTO agent_traces (commit_id, commit_time_ms, trace_json, agent_trace_id, url, remote_url, commit_patch_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
 
@@ -224,27 +213,6 @@ pub struct RecentDiffTracePatches {
     pub skipped: Vec<SkippedDiffTracePatch>,
 }
 
-impl RecentDiffTracePatches {
-    pub fn loaded_count(&self) -> usize {
-        self.patches.len()
-    }
-
-    pub fn skipped_count(&self) -> usize {
-        self.skipped.len()
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PostCommitPatchIntersectionInsert<'a> {
-    pub commit_id: &'a str,
-    pub post_commit_time_ms: i64,
-    pub recent_window_cutoff_ms: i64,
-    pub recent_window_end_ms: i64,
-    pub loaded_diff_trace_count: i64,
-    pub skipped_diff_trace_count: i64,
-    pub intersection_patch: &'a str,
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AgentTraceInsert<'a> {
     pub commit_id: &'a str,
@@ -328,25 +296,6 @@ async fn insert_diff_trace_with<M: DbSpec>(
             input.tool_name,
             input.tool_version,
             input.payload_type,
-        ),
-    )
-    .await
-}
-
-async fn insert_post_commit_patch_intersection_with<M: DbSpec>(
-    db: &TursoDb<M>,
-    input: PostCommitPatchIntersectionInsert<'_>,
-) -> Result<u64> {
-    db.execute(
-        INSERT_POST_COMMIT_PATCH_INTERSECTION_SQL,
-        (
-            input.commit_id,
-            input.post_commit_time_ms,
-            input.recent_window_cutoff_ms,
-            input.recent_window_end_ms,
-            input.loaded_diff_trace_count,
-            input.skipped_diff_trace_count,
-            input.intersection_patch,
         ),
     )
     .await

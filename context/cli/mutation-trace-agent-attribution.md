@@ -354,8 +354,8 @@ direct candidate matching in `cli/src/services/agent_trace/evidence.rs`:
   or any lacks a tool name; a differing version is dropped.
 - **Which evidence may influence outputs?** Only accepted evidence. The same
   acceptance (`agent_trace/evidence.rs`: repository file identity → exact line
-  match → single-session resolution) feeds the staged co-author preflight, the
-  persisted direct intersection, and the builder; the builder then reconciles
+  match → single-session resolution) feeds the staged co-author preflight and
+  the builder; the builder then reconciles
   with mutation lineage before deriving session, model, and tool metadata. The
   co-author preflight runs before mutation resolution and does not consult
   mutation events, but still rejects conflicting direct candidates.
@@ -406,12 +406,12 @@ The former `intersect_patches` / `combine_patches` helpers and their historical
 
 ## Post-commit composition
 
-- **Evidence stays separated.** `post_commit_patch_intersections` stores only
-  the trusted direct-evidence projection (fresh, exact, single-session).
-  `recent_window_cutoff_ms` records the inclusive freshness lower bound and
-  `recent_window_end_ms` the exclusive upper bound: the start of the commit
-  second (rows must also have `created_at` before it). When the commit time is
-  untrusted, both hold the lower bound, an empty window, and no rows load.
+- **Evidence stays separated.** Post-commit loads direct evidence from
+  `diff_traces` in a window. The inclusive lower bound is the freshness cutoff.
+  The exclusive upper bound is the start of the commit second, and rows must
+  also have `created_at` before it. When the commit time is untrusted, no rows
+  load. Post-commit does not persist a standalone direct-evidence projection;
+  the builder evaluates direct evidence when it builds the final Agent Trace.
   Mutation evidence never enters `diff_traces`.
 - **No fabricated direct provenance.** The mutation-AI patch is target-shaped
   and carries only the resolved observational session/model metadata described
@@ -474,8 +474,8 @@ observable tree difference.
   conflicting direct sessions fail closed; one source line covers one duplicate
   occurrence; the staged co-author check ignores stale and historical-only
   rows; real Turso persistence from `diff_traces` through
-  `post_commit_patch_intersections`, `MutationTraceStore`, and
-  `agent_traces.trace_json`. A deletion-only commit, resolved through
+  `MutationTraceStore` to `agent_traces.trace_json`, with no
+  `post_commit_patch_intersections` row written. A deletion-only commit, resolved through
   `resolve_post_commit_mutation_attribution` after `HEAD` has moved, persists
   `ai.removed = 3`, `non_exclusive.removed = 1`, `unknown.removed = 1`, and
   `"files": []`. A mixed add/modify/delete commit keeps the same added-line

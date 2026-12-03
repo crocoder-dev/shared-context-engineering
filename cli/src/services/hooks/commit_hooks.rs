@@ -3,18 +3,17 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Utc};
-use serde_json::{to_string as serialize_to_json, Value};
+use serde_json::Value;
 
 use crate::services::agent_trace::{
-    agent_trace_persisted_url, build_agent_trace_from_evidence, direct_evidence_patch,
-    has_direct_evidence, patch_has_touched_lines, validate_agent_trace_value, AgentTrace,
-    AgentTraceEvidence, AgentTraceMetadataInput, AgentTraceVcsType, DirectEvidenceSource,
-    GitCommittedFiles, RepositoryRoot,
+    agent_trace_persisted_url, build_agent_trace_from_evidence, has_direct_evidence,
+    patch_has_touched_lines, validate_agent_trace_value, AgentTrace, AgentTraceEvidence,
+    AgentTraceMetadataInput, AgentTraceVcsType, DirectEvidenceSource, GitCommittedFiles,
+    RepositoryRoot,
 };
 use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
 use crate::services::agent_trace_db::{
-    AgentTraceInsert, CommitTimeCutoff, ParsedDiffTracePatch, PostCommitPatchIntersectionInsert,
-    RecentDiffTracePatches,
+    AgentTraceInsert, CommitTimeCutoff, ParsedDiffTracePatch, RecentDiffTracePatches,
 };
 use crate::services::config::{self, ResolvedHookRuntimeConfig};
 use crate::services::mutation_trace::attribution::MutationAttributionResult;
@@ -157,7 +156,7 @@ pub(crate) async fn run_post_commit_subcommand<
         repository_root,
         vcs_type,
         remote_url,
-        run_post_commit_intersection_flow,
+        collect_post_commit_evidence,
         run_post_commit_agent_trace_flow,
         config::resolve_hook_runtime_config,
         |root| {
@@ -182,7 +181,7 @@ pub(crate) async fn run_post_commit_subcommand_with<
     repository_root: &Path,
     vcs_type: Option<AgentTraceVcsType>,
     remote_url: &str,
-    run_intersection_flow: F,
+    collect_evidence: F,
     run_agent_trace_flow: B,
     resolve_hook_config: C,
     launch_auto_sync: Launch,
@@ -190,10 +189,10 @@ pub(crate) async fn run_post_commit_subcommand_with<
     logger: Option<&L>,
 ) -> Result<String>
 where
-    F: std::ops::AsyncFnOnce(&Path) -> Result<PostCommitIntersectionFlowResult>,
+    F: std::ops::AsyncFnOnce(&Path) -> Result<PostCommitEvidence>,
     B: std::ops::AsyncFnOnce(
         &Path,
-        &PostCommitIntersectionFlowResult,
+        &PostCommitEvidence,
         Option<AgentTraceVcsType>,
         &str,
         Option<&L>,
@@ -202,9 +201,9 @@ where
     Launch: FnOnce(&Path) -> Result<()>,
     K: std::ops::AsyncFnOnce(&Path) -> Result<()>,
 {
-    let result = run_intersection_flow(repository_root).await?;
+    let evidence = collect_evidence(repository_root).await?;
     let _agent_trace =
-        run_agent_trace_flow(repository_root, &result, vcs_type, remote_url, logger).await?;
+        run_agent_trace_flow(repository_root, &evidence, vcs_type, remote_url, logger).await?;
 
     if let Err(error) = run_passive_checkpoint(repository_root).await {
         if let Some(log) = logger {
@@ -235,9 +234,8 @@ where
     }
 
     Ok(format!(
-        "post-commit hook processed intersection: commit={}, intersection_files={}",
-        result.post_commit_data.commit_oid,
-        result.intersection_patch.files.len()
+        "post-commit hook processed commit: commit={}",
+        evidence.post_commit_data.commit_oid
     ))
 }
 
@@ -262,7 +260,7 @@ pub(crate) async fn run_post_commit_agent_trace_flow<
     L: crate::services::observability::traits::Logger,
 >(
     repository_root: &Path,
-    flow_result: &PostCommitIntersectionFlowResult,
+    evidence: &PostCommitEvidence,
     vcs_type: Option<AgentTraceVcsType>,
     remote_url: &str,
     logger: Option<&L>,
@@ -277,21 +275,21 @@ pub(crate) async fn run_post_commit_agent_trace_flow<
         crate::services::mutation_trace::runtime::resolve_post_commit_mutation_attribution(
             repository_root,
             &mut db,
-            &flow_result.post_commit_data.commit_oid,
-            &flow_result.post_commit_data.parsed_patch,
-            flow_result.attribution_cutoff,
+            &evidence.post_commit_data.commit_oid,
+            &evidence.post_commit_data.parsed_patch,
+            evidence.attribution_cutoff,
         )
         .await;
 
     let commit_patch_id = resolve_post_commit_commit_patch_id(
         repository_root,
-        &flow_result.post_commit_data.commit_oid,
+        &evidence.post_commit_data.commit_oid,
         logger,
     )
     .await;
 
     run_post_commit_agent_trace_flow_with(
-        flow_result,
+        evidence,
         vcs_type,
         remote_url,
         &mutation,
@@ -340,7 +338,7 @@ pub(crate) async fn resolve_post_commit_commit_patch_id<
 }
 
 pub(crate) async fn run_post_commit_agent_trace_flow_with<V, I>(
-    flow_result: &PostCommitIntersectionFlowResult,
+    evidence: &PostCommitEvidence,
     vcs_type: Option<AgentTraceVcsType>,
     remote_url: &str,
     mutation: &MutationAttributionResult,
@@ -353,17 +351,17 @@ where
     I: for<'a> std::ops::AsyncFnOnce(AgentTraceInsert<'a>) -> Result<()>,
 {
     let commit_timestamp =
-        DateTime::<Utc>::from_timestamp_millis(flow_result.post_commit_data.commit_time_ms)
+        DateTime::<Utc>::from_timestamp_millis(evidence.post_commit_data.commit_time_ms)
             .ok_or_else(|| {
                 anyhow!(
             "Invalid post-commit timestamp '{}': expected a valid Unix epoch millisecond value.",
-            flow_result.post_commit_data.commit_time_ms
+            evidence.post_commit_data.commit_time_ms
         )
             })?
             .to_rfc3339();
 
-    let repository_root = RepositoryRoot::resolve(&flow_result.repository_root);
-    let direct_sources: Vec<DirectEvidenceSource<'_>> = flow_result
+    let repository_root = RepositoryRoot::resolve(&evidence.repository_root);
+    let direct_sources: Vec<DirectEvidenceSource<'_>> = evidence
         .direct_traces
         .iter()
         .map(DirectEvidenceSource::from)
@@ -375,18 +373,18 @@ where
             mutation_ai_patch: &mutation.mutation_ai_patch,
             mutation_non_ai_patch: &mutation.resolved_non_ai_patch,
         },
-        &flow_result.post_commit_data.parsed_patch,
+        &evidence.post_commit_data.parsed_patch,
         AgentTraceMetadataInput {
             commit_timestamp: &commit_timestamp,
-            commit_revision: &flow_result.post_commit_data.commit_oid,
+            commit_revision: &evidence.post_commit_data.commit_oid,
             vcs_type,
         },
         &GitCommittedFiles::new(
-            &flow_result.repository_root,
-            &flow_result.post_commit_data.commit_oid,
+            &evidence.repository_root,
+            &evidence.post_commit_data.commit_oid,
         ),
     )
-    .context("Failed to build Agent Trace payload from post-commit intersection flow result.")?;
+    .context("Failed to build Agent Trace payload from post-commit evidence.")?;
 
     let agent_trace_value = serde_json::to_value(&agent_trace)
         .context("Failed to serialize post-commit Agent Trace payload for validation.")?;
@@ -402,8 +400,8 @@ where
     let constructed_url = agent_trace_persisted_url(&agent_trace.id);
 
     let insert_input = AgentTraceInsert {
-        commit_id: &flow_result.post_commit_data.commit_oid,
-        commit_time_ms: flow_result.post_commit_data.commit_time_ms,
+        commit_id: &evidence.post_commit_data.commit_oid,
+        commit_time_ms: evidence.post_commit_data.commit_time_ms,
         trace_json: &serialized,
         agent_trace_id: &agent_trace.id,
         url: &constructed_url,
@@ -446,16 +444,16 @@ pub(crate) fn direct_evidence_cutoff_ms(now_ms: i64, prior_commit_time_ms: Optio
     })
 }
 
-pub(crate) async fn run_post_commit_intersection_flow(
+pub(crate) async fn collect_post_commit_evidence(
     repository_root: &Path,
-) -> Result<PostCommitIntersectionFlowResult> {
+) -> Result<PostCommitEvidence> {
     let db = open_agent_trace_db_for_hook_runtime(
         repository_root,
-        "Failed to open Agent Trace DB for post-commit intersection.",
+        "Failed to open Agent Trace DB for post-commit evidence collection.",
     )
     .await?;
 
-    run_post_commit_intersection_flow_with(
+    collect_post_commit_evidence_with(
         repository_root,
         capture_post_commit_patch_from_git,
         current_unix_time_ms,
@@ -464,13 +462,6 @@ pub(crate) async fn run_post_commit_intersection_flow(
             db.recent_diff_trace_patches_before_commit(lower_ms, cutoff)
                 .await
                 .context("Failed to query recent diff trace patches.")
-        },
-        async |insert_input| {
-            db.insert_post_commit_patch_intersection(insert_input)
-                .await
-                .context("Failed to persist post-commit patch intersection.")?;
-
-            Ok(())
         },
     )
     .await
@@ -633,19 +624,17 @@ pub(crate) fn staged_patch_error(detail: &str, context: &str) -> String {
     format!("Staged patch capture error: {detail} ({context}).")
 }
 
-pub(crate) async fn run_post_commit_intersection_flow_with<C, N, Q, P>(
+pub(crate) async fn collect_post_commit_evidence_with<C, N, Q>(
     repository_root: &Path,
     capture_post_commit_patch: C,
     now_ms: N,
     committer_date_overridden: bool,
     query_recent_patches: Q,
-    persist_intersection: P,
-) -> Result<PostCommitIntersectionFlowResult>
+) -> Result<PostCommitEvidence>
 where
     C: FnOnce(&Path) -> Result<PostCommitPatchData>,
     N: FnOnce() -> Result<i64>,
     Q: std::ops::AsyncFnOnce(i64, CommitTimeCutoff) -> Result<RecentDiffTracePatches>,
-    P: for<'a> std::ops::AsyncFnOnce(PostCommitPatchIntersectionInsert<'a>) -> Result<()>,
 {
     let post_commit_data = capture_post_commit_patch(repository_root)?;
 
@@ -657,55 +646,14 @@ where
         committer_date_overridden,
     );
 
-    let (recent_patches, window_end_ms) = match attribution_cutoff {
-        Some(cutoff) => (
-            query_recent_patches(cutoff_ms, cutoff).await?,
-            cutoff.start_ms(),
-        ),
-        None => (
-            RecentDiffTracePatches {
-                patches: Vec::new(),
-                skipped: Vec::new(),
-            },
-            cutoff_ms,
-        ),
+    let direct_traces = match attribution_cutoff {
+        Some(cutoff) => query_recent_patches(cutoff_ms, cutoff).await?.patches,
+        None => Vec::new(),
     };
 
-    #[allow(clippy::cast_possible_wrap)]
-    let loaded_count = recent_patches.loaded_count() as i64;
-    #[allow(clippy::cast_possible_wrap)]
-    let skipped_count = recent_patches.skipped_count() as i64;
-
-    let direct_sources: Vec<DirectEvidenceSource<'_>> = recent_patches
-        .patches
-        .iter()
-        .map(DirectEvidenceSource::from)
-        .collect();
-    let intersection_patch = direct_evidence_patch(
-        &direct_sources,
-        &post_commit_data.parsed_patch,
-        &RepositoryRoot::resolve(repository_root),
-    );
-
-    let serialized_intersection = serialize_to_json(&intersection_patch)
-        .context("Failed to serialize intersection patch.")?;
-
-    let insert_input = PostCommitPatchIntersectionInsert {
-        commit_id: &post_commit_data.commit_oid,
-        post_commit_time_ms: post_commit_data.commit_time_ms,
-        recent_window_cutoff_ms: cutoff_ms,
-        recent_window_end_ms: window_end_ms,
-        loaded_diff_trace_count: loaded_count,
-        skipped_diff_trace_count: skipped_count,
-        intersection_patch: &serialized_intersection,
-    };
-
-    persist_intersection(insert_input).await?;
-
-    Ok(PostCommitIntersectionFlowResult {
+    Ok(PostCommitEvidence {
         repository_root: repository_root.to_path_buf(),
-        direct_traces: recent_patches.patches,
-        intersection_patch,
+        direct_traces,
         post_commit_data,
         attribution_cutoff,
     })
@@ -841,10 +789,9 @@ pub struct PostCommitPatchData {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PostCommitIntersectionFlowResult {
+pub struct PostCommitEvidence {
     pub repository_root: PathBuf,
     pub direct_traces: Vec<ParsedDiffTracePatch>,
-    pub intersection_patch: ParsedPatch,
     pub post_commit_data: PostCommitPatchData,
     pub attribution_cutoff: Option<CommitTimeCutoff>,
 }
@@ -972,7 +919,7 @@ mod tests {
     use super::super::commit_patch_id::compute_commit_patch_id;
     use super::{
         capture_post_commit_patch_from_git, resolve_post_commit_commit_patch_id,
-        run_post_commit_agent_trace_flow_with, PostCommitIntersectionFlowResult,
+        run_post_commit_agent_trace_flow_with, PostCommitEvidence,
         COMMIT_PATCH_ID_UNAVAILABLE_EVENT,
     };
 
@@ -1064,11 +1011,10 @@ mod tests {
         git(root, &["rev-parse", "HEAD"])
     }
 
-    fn flow_result(root: &Path) -> PostCommitIntersectionFlowResult {
-        PostCommitIntersectionFlowResult {
+    fn post_commit_evidence(root: &Path) -> PostCommitEvidence {
+        PostCommitEvidence {
             repository_root: root.to_path_buf(),
             direct_traces: Vec::new(),
-            intersection_patch: empty_patch(),
             post_commit_data: capture_post_commit_patch_from_git(root)
                 .expect("post-commit patch capture"),
             attribution_cutoff: None,
@@ -1088,12 +1034,12 @@ mod tests {
     }
 
     async fn run_flow_capturing(
-        flow_result: &PostCommitIntersectionFlowResult,
+        evidence: &PostCommitEvidence,
         commit_patch_id: Option<&str>,
     ) -> (AgentTrace, CapturedInsert) {
         let captured = RefCell::new(None);
         let agent_trace = run_post_commit_agent_trace_flow_with(
-            flow_result,
+            evidence,
             None,
             REMOTE_URL,
             &empty_mutation(),
@@ -1123,8 +1069,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let root = dir.path();
         let commit_oid = init_repository_with_commit(root);
-        let flow_result = flow_result(root);
-        assert_eq!(flow_result.post_commit_data.commit_oid, commit_oid);
+        let evidence = post_commit_evidence(root);
+        assert_eq!(evidence.post_commit_data.commit_oid, commit_oid);
 
         let logger = RecordingLogger::default();
         let commit_patch_id =
@@ -1136,8 +1082,8 @@ mod tests {
         assert_eq!(commit_patch_id.as_deref(), Some(expected.as_str()));
         assert!(logger.warnings().is_empty());
 
-        let (with_trace, with_id) = run_flow_capturing(&flow_result, Some(&expected)).await;
-        let (without_trace, without_id) = run_flow_capturing(&flow_result, None).await;
+        let (with_trace, with_id) = run_flow_capturing(&evidence, Some(&expected)).await;
+        let (without_trace, without_id) = run_flow_capturing(&evidence, None).await;
 
         assert_eq!(with_id.commit_id, commit_oid);
         assert_eq!(with_id.commit_patch_id.as_deref(), Some(expected.as_str()));
@@ -1181,7 +1127,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let root = dir.path();
         init_repository_with_commit(root);
-        let flow_result = flow_result(root);
+        let evidence = post_commit_evidence(root);
 
         let logger = RecordingLogger::default();
         let commit_patch_id =
@@ -1197,8 +1143,8 @@ mod tests {
         );
         assert!(!message.contains(SECRET_FILE_CONTENT));
 
-        let (_, insert) = run_flow_capturing(&flow_result, commit_patch_id.as_deref()).await;
-        assert_eq!(insert.commit_id, flow_result.post_commit_data.commit_oid);
+        let (_, insert) = run_flow_capturing(&evidence, commit_patch_id.as_deref()).await;
+        assert_eq!(insert.commit_id, evidence.post_commit_data.commit_oid);
         assert_eq!(insert.commit_patch_id, None);
     }
 
@@ -1207,12 +1153,12 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let root = dir.path();
         init_repository_with_commit(root);
-        let flow_result = flow_result(root);
+        let evidence = post_commit_evidence(root);
         let commit_patch_id = "a".repeat(40);
 
         let persisted = RefCell::new(false);
         let validation_error = run_post_commit_agent_trace_flow_with(
-            &flow_result,
+            &evidence,
             None,
             REMOTE_URL,
             &empty_mutation(),
@@ -1232,7 +1178,7 @@ mod tests {
         assert!(!*persisted.borrow());
 
         let persistence_error = run_post_commit_agent_trace_flow_with(
-            &flow_result,
+            &evidence,
             None,
             REMOTE_URL,
             &empty_mutation(),

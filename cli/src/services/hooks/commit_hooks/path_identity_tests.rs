@@ -14,8 +14,8 @@ use crate::services::patch::{ParsedPatch, TouchedLineKind};
 
 use super::attribution_tests::stamp_latest_diff_trace;
 use super::{
-    capture_post_commit_patch_from_git, run_post_commit_agent_trace_flow_with,
-    run_post_commit_intersection_flow_with, PostCommitIntersectionFlowResult,
+    capture_post_commit_patch_from_git, collect_post_commit_evidence_with,
+    run_post_commit_agent_trace_flow_with, PostCommitEvidence,
 };
 
 const REMOTE_URL: &str = "https://example.invalid/repo.git";
@@ -197,11 +197,11 @@ async fn insert_unicode_direct_evidence(db: &RepositoryAgentTraceDb) {
     stamp_latest_diff_trace(db, ms(COMMIT_TIME_S) - 500).await;
 }
 
-async fn intersection_flow(
+async fn post_commit_evidence(
     repo: &QuotedPathRepo,
     db: &RepositoryAgentTraceDb,
-) -> PostCommitIntersectionFlowResult {
-    run_post_commit_intersection_flow_with(
+) -> PostCommitEvidence {
+    collect_post_commit_evidence_with(
         repo.root(),
         capture_post_commit_patch_from_git,
         || Ok(ms(COMMIT_TIME_S) + 500),
@@ -210,14 +210,9 @@ async fn intersection_flow(
             db.recent_diff_trace_patches_before_commit(lower_ms, cutoff)
                 .await
         },
-        async |insert| {
-            db.insert_post_commit_patch_intersection(insert)
-                .await
-                .map(|_| ())
-        },
     )
     .await
-    .expect("intersection flow")
+    .expect("post-commit evidence")
 }
 
 fn no_mutation() -> MutationAttributionResult {
@@ -229,10 +224,7 @@ fn no_mutation() -> MutationAttributionResult {
     }
 }
 
-async fn persist(
-    db: &mut RepositoryAgentTraceDb,
-    flow: &PostCommitIntersectionFlowResult,
-) -> Result<()> {
+async fn persist(db: &mut RepositoryAgentTraceDb, flow: &PostCommitEvidence) -> Result<()> {
     run_post_commit_agent_trace_flow_with(
         flow,
         None,
@@ -271,7 +263,7 @@ async fn quoted_unicode_and_escaped_paths_persist_exact_identities_and_verified_
     let (_db_dir, mut db) = open_db().await;
     insert_unicode_direct_evidence(&db).await;
 
-    let flow = intersection_flow(&repo, &db).await;
+    let flow = post_commit_evidence(&repo, &db).await;
     let mut parsed_paths: Vec<&str> = flow
         .post_commit_data
         .parsed_patch
@@ -355,11 +347,11 @@ async fn quoted_unicode_and_escaped_paths_persist_exact_identities_and_verified_
 
 async fn assert_flow_persists_nothing(
     repo: &QuotedPathRepo,
-    edit: impl FnOnce(&mut PostCommitIntersectionFlowResult),
+    edit: impl FnOnce(&mut PostCommitEvidence),
     expected: &str,
 ) {
     let (_db_dir, mut db) = open_db().await;
-    let mut flow = intersection_flow(repo, &db).await;
+    let mut flow = post_commit_evidence(repo, &db).await;
     edit(&mut flow);
     let error = persist(&mut db, &flow)
         .await

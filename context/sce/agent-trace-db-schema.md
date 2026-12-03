@@ -14,13 +14,13 @@ The `diff_traces` baseline migration creates:
 - `tool_version TEXT`
 - `payload_type TEXT NOT NULL DEFAULT 'patch'` — discriminator for source payload format; `patch` for `OpenCode` unified-diff payloads, `structured` for `Claude` `PostToolUse` structured payloads.
 
-The `post_commit_patch_intersections` baseline migration creates:
+The `post_commit_patch_intersections` baseline migration creates the table below. The table is inactive: no runtime path writes or reads it, and existing rows are historical data. It remains in the schema and in the repository schema readiness table list until a removal migration drops it.
 
 - `id INTEGER PRIMARY KEY`
 - `commit_id TEXT NOT NULL`
 - `post_commit_time_ms INTEGER NOT NULL`
 - `recent_window_cutoff_ms INTEGER NOT NULL`
-- `recent_window_end_ms INTEGER NOT NULL` — exclusive upper bound of the post-commit direct-evidence window: the start of the captured commit's committer-timestamp second. Equal to `recent_window_cutoff_ms` (an empty window) when the commit time is untrusted.
+- `recent_window_end_ms INTEGER NOT NULL` — historical exclusive upper bound of the post-commit direct-evidence window.
 - `loaded_diff_trace_count INTEGER NOT NULL CHECK (loaded_diff_trace_count >= 0)`
 - `skipped_diff_trace_count INTEGER NOT NULL CHECK (skipped_diff_trace_count >= 0)`
 - `intersection_patch TEXT NOT NULL`
