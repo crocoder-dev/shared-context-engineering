@@ -1,5 +1,7 @@
 use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
 use turso::Value as TursoValue;
+use uuid::Uuid;
 
 use crate::services::{
     db::{DbSpec, TursoDb},
@@ -12,6 +14,9 @@ use serde_json::Value;
 pub mod lifecycle;
 
 pub mod repository;
+
+#[cfg(test)]
+mod agent_observation_tests;
 
 #[cfg(test)]
 pub(crate) mod transaction_tests;
@@ -121,6 +126,15 @@ FROM claude_model_state
 WHERE session_id = ?1 AND agent_id = ?2
 LIMIT 1";
 
+pub const INSERT_AGENT_OBSERVATION_SQL: &str = "INSERT INTO agent_observations (
+    observation_id,
+    session_id,
+    agent_id,
+    harness,
+    observed_at_ms,
+    payload
+) VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+
 const CONVERSATION_EVENT_OPERATION_NAME: &str = "insert conversation event";
 const CONVERSATION_EVENT_RETRY_HINT: &str = "retry after the database lock clears; if the issue persists, stop other SCE processes using this database and rerun the command";
 
@@ -166,6 +180,30 @@ pub struct ClaudeModelStateObservation {
     pub observation_kind: ObservationKind,
     pub source: String,
     pub observed_at_ms: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentObservationPayload {
+    ClaudeSessionStart {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_id: Option<String>,
+        source: String,
+    },
+    ClaudeModelSwitch {
+        from_model: String,
+        to_model: String,
+        source: String,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AgentObservation {
+    pub session_id: String,
+    pub agent_id: Option<String>,
+    pub harness: &'static str,
+    pub observed_at_ms: i64,
+    pub payload: AgentObservationPayload,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -319,6 +357,26 @@ async fn upsert_claude_model_state_with<M: DbSpec>(
             input.observation_kind.as_str(),
             input.source,
             input.observed_at_ms,
+        ),
+    )
+    .await
+}
+
+async fn insert_agent_observation_with<M: DbSpec>(
+    db: &TursoDb<M>,
+    input: AgentObservation,
+) -> Result<u64> {
+    let payload = serde_json::to_string(&input.payload)
+        .context("failed to serialize agent observation payload")?;
+    db.execute(
+        INSERT_AGENT_OBSERVATION_SQL,
+        (
+            Uuid::now_v7().to_string(),
+            input.session_id,
+            input.agent_id,
+            input.harness,
+            input.observed_at_ms,
+            payload,
         ),
     )
     .await
