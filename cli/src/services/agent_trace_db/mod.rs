@@ -3,7 +3,7 @@ use turso::Value as TursoValue;
 
 use crate::services::{
     db::{DbSpec, TursoDb},
-    patch::{parse_patch, ParseError, ParsedPatch},
+    patch::{parse_patch, ParsedPatch},
     structured_patch::{derive_claude_structured_patch, ClaudeStructuredPatchDerivationResult},
 };
 
@@ -62,17 +62,6 @@ impl CommitTimeCutoff {
         self.unix_seconds * 1_000
     }
 }
-
-pub const INSERT_POST_COMMIT_PATCH_INTERSECTION_SQL: &str =
-    "INSERT INTO post_commit_patch_intersections (
-    commit_id,
-    post_commit_time_ms,
-    recent_window_cutoff_ms,
-    recent_window_end_ms,
-    loaded_diff_trace_count,
-    skipped_diff_trace_count,
-    intersection_patch
-) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
 
 pub const INSERT_AGENT_TRACE_SQL: &str =
     "INSERT INTO agent_traces (commit_id, commit_time_ms, trace_json, agent_trace_id, url, remote_url, commit_patch_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
@@ -210,41 +199,6 @@ pub enum DiffTracePathOrigin {
     AbsoluteOnly,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SkippedDiffTracePatch {
-    pub id: i64,
-    pub time_ms: i64,
-    pub session_id: String,
-    pub reason: String,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RecentDiffTracePatches {
-    pub patches: Vec<ParsedDiffTracePatch>,
-    pub skipped: Vec<SkippedDiffTracePatch>,
-}
-
-impl RecentDiffTracePatches {
-    pub fn loaded_count(&self) -> usize {
-        self.patches.len()
-    }
-
-    pub fn skipped_count(&self) -> usize {
-        self.skipped.len()
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PostCommitPatchIntersectionInsert<'a> {
-    pub commit_id: &'a str,
-    pub post_commit_time_ms: i64,
-    pub recent_window_cutoff_ms: i64,
-    pub recent_window_end_ms: i64,
-    pub loaded_diff_trace_count: i64,
-    pub skipped_diff_trace_count: i64,
-    pub intersection_patch: &'a str,
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AgentTraceInsert<'a> {
     pub commit_id: &'a str,
@@ -328,25 +282,6 @@ async fn insert_diff_trace_with<M: DbSpec>(
             input.tool_name,
             input.tool_version,
             input.payload_type,
-        ),
-    )
-    .await
-}
-
-async fn insert_post_commit_patch_intersection_with<M: DbSpec>(
-    db: &TursoDb<M>,
-    input: PostCommitPatchIntersectionInsert<'_>,
-) -> Result<u64> {
-    db.execute(
-        INSERT_POST_COMMIT_PATCH_INTERSECTION_SQL,
-        (
-            input.commit_id,
-            input.post_commit_time_ms,
-            input.recent_window_cutoff_ms,
-            input.recent_window_end_ms,
-            input.loaded_diff_trace_count,
-            input.skipped_diff_trace_count,
-            input.intersection_patch,
         ),
     )
     .await
@@ -546,7 +481,7 @@ async fn recent_diff_trace_patches_with<M: DbSpec>(
     db: &TursoDb<M>,
     cutoff_time_ms: i64,
     end_time_ms: i64,
-) -> Result<RecentDiffTracePatches> {
+) -> Result<Vec<ParsedDiffTracePatch>> {
     let rows = db
         .query_map(
             SELECT_RECENT_DIFF_TRACE_PATCHES_SQL,
@@ -562,9 +497,9 @@ async fn diff_trace_patches_before_commit_with<M: DbSpec>(
     db: &TursoDb<M>,
     lower_time_ms: i64,
     cutoff: CommitTimeCutoff,
-) -> Result<RecentDiffTracePatches> {
+) -> Result<Vec<ParsedDiffTracePatch>> {
     if lower_time_ms >= cutoff.start_ms() {
-        return Ok(parse_recent_diff_trace_patch_rows(Vec::new()));
+        return Ok(Vec::new());
     }
     let rows = db
         .query_map(
@@ -596,75 +531,59 @@ fn diff_trace_patch_row_from_turso(row: &turso::Row) -> Result<DiffTracePatchRow
     })
 }
 
-fn parse_recent_diff_trace_patch_rows(rows: Vec<DiffTracePatchRow>) -> RecentDiffTracePatches {
-    let mut patches = Vec::new();
-    let mut skipped = Vec::new();
+fn parse_recent_diff_trace_patch_rows(rows: Vec<DiffTracePatchRow>) -> Vec<ParsedDiffTracePatch> {
+    rows.into_iter()
+        .filter_map(parse_diff_trace_patch_row)
+        .collect()
+}
 
-    for row in rows {
-        let is_structured = row.payload_type == PAYLOAD_TYPE_STRUCTURED;
-        let parse_result = match row.payload_type.as_str() {
-            PAYLOAD_TYPE_PATCH => parse_patch(&row.patch, Some(row.session_id.as_str()))
-                .map(|patch| (patch, DiffTracePathOrigin::RepositoryRelative))
-                .map_err(|error| skipped_diff_trace_patch_reason(&error)),
-            PAYLOAD_TYPE_STRUCTURED => match serde_json::from_str::<Value>(&row.patch) {
-                Ok(payload) => match derive_claude_structured_patch(
-                    "PostToolUse",
-                    &payload,
-                    u64::try_from(row.time_ms).expect("diff trace time_ms should be non-negative"),
-                    row.tool_version.as_deref(),
-                ) {
-                    ClaudeStructuredPatchDerivationResult::Derived(derived) => {
-                        let path_origin = derived.working_directory.map_or(
-                            DiffTracePathOrigin::AbsoluteOnly,
-                            DiffTracePathOrigin::WorkingDirectory,
-                        );
-                        Ok((derived.patch, path_origin))
-                    }
-                    ClaudeStructuredPatchDerivationResult::Skipped(reason) => {
-                        Err(reason.to_string())
-                    }
-                },
-                Err(error) => Err(format!("invalid structured payload JSON: {error}")),
-            },
-            other => Err(format!("unsupported diff-trace payload_type: {other}")),
-        };
-
-        match parse_result {
-            Ok((mut patch, path_origin)) => {
-                for file in &mut patch.files {
-                    for hunk in &mut file.hunks {
-                        hunk.model_id.clone_from(&row.model_id);
-                        if is_structured {
-                            for line in &mut hunk.lines {
-                                line.session_id = Some(row.session_id.clone());
-                            }
-                        }
-                    }
+fn parse_diff_trace_patch_row(row: DiffTracePatchRow) -> Option<ParsedDiffTracePatch> {
+    let is_structured = row.payload_type == PAYLOAD_TYPE_STRUCTURED;
+    let (mut patch, path_origin) = match row.payload_type.as_str() {
+        PAYLOAD_TYPE_PATCH => (
+            parse_patch(&row.patch, Some(row.session_id.as_str())).ok()?,
+            DiffTracePathOrigin::RepositoryRelative,
+        ),
+        PAYLOAD_TYPE_STRUCTURED => {
+            let payload = serde_json::from_str::<Value>(&row.patch).ok()?;
+            match derive_claude_structured_patch(
+                "PostToolUse",
+                &payload,
+                u64::try_from(row.time_ms).expect("diff trace time_ms should be non-negative"),
+                row.tool_version.as_deref(),
+            ) {
+                ClaudeStructuredPatchDerivationResult::Derived(derived) => {
+                    let path_origin = derived.working_directory.map_or(
+                        DiffTracePathOrigin::AbsoluteOnly,
+                        DiffTracePathOrigin::WorkingDirectory,
+                    );
+                    (derived.patch, path_origin)
                 }
-
-                patches.push(ParsedDiffTracePatch {
-                    id: row.id,
-                    time_ms: row.time_ms,
-                    session_id: row.session_id,
-                    patch,
-                    tool_name: row.tool_name,
-                    tool_version: row.tool_version,
-                    payload_type: row.payload_type,
-                    path_origin,
-                });
+                ClaudeStructuredPatchDerivationResult::Skipped(_) => return None,
             }
-            Err(reason) => skipped.push(SkippedDiffTracePatch {
-                id: row.id,
-                time_ms: row.time_ms,
-                session_id: row.session_id,
-                reason,
-            }),
+        }
+        _ => return None,
+    };
+
+    for file in &mut patch.files {
+        for hunk in &mut file.hunks {
+            hunk.model_id.clone_from(&row.model_id);
+            if is_structured {
+                for line in &mut hunk.lines {
+                    line.session_id = Some(row.session_id.clone());
+                }
+            }
         }
     }
 
-    RecentDiffTracePatches { patches, skipped }
-}
-
-fn skipped_diff_trace_patch_reason(error: &ParseError) -> String {
-    error.to_string()
+    Some(ParsedDiffTracePatch {
+        id: row.id,
+        time_ms: row.time_ms,
+        session_id: row.session_id,
+        patch,
+        tool_name: row.tool_name,
+        tool_version: row.tool_version,
+        payload_type: row.payload_type,
+        path_origin,
+    })
 }

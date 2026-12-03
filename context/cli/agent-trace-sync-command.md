@@ -35,7 +35,7 @@ The three remote streams (`messages`, `parts`, `agent_traces`) start concurrentl
 - **Local capture streams (four):** `messages`, `parts`, `diff_traces`, `agent_traces`.
 - **Remote `sce sync` streams (three):** `messages`, `parts`, `agent_traces`.
 
-`diff_traces` stays local with no remote upload. Its table, hook ingress, structured-patch reconstruction, post-commit patch intersection, staged-diff AI-overlap, and attribution are unaffected by sync, and sync neither reads nor changes its rows.
+`diff_traces` stays local with no remote upload. Its table, hook ingress, structured-patch reconstruction, post-commit direct evidence, staged-diff AI-overlap, and attribution are unaffected by sync, and sync neither reads nor changes its rows.
 
 The `/state` response is `{"cursors": {"messages", "parts", "agentTraces"}}`; the client decodes exactly those three cursors and has no `diff_traces` ingestion stream, batch client, export reader, or export row DTO.
 

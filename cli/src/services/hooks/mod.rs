@@ -96,13 +96,8 @@ async fn run_hooks_subcommand_in_repo<L: crate::services::observability::traits:
             vcs_type,
             remote_url,
         } => {
-            run_post_commit_subcommand_with_trace(
-                repository_root,
-                *vcs_type,
-                remote_url.as_deref(),
-                logger,
-            )
-            .await
+            run_post_commit_subcommand(repository_root, *vcs_type, remote_url.as_deref(), logger)
+                .await
         }
         HookSubcommand::PostRewrite { rewrite_method } => {
             run_post_rewrite_subcommand_with_trace(repository_root, subcommand, rewrite_method)

@@ -11,10 +11,9 @@ use crate::{
 use super::{
     diff_trace_patches_before_commit_with, insert_agent_trace_with, insert_conversation_event_with,
     insert_diff_trace_with, insert_messages_with, insert_parts_with,
-    insert_post_commit_patch_intersection_with, recent_diff_trace_patches_with,
-    upsert_claude_model_state_with, AgentTraceInsert, ClaudeModelStateObservation,
-    CommitTimeCutoff, DiffTraceInsert, InsertMessageInsert, InsertPartInsert,
-    PostCommitPatchIntersectionInsert, RecentDiffTracePatches,
+    recent_diff_trace_patches_with, upsert_claude_model_state_with, AgentTraceInsert,
+    ClaudeModelStateObservation, CommitTimeCutoff, DiffTraceInsert, InsertMessageInsert,
+    InsertPartInsert, ParsedDiffTracePatch,
 };
 
 const REPOSITORY_AGENT_TRACE_SCHEMA_SETUP_GUIDANCE: &str = "Run 'sce setup'.";
@@ -28,7 +27,6 @@ const RECORD_REPOSITORY_SCHEMA_MIGRATION_SQL: &str =
 const REQUIRED_REPOSITORY_SCHEMA_TABLES: &[&str] = &[
     "repository_metadata",
     "diff_traces",
-    "post_commit_patch_intersections",
     "agent_traces",
     "messages",
     "parts",
@@ -344,13 +342,6 @@ impl RepositoryAgentTraceDb {
         insert_diff_trace_with(self, input).await
     }
 
-    pub async fn insert_post_commit_patch_intersection(
-        &self,
-        input: PostCommitPatchIntersectionInsert<'_>,
-    ) -> Result<u64> {
-        insert_post_commit_patch_intersection_with(self, input).await
-    }
-
     pub async fn insert_agent_trace(&self, input: AgentTraceInsert<'_>) -> Result<u64> {
         insert_agent_trace_with(self, input).await
     }
@@ -374,7 +365,7 @@ impl RepositoryAgentTraceDb {
         &self,
         cutoff_time_ms: i64,
         end_time_ms: i64,
-    ) -> Result<RecentDiffTracePatches> {
+    ) -> Result<Vec<ParsedDiffTracePatch>> {
         recent_diff_trace_patches_with(self, cutoff_time_ms, end_time_ms).await
     }
 
@@ -382,7 +373,7 @@ impl RepositoryAgentTraceDb {
         &self,
         lower_time_ms: i64,
         cutoff: CommitTimeCutoff,
-    ) -> Result<RecentDiffTracePatches> {
+    ) -> Result<Vec<ParsedDiffTracePatch>> {
         diff_trace_patches_before_commit_with(self, lower_time_ms, cutoff).await
     }
 

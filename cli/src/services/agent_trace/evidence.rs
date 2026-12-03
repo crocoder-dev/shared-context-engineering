@@ -4,7 +4,7 @@ use super::repository_path::{RepositoryPath, RepositoryRoot};
 use super::AgentTraceTool;
 use crate::services::agent_trace_db::{DiffTracePathOrigin, ParsedDiffTracePatch};
 use crate::services::mutation_trace::attribution::{
-    logical_path, patch_for_locations_with_provenance, PatchLineLocation, PatchLineProvenance,
+    logical_path, PatchLineLocation, PatchLineProvenance,
 };
 use crate::services::patch::{ParsedPatch, PatchFileChange, TouchedLineKind};
 
@@ -164,18 +164,6 @@ pub(crate) fn accepted_direct_evidence(
             DirectLineEvidence::Conflicting => None,
         })
         .collect()
-}
-
-pub(crate) fn direct_evidence_patch(
-    sources: &[DirectEvidenceSource<'_>],
-    target: &ParsedPatch,
-    repository_root: &RepositoryRoot,
-) -> ParsedPatch {
-    let provenance = accepted_direct_evidence(sources, target, repository_root)
-        .into_iter()
-        .map(|(location, accepted)| (location, accepted.provenance))
-        .collect();
-    patch_for_locations_with_provenance(target, &provenance)
 }
 
 pub(crate) fn has_direct_evidence(
