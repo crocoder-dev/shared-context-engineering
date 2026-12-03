@@ -213,7 +213,7 @@ The existing `sce hooks codex` behavior is additive and unchanged: it captures
 `UserPromptSubmit`/`Stop` conversation rows, applies the Bash policy, and
 captures `PostToolUse(apply_patch)` diff evidence. The mutation-scope adapter
 writes only through the generic mutation runtime and only to `mutation_trace_*`
-tables. It does not write `diff_traces`, `post_commit_patch_intersections`,
+tables. It does not write `diff_traces`,
 `agent_traces`, `messages`, or `parts`, and it does not fold the complementary
 apply-patch evidence pipeline into mutation-scope storage.
 

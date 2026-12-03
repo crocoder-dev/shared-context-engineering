@@ -27,7 +27,6 @@ const RECORD_REPOSITORY_SCHEMA_MIGRATION_SQL: &str =
 const REQUIRED_REPOSITORY_SCHEMA_TABLES: &[&str] = &[
     "repository_metadata",
     "diff_traces",
-    "post_commit_patch_intersections",
     "agent_traces",
     "messages",
     "parts",

@@ -202,7 +202,7 @@ on behalf of abandonment, is a deliberate non-goal.
 
 The ingress reaches durable storage only through the existing mutation runtime,
 writing `mutation_trace_*` rows only. No production ingress path writes
-`diff_traces`, `post_commit_patch_intersections`, or `agent_traces`, and none
+`diff_traces` or `agent_traces`, and none
 touches `spec/mutation_cursor.qnt`, `protocol.rs`, the mutation-trace SQL schema,
 migrations, or #259 attribution behavior. The pure mutation-domain types gain no
 serde derives for this command; the hook transport enum

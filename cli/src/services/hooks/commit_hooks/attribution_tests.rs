@@ -921,19 +921,6 @@ async fn persist_trace(
     assert_eq!(traces.len(), 1);
     let value: Value = serde_json::from_str(&traces[0]).expect("trace JSON");
     validate_agent_trace_value(&value).expect("persisted trace validates");
-    let intersection_rows: Vec<i64> = db
-        .query_map(
-            "SELECT COUNT(*) FROM post_commit_patch_intersections",
-            (),
-            |row| Ok(row.get(0)?),
-        )
-        .await
-        .expect("count retired intersection rows");
-    assert_eq!(
-        intersection_rows,
-        vec![0],
-        "post-commit does not write the retired intersection table"
-    );
     PersistedTrace {
         json: traces[0].clone(),
         value,
