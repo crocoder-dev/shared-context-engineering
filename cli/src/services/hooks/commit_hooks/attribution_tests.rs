@@ -1,10 +1,9 @@
-use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::process::Command;
 
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use serde_json::Value;
 
 use crate::services::agent_trace::{
@@ -14,8 +13,7 @@ use crate::services::agent_trace::{
 };
 use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
 use crate::services::agent_trace_db::{
-    AgentTraceInsert, CommitTimeCutoff, DiffTraceInsert, DiffTracePathOrigin, ParsedDiffTracePatch,
-    RecentDiffTracePatches, PAYLOAD_TYPE_PATCH, PAYLOAD_TYPE_STRUCTURED,
+    CommitTimeCutoff, DiffTraceInsert, PAYLOAD_TYPE_PATCH, PAYLOAD_TYPE_STRUCTURED,
 };
 use crate::services::mutation_trace::attribution::MutationAttributionResult;
 use crate::services::mutation_trace::runtime::GitSnapshotService;
@@ -32,7 +30,7 @@ use crate::services::patch::{parse_patch, ParsedPatch, TouchedLineKind};
 
 use super::{
     capture_post_commit_patch_from_git, capture_staged_patch_from_git,
-    collect_post_commit_evidence_with, run_post_commit_agent_trace_flow_with,
+    collect_post_commit_evidence, run_post_commit_agent_trace_flow,
     staged_diff_has_ai_overlap_with, staged_patch_ai_overlap, PostCommitEvidence,
     StagedDiffAiOverlapResult,
 };
@@ -329,46 +327,23 @@ fn fresh_row_at(
     }
 }
 
-fn parsed_row(id: i64, row: &DiffTraceRow) -> ParsedDiffTracePatch {
-    let mut patch = parse_patch(&row.patch, Some(row.session_id)).expect("diff trace parses");
-    for file in &mut patch.files {
-        for hunk in &mut file.hunks {
-            hunk.model_id = Some(row.model_id.to_owned());
-        }
-    }
-    ParsedDiffTracePatch {
-        id,
-        time_ms: row.time_ms,
-        session_id: row.session_id.to_owned(),
-        patch,
-        tool_name: Some(row.tool_name.to_owned()),
-        tool_version: None,
-        payload_type: String::from(PAYLOAD_TYPE_PATCH),
-        path_origin: DiffTracePathOrigin::RepositoryRelative,
-    }
-}
-
-fn rows_in_window(rows: &[DiffTraceRow], cutoff_ms: i64, end_ms: i64) -> RecentDiffTracePatches {
-    RecentDiffTracePatches {
-        patches: rows
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| row.time_ms >= cutoff_ms && row.time_ms <= end_ms)
-            .map(|(index, row)| parsed_row(i64::try_from(index).expect("row index fits") + 1, row))
-            .collect(),
-        skipped: Vec::new(),
-    }
-}
-
 async fn post_commit_evidence(repo: &HistoryRepo, rows: &[DiffTraceRow]) -> PostCommitEvidence {
-    collect_post_commit_evidence_with(
-        repo.root(),
-        capture_post_commit_patch_from_git,
-        || Ok(ms(COMMIT_C_TIME_S) + 500),
+    let (_db_dir, db) = open_db().await;
+    insert_rows(&db, rows).await;
+    collect_evidence(&db, repo.root(), ms(COMMIT_C_TIME_S) + 500).await
+}
+
+async fn collect_evidence(
+    db: &RepositoryAgentTraceDb,
+    root: &Path,
+    entry_ms: i64,
+) -> PostCommitEvidence {
+    collect_post_commit_evidence(
+        root,
+        db,
+        capture_post_commit_patch_from_git(root).expect("post-commit patch capture"),
+        entry_ms,
         false,
-        async |lower_ms, cutoff: CommitTimeCutoff| {
-            Ok(rows_in_window(rows, lower_ms, cutoff.start_ms() - 1))
-        },
     )
     .await
     .expect("post-commit evidence")
@@ -422,17 +397,10 @@ async fn agent_trace(
     flow: &PostCommitEvidence,
     mutation: &MutationAttributionResult,
 ) -> AgentTrace {
-    run_post_commit_agent_trace_flow_with(
-        flow,
-        None,
-        REMOTE_URL,
-        mutation,
-        None,
-        |value| validate_agent_trace_value(value).map_err(|error| anyhow!(error.to_string())),
-        async |_insert: AgentTraceInsert<'_>| -> Result<()> { Ok(()) },
-    )
-    .await
-    .expect("agent trace flow")
+    let (_db_dir, db) = open_db().await;
+    run_post_commit_agent_trace_flow(&db, flow, None, REMOTE_URL, mutation, None)
+        .await
+        .expect("agent trace flow")
 }
 
 fn related_sessions(trace: &AgentTrace) -> Vec<String> {
@@ -740,12 +708,14 @@ async fn staged_overlap_in(
         None,
     )
     .expect("staged patch parses");
+    let (_db_dir, db) = open_db().await;
+    insert_rows(&db, rows).await;
     staged_diff_has_ai_overlap_with(
         root,
         |_| Ok(staged),
         |_| Ok(head_time_s.map(ms)),
         || Ok(ms(COMMIT_C_TIME_S)),
-        async |cutoff_ms, end_ms| Ok(rows_in_window(rows, cutoff_ms, end_ms)),
+        async |cutoff_ms, end_ms| db.recent_diff_trace_patches(cutoff_ms, end_ms).await,
     )
     .await
 }
@@ -864,18 +834,7 @@ async fn persist_trace(
 ) -> PersistedTrace {
     insert_mutation_rows(db, mutation_rows).await;
 
-    let flow = collect_post_commit_evidence_with(
-        repo.root(),
-        capture_post_commit_patch_from_git,
-        || Ok(ms(COMMIT_C_TIME_S) + 500),
-        false,
-        async |lower_ms, cutoff| {
-            db.recent_diff_trace_patches_before_commit(lower_ms, cutoff)
-                .await
-        },
-    )
-    .await
-    .expect("post-commit evidence");
+    let flow = collect_evidence(db, repo.root(), ms(COMMIT_C_TIME_S) + 500).await;
 
     let mutation = {
         let store = MutationTraceStore::new(db);
@@ -894,17 +853,9 @@ async fn persist_trace(
         .result
     };
 
-    let trace = run_post_commit_agent_trace_flow_with(
-        &flow,
-        None,
-        REMOTE_URL,
-        &mutation,
-        None,
-        |value| validate_agent_trace_value(value).map_err(|error| anyhow!(error.to_string())),
-        async |insert| db.insert_agent_trace(insert).await.map(|_| ()),
-    )
-    .await
-    .expect("agent trace flow");
+    let trace = run_post_commit_agent_trace_flow(db, &flow, None, REMOTE_URL, &mutation, None)
+        .await
+        .expect("agent trace flow");
     let accepted_direct_lines = accepted_direct_line_count(&flow);
     let loaded_direct_sessions = flow
         .direct_traces
@@ -1321,8 +1272,7 @@ async fn structured_outcome(repo: &HistoryRepo, payload: &str) -> StructuredOutc
         .recent_diff_trace_patches(ms(COMMIT_C_TIME_S) - 1_000, ms(COMMIT_C_TIME_S))
         .await
         .expect("read structured rows");
-    assert_eq!(parsed.patches.len(), 1, "structured row is retained");
-    assert!(parsed.skipped.is_empty());
+    assert_eq!(parsed.len(), 1, "structured row is retained");
 
     let staged = parse_patch(
         &boilerplate_patch(EXACT_C_POSITIONS.0, EXACT_C_POSITIONS.1),
@@ -1626,26 +1576,14 @@ async fn persist_range_trace(root: &Path, db: &RepositoryAgentTraceDb) -> (Agent
         }],
     )
     .await;
-    let flow = collect_post_commit_evidence_with(
-        root,
-        capture_post_commit_patch_from_git,
-        || Ok(ms(COMMIT_A_TIME_S) + 500),
-        false,
-        async |lower_ms, cutoff| {
-            db.recent_diff_trace_patches_before_commit(lower_ms, cutoff)
-                .await
-        },
-    )
-    .await
-    .expect("post-commit evidence");
-    let trace = run_post_commit_agent_trace_flow_with(
+    let flow = collect_evidence(db, root, ms(COMMIT_A_TIME_S) + 500).await;
+    let trace = run_post_commit_agent_trace_flow(
+        db,
         &flow,
         Some(AgentTraceVcsType::Git),
         REMOTE_URL,
         &no_mutation(),
         None,
-        |value| validate_agent_trace_value(value).map_err(|error| anyhow!(error.to_string())),
-        async |insert| db.insert_agent_trace(insert).await.map(|_| ()),
     )
     .await
     .expect("agent trace flow");
@@ -1891,18 +1829,7 @@ async fn persist_deletion_trace(
     let (_db_dir, mut db) = open_db().await;
     insert_mixed_mutation_rows(&db, rows).await;
 
-    let flow = collect_post_commit_evidence_with(
-        repo.root(),
-        capture_post_commit_patch_from_git,
-        || Ok(ms(COMMIT_A_TIME_S) + 500),
-        false,
-        async |lower_ms, cutoff| {
-            db.recent_diff_trace_patches_before_commit(lower_ms, cutoff)
-                .await
-        },
-    )
-    .await
-    .expect("post-commit evidence");
+    let flow = collect_evidence(&db, repo.root(), ms(COMMIT_A_TIME_S) + 500).await;
 
     repo.stage(&[(DELETION_A_PATH, "moved\n")]);
     repo.commit(COMMIT_B_TIME_S);
@@ -1916,14 +1843,13 @@ async fn persist_deletion_trace(
     )
     .await;
 
-    let trace = run_post_commit_agent_trace_flow_with(
+    let trace = run_post_commit_agent_trace_flow(
+        &db,
         &flow,
         Some(AgentTraceVcsType::Git),
         REMOTE_URL,
         &mutation,
         None,
-        |value| validate_agent_trace_value(value).map_err(|error| anyhow!(error.to_string())),
-        async |insert| db.insert_agent_trace(insert).await.map(|_| ()),
     )
     .await
     .expect("agent trace flow");
@@ -2155,20 +2081,20 @@ async fn commit_bounded_direct_evidence_uses_insertion_time_and_excludes_the_com
         .recent_diff_trace_patches_before_commit(start_ms - 60_000, cutoff)
         .await
         .expect("bounded direct evidence");
-    let eligible_ids: Vec<i64> = eligible.patches.iter().map(|patch| patch.id).collect();
+    let eligible_ids: Vec<i64> = eligible.iter().map(|patch| patch.id).collect();
     assert_eq!(eligible_ids, vec![1, 7]);
 
     let empty_window = db
         .recent_diff_trace_patches_before_commit(start_ms, cutoff)
         .await
         .expect("empty window");
-    assert_eq!(empty_window.patches.len(), 0);
+    assert!(empty_window.is_empty());
 
     let unbounded = db
         .recent_diff_trace_patches(start_ms - 60_000, start_ms + 60_000)
         .await
         .expect("staged preflight query is unchanged");
-    assert_eq!(unbounded.patches.len(), cases.len());
+    assert_eq!(unbounded.len(), cases.len());
 }
 
 #[test]
@@ -2228,18 +2154,7 @@ async fn timed_deletion_trace(
     }
     let commit_tree = TreeId(git(repo.root(), &["rev-parse", "HEAD^{tree}"], None));
 
-    let flow = collect_post_commit_evidence_with(
-        repo.root(),
-        capture_post_commit_patch_from_git,
-        || Ok(entry_ms),
-        false,
-        async |lower_ms, cutoff| {
-            db.recent_diff_trace_patches_before_commit(lower_ms, cutoff)
-                .await
-        },
-    )
-    .await
-    .expect("post-commit evidence");
+    let flow = collect_evidence(&db, repo.root(), entry_ms).await;
 
     let mutation = resolve_post_commit_mutation_attribution(
         repo.root(),
@@ -2265,14 +2180,13 @@ async fn timed_deletion_trace(
         .await
         .result
     };
-    let trace = run_post_commit_agent_trace_flow_with(
+    let trace = run_post_commit_agent_trace_flow(
+        &db,
         &flow,
         Some(AgentTraceVcsType::Git),
         REMOTE_URL,
         &mutation,
         None,
-        |value| validate_agent_trace_value(value).map_err(|error| anyhow!(error.to_string())),
-        async |insert| db.insert_agent_trace(insert).await.map(|_| ()),
     )
     .await
     .expect("agent trace flow");
@@ -2501,46 +2415,36 @@ async fn direct_evidence_inserted_after_the_commit_cannot_claim_committed_lines(
     }
 }
 
-async fn untrusted_flow(
-    repo: &HistoryRepo,
-    entry_ms: i64,
-    committer_date_overridden: bool,
-) -> (PostCommitEvidence, bool) {
-    let rows = [fresh_row(SESSION_C, MODEL_C, EXACT_C_POSITIONS)];
-    let queried = RefCell::new(false);
-    let flow = collect_post_commit_evidence_with(
-        repo.root(),
-        capture_post_commit_patch_from_git,
-        || Ok(entry_ms),
-        committer_date_overridden,
-        async |lower_ms, cutoff: CommitTimeCutoff| {
-            *queried.borrow_mut() = true;
-            Ok(rows_in_window(&rows, lower_ms, cutoff.start_ms() - 1))
-        },
-    )
-    .await
-    .expect("post-commit evidence");
-    (flow, queried.into_inner())
-}
-
 #[tokio::test]
 async fn untrusted_commit_time_disables_both_evidence_sources_without_failing_the_trace() {
     let repo = HistoryRepo::new();
     let commit_ms = ms(COMMIT_C_TIME_S);
-    let mutation_rows = repo.mutation_rows(AttributionKind::AiExclusive);
+    let (_db_dir, mut db) = open_db().await;
+    insert_rows(&db, &[fresh_row(SESSION_C, MODEL_C, EXACT_C_POSITIONS)]).await;
+    insert_mutation_rows(&db, &repo.mutation_rows(AttributionKind::AiExclusive)).await;
+
+    let trusted = collect_evidence(&db, repo.root(), commit_ms + 500).await;
+    assert!(trusted.attribution_cutoff.is_some());
+    assert_eq!(trusted.direct_traces.len(), 1);
+
     for (entry_ms, overridden) in [
         (commit_ms + 500, true),
         (commit_ms - 1, false),
         (commit_ms + super::COMMIT_TIME_MAX_AGE_MILLIS + 1, false),
     ] {
-        let (flow, queried) = untrusted_flow(&repo, entry_ms, overridden).await;
-        assert!(!queried, "no direct evidence query runs");
+        let flow = collect_post_commit_evidence(
+            repo.root(),
+            &db,
+            capture_post_commit_patch_from_git(repo.root()).expect("post-commit patch capture"),
+            entry_ms,
+            overridden,
+        )
+        .await
+        .expect("post-commit evidence");
         assert_eq!(flow.attribution_cutoff, None);
         assert!(flow.direct_traces.is_empty());
         assert_eq!(accepted_direct_line_count(&flow), 0);
 
-        let (_db_dir, mut db) = open_db().await;
-        insert_mutation_rows(&db, &mutation_rows).await;
         let mutation = resolve_post_commit_mutation_attribution(
             repo.root(),
             &mut db,
@@ -2566,24 +2470,8 @@ async fn untrusted_commit_time_disables_both_evidence_sources_without_failing_th
     }
 }
 
-#[tokio::test]
-async fn failed_commit_metadata_capture_never_queries_evidence() {
-    let repo = HistoryRepo::new();
-    let queried = RefCell::new(false);
-    let result = collect_post_commit_evidence_with(
-        repo.root(),
-        |_| Err(anyhow!("commit OID unavailable")),
-        || Ok(ms(COMMIT_C_TIME_S)),
-        false,
-        async |_lower_ms, _cutoff| {
-            *queried.borrow_mut() = true;
-            Ok(rows_in_window(&[], 0, 0))
-        },
-    )
-    .await;
-    assert!(result.is_err());
-    assert!(!queried.into_inner());
-
+#[test]
+fn commit_metadata_capture_fails_outside_a_repository() {
     let not_a_repo = tempfile::tempdir().expect("temp dir");
     assert!(capture_post_commit_patch_from_git(not_a_repo.path()).is_err());
 }

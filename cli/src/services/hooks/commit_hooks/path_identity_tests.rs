@@ -3,7 +3,7 @@ use std::io::Cursor;
 use std::path::Path;
 use std::process::Command;
 
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use serde_json::Value;
 
 use crate::services::agent_trace::{agent_trace_session_url, validate_agent_trace_value};
@@ -14,8 +14,8 @@ use crate::services::patch::{ParsedPatch, TouchedLineKind};
 
 use super::attribution_tests::stamp_latest_diff_trace;
 use super::{
-    capture_post_commit_patch_from_git, collect_post_commit_evidence_with,
-    run_post_commit_agent_trace_flow_with, PostCommitEvidence,
+    capture_post_commit_patch_from_git, collect_post_commit_evidence,
+    run_post_commit_agent_trace_flow, PostCommitEvidence,
 };
 
 const REMOTE_URL: &str = "https://example.invalid/repo.git";
@@ -201,15 +201,12 @@ async fn post_commit_evidence(
     repo: &QuotedPathRepo,
     db: &RepositoryAgentTraceDb,
 ) -> PostCommitEvidence {
-    collect_post_commit_evidence_with(
+    collect_post_commit_evidence(
         repo.root(),
-        capture_post_commit_patch_from_git,
-        || Ok(ms(COMMIT_TIME_S) + 500),
+        db,
+        capture_post_commit_patch_from_git(repo.root()).expect("post-commit patch capture"),
+        ms(COMMIT_TIME_S) + 500,
         false,
-        async |lower_ms, cutoff| {
-            db.recent_diff_trace_patches_before_commit(lower_ms, cutoff)
-                .await
-        },
     )
     .await
     .expect("post-commit evidence")
@@ -224,18 +221,10 @@ fn no_mutation() -> MutationAttributionResult {
     }
 }
 
-async fn persist(db: &mut RepositoryAgentTraceDb, flow: &PostCommitEvidence) -> Result<()> {
-    run_post_commit_agent_trace_flow_with(
-        flow,
-        None,
-        REMOTE_URL,
-        &no_mutation(),
-        None,
-        |value| validate_agent_trace_value(value).map_err(|error| anyhow!(error.to_string())),
-        async |insert| db.insert_agent_trace(insert).await.map(|_| ()),
-    )
-    .await
-    .map(|_| ())
+async fn persist(db: &RepositoryAgentTraceDb, flow: &PostCommitEvidence) -> Result<()> {
+    run_post_commit_agent_trace_flow(db, flow, None, REMOTE_URL, &no_mutation(), None)
+        .await
+        .map(|_| ())
 }
 
 async fn persisted_traces(db: &RepositoryAgentTraceDb) -> Vec<String> {
@@ -260,7 +249,7 @@ fn added_lines(patch: &ParsedPatch) -> u64 {
 #[tokio::test]
 async fn quoted_unicode_and_escaped_paths_persist_exact_identities_and_verified_hashes() {
     let repo = QuotedPathRepo::new();
-    let (_db_dir, mut db) = open_db().await;
+    let (_db_dir, db) = open_db().await;
     insert_unicode_direct_evidence(&db).await;
 
     let flow = post_commit_evidence(&repo, &db).await;
@@ -277,7 +266,7 @@ async fn quoted_unicode_and_escaped_paths_persist_exact_identities_and_verified_
     expected_parsed.sort_unstable();
     assert_eq!(parsed_paths, expected_parsed);
 
-    persist(&mut db, &flow).await.expect("agent trace flow");
+    persist(&db, &flow).await.expect("agent trace flow");
     let traces = persisted_traces(&db).await;
     assert_eq!(traces.len(), 1);
     let value: Value = serde_json::from_str(&traces[0]).expect("trace JSON");
@@ -350,10 +339,10 @@ async fn assert_flow_persists_nothing(
     edit: impl FnOnce(&mut PostCommitEvidence),
     expected: &str,
 ) {
-    let (_db_dir, mut db) = open_db().await;
+    let (_db_dir, db) = open_db().await;
     let mut flow = post_commit_evidence(repo, &db).await;
     edit(&mut flow);
-    let error = persist(&mut db, &flow)
+    let error = persist(&db, &flow)
         .await
         .expect_err("unverifiable committed content must fail the flow");
     let chain = format!("{error:#}");

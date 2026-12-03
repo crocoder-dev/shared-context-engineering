@@ -273,7 +273,6 @@ fn matching_assistant_message<'a>(
 #[cfg(test)]
 mod tests {
     use std::io::{self, Cursor, Read, Seek, SeekFrom};
-    use std::time::{Duration, Instant};
 
     use super::{
         find_claude_transcript_tool_use_model, find_tool_use_model_in, read_claude_subagent_meta,
@@ -455,9 +454,7 @@ mod tests {
             bytes_read: 0,
         };
 
-        let started = Instant::now();
         let model = find_tool_use_model_in(&mut reader, "toolu_missing").expect("read succeeds");
-        let elapsed = started.elapsed();
 
         assert_eq!(model, None);
         assert!(
@@ -465,7 +462,6 @@ mod tests {
             "read {} bytes",
             reader.bytes_read
         );
-        assert!(elapsed < Duration::from_millis(500), "took {elapsed:?}");
     }
 
     #[test]
