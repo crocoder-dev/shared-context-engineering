@@ -29,6 +29,7 @@ permission:
     "sce-commit": allow
     "sce-handover": allow
     "sce-brownfield": allow
+    "sce-audit-context": allow
     "sce-decision": allow
 ---
 
