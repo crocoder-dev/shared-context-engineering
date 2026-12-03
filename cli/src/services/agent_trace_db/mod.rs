@@ -184,6 +184,7 @@ pub struct ClaudeModelStateObservation {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::enum_variant_names)]
 pub enum AgentObservationPayload {
     ClaudeSessionStart {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -194,6 +195,35 @@ pub enum AgentObservationPayload {
         from_model: String,
         to_model: String,
         source: String,
+    },
+    ClaudeSessionEnd {
+        reason: String,
+    },
+    ClaudePreCompact {
+        trigger: String,
+    },
+    ClaudePostCompact {
+        trigger: String,
+    },
+    ClaudePermissionRequest {
+        tool_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permission_mode: Option<String>,
+    },
+    ClaudePermissionDenied {
+        tool_name: String,
+        tool_use_id: String,
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permission_mode: Option<String>,
+    },
+    ClaudeSubagentStart {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_type: Option<String>,
+    },
+    ClaudeSubagentStop {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_type: Option<String>,
     },
 }
 

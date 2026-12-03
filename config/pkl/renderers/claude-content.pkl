@@ -28,7 +28,7 @@ settings = new common.RenderedTextFile {
         "hooks": [
           {
             "type": "command",
-            "command": "\(sceHookCommand("sce hooks claude-model-state"))"
+            "command": "\(sceHookCommand("sce hooks claude-observation"))"
           }
         ]
       }
@@ -38,7 +38,7 @@ settings = new common.RenderedTextFile {
         "hooks": [
           {
             "type": "command",
-            "command": "\(sceHookCommand("sce hooks claude-model-state"))"
+            "command": "\(sceHookCommand("sce hooks claude-observation"))"
           }
         ]
       }
@@ -107,12 +107,30 @@ settings = new common.RenderedTextFile {
         ]
       }
     ],
+    "PermissionRequest": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\(sceHookCommand("sce hooks claude-observation"))"
+          }
+        ]
+      }
+    ],
     "PermissionDenied": [
       {
         "hooks": [
           {
             "type": "command",
             "command": "\(sceHookCommand("sce hooks claude-mutation-scope"))"
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\(sceHookCommand("sce hooks claude-observation"))"
           }
         ]
       }
@@ -171,12 +189,50 @@ settings = new common.RenderedTextFile {
         ]
       }
     ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\(sceHookCommand("sce hooks claude-observation"))"
+          }
+        ]
+      }
+    ],
     "SubagentStop": [
       {
         "hooks": [
           {
             "type": "command",
             "command": "\(sceHookCommand("sce hooks claude-mutation-scope"))"
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\(sceHookCommand("sce hooks claude-observation"))"
+          }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\(sceHookCommand("sce hooks claude-observation"))"
+          }
+        ]
+      }
+    ],
+    "PostCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\(sceHookCommand("sce hooks claude-observation"))"
           }
         ]
       }
@@ -187,6 +243,14 @@ settings = new common.RenderedTextFile {
           {
             "type": "command",
             "command": "\(sceHookCommand("sce hooks claude-mutation-scope"))"
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\(sceHookCommand("sce hooks claude-observation"))"
           }
         ]
       }

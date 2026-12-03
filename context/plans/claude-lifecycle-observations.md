@@ -29,15 +29,15 @@ How this plan is proven complete. Each criterion is observable and names the
 check that proves it. `/validate` runs these checks; no task in the stack
 performs final validation.
 
-- [ ] AC1: `sce hooks claude-observation` and `sce hooks claude-model-state` both parse to the same hook subcommand and run the same implementation, and both are accepted as Claude-only hook subcommands. Generated Claude settings register only `sce hooks claude-observation`, on `SessionStart`, `PostModelSwitch`, `SessionEnd`, `PreCompact`, `PostCompact`, `PermissionRequest`, `PermissionDenied`, `SubagentStart`, and `SubagentStop`, next to the existing mutation-scope, conversation-trace, diff-trace, and bash-policy entries. `sce setup` replaces a stale `sce hooks claude-model-state` entry in existing Claude settings and keeps user hooks.
+- [x] AC1: `sce hooks claude-observation` and `sce hooks claude-model-state` both parse to the same hook subcommand and run the same implementation, and both are accepted as Claude-only hook subcommands. Generated Claude settings register only `sce hooks claude-observation`, on `SessionStart`, `PostModelSwitch`, `SessionEnd`, `PreCompact`, `PostCompact`, `PermissionRequest`, `PermissionDenied`, `SubagentStart`, and `SubagentStop`, next to the existing mutation-scope, conversation-trace, diff-trace, and bash-policy entries. `sce setup` replaces a stale `sce hooks claude-model-state` entry in existing Claude settings and keeps user hooks.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_observation`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml command_runtime`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml config_merge`; `rg -n 'claude-model-state' config .claude` returns no match; `rg -n 'claude-model-state' cli/src` matches only the alias declaration, the Claude-only subcommand list, and tests.
-- [ ] AC2: Each recognized `SessionEnd`, `PreCompact`, `PostCompact`, `PermissionRequest`, `PermissionDenied`, `SubagentStart`, and `SubagentStop` event appends exactly one `agent_observations` row with `harness = 'claude'` and the `cc_<session_id>` session ID. The row's `agent_id` is the event's `agent_id`, or `NULL` when it is absent. The stored payload is exactly the tagged JSON of the variants listed under Assumptions; it holds no `tool_input`, `permission_suggestions`, `mcp_server`, `custom_instructions`, `compact_summary`, `last_assistant_message`, `agent_transcript_path`, `background_tasks`, or other raw hook fields. The existing `ClaudeSessionStart` and `ClaudeModelSwitch` payloads are unchanged.
+- [x] AC2: Each recognized `SessionEnd`, `PreCompact`, `PostCompact`, `PermissionRequest`, `PermissionDenied`, `SubagentStart`, and `SubagentStop` event appends exactly one `agent_observations` row with `harness = 'claude'` and the `cc_<session_id>` session ID. The row's `agent_id` is the event's `agent_id`, or `NULL` when it is absent. The stored payload is exactly the tagged JSON of the variants listed under Assumptions; it holds no `tool_input`, `permission_suggestions`, `mcp_server`, `custom_instructions`, `compact_summary`, `last_assistant_message`, `agent_transcript_path`, `background_tasks`, or other raw hook fields. The existing `ClaudeSessionStart` and `ClaudeModelSwitch` payloads are unchanged.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_observation`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_observation`
-- [ ] AC3: Model-state behavior is unchanged. `SessionStart` and `PostModelSwitch` produce the same `claude_model_state` rows as before, including bridge inheritance for a model-less `SessionStart`. The seven new events never read or write `claude_model_state`.
+- [x] AC3: Model-state behavior is unchanged. `SessionStart` and `PostModelSwitch` produce the same `claude_model_state` rows as before, including bridge inheritance for a model-less `SessionStart`. The seven new events never read or write `claude_model_state`.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_observation`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_model`
-- [ ] AC4: The hook returns empty output for every event, including invalid payloads and failed database writes. It therefore never blocks `PreCompact` or `SubagentStop` and never decides a `PermissionRequest`. An unrecognized event does not open the database.
+- [x] AC4: The hook returns empty output for every event, including invalid payloads and failed database writes. It therefore never blocks `PreCompact` or `SubagentStop` and never decides a `PermissionRequest`. An unrecognized event does not open the database.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_observation`
-- [ ] AC5: The change adds no migration, dependency, export reader, or sync path.
+- [x] AC5: The change adds no migration, dependency, export reader, or sync path.
   - Validate: `git diff --stat e9ee08a6 -- cli/migrations cli/Cargo.toml cli/Cargo.lock` is empty (`e9ee08a6` is the commit before this change on the stacked branch); `rg -n 'agent_observations' cli/src/services/agent_trace_export cli/src/services/sync cli/src/services/agent_trace_sync` returns no match.
 
 ### Full validation
@@ -97,14 +97,57 @@ Persist this field in every plan; this is durable plan state, not chat state:
 
 ## Task stack
 
-- [ ] T01: `Record remaining Claude lifecycle events through sce hooks claude-observation` (status:todo)
+- [x] T01: `Record remaining Claude lifecycle events through sce hooks claude-observation` (status:done)
   - Task ID: T01
   - Scope: In — rename the command, module, `HookSubcommand`/`HooksSubcommand`/`ClaudeHookCommand` variants, and the log event IDs; add the `claude-model-state` clap alias and keep both names in `CLAUDE_ONLY_HOOK_SUBCOMMANDS`; add the new payload variants; extend `parse_agent_observation` to recognize the seven events; keep `model_state_for` returning `None` for every new variant; register the command in `claude-content.pkl` and the tracked `.claude/settings.json`; update the `config_merge.rs` fixtures and the stale-entry test so it replaces `sce hooks claude-model-state`; extend the existing table-driven hook test with one case per new event, the existing command-parse test with the alias, and the payload round-trip test with the new variants; update the context files listed under Context sync. Out — a Claude Code version field, transcript reads, changes to the model-state upsert, bridge inheritance, the resolver, other hook intakes, migrations, and dependencies.
   - Dependencies: none
   - Done when: each new event appends one row with the exact expected payload JSON and no `claude_model_state` row; both command names parse to the same subcommand; the existing model-state, replay, bridge, ordering, and fail-independently tests pass under the renamed module; hook output is empty in every test; the generated settings register `sce hooks claude-observation` on all nine events and never the alias.
   - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_observation`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_observation`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml config_merge`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_model`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml command_runtime`; `nix run .#pkl-check-generated`
-  - Context synchronization: pending
+  - Completed: 2026-12-03
+  - Files changed: `.claude/settings.json`; `cli/src/app.rs`; `cli/src/cli_schema.rs`; `cli/src/services/agent_trace_db/agent_observation_tests.rs`; `cli/src/services/agent_trace_db/mod.rs`; `cli/src/services/hooks/claude_model_resolver.rs`; `cli/src/services/hooks/claude_model_state.rs` → `cli/src/services/hooks/claude_observation.rs`; `cli/src/services/hooks/commit_hooks.rs`; `cli/src/services/hooks/mod.rs`; `cli/src/services/managed_telemetry/trace_export.rs`; `cli/src/services/parse/command_runtime.rs`; `cli/src/services/setup/config_merge.rs`; `config/pkl/renderers/claude-content.pkl`; plus the context files written by context synchronization.
+  - Result: Renamed the hook to `sce hooks claude-observation`. `claude-model-state` remains a clap alias on the same `ClaudeObservation` variant and is listed in `CLAUDE_ONLY_HOOK_SUBCOMMANDS`. Added seven `AgentObservationPayload` variants, and `parse_agent_observation` now recognizes the seven events. Subagent events require `agent_id`. Optional `permission_mode` and `agent_type` are dropped when empty. For the new variants, `model_state_for` returns `None`. Log event IDs are now `sce.hooks.claude_observation.*`, and the managed-telemetry command name is `claude-observation`. The pkl renderer registers the command on all nine events; the new events with existing entries (`PermissionDenied`, `SubagentStop`, `SessionEnd`) get a second hook group. `.claude/settings.json` was regenerated with `jq -S` from the rendered output. Deviation: clippy required `#[allow(clippy::enum_variant_names)]` on `AgentObservationPayload` because the `claude_*` serde tags fix the variant names, and `#[allow(clippy::too_many_lines)]` on two table-driven tests.
+  - Verify: `test claude_observation` passed (8); `test agent_observation` passed (2); `test config_merge` passed (22); `test claude_model` passed (12); `test command_runtime` passed (24); `nix run .#pkl-check-generated` passed (181 files). Also passed: `clippy --all-targets -D warnings` and `fmt --check`.
+  - Context impact: important. The command name, the event list, the payload variants and the log event IDs change, so these context files are affected: agent-trace-db, hook routing, raw-hook capture, observability contract, glossary, and the current-state references in the root and CLI context files.
+  - Context synchronization: synced
 
 ## Open questions
 
 None. The revision removed the transcript-based version field, which was the only open doubt.
+
+## Validation Report
+
+**Status:** validated  
+**Date:** 2026-12-03
+
+### Commands run
+
+- `nix develop -c ./scripts/run-cli-cargo.sh fmt --manifest-path cli/Cargo.toml -- --check` -> exit 0 (no formatting differences)
+- `nix develop -c ./scripts/run-cli-cargo.sh clippy --manifest-path cli/Cargo.toml --all-targets -- -D warnings` -> exit 0 (no warnings)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml` -> exit 0 (938 + 2 + 1 tests passed, 0 failed)
+- `nix run .#pkl-check-generated` -> exit 0 (181 generated files match)
+- `nix flake check` -> exit 0 (all checks passed on x86_64-linux)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_observation` -> exit 0 (8 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml command_runtime` -> exit 0 (24 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml config_merge` -> exit 0 (22 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_observation` -> exit 0 (2 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_model` -> exit 0 (12 passed)
+- `nix run nixpkgs#ripgrep -- -n 'claude-model-state' config .claude` -> exit 1 (no match)
+- `nix run nixpkgs#ripgrep -- -n 'claude-model-state' cli/src` -> exit 0 (matches only `cli_schema.rs:352` alias, `app.rs:22` Claude-only list, and test modules in `config_merge.rs` and `command_runtime.rs`)
+- `git diff --stat e9ee08a6 -- cli/migrations cli/Cargo.toml cli/Cargo.lock` -> exit 0 (empty)
+- `nix run nixpkgs#ripgrep -- -n 'agent_observations' cli/src/services/agent_trace_export cli/src/services/sync cli/src/services/agent_trace_sync` -> exit 1 (no match)
+
+### Success-criteria verification
+
+- [x] AC1: Both command names map to one subcommand; settings register only `claude-observation` on nine events; setup replaces stale entries -> `claude_observation`, `command_runtime`, `config_merge` tests passed; ripgrep checks matched the expected locations only
+- [x] AC2: Each new event appends one row with the exact typed payload and no raw fields -> `claude_observation` and `agent_observation` tests passed
+- [x] AC3: Model-state behavior unchanged; new events never touch `claude_model_state` -> `claude_observation` and `claude_model` tests passed
+- [x] AC4: Hook output is empty for every event, invalid payload, and DB failure; unrecognized events do not open the DB -> `claude_observation` tests passed
+- [x] AC5: No migration, dependency, export reader, or sync path -> `git diff --stat e9ee08a6` empty; ripgrep found no `agent_observations` in export/sync modules
+
+### Failed checks and follow-ups
+
+- None.
+
+### Residual risks
+
+- `nix flake check` ran only for x86_64-linux; darwin and aarch64-linux systems were omitted.

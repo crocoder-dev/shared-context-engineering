@@ -16,6 +16,7 @@ fn observation(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::too_many_lines)]
 async fn agent_observation_table_round_trips_tagged_json_payloads() {
     let dir = tempfile::tempdir().expect("temp dir");
     let db = RepositoryAgentTraceDb::new_at(dir.path().join("agent-trace.db"))
@@ -83,6 +84,78 @@ async fn agent_observation_table_round_trips_tagged_json_payloads() {
                 },
             ),
             r#"{"type":"claude_model_switch","from_model":"claude/claude-haiku-5-5","to_model":"claude/claude-sonnet-5-5","source":"user"}"#,
+        ),
+        (
+            observation(
+                None,
+                30,
+                AgentObservationPayload::ClaudeSessionEnd {
+                    reason: String::from("clear"),
+                },
+            ),
+            r#"{"type":"claude_session_end","reason":"clear"}"#,
+        ),
+        (
+            observation(
+                None,
+                31,
+                AgentObservationPayload::ClaudePreCompact {
+                    trigger: String::from("manual"),
+                },
+            ),
+            r#"{"type":"claude_pre_compact","trigger":"manual"}"#,
+        ),
+        (
+            observation(
+                None,
+                32,
+                AgentObservationPayload::ClaudePostCompact {
+                    trigger: String::from("auto"),
+                },
+            ),
+            r#"{"type":"claude_post_compact","trigger":"auto"}"#,
+        ),
+        (
+            observation(
+                None,
+                33,
+                AgentObservationPayload::ClaudePermissionRequest {
+                    tool_name: String::from("Bash"),
+                    permission_mode: Some(String::from("default")),
+                },
+            ),
+            r#"{"type":"claude_permission_request","tool_name":"Bash","permission_mode":"default"}"#,
+        ),
+        (
+            observation(
+                None,
+                34,
+                AgentObservationPayload::ClaudePermissionDenied {
+                    tool_name: String::from("Bash"),
+                    tool_use_id: String::from("toolu_1"),
+                    reason: String::from("Blocked by classifier"),
+                    permission_mode: None,
+                },
+            ),
+            r#"{"type":"claude_permission_denied","tool_name":"Bash","tool_use_id":"toolu_1","reason":"Blocked by classifier"}"#,
+        ),
+        (
+            observation(
+                Some("agent-9"),
+                35,
+                AgentObservationPayload::ClaudeSubagentStart {
+                    agent_type: Some(String::from("Explore")),
+                },
+            ),
+            r#"{"type":"claude_subagent_start","agent_type":"Explore"}"#,
+        ),
+        (
+            observation(
+                Some("agent-9"),
+                36,
+                AgentObservationPayload::ClaudeSubagentStop { agent_type: None },
+            ),
+            r#"{"type":"claude_subagent_stop"}"#,
         ),
     ];
     for (input, _) in &cases {
