@@ -23,19 +23,19 @@ async fn abandoned_transaction_commits_nothing_and_rolls_back_on_next_use_of_its
     assert_eq!(pair_counts(&observer, "abandoned").await, (0, 0));
 
     let blocked = observer
-        .insert_conversation_text_event(message("blocked"), part("blocked"))
+        .insert_conversation_event(message("blocked"), part("blocked"))
         .await
         .unwrap_err()
         .to_string();
     assert!(blocked.contains("under write contention"), "{blocked}");
 
     assert!(writer
-        .insert_conversation_text_event(message("later"), part("later"))
+        .insert_conversation_event(message("later"), part("later"))
         .await
         .unwrap());
 
     assert!(observer
-        .insert_conversation_text_event(message("unblocked"), part("unblocked"))
+        .insert_conversation_event(message("unblocked"), part("unblocked"))
         .await
         .unwrap());
 

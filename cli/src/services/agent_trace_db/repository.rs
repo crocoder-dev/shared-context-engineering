@@ -9,9 +9,9 @@ use crate::{
 };
 
 use super::{
-    diff_trace_patches_before_commit_with, insert_agent_trace_with,
-    insert_conversation_text_event_with, insert_diff_trace_with, insert_messages_with,
-    insert_parts_with, insert_post_commit_patch_intersection_with, recent_diff_trace_patches_with,
+    diff_trace_patches_before_commit_with, insert_agent_trace_with, insert_conversation_event_with,
+    insert_diff_trace_with, insert_messages_with, insert_parts_with,
+    insert_post_commit_patch_intersection_with, recent_diff_trace_patches_with,
     upsert_claude_model_state_with, AgentTraceInsert, ClaudeModelStateObservation,
     CommitTimeCutoff, DiffTraceInsert, InsertMessageInsert, InsertPartInsert,
     PostCommitPatchIntersectionInsert, RecentDiffTracePatches,
@@ -394,11 +394,11 @@ impl RepositoryAgentTraceDb {
         insert_parts_with(self, inputs).await
     }
 
-    pub async fn insert_conversation_text_event(
+    pub async fn insert_conversation_event(
         &mut self,
         message: InsertMessageInsert,
         part: InsertPartInsert,
     ) -> Result<bool> {
-        insert_conversation_text_event_with(self, message, part, false).await
+        insert_conversation_event_with(self, message, part, false).await
     }
 }

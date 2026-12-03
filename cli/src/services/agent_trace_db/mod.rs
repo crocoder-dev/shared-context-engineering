@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use turso::Value as TursoValue;
 
 use crate::services::{
@@ -132,8 +132,8 @@ FROM claude_model_state
 WHERE session_id = ?1 AND agent_id = ?2
 LIMIT 1";
 
-const CONVERSATION_TEXT_EVENT_OPERATION_NAME: &str = "insert conversation text event";
-const CONVERSATION_TEXT_EVENT_RETRY_HINT: &str = "retry after the database lock clears; if the issue persists, stop other SCE processes using this database and rerun the command";
+const CONVERSATION_EVENT_OPERATION_NAME: &str = "insert conversation event";
+const CONVERSATION_EVENT_RETRY_HINT: &str = "retry after the database lock clears; if the issue persists, stop other SCE processes using this database and rerun the command";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DiffTraceInsert<'a> {
@@ -485,12 +485,21 @@ async fn insert_parts_with<M: DbSpec>(
     db.execute(&sql, params).await
 }
 
-async fn insert_conversation_text_event_with<M: DbSpec>(
+async fn insert_conversation_event_with<M: DbSpec>(
     db: &mut TursoDb<M>,
     message: InsertMessageInsert,
     part: InsertPartInsert,
     fail_before_part_insert: bool,
 ) -> Result<bool> {
+    if message.session_id != part.session_id || message.message_id != part.message_id {
+        bail!(
+            "conversation event part ({}, {}) does not belong to message ({}, {})",
+            part.session_id,
+            part.message_id,
+            message.session_id,
+            message.message_id
+        );
+    }
     let exists_params = (message.session_id.clone(), message.message_id.clone());
     let message_params = (
         message.session_id,
@@ -507,8 +516,8 @@ async fn insert_conversation_text_event_with<M: DbSpec>(
     );
 
     db.execute_transactional_insert_pair_if_absent(
-        CONVERSATION_TEXT_EVENT_OPERATION_NAME,
-        CONVERSATION_TEXT_EVENT_RETRY_HINT,
+        CONVERSATION_EVENT_OPERATION_NAME,
+        CONVERSATION_EVENT_RETRY_HINT,
         SELECT_MESSAGE_EXISTS_SQL,
         exists_params,
         INSERT_MESSAGE_SQL,
