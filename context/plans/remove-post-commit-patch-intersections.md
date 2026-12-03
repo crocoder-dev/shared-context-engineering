@@ -28,33 +28,33 @@ Verified against `main` at commit `7063d348dd92c5a32683653635404e48192d9cb6`.
 
 How this plan is proven complete. Each criterion is observable and names the check that proves it. `/validate` runs these checks; no task in the stack performs final validation.
 
-- [ ] AC1: Fresh repository Agent Trace databases initialize successfully without `post_commit_patch_intersections`.
+- [x] AC1: Fresh repository Agent Trace databases initialize successfully without `post_commit_patch_intersections`.
   - Validate: A fresh database initialization test applies all embedded migrations, queries `sqlite_master`, and asserts that the table does not exist. The test also asserts that the remaining repository Agent Trace schema is ready.
-- [ ] AC2: Existing repository Agent Trace databases upgrade through the existing setup initialization path. The upgrade must not lose unrelated data or change repository identity.
+- [x] AC2: Existing repository Agent Trace databases upgrade through the existing setup initialization path. The upgrade must not lose unrelated data or change repository identity.
   - Validate: A test creates a populated database with migrations through `007_commit_patch_id`, including an intersection row and representative retained data. The test upgrades it through the existing repository database initialization path. It asserts that the intersection table no longer exists, all unrelated seeded rows are unchanged, repository and source instance identities are preserved, and the migration ledger matches the current embedded migrations.
-- [ ] AC3: Migration execution is idempotent and follows the existing setup-owned migration lifecycle.
+- [x] AC3: Migration execution is idempotent and follows the existing setup-owned migration lifecycle.
   - Validate: A test repeats initialization against an upgraded database and asserts that the schema, migration ledger, retained rows, and identities are unchanged. A test verifies that hook-runtime opening does not apply the new migration and returns the existing setup guidance for a pre-upgrade database.
-- [ ] AC4: Post-commit processing does not calculate, serialize, or persist a standalone direct-evidence intersection.
+- [x] AC4: Post-commit processing does not calculate, serialize, or persist a standalone direct-evidence intersection.
   - Validate: Inspect the production call graph. `grep -rn "intersection" cli/src` returns no production reference to the removed persistence symbols, intersection flow structures, SQL statements, serialization, or callbacks. Permitted references: historical migration definitions, the new removal migration, migration fixtures, and historical context records.
-- [ ] AC5: Post-commit processing builds and persists the final Agent Trace from the original eligible direct evidence and mutation lineage, without the removed table.
+- [x] AC5: Post-commit processing builds and persists the final Agent Trace from the original eligible direct evidence and mutation lineage, without the removed table.
   - Validate: The existing post-commit integration regressions pass against the current migrated schema. Their assertions confirm that persisted Agent Trace JSON contains the expected classifications, ranges, provenance, counters, and content hashes.
-- [ ] AC6: Direct evidence eligibility and attribution semantics are unchanged.
+- [x] AC6: Direct evidence eligibility and attribution semantics are unchanged.
   - Validate: Existing regression coverage passes for stale evidence, parent-commit evidence windows, untrusted commit timestamps, late observations, exact touched-line matching, conflicting sessions, repository path identity, and Claude structured patch reconstruction.
-- [ ] AC7: Mutation lineage attribution and precedence are unchanged.
+- [x] AC7: Mutation lineage attribution and precedence are unchanged.
   - Validate: Existing regressions pass for AI-exclusive mutation lineage, non-exclusive lineage overriding direct evidence, direct evidence fallback, mutation-only attribution, historical changes, deletion-only commits, and session and model provenance.
-- [ ] AC8: Commit-msg co-author eligibility is unchanged.
+- [x] AC8: Commit-msg co-author eligibility is unchanged.
   - Validate: Existing staged-diff AI-overlap and commit-msg policy regressions pass. The diff does not change `has_direct_evidence()` or the mutation lineage evaluation used by staged attribution.
-- [ ] AC9: Final Agent Trace output is semantically equivalent for identical evidence.
+- [x] AC9: Final Agent Trace output is semantically equivalent for identical evidence.
   - Validate: Existing fixture and integration assertions establish equivalent attribution decisions, file identities, attributed ranges, content hashes, contributor metadata, related sessions, model identifiers, accepted-source tool metadata, and line-change counters. Nondeterministic trace identifiers are not compared.
-- [ ] AC10: Commit patch ID behavior is unchanged.
+- [x] AC10: Commit patch ID behavior is unchanged.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml commit_patch_id` passes, including successful fingerprints, unavailable fingerprints, empty and merge commits, and failure handling. The fingerprint uses the captured commit OID and the full canonical Git patch.
-- [ ] AC11: Agent Trace synchronization is unchanged.
+- [x] AC11: Agent Trace synchronization is unchanged.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::sync` passes. Inspect the diff: it contains no change to exported row schemas, remote stream definitions, cursor handling, ingestion contracts, or synchronization retry behavior.
-- [ ] AC12: Post-commit checkpoint, auto-sync, and operational observability behavior are unchanged, except that intersection-specific status output is removed.
+- [x] AC12: Post-commit checkpoint, auto-sync, and operational observability behavior are unchanged, except that intersection-specific status output is removed.
   - Validate: Hook lifecycle and synchronization regressions pass. Inspect `run_post_commit_subcommand_with()`: successful Agent Trace persistence precedes the passive checkpoint and auto-sync launch, and failures keep their existing handling.
-- [ ] AC13: The change introduces no replacement persistence mechanism or unnecessary abstraction.
+- [x] AC13: The change introduces no replacement persistence mechanism or unnecessary abstraction.
   - Validate: Inspect the implementation diff. It adds no replacement intersection table, observation type, compatibility view, dual-write mechanism, feature flag, new dependency, trait, or general database abstraction.
-- [ ] AC14: Active durable context accurately describes the remaining attribution pipeline and the current database schema.
+- [x] AC14: Active durable context accurately describes the remaining attribution pipeline and the current database schema.
   - Validate: `grep -rn "intersection" context --include=*.md` outside `context/plans/`, `context/handovers/`, and `context/decisions/` returns no current-state claim that the removed table is required or populated. Historical records are intact. A decision record states that intermediate direct-evidence projections are not persisted when their source evidence and final attribution results are already retained and no production consumer requires the projection.
 
 ### Full validation
@@ -177,7 +177,7 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Context impact: Current-state context describing the intersection flow, persistence API, and post-commit status output is stale: `context/sce/agent-trace-hooks-command-routing.md`, `context/sce/agent-trace-db.md`, and possibly other Agent Trace DB/schema/storage files listed under `Context sync`. The table is now inactive (no writer) until T02 drops it.
   - Context synchronization: synced
 
-- [ ] T02: `Drop the retired intersection table from the repository Agent Trace schema` (status:todo)
+- [x] T02: `Drop the retired intersection table from the repository Agent Trace schema` (status:done)
   - Task ID: T02
   - Scope: In — remove the unused table through the existing migration infrastructure.
     - Add `cli/migrations/agent-trace-repository/008_remove_post_commit_patch_intersections.sql`, or the actual next sequential migration, containing `DROP TABLE IF EXISTS post_commit_patch_intersections;`. Do not modify historical migrations.
@@ -202,8 +202,72 @@ Persist this field in every plan; this is durable plan state, not chat state:
     - `sqlite_master` does not contain the removed table.
     - `git diff -- cli/migrations/agent-trace-repository/00[1-7]*` is empty.
     - Each targeted filter selects a non-zero number of tests.
-  - Context synchronization: pending
+  - Completed: 2026-12-03
+  - Files changed:
+    - `cli/migrations/agent-trace-repository/008_remove_post_commit_patch_intersections.sql`
+    - `cli/src/services/agent_trace_db/repository.rs`
+    - `cli/src/services/agent_trace_storage/mod.rs`
+    - `cli/src/services/hooks/commit_hooks/attribution_tests.rs`
+    - `context/plans/remove-post-commit-patch-intersections.md`
+  - Result: Added repository migration `008_remove_post_commit_patch_intersections` (`DROP TABLE IF EXISTS post_commit_patch_intersections;`), embedded through the existing build-generated `AGENT_TRACE_REPOSITORY_MIGRATIONS` manifest with no infrastructure change. Removed `post_commit_patch_intersections` from `REQUIRED_REPOSITORY_SCHEMA_TABLES`, so legacy-ledger repair no longer requires it. Storage tests add a `Pre008RepositoryAgentTraceDbSpec` fixture (sharing a `migrations_before()` slice helper with `Pre007RepositoryAgentTraceDbSpec`) seeded with repository metadata, a `diff_traces` row, an `agent_traces` row with `commit_patch_id`, and an intersection row. New tests: `intersection_removal_fresh_database_has_no_retired_table`, `intersection_removal_setup_upgrades_pre_008_database_and_preserves_rows` (two setup opens: table gone, rows and identities unchanged, ledger equals embedded migrations, hook-ready), and `intersection_removal_hook_runtime_and_doctor_refuse_pre_008_database` (setup guidance names `008`, doctor returns `IncompatibleSchema`, table and ledger untouched). Removed the post-commit attribution test assertion that counted rows in the dropped table.
+  - Verify:
+    - `services::agent_trace_storage`: passed (7 tests, including 3 new removal-migration regressions).
+    - `services::agent_trace_db`: passed (10 tests).
+    - `services::hooks`: passed (153 tests). `services::sync`: passed (12 tests). `commit_patch_id`: passed (21 tests).
+    - Migration ledger includes `008_remove_post_commit_patch_intersections`: asserted by the fresh and upgrade tests.
+    - `sqlite_master` lacks the removed table: asserted for fresh and upgraded databases.
+    - `git diff -- cli/migrations/agent-trace-repository/00[1-7]*`: empty.
+    - `fmt --check`, `clippy --all-targets -- -D warnings`, `git diff --check`: passed.
+    - `grep -rn "intersection" cli/src`: only the removal-migration test fixtures in `agent_trace_storage/mod.rs`.
+  - Context impact: domain. Current-state schema and storage context that lists `post_commit_patch_intersections` or describes it as inactive is stale (`context/sce/agent-trace-db.md`, `context/sce/agent-trace-db-schema.md`, `context/cli/agent-trace-storage.md`, and related files under `Context sync`). Upgrade and downgrade behavior must be documented, and the plan's decision record must be written.
+  - Context synchronization: synced
 
 ## Open questions
 
 None. No production consumer of intersection persistence exists, and loss of historical intersection rows is an accepted consequence. The retained direct evidence and the final Agent Trace attribution satisfy the existing runtime and synchronization contracts.
+
+## Validation Report
+
+**Status:** validated  
+**Date:** 2026-12-03
+
+### Commands run
+
+- `nix develop -c ./scripts/run-cli-cargo.sh fmt --manifest-path cli/Cargo.toml -- --check` -> exit 0 (no formatting changes needed)
+- `nix develop -c ./scripts/run-cli-cargo.sh clippy --manifest-path cli/Cargo.toml --all-targets -- -D warnings` -> exit 0 (no warnings)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml` -> exit 0 (930 + 2 + 1 tests passed)
+- `nix flake check` -> exit 0 (all checks passed, including `sce-cli-tests` and `setup-schema-upgrade-check`)
+- `git diff --check` -> exit 0 (clean)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml commit_patch_id` -> exit 0 (21 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::sync` -> exit 0 (12 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::agent_trace_storage` -> exit 0 (7 passed, including 3 removal-migration tests)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::hooks` -> exit 0 (153 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::agent_trace_db` -> exit 0 (10 passed)
+- `grep -rn "intersection" cli/src` -> exit 0 (only removal-migration test fixtures in `agent_trace_storage/mod.rs` tests)
+- `git diff main -- 'cli/migrations/agent-trace-repository/00[1-7]*'` -> exit 0 (empty)
+- `grep -rn "intersection" context --include=*.md` (excluding plans/handovers/decisions) -> exit 0 (only historical migration `001` descriptions, the `008` drop and upgrade/downgrade notes, and unrelated set-intersection wording)
+
+### Success-criteria verification
+
+- [x] AC1: Fresh DBs initialize without `post_commit_patch_intersections` -> `intersection_removal_fresh_database_has_no_retired_table` passes in cargo and in hermetic `nix flake check`.
+- [x] AC2: Existing DBs upgrade through setup without data/identity loss -> `intersection_removal_setup_upgrades_pre_008_database_and_preserves_rows` passes; `008` migration is now tracked in git and embedded in the flake build.
+- [x] AC3: Idempotent setup-owned migration; hooks do not migrate -> upgrade test opens twice with unchanged results; `intersection_removal_hook_runtime_and_doctor_refuse_pre_008_database` passes (setup guidance, doctor `IncompatibleSchema`, untouched ledger/table).
+- [x] AC4: No standalone intersection computation or persistence -> `grep -rn "intersection" cli/src` hits only test fixtures; `direct_evidence_patch()` and all persistence symbols removed.
+- [x] AC5: Final Agent Trace built from direct evidence and mutation lineage -> `services::hooks` post-commit attribution regressions pass (153).
+- [x] AC6: Direct evidence eligibility and attribution semantics unchanged -> attribution and path-identity regressions pass; diff does not change `accepted_direct_evidence()` or `direct_line_evidence()`.
+- [x] AC7: Mutation lineage attribution and precedence unchanged -> mutation lineage regressions pass; `evidence.rs` diff only removes `direct_evidence_patch()` and its import.
+- [x] AC8: Commit-msg co-author eligibility unchanged -> staged-diff and commit-msg regressions pass; `has_direct_evidence()` body unchanged (re-export only).
+- [x] AC9: Final Agent Trace output semantically equivalent -> existing fixture and integration assertions pass in the full cargo run and flake check.
+- [x] AC10: Commit patch ID behavior unchanged -> `commit_patch_id` filter: 21 passed.
+- [x] AC11: Agent Trace sync unchanged -> `services::sync` filter: 12 passed; diff contains no sync module changes.
+- [x] AC12: Checkpoint, auto-sync, and observability unchanged -> inspected `run_post_commit_subcommand_with()`: evidence collection → Agent Trace flow (`?` propagates failure) → passive checkpoint (warn on failure) → hook config → auto-sync launch; hook regressions pass.
+- [x] AC13: No replacement persistence or abstraction -> diff adds no table, view, trait, dependency, or feature flag; only a test-only `Pre008` fixture spec.
+- [x] AC14: Context accurate; decision recorded -> remaining context hits are historical/drop descriptions; `context/decisions/2026-12-03-do-not-persist-intermediate-direct-evidence-projections.md` is tracked and records the decision; historical plans and handovers unchanged.
+
+### Failed checks and follow-ups
+
+- None.
+
+### Residual risks
+
+- Existing repositories must rerun `sce setup` after upgrading the binary; hooks fail with setup guidance until then (documented, intended behavior).

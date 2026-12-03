@@ -474,8 +474,7 @@ observable tree difference.
   conflicting direct sessions fail closed; one source line covers one duplicate
   occurrence; the staged co-author check ignores stale and historical-only
   rows; real Turso persistence from `diff_traces` through
-  `MutationTraceStore` to `agent_traces.trace_json`, with no
-  `post_commit_patch_intersections` row written. A deletion-only commit, resolved through
+  `MutationTraceStore` to `agent_traces.trace_json`. A deletion-only commit, resolved through
   `resolve_post_commit_mutation_attribution` after `HEAD` has moved, persists
   `ai.removed = 3`, `non_exclusive.removed = 1`, `unknown.removed = 1`, and
   `"files": []`. A mixed add/modify/delete commit keeps the same added-line
