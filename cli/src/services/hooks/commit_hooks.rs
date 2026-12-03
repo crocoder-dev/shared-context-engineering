@@ -579,7 +579,7 @@ pub(crate) fn hook_runtime_invocation_name(subcommand: &HookSubcommand) -> &'sta
         HookSubcommand::DiffTrace => "diff-trace runtime invocation",
         HookSubcommand::ConversationTrace => "conversation-trace runtime invocation",
         HookSubcommand::Codex => "codex runtime invocation",
-        HookSubcommand::ClaudeModelState => "Claude model-state runtime invocation",
+        HookSubcommand::ClaudeObservation => "Claude observation runtime invocation",
         HookSubcommand::MutationScope => "mutation-scope runtime invocation",
         HookSubcommand::ClaudeMutationScope => "Claude mutation-scope runtime invocation",
         HookSubcommand::CodexMutationScope => "Codex mutation-scope runtime invocation",

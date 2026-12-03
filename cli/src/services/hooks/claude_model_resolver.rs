@@ -6,7 +6,7 @@ use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
 use crate::services::agent_trace_db::{ClaudeModelStateObservation, ObservationKind};
 use crate::services::patch::PatchAttribution;
 
-use super::claude_model_state;
+use super::claude_observation;
 use super::claude_transcript;
 use super::diff_trace::normalize_claude_model_id;
 use super::runtime::{current_unix_time_ms, DIFF_TRACE_CLAUDE_SESSION_ID_PREFIX};
@@ -143,7 +143,7 @@ async fn seed_main_agent_model_from_bridge_chain(
     evidence: &ClaudeModelEvidence,
 ) -> Option<String> {
     let transcript_path = evidence.transcript_path.as_deref()?;
-    let model_id = claude_model_state::newest_bridge_chain_model(db, transcript_path).await?;
+    let model_id = claude_observation::newest_bridge_chain_model(db, transcript_path).await?;
 
     let observed_at_ms = current_unix_time_ms().ok()?;
     match db

@@ -13,8 +13,8 @@ mod mutation_scope_lock;
 mod runtime;
 
 pub mod claude_bridge_session;
-pub mod claude_model_state;
 pub mod claude_mutation_scope;
+pub mod claude_observation;
 pub mod claude_transcript;
 pub mod codex;
 pub mod codex_mutation_scope;
@@ -47,7 +47,7 @@ pub enum HookSubcommand {
     DiffTrace,
     ConversationTrace,
     Codex,
-    ClaudeModelState,
+    ClaudeObservation,
     MutationScope,
     ClaudeMutationScope,
     CodexMutationScope,
@@ -107,8 +107,8 @@ async fn run_hooks_subcommand_in_repo<L: crate::services::observability::traits:
             Ok(run_conversation_trace_subcommand(repository_root, logger).await)
         }
         HookSubcommand::Codex => Ok(codex::run_codex_subcommand(repository_root, logger).await),
-        HookSubcommand::ClaudeModelState => Ok(
-            claude_model_state::run_claude_model_state_subcommand(repository_root, logger).await,
+        HookSubcommand::ClaudeObservation => Ok(
+            claude_observation::run_claude_observation_subcommand(repository_root, logger).await,
         ),
         HookSubcommand::MutationScope => {
             mutation_scope::run_mutation_scope_subcommand(repository_root, logger).await

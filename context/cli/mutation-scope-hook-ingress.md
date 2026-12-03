@@ -30,7 +30,7 @@ cli_schema::HooksSubcommand::MutationScope
 `hook_runtime_invocation_name` reports `"mutation-scope runtime invocation"`. The
 dispatch arm is unwrapped like `PreCommit` — its `Result` is *not* wrapped in an
 `Ok(...)` fail-open shim the way `diff-trace` / `conversation-trace` / `codex` /
-`claude-model-state` are (see [Non-fail-open error semantics](#non-fail-open-error-semantics)).
+`claude-observation` are (see [Non-fail-open error semantics](#non-fail-open-error-semantics)).
 
 The ingress reads the invoking checkout through the same `repository_root`
 (`std::env::current_dir()`) that `run_hooks_subcommand` resolves for every hook;

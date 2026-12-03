@@ -122,7 +122,7 @@ pub enum ClaudeHookCommand {
     DiffTrace,
     ConversationTrace,
     ClaudeMutationScope,
-    ClaudeModelState,
+    ClaudeObservation,
     PolicyBash,
 }
 
@@ -132,7 +132,7 @@ impl ClaudeHookCommand {
             Self::DiffTrace => "diff-trace",
             Self::ConversationTrace => "conversation-trace",
             Self::ClaudeMutationScope => "claude-mutation-scope",
-            Self::ClaudeModelState => "claude-model-state",
+            Self::ClaudeObservation => "claude-observation",
             Self::PolicyBash => "policy-bash",
         }
     }

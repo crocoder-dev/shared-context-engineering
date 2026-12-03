@@ -220,7 +220,7 @@ Native Claude background Bash is operationally supported but unsupported for mut
 `sce setup` (`config/pkl/renderers/claude-content.pkl`) registers the adapter
 for all ten handled events, each with **no** `matcher` (the adapter classifies
 tools in Rust), matching the existing unmatched `conversation-trace`
-`PostToolUse` entry. The merge preserves `claude-model-state`, the bash-policy
+`PostToolUse` entry. The merge preserves `claude-observation`, the bash-policy
 hook, `diff-trace`, and `conversation-trace`, keeps user-owned Claude hooks, and
 stays idempotent. See
 [`claude-raw-hook-capture.md`](../sce/claude-raw-hook-capture.md) for the full

@@ -525,8 +525,8 @@ fn convert_hooks_subcommand_request(
             Ok(services::hooks::HookSubcommand::ConversationTrace)
         }
         cli_schema::HooksSubcommand::Codex => Ok(services::hooks::HookSubcommand::Codex),
-        cli_schema::HooksSubcommand::ClaudeModelState => {
-            Ok(services::hooks::HookSubcommand::ClaudeModelState)
+        cli_schema::HooksSubcommand::ClaudeObservation => {
+            Ok(services::hooks::HookSubcommand::ClaudeObservation)
         }
         cli_schema::HooksSubcommand::MutationScope => {
             Ok(services::hooks::HookSubcommand::MutationScope)
@@ -621,17 +621,20 @@ mod tests {
     }
 
     #[test]
-    fn claude_model_state_hook_parses_to_silent_hook_request() {
-        let command = parse(&["sce", "hooks", "claude-model-state"]);
+    fn claude_observation_hook_and_alias_parse_to_same_hook_request() {
+        for name in ["claude-observation", "claude-model-state"] {
+            let command = parse(&["sce", "hooks", name]);
 
-        let RuntimeCommand::Hooks(command) = command else {
-            panic!("expected hooks command");
-        };
+            let RuntimeCommand::Hooks(command) = command else {
+                panic!("expected hooks command for {name}");
+            };
 
-        assert_eq!(
-            command.subcommand,
-            services::hooks::HookSubcommand::ClaudeModelState
-        );
+            assert_eq!(
+                command.subcommand,
+                services::hooks::HookSubcommand::ClaudeObservation,
+                "{name}"
+            );
+        }
     }
 
     #[test]

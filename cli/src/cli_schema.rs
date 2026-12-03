@@ -347,8 +347,11 @@ pub enum HooksSubcommand {
     #[command(about = "Run Codex hook (reads JSON payload from STDIN)")]
     Codex,
 
-    #[command(about = "Run Claude model-state hook (reads JSON payload from STDIN)")]
-    ClaudeModelState,
+    #[command(
+        about = "Run Claude lifecycle observation hook (reads JSON payload from STDIN)",
+        alias = "claude-model-state"
+    )]
+    ClaudeObservation,
 
     #[command(about = "Run mutation-scope hook (reads JSON payload from STDIN)")]
     MutationScope,
