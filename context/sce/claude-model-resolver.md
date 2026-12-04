@@ -90,6 +90,42 @@ more than 4 MiB from the end, or longer than 1 MiB, resolves to `NULL` at the
 transcript step. A main-agent event then continues to the state and bridge
 steps.
 
+## Transcript usage reader
+
+`claude_transcript::read_claude_transcript_usage_snapshots(path, kind)` reads
+Claude usage snapshots. It is separate from the model-resolution reader and
+does not change that reader's 4 MiB window. Its generic core
+`read_usage_snapshots_from<R: Read>` serves fixture tests.
+
+- It streams the whole transcript one record at a time through the same 1 MiB
+  record cap. Memory is bounded by one capped record plus one entry per
+  distinct snapshot.
+- It skips an oversized record, a malformed record, and an unterminated last
+  line. A record that Claude has not finished flushing yields no snapshot until
+  its newline is written.
+- It reads only `type: "assistant"` records with a non-empty `message.id` and a
+  `message.usage` object. It skips `<synthetic>` records.
+- It returns one `ClaudeModelUsageSnapshot` per distinct payload, in first-seen
+  order. Streamed records of one invocation with identical usage collapse to
+  one snapshot. An in-progress record (`stop_reason: null`) and the final record
+  yield two snapshots.
+- It copies the top-level counters and every `usage.iterations` entry as
+  recorded. It never sums them. A missing or non-integer counter stays absent.
+  `model_id` is `message.model` normalized with the `claude/` prefix.
+- The caller states the `ClaudeTranscriptKind`. `Main` yields
+  `agent_id = None`. `Subagent` yields the record `agentId`, and skips every
+  record before the first `user` record. A forked subagent transcript copies
+  the parent's last invocation there, and that invocation belongs to the
+  parent.
+- An oversized record still ends that fork context when its top-level `type`
+  is `user`. The reader parses the record's first 1 MiB for the top-level `type`
+  key and yields no snapshot from the record. A `type` key that is nested, or
+  that starts after the first 1 MiB, does not end the fork context.
+- It reports an open or read failure as `ClaudeTranscriptReadError`.
+
+The usage snapshot payload and its storage are described in
+[agent-trace-db.md](./agent-trace-db.md).
+
 ## Patch-part attribution
 
 `resolve_claude_patch_attribution(evidence, event_agent_type)` builds the

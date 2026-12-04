@@ -237,7 +237,7 @@ pub enum AgentObservationPayload {
     ClaudeModelUsage(ClaudeModelUsageSnapshot),
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub struct ClaudeModelUsageSnapshot {
     pub message_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -252,7 +252,7 @@ pub struct ClaudeModelUsageSnapshot {
     pub iterations: Option<Vec<ClaudeModelUsageCounters>>,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[allow(clippy::struct_field_names)]
 pub struct ClaudeModelUsageCounters {
     #[serde(default, skip_serializing_if = "Option::is_none")]
