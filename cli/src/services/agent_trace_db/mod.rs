@@ -270,10 +270,6 @@ pub struct ClaudeModelUsageCounters {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-#[allow(
-    dead_code,
-    reason = "hook wiring lands in T03 of context/plans/claude-model-usage-observations.md"
-)]
 pub struct ClaudeModelUsageInsert {
     pub session_id: String,
     pub agent_id: Option<String>,
@@ -481,10 +477,6 @@ fn claude_model_usage_observation_row(
     Ok((observation_id, payload))
 }
 
-#[allow(
-    dead_code,
-    reason = "hook wiring lands in T03 of context/plans/claude-model-usage-observations.md"
-)]
 async fn insert_claude_model_usage_snapshots_with<M: DbSpec>(
     db: &TursoDb<M>,
     inputs: Vec<ClaudeModelUsageInsert>,

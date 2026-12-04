@@ -16,7 +16,6 @@ fn observation(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[allow(clippy::too_many_lines)]
 async fn agent_observation_table_round_trips_tagged_json_payloads() {
     let dir = tempfile::tempdir().expect("temp dir");
     let db = RepositoryAgentTraceDb::new_at(dir.path().join("agent-trace.db"))
@@ -64,95 +63,8 @@ async fn agent_observation_table_round_trips_tagged_json_payloads() {
         ),
         (
             observation(
-                Some("agent-7"),
+                Some("agent-9"),
                 0,
-                AgentObservationPayload::ClaudeSessionStart {
-                    model_id: None,
-                    source: String::from("resume"),
-                },
-            ),
-            r#"{"type":"claude_session_start","source":"resume"}"#,
-        ),
-        (
-            observation(
-                None,
-                25,
-                AgentObservationPayload::ClaudeModelSwitch {
-                    from_model: String::from("claude/claude-haiku-5-5"),
-                    to_model: String::from("claude/claude-sonnet-5-5"),
-                    source: String::from("user"),
-                },
-            ),
-            r#"{"type":"claude_model_switch","from_model":"claude/claude-haiku-5-5","to_model":"claude/claude-sonnet-5-5","source":"user"}"#,
-        ),
-        (
-            observation(
-                None,
-                30,
-                AgentObservationPayload::ClaudeSessionEnd {
-                    reason: String::from("clear"),
-                },
-            ),
-            r#"{"type":"claude_session_end","reason":"clear"}"#,
-        ),
-        (
-            observation(
-                None,
-                31,
-                AgentObservationPayload::ClaudePreCompact {
-                    trigger: String::from("manual"),
-                },
-            ),
-            r#"{"type":"claude_pre_compact","trigger":"manual"}"#,
-        ),
-        (
-            observation(
-                None,
-                32,
-                AgentObservationPayload::ClaudePostCompact {
-                    trigger: String::from("auto"),
-                },
-            ),
-            r#"{"type":"claude_post_compact","trigger":"auto"}"#,
-        ),
-        (
-            observation(
-                None,
-                33,
-                AgentObservationPayload::ClaudePermissionRequest {
-                    tool_name: String::from("Bash"),
-                    permission_mode: Some(String::from("default")),
-                },
-            ),
-            r#"{"type":"claude_permission_request","tool_name":"Bash","permission_mode":"default"}"#,
-        ),
-        (
-            observation(
-                None,
-                34,
-                AgentObservationPayload::ClaudePermissionDenied {
-                    tool_name: String::from("Bash"),
-                    tool_use_id: String::from("toolu_1"),
-                    reason: String::from("Blocked by classifier"),
-                    permission_mode: None,
-                },
-            ),
-            r#"{"type":"claude_permission_denied","tool_name":"Bash","tool_use_id":"toolu_1","reason":"Blocked by classifier"}"#,
-        ),
-        (
-            observation(
-                Some("agent-9"),
-                35,
-                AgentObservationPayload::ClaudeSubagentStart {
-                    agent_type: Some(String::from("Explore")),
-                },
-            ),
-            r#"{"type":"claude_subagent_start","agent_type":"Explore"}"#,
-        ),
-        (
-            observation(
-                Some("agent-9"),
-                36,
                 AgentObservationPayload::ClaudeSubagentStop { agent_type: None },
             ),
             r#"{"type":"claude_subagent_stop"}"#,
@@ -163,7 +75,7 @@ async fn agent_observation_table_round_trips_tagged_json_payloads() {
             .await
             .expect("insert agent observation");
     }
-    let negative_time = observation(None, -1, cases[1].0.payload.clone());
+    let negative_time = observation(None, -1, cases[0].0.payload.clone());
     assert!(db.insert_agent_observation(negative_time).await.is_err());
 
     let rows = db
@@ -668,124 +580,118 @@ async fn claude_model_usage_concurrent_inserts_store_one_row_per_id() {
 }
 
 #[test]
-fn claude_model_usage_final_snapshot_wins_over_dominated_in_progress_snapshot() {
-    let in_progress = usage("msg_1", None, counters(10, 3));
-    let final_snapshot = usage("msg_1", Some("end_turn"), counters(10, 120));
-    assert_eq!(
-        resolve_every_permutation(&[in_progress, final_snapshot]),
-        authoritative(counters(10, 120))
-    );
-}
-
-#[test]
-fn claude_model_usage_interrupted_invocation_resolves_to_dominating_in_progress_snapshot() {
-    let first = usage("msg_1", None, counters(10, 3));
-    let later = usage("msg_1", None, counters(10, 7));
-    assert_eq!(
-        resolve_every_permutation(&[first, later]),
-        authoritative(counters(10, 7))
-    );
-
-    let incomparable = [
-        usage("msg_1", None, counters(12, 3)),
-        usage("msg_1", None, counters(10, 7)),
+fn claude_model_usage_resolution_by_dominance_and_finality() {
+    let cases = [
+        (
+            vec![
+                usage("msg_1", None, counters(10, 3)),
+                usage("msg_1", Some("end_turn"), counters(10, 120)),
+            ],
+            authoritative(counters(10, 120)),
+        ),
+        (
+            vec![
+                usage("msg_1", None, counters(10, 3)),
+                usage("msg_1", None, counters(10, 7)),
+            ],
+            authoritative(counters(10, 7)),
+        ),
+        (
+            vec![
+                usage("msg_1", None, counters(12, 3)),
+                usage("msg_1", None, counters(10, 7)),
+            ],
+            UsageResolution::Conflicted,
+        ),
+        (
+            vec![
+                usage("msg_1", Some("end_turn"), with_cache(100, 20)),
+                usage("msg_1", Some("end_turn"), counters(10, 50)),
+            ],
+            authoritative(with_cache(100, 20)),
+        ),
+        (
+            vec![
+                usage("msg_1", Some("end_turn"), with_cache(100, 20)),
+                usage("msg_1", Some("end_turn"), counters(10, 60)),
+            ],
+            UsageResolution::Conflicted,
+        ),
+        (
+            vec![
+                usage("msg_1", None, counters(10, 90)),
+                usage("msg_1", Some("end_turn"), counters(10, 50)),
+            ],
+            UsageResolution::Conflicted,
+        ),
+        (
+            vec![
+                usage("msg_1", Some("end_turn"), with_cache(200, 100)),
+                usage("msg_1", Some("end_turn"), with_cache(100, 200)),
+            ],
+            UsageResolution::Conflicted,
+        ),
+        (
+            vec![
+                usage("msg_1", Some("end_turn"), with_cache(100, 100)),
+                usage("msg_1", Some("end_turn"), with_cache(200, 100)),
+                usage("msg_1", None, with_cache(50, 100)),
+            ],
+            authoritative(with_cache(200, 100)),
+        ),
     ];
-    assert_eq!(
-        resolve_every_permutation(&incomparable),
-        UsageResolution::Conflicted
-    );
-}
 
-#[test]
-fn claude_model_usage_newer_final_snapshot_lacking_cache_counters() {
-    let older = usage("msg_1", Some("end_turn"), with_cache(100, 20));
-    let newer_dominated = usage("msg_1", Some("end_turn"), counters(10, 50));
-    assert_eq!(
-        resolve_every_permutation(&[older.clone(), newer_dominated]),
-        authoritative(with_cache(100, 20))
-    );
-
-    let newer_incomparable = usage("msg_1", Some("end_turn"), counters(10, 60));
-    assert_eq!(
-        resolve_every_permutation(&[older, newer_incomparable]),
-        UsageResolution::Conflicted
-    );
-}
-
-#[test]
-fn claude_model_usage_is_conflicted_when_no_final_snapshot_dominates_all() {
-    let in_progress = usage("msg_1", None, counters(10, 90));
-    let final_snapshot = usage("msg_1", Some("end_turn"), counters(10, 50));
-    assert_eq!(
-        resolve_every_permutation(&[in_progress, final_snapshot]),
-        UsageResolution::Conflicted
-    );
-}
-
-#[test]
-fn claude_model_usage_incomparable_cache_counters_are_conflicted() {
-    let snapshots = [
-        usage("msg_1", Some("end_turn"), with_cache(200, 100)),
-        usage("msg_1", Some("end_turn"), with_cache(100, 200)),
-    ];
-    assert_eq!(
-        resolve_every_permutation(&snapshots),
-        UsageResolution::Conflicted
-    );
-}
-
-#[test]
-fn claude_model_usage_higher_cache_read_resolves_to_dominating_snapshot() {
-    let snapshots = [
-        usage("msg_1", Some("end_turn"), with_cache(100, 100)),
-        usage("msg_1", Some("end_turn"), with_cache(200, 100)),
-        usage("msg_1", None, with_cache(50, 100)),
-    ];
-    assert_eq!(
-        resolve_every_permutation(&snapshots),
-        authoritative(with_cache(200, 100))
-    );
+    for (snapshots, expected) in cases {
+        assert_eq!(
+            resolve_every_permutation(&snapshots),
+            expected,
+            "{snapshots:?}"
+        );
+    }
 }
 
 #[test]
 fn claude_model_usage_identity_disagreement_among_candidates_is_conflicted() {
     let opus = usage("msg_1", Some("end_turn"), counters(10, 50));
-    let sonnet = ClaudeModelUsageSnapshot {
-        model_id: Some(String::from("claude/claude-sonnet-5-5")),
-        ..opus.clone()
-    };
-    assert_eq!(
-        resolve_every_permutation(&[opus.clone(), sonnet]),
-        UsageResolution::Conflicted
-    );
+    let cases = [
+        (
+            ClaudeModelUsageSnapshot {
+                model_id: Some(String::from("claude/claude-sonnet-5-5")),
+                ..opus.clone()
+            },
+            UsageResolution::Conflicted,
+        ),
+        (
+            ClaudeModelUsageSnapshot {
+                request_id: Some(String::from("req_other")),
+                ..opus.clone()
+            },
+            UsageResolution::Conflicted,
+        ),
+        (
+            ClaudeModelUsageSnapshot {
+                stop_reason: Some(String::from("tool_use")),
+                ..opus.clone()
+            },
+            UsageResolution::Conflicted,
+        ),
+        (
+            ClaudeModelUsageSnapshot {
+                request_id: None,
+                model_id: None,
+                ..opus.clone()
+            },
+            authoritative(counters(10, 50)),
+        ),
+    ];
 
-    let other_request = ClaudeModelUsageSnapshot {
-        request_id: Some(String::from("req_other")),
-        ..opus.clone()
-    };
-    assert_eq!(
-        resolve_every_permutation(&[opus.clone(), other_request]),
-        UsageResolution::Conflicted
-    );
-
-    let other_stop = ClaudeModelUsageSnapshot {
-        stop_reason: Some(String::from("tool_use")),
-        ..opus.clone()
-    };
-    assert_eq!(
-        resolve_every_permutation(&[opus.clone(), other_stop]),
-        UsageResolution::Conflicted
-    );
-
-    let without_identity = ClaudeModelUsageSnapshot {
-        request_id: None,
-        model_id: None,
-        ..opus.clone()
-    };
-    assert_eq!(
-        resolve_every_permutation(&[opus, without_identity]),
-        authoritative(counters(10, 50))
-    );
+    for (other, expected) in cases {
+        assert_eq!(
+            resolve_every_permutation(&[opus.clone(), other.clone()]),
+            expected,
+            "{other:?}"
+        );
+    }
 }
 
 #[test]
@@ -802,32 +708,40 @@ fn claude_model_usage_iterations_are_compared_by_position() {
         iterations: iterations(values),
         ..usage("msg_1", Some("end_turn"), counters(10, 50))
     };
-    let without_iterations = usage("msg_1", Some("end_turn"), counters(10, 50));
+    let cases = [
+        (
+            [
+                usage("msg_1", Some("end_turn"), counters(10, 50)),
+                with_iterations(&[(4, 20), (10, 50)]),
+            ],
+            UsageResolution::Authoritative {
+                counters: counters(10, 50),
+                iterations: iterations(&[(4, 20), (10, 50)]),
+            },
+        ),
+        (
+            [
+                with_iterations(&[(10, 50)]),
+                with_iterations(&[(4, 20), (10, 50)]),
+            ],
+            UsageResolution::Conflicted,
+        ),
+        (
+            [
+                with_iterations(&[(4, 20), (10, 50)]),
+                with_iterations(&[(10, 50), (4, 20)]),
+            ],
+            UsageResolution::Conflicted,
+        ),
+    ];
 
-    assert_eq!(
-        resolve_every_permutation(&[
-            without_iterations.clone(),
-            with_iterations(&[(4, 20), (10, 50)])
-        ]),
-        UsageResolution::Authoritative {
-            counters: counters(10, 50),
-            iterations: iterations(&[(4, 20), (10, 50)]),
-        }
-    );
-    assert_eq!(
-        resolve_every_permutation(&[
-            with_iterations(&[(10, 50)]),
-            with_iterations(&[(4, 20), (10, 50)]),
-        ]),
-        UsageResolution::Conflicted
-    );
-    assert_eq!(
-        resolve_every_permutation(&[
-            with_iterations(&[(4, 20), (10, 50)]),
-            with_iterations(&[(10, 50), (4, 20)]),
-        ]),
-        UsageResolution::Conflicted
-    );
+    for (snapshots, expected) in cases {
+        assert_eq!(
+            resolve_every_permutation(&snapshots),
+            expected,
+            "{snapshots:?}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

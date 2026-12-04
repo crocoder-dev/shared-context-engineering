@@ -68,6 +68,12 @@ One `message_id` can have several stored usage snapshots. Consumers must resolve
 
 The rule exists only as a test helper in `agent_observation_tests.rs`. No production read or aggregation API exists. See [the content-addressed usage snapshot decision](../decisions/2026-12-04-content-addressed-claude-usage-snapshots.md).
 
+Usage snapshots have these known limitations:
+
+- For an invocation with more than one `iterations` entry, `model_id` is the model of the final attempt only. The model of an earlier fallback attempt is unknown.
+- Copied session history is not recognized as a copy. When the original session was captured first, the copy adds no row. Otherwise the copying session owns those snapshots.
+- An interrupted subagent without `SubagentStop` is recorded only when a `SessionEnd` sweep for its session completes. See [agent-trace-hooks-command-routing.md](agent-trace-hooks-command-routing.md).
+
 ## Non-goals
 
 - No read/query helper for loading messages with their joined parts exists in the current runtime; the typed write helpers (`insert_messages`, `insert_parts`, `insert_conversation_event`) are the only exposed message/part API surface. Message/part query helpers are deferred to a future task.

@@ -151,6 +151,14 @@ settings = new common.RenderedTextFile {
             "command": "\(sceHookCommand("sce hooks claude-mutation-scope"))"
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\(sceHookCommand("sce hooks claude-observation"))"
+          }
+        ]
       }
     ],
     "Stop": [
@@ -169,6 +177,14 @@ settings = new common.RenderedTextFile {
             "command": "\(sceHookCommand("sce hooks claude-mutation-scope"))"
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\(sceHookCommand("sce hooks claude-observation"))"
+          }
+        ]
       }
     ],
     "StopFailure": [
@@ -185,6 +201,14 @@ settings = new common.RenderedTextFile {
           {
             "type": "command",
             "command": "\(sceHookCommand("sce hooks claude-mutation-scope"))"
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\(sceHookCommand("sce hooks claude-observation"))"
           }
         ]
       }

@@ -358,10 +358,6 @@ impl RepositoryAgentTraceDb {
         insert_agent_observation_with(self, input).await
     }
 
-    #[allow(
-        dead_code,
-        reason = "hook wiring lands in T03 of context/plans/claude-model-usage-observations.md"
-    )]
     pub async fn insert_claude_model_usage_snapshots(
         &self,
         inputs: Vec<ClaudeModelUsageInsert>,

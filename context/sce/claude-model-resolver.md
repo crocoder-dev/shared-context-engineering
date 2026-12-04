@@ -69,6 +69,9 @@ When the event `transcript_path` already names a file under
 it names the matching subagent. A `subagents/` path under a different session
 directory yields no path. The function returns no path when the session ID (without `cc_`)
 or the `agent_id` contains a character outside `[A-Za-z0-9_-]`.
+It derives the directory through `claude_subagents_dir`, which the
+`claude-observation` `SessionEnd` usage sweep also uses to list
+`agent-*.jsonl` transcripts.
 
 ## Transcript bounds
 

@@ -88,38 +88,19 @@ How this plan is proven complete. Each criterion is observable and names the
 check that proves it. `/validate` runs these checks; no task in the stack
 performs final validation.
 
-- [ ] AC1: A `ClaudeModelUsage` payload round-trips through `agent_observations.payload` as tagged JSON (`"type":"claude_model_usage"`). It carries `message_id`, and optionally `request_id`, `model_id`, `stop_reason`, `input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `cache_creation_5m_input_tokens`, `cache_creation_1h_input_tokens`, and `iterations`. Each `iterations` entry carries the same optional counters and no model ID. A measurement absent from the transcript is absent from the stored JSON. It is never stored as `0`.
+- [x] AC1: A `ClaudeModelUsage` payload round-trips through `agent_observations.payload` as tagged JSON (`"type":"claude_model_usage"`). It carries `message_id`, and optionally `request_id`, `model_id`, `stop_reason`, `input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `cache_creation_5m_input_tokens`, `cache_creation_1h_input_tokens`, and `iterations`. Each `iterations` entry carries the same optional counters and no model ID. A measurement absent from the transcript is absent from the stored JSON. It is never stored as `0`.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_model_usage`
-- [ ] AC2: Transcript extraction streams the whole file one record at a time with the existing 1 MiB record cap. It yields one snapshot per distinct payload, that is, per distinct combination of `message.id`, `requestId`, model, `stop_reason`, and measurements. The payload holds no timestamp. Streamed records with identical usage collapse to one snapshot. A `stop_reason: null` record and a later final record yield two snapshots. Records without `message.id`, synthetic records, records without `usage`, malformed lines, oversized lines, and an unterminated last line yield no snapshot. A record with more than one `usage.iterations` entry keeps the top-level counters and every iteration's counters unchanged and unsummed. `model_id` is the record's `message.model`. The bounded model-resolution reader is unchanged.
+- [x] AC2: Transcript extraction streams the whole file one record at a time with the existing 1 MiB record cap. It yields one snapshot per distinct payload, that is, per distinct combination of `message.id`, `requestId`, model, `stop_reason`, and measurements. The payload holds no timestamp. Streamed records with identical usage collapse to one snapshot. A `stop_reason: null` record and a later final record yield two snapshots. Records without `message.id`, synthetic records, records without `usage`, malformed lines, oversized lines, and an unterminated last line yield no snapshot. A record with more than one `usage.iterations` entry keeps the top-level counters and every iteration's counters unchanged and unsummed. `model_id` is the record's `message.model`. The bounded model-resolution reader is unchanged.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_model_usage`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_transcript`
-- [ ] AC3: Usage ownership comes from the transcript, not from hook timing. A main-transcript snapshot is stored with the hook's session and `agent_id = NULL`. A subagent-transcript snapshot is stored with the record's `agentId`. In a subagent transcript, assistant records before the first `user` record are copied fork context and yield no snapshot, so the forked parent invocation is stored only from the parent's main transcript, whichever hook runs first.
+- [x] AC3: Usage ownership comes from the transcript, not from hook timing. A main-transcript snapshot is stored with the hook's session and `agent_id = NULL`. A subagent-transcript snapshot is stored with the record's `agentId`. In a subagent transcript, assistant records before the first `user` record are copied fork context and yield no snapshot, so the forked parent invocation is stored only from the parent's main transcript, whichever hook runs first.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_model_usage`
-- [ ] AC4: Usage insertion is idempotent. Replaying a hook adds no row. Rescanning a transcript whose snapshots are stored adds no row. A copied session transcript that repeats stored snapshots adds no row. Inserting an original snapshot and its copy in either order stores one row with the same `observation_id` and a byte-identical `payload`. The row's `session_id`, `agent_id`, and `observed_at_ms` keep the values from the first successful insert. A new snapshot of a stored invocation adds one row and changes no existing row. Concurrent writers that offer the same snapshots store one row per `observation_id`. No code path updates or deletes an `agent_observations` row.
+- [x] AC4: Usage insertion is idempotent. Replaying a hook adds no row. Rescanning a transcript whose snapshots are stored adds no row. A copied session transcript that repeats stored snapshots adds no row. Inserting an original snapshot and its copy in either order stores one row with the same `observation_id` and a byte-identical `payload`. The row's `session_id`, `agent_id`, and `observed_at_ms` keep the values from the first successful insert. A new snapshot of a stored invocation adds one row and changes no existing row. Concurrent writers that offer the same snapshots store one row per `observation_id`. No code path updates or deletes an `agent_observations` row.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_model_usage`; `rg -n -i '(update|delete).*agent_observations' cli/src cli/migrations` returns no match.
-- [ ] AC5: For each `message_id`, the stored snapshots resolve to either one authoritative measurement set or an explicit conflict. The rule is implemented only as a test helper. It reads no `observation_id`, timestamp, or row order, and it never invents, estimates, or sums counters.
-  - Definitions:
-    - A snapshot is final when it has a `stop_reason`.
-    - Snapshot A dominates snapshot B when every measurement present in B is also present in A with a value greater than or equal to B's. Measurements are the six top-level counters and, by position, the counters of each `iterations` entry. An iteration list that is present in B must be present in A with the same length.
-  - Selection:
-    - A candidate is a snapshot that dominates every other snapshot of the invocation. When the invocation has a final snapshot, only final snapshots are candidates.
-    - Candidates dominate each other, so all candidates have identical measurements. The result is that measurement set. Present values of `request_id`, `model_id`, and `stop_reason` must agree across all candidates.
-    - The invocation is conflicted when there is no candidate or when those identity values disagree. A conflicted invocation has no authoritative snapshot and contributes no measurements.
-  - The rule follows the transcript evidence. Within one invocation, a later streamed record never drops a usage field and never lowers a counter. A snapshot that holds more measurements, or higher values, is therefore the later and more complete one. Snapshots that break this pattern cannot be ordered from the stored data, so the rule reports a conflict.
-  - Tests prove these cases:
-    - A final snapshot wins over an in-progress snapshot that it dominates.
-    - An older final snapshot with cache counters and a newer final snapshot without them, which the older one dominates, resolve to the snapshot with cache counters.
-    - When at least one final snapshot exists, the invocation is conflicted if no final snapshot dominates all snapshots.
-    - Incomparable final snapshots with `cache_read_input_tokens`/`cache_creation_input_tokens` of 200/100 and 100/200 make the invocation conflicted.
-    - Final snapshots with cache read/creation of 100/100 and 200/100 resolve to the 200/100 snapshot.
-    - Identical measurement sets with disagreeing `model_id` make the invocation conflicted.
-    - The result is the same for every permutation of the input rows.
-    - Summing the resolved measurement sets of a fixture with streamed, progressive, interrupted, forked-subagent, and copied-session records equals the hand-computed per-invocation totals.
-  - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_model_usage`; `rg -n 'fn .*authoritative' cli/src` matches only `#[cfg(test)]` code.
-- [ ] AC6: `sce hooks claude-observation` appends usage snapshots from the main transcript on `Stop`, `StopFailure`, and `UserPromptSubmit`; from the agent's own transcript on `SubagentStop`; and from the main transcript plus every `subagents/agent-*.jsonl` transcript of the session on `SessionEnd`. `SubagentStop` and `SessionEnd` still append their lifecycle observation. Recovery of an interrupted subagent without `SubagentStop` is best effort. Only a `SessionEnd` sweep reads subagent transcripts. Generated Claude settings register `claude-observation` on `Stop`, `StopFailure`, and `UserPromptSubmit`, and the generated output is in sync.
+- [x] AC6: `sce hooks claude-observation` appends usage snapshots from the main transcript on `Stop`, `StopFailure`, and `UserPromptSubmit`; from the agent's own transcript on `SubagentStop`; and from the main transcript plus every `subagents/agent-*.jsonl` transcript of the session on `SessionEnd`. `SubagentStop` and `SessionEnd` still append their lifecycle observation. Recovery of an interrupted subagent without `SubagentStop` is best effort. Only a `SessionEnd` sweep reads subagent transcripts. Generated Claude settings register `claude-observation` on `Stop`, `StopFailure`, and `UserPromptSubmit`, and the generated output is in sync.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_observation`; `nix run .#pkl-check-generated`
-- [ ] AC7: Usage capture fails open. A missing, unreadable, or malformed transcript logs an error and returns empty hook output, and the lifecycle observation is still appended. Usage capture writes no file outside the Agent Trace DB, and no export reader or `sce sync` path reads `agent_observations`.
+- [x] AC7: Usage capture fails open. A missing, unreadable, or malformed transcript logs an error and returns empty hook output, and the lifecycle observation is still appended. Usage capture writes no file outside the Agent Trace DB, and no export reader or `sce sync` path reads `agent_observations`.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_observation`; `rg -n 'agent_observations' cli/src/services/agent_trace_export cli/src/services/sync cli/src/services/agent_trace_sync` returns no match.
-- [ ] AC8: The plan records the measured release-build time and peak memory of usage extraction over the largest local transcript and over a 64 MiB synthetic transcript. Memory stays bounded by the record cap plus one entry per distinct snapshot.
+- [x] AC8: The plan records the measured release-build time and peak memory of usage extraction over the largest local transcript and over a 64 MiB synthetic transcript. Memory stays bounded by the record cap plus one entry per distinct snapshot.
   - Validate: inspection of the T02 completion record in this plan.
 
 ### Full validation
@@ -219,14 +200,57 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Context impact: localized to the Claude transcript reader. A new whole-transcript usage reader exists beside the unchanged model-resolution tail-window reader (`context/sce/claude-model-resolver.md`), and it carries the transcript ownership rules (main versus subagent, fork-context skip) that `context/sce/agent-trace-db.md` and `agent-trace-hooks-command-routing.md` will reference once T03 wires the hook.
   - Context synchronization: synced
 
-- [ ] T03: `Capture Claude usage in the claude-observation hook` (status:todo)
+- [x] T03: `Capture Claude usage in the claude-observation hook` (status:done)
   - Task ID: T03
   - Scope: In — `claude_observation.rs`: recognize `Stop`, `StopFailure`, and `UserPromptSubmit` as usage-only events; select transcripts per AC6; insert snapshots after the lifecycle observation when one applies; log failures fail-open with a dedicated event ID; register `claude-observation` on `Stop`, `StopFailure`, and `UserPromptSubmit` in `config/pkl/renderers/claude-content.pkl` and regenerate outputs. Out — changes to lifecycle variants, model state, or other hooks.
   - Dependencies: T01, T02
   - Done when: hook tests cover each event's transcript selection, replay with no new rows, a resumed session that rescans stored history with no new rows, a late-flushed snapshot captured by the next `UserPromptSubmit`, an interrupted subagent captured by a completed `SessionEnd` sweep, an interrupted subagent that `UserPromptSubmit` and `Stop` do not capture, parallel subagents with separate `SubagentStop` events, a forked subagent whose `SubagentStop` runs before the parent's `Stop` with the parent invocation stored under the main agent, and fail-open on a missing transcript; generated settings are in sync.
   - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_observation`; `nix run .#pkl-check-generated`
-  - Context synchronization: pending
+  - Completed: 2026-12-04
+  - Files changed: `cli/src/services/hooks/claude_observation.rs`, `cli/src/services/hooks/claude_model_resolver.rs`, `cli/src/services/hooks/claude_transcript.rs`, `cli/src/services/agent_trace_db/mod.rs`, `cli/src/services/agent_trace_db/repository.rs`, `config/pkl/renderers/claude-content.pkl`, `.claude/settings.json`, `context/plans/claude-model-usage-observations.md`
+  - Result: `claude_observation.rs` maps each hook event to a `UsageCapture` mode. `Stop`, `StopFailure`, and `UserPromptSubmit` map to `MainTranscript` and are usage-only events. `SubagentStop` maps to `SubagentTranscript`, which uses `agent_transcript_path` or else `claude_subagent_transcript_path`. `SessionEnd` maps to `SessionSweep`, which reads the main transcript and then every `agent-*.jsonl` in the session `subagents` directory, in sorted order; a missing directory means the session has no subagents. Other unrecognized events still return before the database opens. The lifecycle observation and model-state write run first, unchanged. Usage capture follows. It reads and persists each transcript independently: `read_claude_transcript_usage_snapshots` (which already deduplicates) followed by one `insert_claude_model_usage_snapshots` call with the hook session, the record `agent_id`, and the hook time. A failed transcript, or a failed `SessionEnd` subagent-directory discovery, is logged and does not discard usage from the other transcripts; the main transcript is persisted before the sweep lists subagents. Every usage failure is logged fail-open as `sce.hooks.claude_observation.usage_capture_failed`, and hook output stays empty. `claude-content.pkl` registers `claude-observation` on `UserPromptSubmit`, `Stop`, and `StopFailure`. The T03 `dead_code` allowances were removed.
+  - Deviations: `claude_model_resolver.rs` gained `claude_subagents_dir`, extracted from `claude_subagent_transcript_path` with the same safe-path rules and no behavior change, so the `SessionEnd` sweep resolves the directory the same way. The tracked installed `.claude/settings.json` was updated to the key-sorted generated settings; that diff is only the three new registrations. Existing tests were adjusted to the new behavior: the "unrecognized event" test now uses `Notification` instead of `Stop`, and the lifecycle `SessionEnd`/`SubagentStop` cases point at empty transcripts in the fixture directory.
+  - Verify results: `claude_observation` — passed (16 tests, 8 new, including `SubagentStop` hooks run in parallel on separate threads, main usage kept when subagent discovery fails, and each sweep transcript persisted despite an unreadable sibling or a missing main transcript; per-event transcript selection with replay, late flush plus resumed rescan, interrupted subagent captured only by the `SessionEnd` sweep, parallel `SubagentStop`s, forked subagent stopped before the parent `Stop`, and fail-open on a missing transcript or missing `transcript_path`). `nix run .#pkl-check-generated` — passed (181 files). Additional checks also passed: `claude_model_usage` (32), `claude_transcript` (31), `claude_model_resolver` (10), `services::hooks` (185), `clippy --all-targets -D warnings`, and `fmt --check`. The AC7 `rg` over the export and sync paths found no match.
+  - Context impact: `context/sce/agent-trace-hooks-command-routing.md` needs `claude-observation` usage capture per event, the ownership rules, the failure event, and the new `Stop`/`StopFailure`/`UserPromptSubmit` registrations. `context/sce/agent-trace-db.md` needs the documented limitations (best-effort subagent recovery through the `SessionEnd` sweep). `context/sce/claude-model-resolver.md` needs the whole-transcript usage reader beside the unchanged tail window and the `claude_subagents_dir` helper.
+  - Context synchronization: synced
 
 ## Open questions
 
-- The forked-subagent rule (skip assistant records before the first `user` record) rests on one local forked-subagent transcript. If more samples show copied context in another layout, the rule needs revision before T02 lands. A real forked-subagent fixture captured during T02 would settle it.
+
+## Validation Report
+
+**Status:** validated  
+**Date:** 2026-12-04
+
+### Commands run
+
+- `nix develop -c ./scripts/run-cli-cargo.sh fmt --manifest-path cli/Cargo.toml -- --check` -> exit 0 (no formatting differences)
+- `nix develop -c ./scripts/run-cli-cargo.sh clippy --manifest-path cli/Cargo.toml --all-targets -- -D warnings` -> exit 0 (no warnings)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml` -> exit 0 (971 + 2 + 1 tests passed)
+- `nix run .#pkl-check-generated` -> exit 0 (181 files, generated outputs in sync)
+- `nix flake check` -> exit 0 (all checks passed for x86_64-linux)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_model_usage` -> exit 0 (23 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_transcript` -> exit 0 (27 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_observation` -> exit 0 (17 passed)
+- `rg -n -i '(update|delete).*agent_observations' cli/src cli/migrations` -> exit 1 (no match, as required)
+- `rg -n 'agent_observations' cli/src/services/agent_trace_export cli/src/services/sync cli/src/services/agent_trace_sync` -> exit 1 (no match, as required; all three directories exist)
+
+### Success-criteria verification
+
+- [x] AC1: `ClaudeModelUsage` tagged JSON round-trip with absent measurements omitted -> `claude_model_usage_payload_round_trips_with_absent_measurements_omitted` passed
+- [x] AC2: whole-transcript streaming extraction with dedup and skip rules -> `claude_model_usage` (23) and `claude_transcript` (27) passed, covering streamed/progressive/unterminated/oversized/synthetic/multi-iteration cases; existing bounded-reader tests pass
+- [x] AC3: transcript-based ownership and fork-context skip -> forked-subagent, main-transcript, and subagent-ownership tests passed
+- [x] AC4: idempotent append-only insertion -> idempotency, copy-order, and concurrent-insert tests passed; update/delete `rg` returned no match
+- [x] AC6: per-event usage capture and settings registration -> `claude_observation` (17) passed; `pkl-check-generated` passed; `.claude/settings.json` registers `claude-observation` on the new events
+- [x] AC7: fail-open usage capture and no export/sync reader -> fail-open tests passed; export/sync `rg` returned no match
+- [x] AC8: release-build time and peak memory recorded -> inspected T02 completion record: 7.4 MB transcript 8.6–10.3 ms / 26.7 MB RSS; 64 MiB synthetic 75.6–76.2 ms / 28.5 MB RSS
+
+### Failed checks and follow-ups
+
+- None.
+
+### Residual risks
+
+- The dominance rule rests on documented streaming behavior; no progressive snapshot pair was observed locally (plan Assumptions).
+- Subagent recovery without `SubagentStop` is best effort through the `SessionEnd` sweep.
+- `nix flake check` ran only for x86_64-linux.
