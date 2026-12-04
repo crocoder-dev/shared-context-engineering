@@ -1,0 +1,95 @@
+diff --git a/cli/src/services/db/mod.rs b/cli/src/services/db/mod.rs
+index 65001b00..9c5baad3 100644
+--- a/cli/src/services/db/mod.rs
++++ b/cli/src/services/db/mod.rs
+@@ -35,6 +35,20 @@ const AGENT_TRACE_DB_CONTENTION_DEADLINE_MS: u64 = 2_250;
+ const AGENT_TRACE_DB_WRITE_CONTENTION_MAX_ATTEMPTS: u32 = 2;
+ const AGENT_TRACE_DB_WRITE_CONTENTION_BACKOFF_CAP_MS: u64 = 100;
+ 
++
++pub(crate) fn write_probe(line: &str) {
++    if let Ok(path) = std::env::var("SCE_WRITE_PROBE") {
++        use std::io::Write as _;
++        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
++            let _ = writeln!(f, "{} {}", std::process::id(), line);
++        }
++    }
++}
++
++fn probe_sql(sql: &str) -> String {
++    sql.split_whitespace().take(3).collect::<Vec<_>>().join("_")
++}
++
+ pub mod encryption_key;
+ mod open_lock;
+ 
+@@ -445,16 +459,19 @@ impl WriteAttempt<bool> for CasBatchAttempt<'_, '_> {
+             turso::transaction::TransactionBehavior::Immediate,
+         )
+         .await
+-        .map_err(|e| classify_turso_error(db_name, "failed to begin transaction", &e))?;
++        .map_err(|e| { write_probe("txn begin_failed"); classify_turso_error(db_name, "failed to begin transaction", &e) })?;
+ 
+         match execute_cas_batch_body(&tx, db_name, self.guard, self.statements).await {
+             Ok(applied) => {
+-                tx.commit().await.map_err(|e| {
++                let c = tx.commit().await;
++                write_probe(&format!("txn stmts={} applied={applied} commit_ok={}", if applied {1 + self.statements.len()} else {1}, c.is_ok()));
++                c.map_err(|e| {
+                     classify_turso_error(db_name, "failed to commit transaction", &e)
+                 })?;
+                 Ok(applied)
+             }
+             Err(failure) => {
++                write_probe(&format!("txn failed retryable={}", matches!(failure, WriteAttemptFailure::Retryable(_))));
+                 let _ = tx.rollback().await;
+                 Err(failure)
+             }
+@@ -507,6 +524,7 @@ async fn execute_cas_batch_body(
+             classify_turso_error(db_name, &format!("execute failed: {}", guard.sql), &e)
+         })?;
+ 
++    write_probe(&format!("txnstmt stmt={} rows={guard_rows_affected}", probe_sql(guard.sql)));
+     match guard_rows_affected {
+         0 => return Ok(false),
+         1 => {}
+@@ -525,6 +543,7 @@ async fn execute_cas_batch_body(
+             .map_err(|e| {
+                 classify_turso_error(db_name, &format!("execute failed: {}", statement.sql), &e)
+             })?;
++        write_probe(&format!("txnstmt stmt={} rows={rows_affected}", probe_sql(statement.sql)));
+ 
+         if let Some(expected) = statement.expected_rows_affected {
+             if rows_affected != expected {
+@@ -1039,11 +1058,15 @@ impl<M: DbSpec> TursoDb<M> {
+ 
+         run_with_write_contention_retry(policy, &operation_name, QUERY_RETRY_HINT, async |_| {
+             async {
+-                self.core
++                let r = self.core
+                     .conn
+                     .execute(sql, params.clone())
+-                    .await
+-                    .map_err(|e| {
++                    .await;
++                match &r {
++                    Ok(n) => write_probe(&format!("autocommit stmt={} rows={n}", probe_sql(sql))),
++                    Err(e) => write_probe(&format!("autocommit stmt={} err={}", probe_sql(sql), if is_retryable_turso_error(e) {"busy"} else {"other"})),
++                }
++                r.map_err(|e| {
+                         classify_turso_error(db_name, &format!("execute failed: {sql}"), &e)
+                     })
+             }
+diff --git a/cli/src/services/mutation_trace/runtime/coordinator.rs b/cli/src/services/mutation_trace/runtime/coordinator.rs
+index 8e6aad96..0b45bc11 100644
+--- a/cli/src/services/mutation_trace/runtime/coordinator.rs
++++ b/cli/src/services/mutation_trace/runtime/coordinator.rs
+@@ -193,7 +193,7 @@ where
+         boundary,
+         open_db,
+         WORKTREE_LOCK_TIMEOUT,
+-        || {},
++        || crate::services::db::write_probe("worktree_lock contended"),
+         |_attempt| {},
+         |_attempt| Ok(()),
+     )
