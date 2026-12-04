@@ -23,16 +23,21 @@ it stores no `agent_id`.
 ## Provenance is not protocol state
 
 Provenance is metadata *about* an already-established scope. It is not part of
-`ProtocolState`, never enters a `DurableTransition` or the CAS batch, and never
+`ProtocolState`, is never derived by `DurableTransition::between`, and never
 participates in deciding `IneligibleUnscoped` / `AiExclusive` / `AiContended`.
+The runtime only attaches an already-decided row to the `Start` commit's
+transition so it is written atomically with admission.
 The pure protocol works identically when it is entirely absent. `ScopeId` proves
 ownership; scope provenance only describes the owning scope.
 
 ## Seams
 
-`MutationTraceStore::register_scope_provenance(&ScopeProvenance { scope_id,
-session_id, model_id }) -> Result<ScopeProvenance>` is the write seam, returning
-whichever row is stored afterwards.
+`DurableTransition::registering_scope_provenance(ScopeProvenance { scope_id,
+session_id, model_id })` is the write seam: `MutationTraceStore::commit` inserts
+the row inside the CAS transaction, after the worktree guard and the owning
+scope's insert, expecting exactly one affected row. A CAS conflict or any
+failure in that transaction writes no provenance. The idle-insert
+`register_scope_provenance` remains only as a `#[cfg(test)]` fixture seam.
 `MutationTraceStore::load_scope_provenance(scope_id) ->
 Result<Option<ScopeProvenance>>` is the read seam; a scope with no provenance
 reads back `None`, which is an ordinary absence of metadata rather than an error.
@@ -159,36 +164,40 @@ protected-worktree boundary:
 
 ```mermaid
 flowchart TD
-    W[initialize worktree] --> S[register scope<br/>scope_id, worktree_id, actor_kind]
-    S --> P[conditionally register provenance<br/>scope_id, session_id, model_id?]
-    P --> C[pure protocol prepare/commit for Start]
+    W[initialize worktree] --> S[read scope<br/>validate worktree_id, actor_kind]
+    S --> P[read provenance when the scope exists<br/>validate session_id]
+    P --> C[pure protocol prepare/commit for Start<br/>missing scope projected as NeverSeen]
+    C --> T["one CAS transaction:<br/>worktree guard, insert scope (Active),<br/>insert provenance, processed event, event"]
 ```
 
-Provenance registration therefore always has its owning `mutation_trace_scopes`
-row, including on a scope's very first `Start`, and the durable row is in place
-before the boundary reports success. It sits outside the CAS retry loop, so a
-CAS conflict retries only the protocol transition and never re-registers
-provenance — which is safe in either direction, because registration is
-insert-once and idempotent.
+The scope row, its provenance row, and the protocol admission become durable
+together or not at all. The provenance insert follows the scope insert in the
+same transaction, so it always has its owning `mutation_trace_scopes` row, and
+both are in place before the boundary reports success. A CAS conflict rolls back
+the whole transaction; the retry reloads the worktree, projects the still-missing
+scope as `NeverSeen` again, and rebuilds the same inserts. The `NeverSeen`
+intermediate state is never persisted on its own, because a missing row and a
+`NeverSeen` row are the same protocol state: the Quint model starts every scope
+`NeverSeen` and has no registration step.
 
 ## Provenance creation is admission-bounded
 
 Provenance describes the owning scope **as observed at admission**, so it is
-never attached retroactively. `register_scope` already returns the durable
-`ScopeState`, and the runtime uses that returned `status` together with the
+never attached retroactively. The runtime reads the durable `ScopeState` and the
 existing provenance row to decide what a `Start` carrying provenance may do:
 
 | stored row | durable scope status | behavior |
 | --- | --- | --- |
 | present | any | validate the stored `session_id` against the incoming one without re-inserting — the insert-once matrix above stays authoritative |
-| absent | `NeverSeen` | register the incoming provenance |
+| absent | no scope row | insert scope and provenance in the `Start` commit |
+| absent | `NeverSeen` | insert provenance in the `Start` commit |
 | absent | `Active` or terminal | do nothing; provenance stays absent |
 
-A provenance row may therefore only be **created** while the durable scope is
-still `NeverSeen`. Once a scope has crossed protocol admission, absence of
-provenance is permanent, and a later `Start` replay cannot backfill it. That
-replay is not an error: it continues through the protocol's normal replay and
-guard behavior and simply persists no provenance.
+A provenance row may therefore only be **created** in the commit that admits the
+scope. Once a scope has crossed protocol admission, absence of provenance is
+permanent, and a later `Start` replay cannot backfill it. That replay is not an
+error: it continues through the protocol's normal replay and guard behavior and
+simply persists no provenance.
 
 This closes a retroactive-attachment hole. A scope admitted by a `Start`
 carrying no provenance could otherwise gain one from a later replay, which for
@@ -202,21 +211,23 @@ carrying provenance, including for a long-admitted scope, so a replay naming a
 different `session_id` remains a fail-closed identity conflict. Only *creation*
 is admission-bounded; *validation* is not.
 
-The rule is also deliberately keyed on durable scope status rather than on "the
-scope row already exists", which preserves the legitimate retry: a first attempt
-that registered the scope but never committed the protocol `Start` leaves the
-scope `NeverSeen`, so the retry may still register provenance and then commit.
+A durable `NeverSeen` row without provenance still arises when an `Advance`
+arrives before the scope's `Start` (the `Advance` commit inserts the row as
+`NeverSeen`), or from a row written by an older binary that registered the scope
+before its CAS commit. The `NeverSeen` row of the table covers both, so the
+late `Start` still records provenance.
 
 ## Failure is fail-closed and pre-commit
 
 Any provenance failure — in practice only a `scope_id` already bound to a
 different `session_id` — aborts the `Start` as
 `CoordinateError::ScopeProvenanceRegistration` before the pure protocol commits.
-The durable scope keeps whatever status it already had (at most a freshly
-created `NeverSeen` row when the failing `Start` was the scope's first), the
-triggering event is never recorded as processed, the worktree revision is
-unchanged, and the stored provenance row is byte-unchanged. This mirrors the
-runtime's existing register-before-protocol behavior for
+The durable scope keeps whatever status it already had, the triggering event is
+never recorded as processed, the worktree revision is unchanged, and the stored
+provenance row is byte-unchanged. A failure inside the CAS transaction (for
+example another worktree registering the same `scope_id` between the read and
+the commit) rolls back the scope insert, the provenance insert, and the protocol
+transition together; the runtime then re-reads the scope and reports the race as
 `CoordinateError::ScopeIdentityConflict`. Because a model disagreement is never
 a conflict, the only way provenance denies a mutation-capable tool is a
 session-identity contradiction, which neither shipped producer can generate:
@@ -225,14 +236,13 @@ itself.
 
 ## Owning-scope requirement
 
-Like `register_scope`, registration requires its owning row to already exist: the
-insert is guarded by `WHERE EXISTS` on the `mutation_trace_scopes` row for
-`scope_id` inside the same statement, so provenance never creates a scope
-implicitly. Through the `MutationTraceStore`
-write seam, provenance therefore cannot be registered without an existing owning
-`mutation_trace_scopes` row, and a missing scope leaves no orphan row behind.
-That requirement is enforced in the store rather than by a `FOREIGN KEY`, leaving
-`004_mutation_trace_protocol.sql` unchanged.
+Provenance registration requires its owning row to already exist: the insert is
+guarded by `WHERE EXISTS` on the `mutation_trace_scopes` row for `scope_id`
+inside the same statement, and in the CAS transaction it runs after the owning
+scope's insert. Provenance therefore never creates a scope implicitly, and a
+missing scope leaves no orphan row behind. That requirement is enforced in the
+store rather than by a `FOREIGN KEY`, leaving `004_mutation_trace_protocol.sql`
+unchanged.
 
 End-to-end regressions in `hooks/mod.rs` drive both shipped adapters through a
 real temporary Git repository and repository Agent Trace DB. Claude and Codex

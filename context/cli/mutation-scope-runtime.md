@@ -67,26 +67,26 @@ protocol can attribute.
   the worktree is the one this invocation derived from its own checkout.
 
 All three scope-carrying variants supply `actor_kind`, and `coordinate()`
-registers the scope's durable `(worktree_id, actor_kind)` identity on every one
+validates the scope's durable `(worktree_id, actor_kind)` identity on every one
 of them, not only on `Start` — a mismatch against an existing row is
-`CoordinateError::ScopeIdentityConflict`. Only `Start` may carry
-`StartProvenance`, registered after that scope registration and before the
-protocol commits, never inside `ProtocolState` or the CAS transition; a failure
-aborts the `Start` as `CoordinateError::ScopeProvenanceRegistration`.
+`CoordinateError::ScopeIdentityConflict`. A scope with no row is projected as
+`NeverSeen` (the protocol's initial scope state) and its row is inserted by the
+boundary's own CAS commit, with the status that commit produces. Only `Start`
+may carry `StartProvenance`; it is never part of `ProtocolState`, but a new
+provenance row is written by the same CAS commit. A session conflict against
+stored provenance aborts the `Start` as
+`CoordinateError::ScopeProvenanceRegistration` before any commit.
 
-That provenance step is conditional, and `coordinate()` decides using the
-durable `ScopeState` its own `register_scope` call just returned. A provenance
-row may only be **created** while that status is still `ScopeStatus::NeverSeen`,
-so provenance is always an admission-time snapshot: once a scope has been
-admitted by a committed protocol `Start`, absent provenance stays absent
-permanently and a later replay carrying provenance persists nothing. Because the
-rule keys on durable status rather than on the scope row's existence, the
-legitimate retry still works — a first attempt that registered the scope but
-never committed leaves it `NeverSeen`, so the retry may still register
-provenance. An **existing** provenance row is loaded and re-registered on every
-provenance-carrying `Start` regardless of status, so a replay naming a different
-`session_id` remains an identity conflict. Contract in
-[mutation-scope provenance](mutation-scope-provenance.md).
+Provenance creation is conditional. A provenance row may only be **created**
+while the scope is still `NeverSeen` — either it has no row yet, or its durable
+row is `NeverSeen` — so provenance is always an admission-time snapshot: once a
+scope has been admitted by a committed protocol `Start`, absent provenance stays
+absent permanently and a later replay carrying provenance persists nothing. A
+first attempt that fails or is interrupted before its commit leaves no scope or
+provenance row, so the retry registers both. An **existing** provenance row is
+loaded and validated on every provenance-carrying `Start` regardless of status,
+so a replay naming a different `session_id` remains an identity conflict.
+Contract in [mutation-scope provenance](mutation-scope-provenance.md).
 
 Two obligations follow, and both are easy to get wrong:
 
