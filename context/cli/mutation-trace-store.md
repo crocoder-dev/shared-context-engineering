@@ -199,7 +199,10 @@ treats its affected-row count as the outcome (`0` rows → no-op commit,
 `CasResult::Conflict`; `1` row → every other statement runs,
 `CasResult::Applied`). Every non-guard statement also carries
 `expect_rows_affected(1)`, which fails the transaction deterministically on an
-unexpected affected-row count. A `(scope_id, event_id)` replay is a distinct
+unexpected affected-row count. The one exception is the event's
+`mutation_trace_event_active_scopes` rows, written by a single multi-row
+`INSERT ... VALUES (?, ?, ?), ...` that expects exactly one affected row per
+active scope (and is omitted when the event has no active scope). A `(scope_id, event_id)` replay is a distinct
 failure path: the processed-event `INSERT`'s `PRIMARY KEY` constraint rejects
 it as a SQL error before any row-count check applies. Both paths roll back
 the transaction and propagate out of `commit()` as `Err`, never as
@@ -220,17 +223,25 @@ them.
 
 ## Initialization
 
-`initialize_worktree`/`register_scope` are idempotent idle-inserts (`INSERT ... ON
-CONFLICT DO NOTHING` via `execute_idempotent_write`) outside the CAS commit path:
-`initialize_worktree` never overwrites an existing cursor, and
-`register_scope` requires the referenced worktree to already have a durable
-row and never auto-creates it. An existing scope is returned unchanged only
-when its stored `worktree_id` and `actor_kind` match the request; a mismatch
-returns `Err`.
+`initialize_worktree`/`register_scope` are read-first idempotent idle-inserts
+outside the CAS commit path, so the common case of an already-existing row costs
+one read and no write. `initialize_worktree` reads the worktree row and only
+when it is absent runs `INSERT ... ON CONFLICT DO NOTHING` via
+`execute_idempotent_write`; it never overwrites an existing cursor.
+`register_scope` reads the scope row and, when present, returns it unchanged
+only if its stored `worktree_id` and `actor_kind` match the request (a mismatch
+returns `Err`). When absent it runs a single guarded insert,
+`INSERT ... SELECT ... WHERE EXISTS (worktree row) ON CONFLICT DO NOTHING`, so
+it still requires the referenced worktree to already have a durable row and
+never auto-creates it, without a separate existence read. One affected row
+means the new `NeverSeen` scope with exactly the requested identity was created;
+zero rows means a concurrent registration won the race (the row is re-read and
+identity-validated) or the worktree is missing (`Err`, no row written).
 
 `register_scope_provenance`/`load_scope_provenance` are the matching insert-once
 seams for the separate `mutation_trace_scope_provenance` table; registration
-requires an already-registered scope and never creates one implicitly. Both
+uses the same guarded-insert shape (`WHERE EXISTS` on the owning scope row), so
+it requires an already-registered scope and never creates one implicitly. Both
 seams are status-blind — deciding *whether* a `Start` may create provenance from
 the `ScopeState` `register_scope` returns is the runtime's admission-bounded
 rule, not the store's. See

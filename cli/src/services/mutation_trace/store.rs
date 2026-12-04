@@ -253,11 +253,13 @@ const INSERT_WORKTREE_IF_ABSENT_SQL: &str = "INSERT INTO mutation_trace_worktree
      ON CONFLICT (worktree_id) DO NOTHING";
 const INSERT_SCOPE_IF_ABSENT_SQL: &str =
     "INSERT INTO mutation_trace_scopes (scope_id, worktree_id, actor_kind, status)
-     VALUES (?1, ?2, ?3, 'never_seen')
+     SELECT ?1, ?2, ?3, 'never_seen'
+     WHERE EXISTS (SELECT 1 FROM mutation_trace_worktrees WHERE worktree_id = ?2)
      ON CONFLICT (scope_id) DO NOTHING";
 const INSERT_SCOPE_PROVENANCE_IF_ABSENT_SQL: &str =
     "INSERT INTO mutation_trace_scope_provenance (scope_id, session_id, model_id)
-     VALUES (?1, ?2, ?3)
+     SELECT ?1, ?2, ?3
+     WHERE EXISTS (SELECT 1 FROM mutation_trace_scopes WHERE scope_id = ?1)
      ON CONFLICT (scope_id) DO NOTHING";
 const FILL_NULL_SCOPE_PROVENANCE_MODEL_SQL: &str =
     "UPDATE mutation_trace_scope_provenance SET model_id = ?1
@@ -275,8 +277,8 @@ const INSERT_MUTATION_EVENT_SQL: &str = "INSERT INTO mutation_trace_events
         (worktree_id, revision, before_tree, after_tree, tainted, failure_kind,
          attribution_kind, attribution_scope_id, boundary_kind, boundary_scope_id, boundary_event_id)
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)";
-const INSERT_MUTATION_EVENT_ACTIVE_SCOPE_SQL: &str =
-    "INSERT INTO mutation_trace_event_active_scopes (worktree_id, revision, scope_id) VALUES (?1, ?2, ?3)";
+const INSERT_MUTATION_EVENT_ACTIVE_SCOPES_SQL_PREFIX: &str =
+    "INSERT INTO mutation_trace_event_active_scopes (worktree_id, revision, scope_id) VALUES ";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WorktreeProjection {
@@ -517,6 +519,10 @@ impl<'a> MutationTraceStore<'a> {
         worktree: &WorktreeId,
         initial_tree: &TreeId,
     ) -> Result<()> {
+        if self.load_worktree_state(worktree).await?.is_some() {
+            return Ok(());
+        }
+
         self.db
             .execute_idempotent_write(
                 INSERT_WORKTREE_IF_ABSENT_SQL,
@@ -537,13 +543,12 @@ impl<'a> MutationTraceStore<'a> {
         worktree: &WorktreeId,
         actor_kind: ActorKind,
     ) -> Result<ScopeState> {
-        if self.load_worktree_state(worktree).await?.is_none() {
-            bail!(
-                "cannot register scope {scope:?}: worktree {worktree:?} has no mutation_trace_worktrees row"
-            );
+        if let Some(scope_state) = self.load_scope(scope).await? {
+            return ensure_scope_identity(scope, scope_state, worktree, actor_kind);
         }
 
-        self.db
+        let inserted = self
+            .db
             .execute_idempotent_write(
                 INSERT_SCOPE_IF_ABSENT_SQL,
                 (
@@ -553,26 +558,20 @@ impl<'a> MutationTraceStore<'a> {
                 ),
             )
             .await?;
-
-        let scope_state = self.load_scope(scope).await?.ok_or_else(|| {
-            anyhow::anyhow!("scope {scope:?} has no row immediately after register_scope insert")
-        })?;
-
-        if scope_state.worktree_id != *worktree {
-            bail!(
-                "scope {scope:?} is already registered to worktree {:?}, not {worktree:?}",
-                scope_state.worktree_id
-            );
+        if inserted == 1 {
+            return Ok(ScopeState {
+                status: ScopeStatus::NeverSeen,
+                actor_kind,
+                worktree_id: worktree.clone(),
+            });
         }
 
-        if scope_state.actor_kind != actor_kind {
+        let Some(scope_state) = self.load_scope(scope).await? else {
             bail!(
-                "scope {scope:?} is already registered to actor {:?}, not {actor_kind:?}",
-                scope_state.actor_kind
+                "cannot register scope {scope:?}: worktree {worktree:?} has no mutation_trace_worktrees row"
             );
-        }
-
-        Ok(scope_state)
+        };
+        ensure_scope_identity(scope, scope_state, worktree, actor_kind)
     }
 
     pub async fn load_worktree(
@@ -865,14 +864,8 @@ impl<'a> MutationTraceStore<'a> {
         &self,
         provenance: &ScopeProvenance,
     ) -> Result<ScopeProvenance> {
-        if self.load_scope(&provenance.scope_id).await?.is_none() {
-            bail!(
-                "cannot register provenance for scope {:?}: it has no mutation_trace_scopes row",
-                provenance.scope_id
-            );
-        }
-
-        self.db
+        let inserted = self
+            .db
             .execute_idempotent_write(
                 INSERT_SCOPE_PROVENANCE_IF_ABSENT_SQL,
                 (
@@ -882,24 +875,17 @@ impl<'a> MutationTraceStore<'a> {
                 ),
             )
             .await?;
-
-        let stored = self
-            .load_scope_provenance(&provenance.scope_id).await?
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "scope {:?} has no provenance row immediately after register_scope_provenance insert",
-                    provenance.scope_id
-                )
-            })?;
-
-        if stored.session_id != provenance.session_id {
-            bail!(
-                "scope {:?} already has provenance for session {}, not {}",
-                provenance.scope_id,
-                stored.session_id,
-                provenance.session_id
-            );
+        if inserted == 1 {
+            return Ok(provenance.clone());
         }
+
+        let Some(stored) = self.load_scope_provenance(&provenance.scope_id).await? else {
+            bail!(
+                "cannot register provenance for scope {:?}: it has no mutation_trace_scopes row",
+                provenance.scope_id
+            );
+        };
+        ensure_same_provenance_session(&stored, provenance)?;
 
         Ok(stored)
     }
@@ -1028,6 +1014,12 @@ impl<'a> MutationTraceStore<'a> {
             ),
         )?;
 
+        let active_scopes_sql = transition
+            .new_mutation_event
+            .as_ref()
+            .filter(|event| !event.active_scopes.is_empty())
+            .map(|event| insert_mutation_event_active_scopes_sql(event.active_scopes.len()));
+
         let mut statements = Vec::new();
 
         for (scope_id, status) in &transition.scope_status_changes {
@@ -1075,17 +1067,21 @@ impl<'a> MutationTraceStore<'a> {
                 .expect_rows_affected(1),
             );
 
-            for scope_id in &event.active_scopes {
+            if let Some(sql) = &active_scopes_sql {
+                let params: Vec<turso::Value> = event
+                    .active_scopes
+                    .iter()
+                    .flat_map(|scope_id| {
+                        [
+                            turso::Value::Text(event.worktree_id.0.clone()),
+                            turso::Value::Blob(event_revision_blob.to_vec()),
+                            turso::Value::Text(scope_id.0.clone()),
+                        ]
+                    })
+                    .collect();
                 statements.push(
-                    TransactionStatement::new(
-                        INSERT_MUTATION_EVENT_ACTIVE_SCOPE_SQL,
-                        (
-                            event.worktree_id.0.as_str(),
-                            event_revision_blob.as_slice(),
-                            scope_id.0.as_str(),
-                        ),
-                    )?
-                    .expect_rows_affected(1),
+                    TransactionStatement::new(sql, params)?
+                        .expect_rows_affected(event.active_scopes.len() as u64),
                 );
             }
         }
@@ -1121,6 +1117,11 @@ fn attribution_scope_id(attribution: &Attribution) -> Option<&str> {
     }
 }
 
+fn insert_mutation_event_active_scopes_sql(row_count: usize) -> String {
+    let rows = vec!["(?, ?, ?)"; row_count].join(", ");
+    format!("{INSERT_MUTATION_EVENT_ACTIVE_SCOPES_SQL_PREFIX}{rows}")
+}
+
 fn limit_as_i64(limit: usize) -> i64 {
     i64::try_from(limit).expect("mutation attribution page limit should fit in i64")
 }
@@ -1132,6 +1133,44 @@ fn boundary_payload(boundary: &Boundary) -> (Option<&str>, Option<&str>) {
         | Boundary::Close { scope, event } => (Some(scope.0.as_str()), Some(event.0.as_str())),
         Boundary::Flush { .. } => (None, None),
     }
+}
+
+fn ensure_scope_identity(
+    scope: &ScopeId,
+    scope_state: ScopeState,
+    worktree: &WorktreeId,
+    actor_kind: ActorKind,
+) -> Result<ScopeState> {
+    if scope_state.worktree_id != *worktree {
+        bail!(
+            "scope {scope:?} is already registered to worktree {:?}, not {worktree:?}",
+            scope_state.worktree_id
+        );
+    }
+
+    if scope_state.actor_kind != actor_kind {
+        bail!(
+            "scope {scope:?} is already registered to actor {:?}, not {actor_kind:?}",
+            scope_state.actor_kind
+        );
+    }
+
+    Ok(scope_state)
+}
+
+pub fn ensure_same_provenance_session(
+    stored: &ScopeProvenance,
+    requested: &ScopeProvenance,
+) -> Result<()> {
+    if stored.session_id != requested.session_id {
+        bail!(
+            "scope {:?} already has provenance for session {}, not {}",
+            requested.scope_id,
+            stored.session_id,
+            requested.session_id
+        );
+    }
+    Ok(())
 }
 
 fn effective_referenced_scope<'k>(
@@ -1411,9 +1450,247 @@ fn reconstruct_boundary(
 
 #[cfg(test)]
 mod tests {
-    use super::{MutationTraceStore, ScopeProvenance, ScopeProvenanceModelFill};
+    use std::collections::BTreeSet;
+
+    use super::{
+        CasResult, DurableTransition, MutationTraceStore, ScopeProvenance, ScopeProvenanceModelFill,
+    };
     use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
-    use crate::services::mutation_trace::types::{ActorKind, ScopeId, TreeId, WorktreeId};
+    use crate::services::mutation_trace::protocol;
+    use crate::services::mutation_trace::types::{
+        boundary_scope, ActorKind, AttemptId, Attribution, Boundary, EventId, ScopeId, ScopeStatus,
+        TreeId, WorktreeId,
+    };
+
+    async fn open_db(dir: &tempfile::TempDir) -> RepositoryAgentTraceDb {
+        RepositoryAgentTraceDb::new_at(dir.path().join("agent-trace.db"))
+            .await
+            .expect("db")
+    }
+
+    async fn commit_boundary(
+        store: &mut MutationTraceStore<'_>,
+        worktree: &WorktreeId,
+        boundary: Boundary,
+        observed_tree: &str,
+    ) {
+        let state = store
+            .load_worktree(worktree, boundary_scope(&boundary).as_ref(), None)
+            .await
+            .expect("load")
+            .expect("worktree")
+            .into_protocol_state();
+        let attempt = AttemptId(String::from("attempt"));
+        let prepared = protocol::prepare(
+            &state,
+            attempt.clone(),
+            boundary,
+            TreeId(observed_tree.to_owned()),
+        );
+        let outcome = protocol::commit(&prepared, &attempt);
+        let transition = DurableTransition::between(&state, &outcome.state, worktree)
+            .expect("transition")
+            .expect("durable change");
+        assert_eq!(
+            store.commit(&transition).await.expect("commit"),
+            CasResult::Applied
+        );
+    }
+
+    #[tokio::test]
+    async fn register_scope_reuses_existing_rows_and_keeps_identity_validation() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut db = open_db(&dir).await;
+        let store = MutationTraceStore::new(&mut db);
+        let worktree = WorktreeId(String::from("main"));
+        let other_worktree = WorktreeId(String::from("other"));
+        let scope = ScopeId(String::from("scope-a"));
+        store
+            .initialize_worktree(&worktree, &TreeId(String::from("tree-0")))
+            .await
+            .expect("worktree");
+        store
+            .initialize_worktree(&worktree, &TreeId(String::from("tree-ignored")))
+            .await
+            .expect("existing worktree");
+        store
+            .initialize_worktree(&other_worktree, &TreeId(String::from("tree-0")))
+            .await
+            .expect("other worktree");
+        assert_eq!(
+            store
+                .load_worktree_state(&worktree)
+                .await
+                .expect("load")
+                .expect("row")
+                .cursor_tree,
+            TreeId(String::from("tree-0"))
+        );
+
+        let registered = store
+            .register_scope(&scope, &worktree, ActorKind::ClaudeCode)
+            .await
+            .expect("register");
+        let reused = store
+            .register_scope(&scope, &worktree, ActorKind::ClaudeCode)
+            .await
+            .expect("re-register");
+        assert_eq!(registered, reused);
+        assert_eq!(reused.status, ScopeStatus::NeverSeen);
+
+        let wrong_actor = store
+            .register_scope(&scope, &worktree, ActorKind::Codex)
+            .await
+            .expect_err("actor mismatch");
+        assert!(wrong_actor
+            .to_string()
+            .contains("already registered to actor"));
+        let wrong_worktree = store
+            .register_scope(&scope, &other_worktree, ActorKind::ClaudeCode)
+            .await
+            .expect_err("worktree mismatch");
+        assert!(wrong_worktree
+            .to_string()
+            .contains("already registered to worktree"));
+
+        let orphan = ScopeId(String::from("scope-orphan"));
+        let missing_worktree = store
+            .register_scope(
+                &orphan,
+                &WorktreeId(String::from("missing")),
+                ActorKind::ClaudeCode,
+            )
+            .await
+            .expect_err("missing worktree");
+        assert!(missing_worktree
+            .to_string()
+            .contains("has no mutation_trace_worktrees row"));
+        assert!(store.load_scope(&orphan).await.expect("load").is_none());
+    }
+
+    #[tokio::test]
+    async fn register_scope_provenance_keeps_session_validation_and_scope_guard() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut db = open_db(&dir).await;
+        let store = MutationTraceStore::new(&mut db);
+        let worktree = WorktreeId(String::from("main"));
+        let scope = ScopeId(String::from("scope-a"));
+        store
+            .initialize_worktree(&worktree, &TreeId(String::from("tree-0")))
+            .await
+            .expect("worktree");
+        store
+            .register_scope(&scope, &worktree, ActorKind::ClaudeCode)
+            .await
+            .expect("scope");
+        let provenance = ScopeProvenance {
+            scope_id: scope.clone(),
+            session_id: String::from("session-a"),
+            model_id: Some(String::from("model-a")),
+        };
+
+        assert_eq!(
+            store
+                .register_scope_provenance(&provenance)
+                .await
+                .expect("register"),
+            provenance
+        );
+        let replay = store
+            .register_scope_provenance(&ScopeProvenance {
+                model_id: Some(String::from("model-b")),
+                ..provenance.clone()
+            })
+            .await
+            .expect("replay");
+        assert_eq!(replay, provenance);
+
+        let conflict = store
+            .register_scope_provenance(&ScopeProvenance {
+                session_id: String::from("session-b"),
+                ..provenance.clone()
+            })
+            .await
+            .expect_err("session conflict");
+        assert!(conflict.to_string().contains("already has provenance"));
+
+        let orphan = ScopeId(String::from("scope-orphan"));
+        let missing_scope = store
+            .register_scope_provenance(&ScopeProvenance {
+                scope_id: orphan.clone(),
+                ..provenance
+            })
+            .await
+            .expect_err("missing scope");
+        assert!(missing_scope
+            .to_string()
+            .contains("has no mutation_trace_scopes row"));
+        assert!(store
+            .load_scope_provenance(&orphan)
+            .await
+            .expect("load")
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn commit_persists_every_active_scope_of_a_contended_event() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut db = open_db(&dir).await;
+        let mut store = MutationTraceStore::new(&mut db);
+        let worktree = WorktreeId(String::from("main"));
+        let scopes = [
+            ScopeId(String::from("scope-a")),
+            ScopeId(String::from("scope-b")),
+            ScopeId(String::from("scope-c")),
+        ];
+        store
+            .initialize_worktree(&worktree, &TreeId(String::from("tree-0")))
+            .await
+            .expect("worktree");
+        for (index, scope) in scopes.iter().enumerate() {
+            store
+                .register_scope(scope, &worktree, ActorKind::ClaudeCode)
+                .await
+                .expect("scope");
+            commit_boundary(
+                &mut store,
+                &worktree,
+                Boundary::Start {
+                    scope: scope.clone(),
+                    event: EventId(format!("start-{index}")),
+                },
+                "tree-0",
+            )
+            .await;
+        }
+
+        commit_boundary(
+            &mut store,
+            &worktree,
+            Boundary::Advance {
+                scope: scopes[0].clone(),
+                event: EventId(String::from("advance")),
+            },
+            "tree-1",
+        )
+        .await;
+
+        let revision = store
+            .latest_mutation_event_revision(&worktree)
+            .await
+            .expect("revision")
+            .expect("event");
+        let event = store
+            .load_mutation_event(&worktree, revision)
+            .await
+            .expect("load")
+            .expect("event");
+        assert_eq!(event.attribution, Attribution::AiContended);
+        assert_eq!(
+            event.active_scopes,
+            scopes.into_iter().collect::<BTreeSet<_>>()
+        );
+    }
 
     #[tokio::test]
     async fn scope_provenance_model_fill_only_replaces_null() {

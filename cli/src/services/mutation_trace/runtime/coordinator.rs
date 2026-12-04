@@ -8,7 +8,8 @@ use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
 use crate::services::managed_telemetry::trace_export::{in_child_span, ManagedChildSpan};
 use crate::services::mutation_trace::protocol;
 use crate::services::mutation_trace::store::{
-    CasResult, DurableTransition, MutationTraceStore, ScopeProvenance,
+    ensure_same_provenance_session, CasResult, DurableTransition, MutationTraceStore,
+    ScopeProvenance,
 };
 use crate::services::mutation_trace::types::{
     self, ActorKind, AttemptId, Boundary, EventId, FailureKind, MutationEvent, ScopeId,
@@ -499,6 +500,11 @@ async fn register_start_provenance(
         return Ok(());
     };
 
+    let requested = ScopeProvenance {
+        scope_id: scope.clone(),
+        session_id: provenance.session_id.clone(),
+        model_id: provenance.model_id.clone(),
+    };
     let stored = store
         .load_scope_provenance(scope)
         .await
@@ -506,20 +512,12 @@ async fn register_start_provenance(
     let before_admission =
         registered_scope.is_some_and(|scope_state| scope_state.status == ScopeStatus::NeverSeen);
 
-    if stored.is_none() && !before_admission {
-        return Ok(());
+    match stored {
+        Some(stored) => ensure_same_provenance_session(&stored, &requested),
+        None if before_admission => store.register_scope_provenance(&requested).await.map(drop),
+        None => Ok(()),
     }
-
-    store
-        .register_scope_provenance(&ScopeProvenance {
-            scope_id: scope.clone(),
-            session_id: provenance.session_id.clone(),
-            model_id: provenance.model_id.clone(),
-        })
-        .await
-        .map_err(CoordinateError::ScopeProvenanceRegistration)?;
-
-    Ok(())
+    .map_err(CoordinateError::ScopeProvenanceRegistration)
 }
 
 fn needs_recovery(state: &types::ProtocolState, worktree_id: &WorktreeId) -> bool {
