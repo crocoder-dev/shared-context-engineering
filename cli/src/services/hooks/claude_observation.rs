@@ -1,13 +1,16 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
 use serde_json::Value;
 
 use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
 use crate::services::agent_trace_db::{
-    AgentObservation, AgentObservationPayload, ClaudeModelStateObservation, ObservationKind,
+    AgentObservation, AgentObservationPayload, ClaudeModelStateObservation, ClaudeModelUsageInsert,
+    ObservationKind,
 };
 
+use super::claude_model_resolver::{claude_subagent_transcript_path, claude_subagents_dir};
+use super::claude_transcript::{read_claude_transcript_usage_snapshots, ClaudeTranscriptKind};
 use super::{
     current_unix_time_ms, normalize_claude_model_id, prefixed_diff_trace_session_id,
     read_hook_stdin, CLAUDE_TOOL_NAME,
@@ -22,11 +25,22 @@ const PERMISSION_REQUEST_EVENT: &str = "PermissionRequest";
 const PERMISSION_DENIED_EVENT: &str = "PermissionDenied";
 const SUBAGENT_START_EVENT: &str = "SubagentStart";
 const SUBAGENT_STOP_EVENT: &str = "SubagentStop";
+const STOP_EVENT: &str = "Stop";
+const STOP_FAILURE_EVENT: &str = "StopFailure";
+const USER_PROMPT_SUBMIT_EVENT: &str = "UserPromptSubmit";
 const ERROR_EVENT: &str = "sce.hooks.claude_observation.error";
 const DB_OPEN_FAILED_EVENT: &str = "sce.hooks.claude_observation.agent_trace_db_open_failed";
 const DB_WRITE_FAILED_EVENT: &str = "sce.hooks.claude_observation.agent_trace_db_write_failed";
 const AGENT_OBSERVATION_WRITE_FAILED_EVENT: &str =
     "sce.hooks.claude_observation.agent_observation_write_failed";
+const USAGE_CAPTURE_FAILED_EVENT: &str = "sce.hooks.claude_observation.usage_capture_failed";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UsageCapture {
+    MainTranscript,
+    SubagentTranscript,
+    SessionSweep,
+}
 
 pub(super) async fn run_claude_observation_subcommand<
     L: crate::services::observability::traits::Logger,
@@ -115,12 +129,23 @@ where
         }
     };
     let observation = match parse_agent_observation(&parsed, observed_at_ms) {
-        Ok(Some(observation)) => observation,
-        Ok(None) => return String::new(),
+        Ok(observation) => observation,
         Err(error) => {
             log_fail_open(logger, ERROR_EVENT, &error, session_id.as_deref());
             return String::new();
         }
+    };
+    let usage_capture = usage_capture_for(&parsed);
+    let hook_session_id = match (&observation, usage_capture) {
+        (Some(observation), _) => observation.session_id.clone(),
+        (None, Some(_)) => match prefixed_session_id(&parsed) {
+            Ok(hook_session_id) => hook_session_id,
+            Err(error) => {
+                log_fail_open(logger, ERROR_EVENT, &error, None);
+                return String::new();
+            }
+        },
+        (None, None) => return String::new(),
     };
 
     let db = match open_db(
@@ -135,15 +160,42 @@ where
                 logger,
                 DB_OPEN_FAILED_EVENT,
                 &error,
-                Some(observation.session_id.as_str()),
+                Some(hook_session_id.as_str()),
             );
             return String::new();
         }
     };
 
-    if let Some(model_state) = model_state_for(&db, &parsed, &observation).await {
-        if let Err(error) = persist_claude_model_state(&db, model_state).await {
-            log_fail_open(logger, DB_WRITE_FAILED_EVENT, &error, session_id.as_deref());
+    if let Some(observation) = observation {
+        append_lifecycle_observation(&db, &parsed, observation, logger, session_id.as_deref())
+            .await;
+    }
+
+    if let Some(usage_capture) = usage_capture {
+        capture_claude_model_usage(
+            &db,
+            &parsed,
+            usage_capture,
+            &hook_session_id,
+            observed_at_ms,
+            logger,
+        )
+        .await;
+    }
+
+    String::new()
+}
+
+async fn append_lifecycle_observation<L: crate::services::observability::traits::Logger>(
+    db: &RepositoryAgentTraceDb,
+    parsed: &Value,
+    observation: AgentObservation,
+    logger: Option<&L>,
+    session_id: Option<&str>,
+) {
+    if let Some(model_state) = model_state_for(db, parsed, &observation).await {
+        if let Err(error) = persist_claude_model_state(db, model_state).await {
+            log_fail_open(logger, DB_WRITE_FAILED_EVENT, &error, session_id);
         }
     }
 
@@ -156,11 +208,194 @@ where
             logger,
             AGENT_OBSERVATION_WRITE_FAILED_EVENT,
             &error,
-            session_id.as_deref(),
+            session_id,
         );
     }
+}
 
-    String::new()
+fn usage_capture_for(parsed: &Value) -> Option<UsageCapture> {
+    match parsed
+        .get("hook_event_name")
+        .and_then(Value::as_str)?
+        .trim()
+    {
+        STOP_EVENT | STOP_FAILURE_EVENT | USER_PROMPT_SUBMIT_EVENT => {
+            Some(UsageCapture::MainTranscript)
+        }
+        SUBAGENT_STOP_EVENT => Some(UsageCapture::SubagentTranscript),
+        SESSION_END_EVENT => Some(UsageCapture::SessionSweep),
+        _ => None,
+    }
+}
+
+async fn capture_claude_model_usage<L: crate::services::observability::traits::Logger>(
+    db: &RepositoryAgentTraceDb,
+    parsed: &Value,
+    usage_capture: UsageCapture,
+    hook_session_id: &str,
+    observed_at_ms: i64,
+    logger: Option<&L>,
+) {
+    let log_failure = |error: &anyhow::Error| {
+        log_fail_open(
+            logger,
+            USAGE_CAPTURE_FAILED_EVENT,
+            error,
+            Some(hook_session_id),
+        );
+    };
+
+    let (transcript_path, kind) = match usage_transcript(parsed, usage_capture, hook_session_id) {
+        Ok(transcript) => transcript,
+        Err(error) => {
+            log_failure(&error);
+            return;
+        }
+    };
+    if let Err(error) =
+        persist_transcript_usage(db, &transcript_path, kind, hook_session_id, observed_at_ms).await
+    {
+        log_failure(&error);
+    }
+
+    if usage_capture != UsageCapture::SessionSweep {
+        return;
+    }
+    let subagent_transcripts = match claude_subagents_dir(&transcript_path, hook_session_id) {
+        Some(subagents_dir) => subagent_transcripts_in(&subagents_dir),
+        None => Err(anyhow!(
+            "Failed to resolve the Claude subagent transcript directory."
+        )),
+    };
+    let subagent_transcripts = match subagent_transcripts {
+        Ok(subagent_transcripts) => subagent_transcripts,
+        Err(error) => {
+            log_failure(&error);
+            return;
+        }
+    };
+    for subagent_transcript in subagent_transcripts {
+        if let Err(error) = persist_transcript_usage(
+            db,
+            &subagent_transcript,
+            ClaudeTranscriptKind::Subagent,
+            hook_session_id,
+            observed_at_ms,
+        )
+        .await
+        {
+            log_failure(&error);
+        }
+    }
+}
+
+async fn persist_transcript_usage(
+    db: &RepositoryAgentTraceDb,
+    transcript_path: &Path,
+    kind: ClaudeTranscriptKind,
+    hook_session_id: &str,
+    observed_at_ms: i64,
+) -> Result<()> {
+    let snapshots = read_claude_transcript_usage_snapshots(transcript_path, kind)
+        .context("Failed to read Claude model usage from transcript.")?;
+    let inserts = snapshots
+        .into_iter()
+        .map(|entry| ClaudeModelUsageInsert {
+            session_id: hook_session_id.to_string(),
+            agent_id: entry.agent_id,
+            observed_at_ms,
+            snapshot: entry.snapshot,
+        })
+        .collect();
+    db.insert_claude_model_usage_snapshots(inserts)
+        .await
+        .context("Failed to append Claude model usage snapshots.")?;
+    Ok(())
+}
+
+fn usage_transcript(
+    parsed: &Value,
+    usage_capture: UsageCapture,
+    hook_session_id: &str,
+) -> Result<(PathBuf, ClaudeTranscriptKind)> {
+    let payload = parsed.as_object().ok_or_else(|| {
+        anyhow!("Invalid Claude observation payload from STDIN: expected a JSON object.")
+    })?;
+    let transcript_path =
+        || required_non_empty_string(payload, "transcript_path").map(PathBuf::from);
+
+    match usage_capture {
+        UsageCapture::MainTranscript | UsageCapture::SessionSweep => {
+            Ok((transcript_path()?, ClaudeTranscriptKind::Main))
+        }
+        UsageCapture::SubagentTranscript => {
+            let subagent_path = if let Some(path) =
+                optional_non_empty_string(payload, "agent_transcript_path")?
+            {
+                PathBuf::from(path)
+            } else {
+                let transcript_path = transcript_path()?;
+                let agent_id = required_non_empty_string(payload, "agent_id")?;
+                claude_subagent_transcript_path(&transcript_path, hook_session_id, &agent_id)
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "Failed to resolve the Claude subagent transcript path for agent '{agent_id}'."
+                        )
+                    })?
+            };
+            Ok((subagent_path, ClaudeTranscriptKind::Subagent))
+        }
+    }
+}
+
+fn subagent_transcripts_in(subagents_dir: &Path) -> Result<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(subagents_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "Failed to list Claude subagent transcripts in '{}'.",
+                    subagents_dir.display()
+                )
+            })
+        }
+    };
+
+    let mut transcripts = Vec::new();
+    for entry in entries {
+        let path = entry
+            .with_context(|| {
+                format!(
+                    "Failed to list Claude subagent transcripts in '{}'.",
+                    subagents_dir.display()
+                )
+            })?
+            .path();
+        let is_agent_transcript =
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name.strip_prefix("agent-")
+                        .and_then(|rest| rest.strip_suffix(".jsonl"))
+                        .is_some_and(|agent_id| !agent_id.is_empty())
+                });
+        if is_agent_transcript {
+            transcripts.push(path);
+        }
+    }
+    transcripts.sort();
+    Ok(transcripts)
+}
+
+fn prefixed_session_id(parsed: &Value) -> Result<String> {
+    let payload = parsed.as_object().ok_or_else(|| {
+        anyhow!("Invalid Claude observation payload from STDIN: expected a JSON object.")
+    })?;
+    Ok(prefixed_diff_trace_session_id(
+        CLAUDE_TOOL_NAME,
+        required_non_empty_string(payload, "session_id")?.as_str(),
+    ))
 }
 
 async fn model_state_for(
@@ -440,493 +675,5 @@ fn log_fail_open<L: crate::services::observability::traits::Logger>(
 }
 
 #[cfg(test)]
-mod tests {
-    use std::path::{Path, PathBuf};
-    use std::sync::Mutex;
-
-    use anyhow::Result;
-    use serde_json::{json, Value};
-
-    use super::{
-        run_claude_observation_from_payload_with, AGENT_OBSERVATION_WRITE_FAILED_EVENT,
-        DB_WRITE_FAILED_EVENT, ERROR_EVENT,
-    };
-    use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
-    use crate::services::agent_trace_db::{
-        AgentObservationPayload, ClaudeModelStateObservation, ObservationKind,
-    };
-    use crate::services::error::CliError;
-    use crate::services::observability::traits::Logger;
-
-    const OBSERVED_AT_MS: i64 = 1_700;
-    const OPUS: &str = "claude/claude-opus-5-5";
-
-    type ObservationRow = (Option<String>, AgentObservationPayload);
-
-    #[derive(Default)]
-    struct RecordingLogger(Mutex<Vec<String>>);
-
-    impl Logger for RecordingLogger {
-        fn info(&self, _: &str, _: &str, _: &[(&str, &str)], _: Option<&str>) {}
-        fn debug(&self, _: &str, _: &str, _: &[(&str, &str)], _: Option<&str>) {}
-        fn warn(&self, _: &str, _: &str, _: &[(&str, &str)], _: Option<&str>) {}
-        fn error(&self, event_id: &str, _: &str, _: &[(&str, &str)], _: Option<&str>) {
-            self.0.lock().unwrap().push(event_id.to_owned());
-        }
-        fn log_cli_error(&self, _: &CliError, _: Option<&str>) {}
-    }
-
-    struct Fixture {
-        dir: tempfile::TempDir,
-        logger: RecordingLogger,
-    }
-
-    impl Fixture {
-        async fn new(dropped_tables: &[&str]) -> Self {
-            let dir = tempfile::tempdir().expect("temp dir");
-            let db = RepositoryAgentTraceDb::new_at(dir.path().join("agent-trace.db"))
-                .await
-                .expect("repository database");
-            for table in dropped_tables {
-                db.execute(&format!("DROP TABLE {table}"), ())
-                    .await
-                    .expect("drop table");
-            }
-            Self {
-                dir,
-                logger: RecordingLogger::default(),
-            }
-        }
-
-        fn db_path(&self) -> PathBuf {
-            self.dir.path().join("agent-trace.db")
-        }
-
-        async fn db(&self) -> RepositoryAgentTraceDb {
-            RepositoryAgentTraceDb::open_for_hooks_without_migrations_at(self.db_path())
-                .await
-                .expect("open repository database")
-        }
-
-        async fn run(&self, payload: &Value) {
-            let db_path = self.db_path();
-            let output = run_claude_observation_from_payload_with(
-                self.dir.path(),
-                &payload.to_string(),
-                Some(&self.logger),
-                || Ok(OBSERVED_AT_MS),
-                async |_: &Path, _: &'static str| -> Result<RepositoryAgentTraceDb> {
-                    RepositoryAgentTraceDb::open_for_hooks_without_migrations_at(&db_path).await
-                },
-            )
-            .await;
-            assert_eq!(output, "");
-        }
-
-        fn events(&self) -> Vec<String> {
-            self.logger.0.lock().unwrap().clone()
-        }
-
-        async fn observations(&self) -> Vec<ObservationRow> {
-            self.db()
-                .await
-                .query_map(
-                    "SELECT session_id, agent_id, harness, observed_at_ms, payload FROM agent_observations ORDER BY id ASC",
-                    (),
-                    |row| {
-                        assert_eq!(row.get::<String>(0)?, "cc_session-1");
-                        assert_eq!(row.get::<String>(2)?, "claude");
-                        assert_eq!(row.get::<i64>(3)?, OBSERVED_AT_MS);
-                        Ok((row.get(1)?, serde_json::from_str(&row.get::<String>(4)?)?))
-                    },
-                )
-                .await
-                .expect("agent_observations rows")
-        }
-
-        async fn raw_observations(&self) -> Vec<(Option<String>, String)> {
-            self.db()
-                .await
-                .query_map(
-                    "SELECT session_id, agent_id, harness, payload FROM agent_observations ORDER BY id ASC",
-                    (),
-                    |row| {
-                        assert_eq!(row.get::<String>(0)?, "cc_session-1");
-                        assert_eq!(row.get::<String>(2)?, "claude");
-                        Ok((row.get(1)?, row.get(3)?))
-                    },
-                )
-                .await
-                .expect("agent_observations rows")
-        }
-
-        async fn model_state_row_count(&self) -> usize {
-            self.db()
-                .await
-                .query_map("SELECT session_id FROM claude_model_state", (), |row| {
-                    row.get::<String>(0).map_err(Into::into)
-                })
-                .await
-                .expect("claude_model_state rows")
-                .len()
-        }
-
-        async fn model_state(&self, agent_id: &str) -> Option<ClaudeModelStateObservation> {
-            self.db()
-                .await
-                .claude_model_state_by_session_and_agent("cc_session-1", agent_id)
-                .await
-                .expect("claude_model_state lookup")
-        }
-    }
-
-    fn session_start(model: Option<&str>) -> Value {
-        let mut payload = json!({
-            "hook_event_name": "SessionStart",
-            "session_id": "session-1",
-            "source": "startup",
-        });
-        if let Some(model) = model {
-            payload["model"] = json!(model);
-        }
-        payload
-    }
-
-    fn session_start_payload(model_id: Option<&str>) -> AgentObservationPayload {
-        AgentObservationPayload::ClaudeSessionStart {
-            model_id: model_id.map(str::to_string),
-            source: String::from("startup"),
-        }
-    }
-
-    fn state(
-        agent_id: &str,
-        model_id: &str,
-        observation_kind: ObservationKind,
-        source: &str,
-    ) -> ClaudeModelStateObservation {
-        ClaudeModelStateObservation {
-            session_id: String::from("cc_session-1"),
-            agent_id: agent_id.to_string(),
-            model_id: model_id.to_string(),
-            observation_kind,
-            source: source.to_string(),
-            observed_at_ms: OBSERVED_AT_MS,
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn claude_observation_records_observation_and_state_and_replay_appends() {
-        let model_switch = json!({
-            "hook_event_name": "PostModelSwitch",
-            "session_id": "session-1",
-            "agent_id": "agent-7",
-            "source": "user",
-            "from_model": "claude-haiku-5-5",
-            "to_model": "claude/claude-sonnet-5-5",
-        });
-        let cases = [
-            (
-                session_start(Some("claude-opus-5-5")),
-                (None, session_start_payload(Some(OPUS))),
-                "",
-                Some(state("", OPUS, ObservationKind::SessionStart, "startup")),
-            ),
-            (
-                session_start(None),
-                (None, session_start_payload(None)),
-                "",
-                None,
-            ),
-            (
-                model_switch,
-                (
-                    Some(String::from("agent-7")),
-                    AgentObservationPayload::ClaudeModelSwitch {
-                        from_model: String::from("claude/claude-haiku-5-5"),
-                        to_model: String::from("claude/claude-sonnet-5-5"),
-                        source: String::from("user"),
-                    },
-                ),
-                "agent-7",
-                Some(state(
-                    "agent-7",
-                    "claude/claude-sonnet-5-5",
-                    ObservationKind::PostModelSwitch,
-                    "user",
-                )),
-            ),
-        ];
-
-        for (payload, expected_observation, state_agent_id, expected_state) in cases {
-            let fixture = Fixture::new(&[]).await;
-
-            fixture.run(&payload).await;
-            fixture.run(&payload).await;
-
-            assert!(fixture.events().is_empty(), "{:?}", fixture.events());
-            assert_eq!(
-                fixture.observations().await,
-                vec![expected_observation.clone(), expected_observation]
-            );
-            assert_eq!(fixture.model_state(state_agent_id).await, expected_state);
-            if !state_agent_id.is_empty() {
-                assert_eq!(fixture.model_state("").await, None);
-            }
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    #[allow(clippy::too_many_lines)]
-    async fn claude_observation_lifecycle_events_append_typed_observation_only() {
-        let cases = [
-            (
-                json!({
-                    "hook_event_name": "SessionEnd",
-                    "session_id": "session-1",
-                    "transcript_path": "/tmp/session-1.jsonl",
-                    "reason": "prompt_input_exit",
-                }),
-                None,
-                r#"{"type":"claude_session_end","reason":"prompt_input_exit"}"#,
-            ),
-            (
-                json!({
-                    "hook_event_name": "PreCompact",
-                    "session_id": "session-1",
-                    "trigger": "manual",
-                    "custom_instructions": "keep the plan",
-                }),
-                None,
-                r#"{"type":"claude_pre_compact","trigger":"manual"}"#,
-            ),
-            (
-                json!({
-                    "hook_event_name": "PostCompact",
-                    "session_id": "session-1",
-                    "agent_id": "agent-3",
-                    "trigger": "auto",
-                    "compact_summary": "summary text",
-                }),
-                Some("agent-3"),
-                r#"{"type":"claude_post_compact","trigger":"auto"}"#,
-            ),
-            (
-                json!({
-                    "hook_event_name": "PermissionRequest",
-                    "session_id": "session-1",
-                    "permission_mode": "default",
-                    "tool_name": "Bash",
-                    "tool_input": {"command": "rm -rf build"},
-                    "permission_suggestions": [{"type": "addRules"}],
-                }),
-                None,
-                r#"{"type":"claude_permission_request","tool_name":"Bash","permission_mode":"default"}"#,
-            ),
-            (
-                json!({
-                    "hook_event_name": "PermissionRequest",
-                    "session_id": "session-1",
-                    "tool_name": "mcp__memory__create",
-                    "mcp_server": {"name": "memory"},
-                }),
-                None,
-                r#"{"type":"claude_permission_request","tool_name":"mcp__memory__create"}"#,
-            ),
-            (
-                json!({
-                    "hook_event_name": "PermissionDenied",
-                    "session_id": "session-1",
-                    "permission_mode": "auto",
-                    "tool_name": "Bash",
-                    "tool_input": {"command": "curl example.com"},
-                    "tool_use_id": "toolu_012skwnrdeAgJHsjxzuhefU6",
-                    "reason": "Blocked by classifier",
-                }),
-                None,
-                r#"{"type":"claude_permission_denied","tool_name":"Bash","tool_use_id":"toolu_012skwnrdeAgJHsjxzuhefU6","reason":"Blocked by classifier","permission_mode":"auto"}"#,
-            ),
-            (
-                json!({
-                    "hook_event_name": "SubagentStart",
-                    "session_id": "session-1",
-                    "agent_id": "ab7e37cd55658e6c6",
-                    "agent_type": "general-purpose",
-                }),
-                Some("ab7e37cd55658e6c6"),
-                r#"{"type":"claude_subagent_start","agent_type":"general-purpose"}"#,
-            ),
-            (
-                json!({
-                    "hook_event_name": "SubagentStart",
-                    "session_id": "session-1",
-                    "agent_id": "a1",
-                    "agent_type": "",
-                }),
-                Some("a1"),
-                r#"{"type":"claude_subagent_start"}"#,
-            ),
-            (
-                json!({
-                    "hook_event_name": "SubagentStop",
-                    "session_id": "session-1",
-                    "permission_mode": "auto",
-                    "agent_id": "ab7e37cd55658e6c6",
-                    "agent_type": "general-purpose",
-                    "stop_hook_active": false,
-                    "agent_transcript_path": "/tmp/subagents/agent-ab7e37cd55658e6c6.jsonl",
-                    "last_assistant_message": "Wrote the file successfully.",
-                    "background_tasks": [],
-                    "session_crons": [],
-                }),
-                Some("ab7e37cd55658e6c6"),
-                r#"{"type":"claude_subagent_stop","agent_type":"general-purpose"}"#,
-            ),
-        ];
-
-        for (payload, expected_agent_id, expected_json) in cases {
-            let fixture = Fixture::new(&[]).await;
-
-            fixture.run(&payload).await;
-
-            assert!(fixture.events().is_empty(), "{:?}", fixture.events());
-            assert_eq!(
-                fixture.raw_observations().await,
-                vec![(
-                    expected_agent_id.map(str::to_string),
-                    expected_json.to_string()
-                )]
-            );
-            assert_eq!(fixture.model_state_row_count().await, 0, "{payload}");
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn claude_observation_lifecycle_event_missing_required_field_appends_nothing() {
-        let cases = [
-            json!({"hook_event_name": "SessionEnd", "session_id": "session-1"}),
-            json!({"hook_event_name": "PreCompact", "session_id": "session-1", "trigger": ""}),
-            json!({"hook_event_name": "PostCompact", "session_id": "session-1"}),
-            json!({"hook_event_name": "PermissionRequest", "session_id": "session-1"}),
-            json!({
-                "hook_event_name": "PermissionDenied",
-                "session_id": "session-1",
-                "tool_name": "Bash",
-                "reason": "Blocked by classifier",
-            }),
-            json!({
-                "hook_event_name": "SubagentStart",
-                "session_id": "session-1",
-                "agent_type": "general-purpose",
-            }),
-            json!({"hook_event_name": "SubagentStop", "session_id": "session-1", "agent_id": " "}),
-        ];
-
-        for payload in cases {
-            let fixture = Fixture::new(&[]).await;
-
-            fixture.run(&payload).await;
-
-            assert_eq!(fixture.events(), [ERROR_EVENT], "{payload}");
-            assert!(fixture.raw_observations().await.is_empty(), "{payload}");
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn claude_observation_bridge_inherited_state_is_not_stored_in_observation() {
-        let fixture = Fixture::new(&[]).await;
-        let project_dir = fixture.dir.path().join("project");
-        std::fs::create_dir_all(&project_dir).expect("project dir");
-        let bridge_record = json!({"type": "bridge-session", "bridgeSessionId": "bridge-1"});
-        let main_transcript = project_dir.join("session-1.jsonl");
-        for transcript in [main_transcript.clone(), project_dir.join("member-1.jsonl")] {
-            std::fs::write(transcript, format!("{bridge_record}\n")).expect("transcript");
-        }
-        let mut member_state = state("", OPUS, ObservationKind::SessionStart, "startup");
-        member_state.session_id = String::from("cc_member-1");
-        member_state.observed_at_ms = 5;
-        fixture
-            .db()
-            .await
-            .upsert_claude_model_state(member_state)
-            .await
-            .expect("seed bridge member state");
-        let mut payload = session_start(None);
-        payload["transcript_path"] = json!(main_transcript.to_string_lossy());
-
-        fixture.run(&payload).await;
-
-        assert!(fixture.events().is_empty(), "{:?}", fixture.events());
-        assert_eq!(
-            fixture.model_state("").await,
-            Some(state(
-                "",
-                OPUS,
-                ObservationKind::SessionStart,
-                "bridge_inherited"
-            ))
-        );
-        assert_eq!(
-            fixture.observations().await,
-            vec![(None, session_start_payload(None))]
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn claude_observation_writes_are_ordered_and_fail_independently() {
-        let cases: [(&[&str], &[&str]); 3] = [
-            (
-                &["agent_observations"],
-                &[AGENT_OBSERVATION_WRITE_FAILED_EVENT],
-            ),
-            (&["claude_model_state"], &[DB_WRITE_FAILED_EVENT]),
-            (
-                &["claude_model_state", "agent_observations"],
-                &[DB_WRITE_FAILED_EVENT, AGENT_OBSERVATION_WRITE_FAILED_EVENT],
-            ),
-        ];
-
-        for (dropped_tables, expected_events) in cases {
-            let fixture = Fixture::new(dropped_tables).await;
-
-            fixture.run(&session_start(Some("claude-opus-5-5"))).await;
-
-            assert_eq!(fixture.events(), expected_events);
-            if !dropped_tables.contains(&"claude_model_state") {
-                assert_eq!(
-                    fixture.model_state("").await,
-                    Some(state("", OPUS, ObservationKind::SessionStart, "startup"))
-                );
-            }
-            if !dropped_tables.contains(&"agent_observations") {
-                assert_eq!(
-                    fixture.observations().await,
-                    vec![(None, session_start_payload(Some(OPUS)))]
-                );
-            }
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn claude_observation_unrecognized_event_does_not_open_database() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let logger = RecordingLogger::default();
-        let mut opened = false;
-
-        let output = run_claude_observation_from_payload_with(
-            dir.path(),
-            &json!({"hook_event_name": "Stop", "session_id": "session-1"}).to_string(),
-            Some(&logger),
-            || Ok(OBSERVED_AT_MS),
-            async |_: &Path, _: &'static str| -> Result<RepositoryAgentTraceDb> {
-                opened = true;
-                anyhow::bail!("database must not open for unrecognized events")
-            },
-        )
-        .await;
-
-        assert_eq!(output, "");
-        assert!(!opened);
-        assert!(logger.0.lock().unwrap().is_empty());
-    }
-}
+#[path = "claude_observation/tests.rs"]
+mod tests;
