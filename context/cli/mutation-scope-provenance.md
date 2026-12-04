@@ -180,7 +180,7 @@ existing provenance row to decide what a `Start` carrying provenance may do:
 
 | stored row | durable scope status | behavior |
 | --- | --- | --- |
-| present | any | register as usual — the insert-once matrix above stays authoritative |
+| present | any | validate the stored `session_id` against the incoming one without re-inserting — the insert-once matrix above stays authoritative |
 | absent | `NeverSeen` | register the incoming provenance |
 | absent | `Active` or terminal | do nothing; provenance stays absent |
 
@@ -226,8 +226,9 @@ itself.
 ## Owning-scope requirement
 
 Like `register_scope`, registration requires its owning row to already exist: the
-`mutation_trace_scopes` row for `scope_id` is checked before any insert, so
-provenance never creates a scope implicitly. Through the `MutationTraceStore`
+insert is guarded by `WHERE EXISTS` on the `mutation_trace_scopes` row for
+`scope_id` inside the same statement, so provenance never creates a scope
+implicitly. Through the `MutationTraceStore`
 write seam, provenance therefore cannot be registered without an existing owning
 `mutation_trace_scopes` row, and a missing scope leaves no orphan row behind.
 That requirement is enforced in the store rather than by a `FOREIGN KEY`, leaving
