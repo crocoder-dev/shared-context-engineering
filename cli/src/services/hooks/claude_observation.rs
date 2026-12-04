@@ -203,7 +203,8 @@ async fn model_state_for(
         | AgentObservationPayload::ClaudePermissionRequest { .. }
         | AgentObservationPayload::ClaudePermissionDenied { .. }
         | AgentObservationPayload::ClaudeSubagentStart { .. }
-        | AgentObservationPayload::ClaudeSubagentStop { .. } => return None,
+        | AgentObservationPayload::ClaudeSubagentStop { .. }
+        | AgentObservationPayload::ClaudeModelUsage(_) => return None,
     };
 
     Some(ClaudeModelStateObservation {

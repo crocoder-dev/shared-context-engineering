@@ -16,6 +16,8 @@
 - `AgentObservationPayload`: internally tagged serde enum (`type` tag, snake_case variant names) stored as JSON in `agent_observations.payload`. Variant names carry the harness. `ClaudeSessionStart { model_id: Option<String>, source }` omits `model_id` when it is absent. `ClaudeModelSwitch { from_model, to_model, source }` carries both models. The lifecycle variants are `ClaudeSessionEnd { reason }`, `ClaudePreCompact { trigger }`, `ClaudePostCompact { trigger }`, `ClaudePermissionRequest { tool_name, permission_mode? }`, `ClaudePermissionDenied { tool_name, tool_use_id, reason, permission_mode? }`, `ClaudeSubagentStart { agent_type? }`, and `ClaudeSubagentStop { agent_type? }`. Optional fields are omitted from the stored JSON when they are absent or empty. `PermissionDenied` keeps `tool_use_id` so a row can link to a part; `PermissionRequest` has no `tool_use_id`. A new observation type is a new variant, not a new table or migration.
 - `AgentObservation`: owned insert payload with `session_id`, nullable `agent_id` (`None` for the main agent), `harness`, non-negative `observed_at_ms`, and `AgentObservationPayload`.
 - `insert_agent_observation()`: plain append-only `INSERT` that generates a UUID v7 `observation_id` at write time. A replayed event appends a new row. No code path updates or deletes `agent_observations` rows.
+- `ClaudeModelUsage(ClaudeModelUsageSnapshot)`: the `claude_model_usage` variant. It stores one usage snapshot of one Claude model invocation. `ClaudeModelUsageSnapshot` holds the required `message_id`, optional `request_id`, `model_id`, and `stop_reason`, the flattened `ClaudeModelUsageCounters`, and optional `iterations` (a list of `ClaudeModelUsageCounters` with no model ID). `ClaudeModelUsageCounters` holds optional `input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `cache_creation_5m_input_tokens`, and `cache_creation_1h_input_tokens`. An absent measurement is omitted from the stored JSON and is never stored as `0`. The payload holds no session, agent, or timestamp.
+- `insert_claude_model_usage_snapshots(Vec<ClaudeModelUsageInsert>)`: idempotent batch insert for usage snapshots. `ClaudeModelUsageInsert` holds `session_id`, nullable `agent_id`, `observed_at_ms`, and the snapshot. Each row gets `observation_id` `claude-usage-<sha256 hex of the serialized payload>` and `harness` `claude`. Statements hold at most 150 rows and use `ON CONFLICT (observation_id) DO NOTHING`. The function returns the number of inserted rows. Every copy of one snapshot stores one row. That row keeps `session_id`, `agent_id`, and `observed_at_ms` from the first successful insert. The insert has no production caller yet. See [Claude usage snapshot selection](#claude-usage-snapshot-selection).
 - `insert_diff_trace()`: domain-specific insert helper using parameterized SQL.
 - `recent_diff_trace_patches(cutoff_time_ms, end_time_ms)`: chronological `diff_traces` read helper for rows in the inclusive window `time_ms >= cutoff_time_ms AND time_ms <= end_time_ms`; parses raw patch text through `parse_patch` and skips malformed rows without failing the query.
 - `CommitTimeCutoff` / `recent_diff_trace_patches_before_commit(lower_time_ms, cutoff)`: the post-commit direct-evidence reader; same row parsing, but restricted to the commit-time cutoff (see [Recent patch reads](#recent-patch-reads)).
@@ -53,6 +55,18 @@ adapter boundary end to end: migration `005` stores scope provenance,
 post-commit reads it for mutation projection, and `agent_traces.trace_json`
 contains the model and canonical session link without adding mutation evidence
 to `diff_traces`.
+
+## Claude usage snapshot selection
+
+One `message_id` can have several stored usage snapshots. Consumers must resolve them with this rule. The rule must not read `observation_id`, timestamps, or row order, and it must not invent, estimate, or sum counters.
+
+- A snapshot is final when it has a `stop_reason`.
+- Snapshot A dominates snapshot B when every measurement present in B is present in A with a value greater than or equal to B's. Measurements are the six top-level counters and, by position, the counters of each `iterations` entry. An `iterations` list present in B must be present in A with the same length.
+- A candidate dominates every other snapshot of the invocation. When a final snapshot exists, only final snapshots are candidates.
+- The authoritative measurement set is the candidates' shared measurement set. Present `request_id`, `model_id`, and `stop_reason` values must agree across candidates.
+- The invocation is conflicted when it has no candidate or when those values disagree. A conflicted invocation contributes no measurements.
+
+The rule exists only as a test helper in `agent_observation_tests.rs`. No production read or aggregation API exists. See [the content-addressed usage snapshot decision](../decisions/2026-12-04-content-addressed-claude-usage-snapshots.md).
 
 ## Non-goals
 

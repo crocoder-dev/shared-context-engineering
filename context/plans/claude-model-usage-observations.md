@@ -108,7 +108,7 @@ performs final validation.
   - Tests prove these cases:
     - A final snapshot wins over an in-progress snapshot that it dominates.
     - An older final snapshot with cache counters and a newer final snapshot without them, which the older one dominates, resolve to the snapshot with cache counters.
-    - If no final snapshot dominates all snapshots, the invocation is conflicted.
+    - When at least one final snapshot exists, the invocation is conflicted if no final snapshot dominates all snapshots.
     - Incomparable final snapshots with `cache_read_input_tokens`/`cache_creation_input_tokens` of 200/100 and 100/200 make the invocation conflicted.
     - Final snapshots with cache read/creation of 100/100 and 200/100 resolve to the 200/100 snapshot.
     - Identical measurement sets with disagreeing `model_id` make the invocation conflicted.
@@ -176,7 +176,7 @@ Persist this field in every plan; this is durable plan state, not chat state:
 
 ## Task stack
 
-- [ ] T01: `Store idempotent Claude model usage snapshots` (status:todo)
+- [x] T01: `Store idempotent Claude model usage snapshots` (status:done)
   - Task ID: T01
   - Scope: In — the `ClaudeModelUsage` variant of `AgentObservationPayload` and its iteration type, with `Option` measurements omitted when absent; the deterministic `claude-usage-<sha256>` observation ID over the whole payload; `RepositoryAgentTraceDb::insert_claude_model_usage_snapshots`, multi-row `INSERT ... ON CONFLICT (observation_id) DO NOTHING` statements in the style of `insert_messages_with`, split below the parameter limit; a `#[cfg(test)]` helper that returns a resolved measurement set or a conflict per `message_id` under the AC5 rule; tests in `agent_observation_tests.rs`, including concurrent inserts from independent handles. Out — transcript parsing, hook wiring, production read APIs, migrations.
   - Dependencies: none
@@ -193,7 +193,13 @@ Persist this field in every plan; this is durable plan state, not chat state:
     - Every row permutation gives the same result, and the helper reads no `observation_id`.
     - Lifecycle observations still get UUID v7 IDs.
   - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_model_usage`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_observation`
-  - Context synchronization: pending
+  - Completed: 2026-12-04
+  - Files changed: `cli/src/services/agent_trace_db/mod.rs`, `cli/src/services/agent_trace_db/repository.rs`, `cli/src/services/agent_trace_db/agent_observation_tests.rs`, `cli/src/services/hooks/claude_observation.rs`, `context/plans/claude-model-usage-observations.md`
+  - Result: Added `AgentObservationPayload::ClaudeModelUsage(ClaudeModelUsageSnapshot)` with `ClaudeModelUsageCounters` (flattened top-level counters and the `iterations` entry type); every measurement is an `Option<u64>` omitted when absent. Usage rows get `observation_id` `claude-usage-<sha256 hex of the serialized payload>`. `RepositoryAgentTraceDb::insert_claude_model_usage_snapshots(Vec<ClaudeModelUsageInsert>)` writes multi-row `INSERT ... ON CONFLICT (observation_id) DO NOTHING` statements of at most 150 rows (900 parameters) through `execute_idempotent_write` and returns the number of inserted rows. The `#[cfg(test)]` resolver `resolve_authoritative_usage` in `agent_observation_tests.rs` implements the AC5 rule over payloads only. Lifecycle observations keep UUID v7 IDs.
+  - Deviations: `claude_observation.rs` received one match arm (`ClaudeModelUsage(_) => return None` in the model-state derivation) so the exhaustive match compiles; no behavior change. The insert function, insert type, and repository method carry `#[allow(dead_code)]` until T03 wires them. `ClaudeModelUsageCounters` carries `#[allow(clippy::struct_field_names)]` because AC1 fixes the `*_tokens` names.
+  - Verify results: `claude_model_usage` — passed (13 tests); `agent_observation` — passed (15 tests); `claude_observation` — passed (8 tests); `clippy --all-targets -D warnings` — passed; `fmt --check` — passed. AC4 `rg` for update/delete of `agent_observations` — no match. AC5 `rg -n 'fn .*authoritative' cli/src` also matches pre-existing, unrelated `open_authoritative_db` functions in `cli/src/services/mutation_trace/runtime/ref_maintenance.rs`; the usage resolver itself is only in `#[cfg(test)]` code. `/validate` needs that check narrowed (for example to `authoritative_usage`).
+  - Context impact: localized to the Agent Trace DB domain — new `ClaudeModelUsage` payload variant, content-hash `observation_id` for usage snapshots, idempotent batch insert, and the test-defined authoritative/conflict rule (`context/sce/agent-trace-db.md`, `context/sce/agent-trace-db-schema.md`, glossary terms).
+  - Context synchronization: synced
 
 - [ ] T02: `Stream Claude usage snapshots from transcripts` (status:todo)
   - Task ID: T02
@@ -214,4 +220,3 @@ Persist this field in every plan; this is durable plan state, not chat state:
 ## Open questions
 
 - The forked-subagent rule (skip assistant records before the first `user` record) rests on one local forked-subagent transcript. If more samples show copied context in another layout, the rule needs revision before T02 lands. A real forked-subagent fixture captured during T02 would settle it.
-- Read literally, "If no final snapshot dominates all snapshots, the invocation is conflicted" also covers an interrupted invocation that has no final snapshot. The Selection bullets and the interrupted-invocation assumption instead resolve that case to its dominating in-progress snapshot. Should the sentence apply only when the invocation has a final snapshot?
