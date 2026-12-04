@@ -1,0 +1,679 @@
+use std::path::{Path, PathBuf};
+
+use anyhow::{anyhow, Context, Result};
+use serde_json::Value;
+
+use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
+use crate::services::agent_trace_db::{
+    AgentObservation, AgentObservationPayload, ClaudeModelStateObservation, ClaudeModelUsageInsert,
+    ObservationKind,
+};
+
+use super::claude_model_resolver::{claude_subagent_transcript_path, claude_subagents_dir};
+use super::claude_transcript::{read_claude_transcript_usage_snapshots, ClaudeTranscriptKind};
+use super::{
+    current_unix_time_ms, normalize_claude_model_id, prefixed_diff_trace_session_id,
+    read_hook_stdin, CLAUDE_TOOL_NAME,
+};
+
+const SESSION_START_EVENT: &str = "SessionStart";
+const POST_MODEL_SWITCH_EVENT: &str = "PostModelSwitch";
+const SESSION_END_EVENT: &str = "SessionEnd";
+const PRE_COMPACT_EVENT: &str = "PreCompact";
+const POST_COMPACT_EVENT: &str = "PostCompact";
+const PERMISSION_REQUEST_EVENT: &str = "PermissionRequest";
+const PERMISSION_DENIED_EVENT: &str = "PermissionDenied";
+const SUBAGENT_START_EVENT: &str = "SubagentStart";
+const SUBAGENT_STOP_EVENT: &str = "SubagentStop";
+const STOP_EVENT: &str = "Stop";
+const STOP_FAILURE_EVENT: &str = "StopFailure";
+const USER_PROMPT_SUBMIT_EVENT: &str = "UserPromptSubmit";
+const ERROR_EVENT: &str = "sce.hooks.claude_observation.error";
+const DB_OPEN_FAILED_EVENT: &str = "sce.hooks.claude_observation.agent_trace_db_open_failed";
+const DB_WRITE_FAILED_EVENT: &str = "sce.hooks.claude_observation.agent_trace_db_write_failed";
+const AGENT_OBSERVATION_WRITE_FAILED_EVENT: &str =
+    "sce.hooks.claude_observation.agent_observation_write_failed";
+const USAGE_CAPTURE_FAILED_EVENT: &str = "sce.hooks.claude_observation.usage_capture_failed";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UsageCapture {
+    MainTranscript,
+    SubagentTranscript,
+    SessionSweep,
+}
+
+pub(super) async fn run_claude_observation_subcommand<
+    L: crate::services::observability::traits::Logger,
+>(
+    repository_root: &Path,
+    logger: Option<&L>,
+) -> String {
+    crate::services::managed_telemetry::trace_export::record_claude_hook_command(
+        crate::services::managed_telemetry::trace_export::ClaudeHookCommand::ClaudeObservation,
+    );
+    let stdin_payload = match read_hook_stdin() {
+        Ok(payload) => payload,
+        Err(error) => {
+            log_fail_open(logger, ERROR_EVENT, &error, None);
+            return String::new();
+        }
+    };
+    crate::services::managed_telemetry::trace_export::record_claude_hook_payload(&stdin_payload);
+
+    run_claude_observation_from_payload(
+        repository_root,
+        &stdin_payload,
+        logger,
+        current_unix_time_ms,
+    )
+    .await
+}
+
+async fn run_claude_observation_from_payload<L: crate::services::observability::traits::Logger, F>(
+    repository_root: &Path,
+    stdin_payload: &str,
+    logger: Option<&L>,
+    observed_at_ms: F,
+) -> String
+where
+    F: FnOnce() -> Result<i64>,
+{
+    run_claude_observation_from_payload_with(
+        repository_root,
+        stdin_payload,
+        logger,
+        observed_at_ms,
+        super::open_agent_trace_db_for_hook_runtime,
+    )
+    .await
+}
+
+async fn run_claude_observation_from_payload_with<
+    L: crate::services::observability::traits::Logger,
+    F,
+    O,
+>(
+    repository_root: &Path,
+    stdin_payload: &str,
+    logger: Option<&L>,
+    observed_at_ms: F,
+    open_db: O,
+) -> String
+where
+    F: FnOnce() -> Result<i64>,
+    O: std::ops::AsyncFnOnce(&Path, &'static str) -> Result<RepositoryAgentTraceDb>,
+{
+    let parsed = serde_json::from_str::<Value>(stdin_payload)
+        .context("Invalid Claude observation payload from STDIN: expected valid JSON.");
+    let session_id = parsed.as_ref().ok().and_then(raw_session_id);
+    let observed_at_ms = match observed_at_ms() {
+        Ok(observed_at_ms) if observed_at_ms >= 0 => observed_at_ms,
+        Ok(observed_at_ms) => {
+            let error = anyhow!(
+                "Invalid Claude observation time: expected a non-negative millisecond value, got {observed_at_ms}."
+            );
+            log_fail_open(logger, ERROR_EVENT, &error, session_id.as_deref());
+            return String::new();
+        }
+        Err(error) => {
+            log_fail_open(logger, ERROR_EVENT, &error, session_id.as_deref());
+            return String::new();
+        }
+    };
+
+    let parsed = match parsed {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            log_fail_open(logger, ERROR_EVENT, &error, None);
+            return String::new();
+        }
+    };
+    let observation = match parse_agent_observation(&parsed, observed_at_ms) {
+        Ok(observation) => observation,
+        Err(error) => {
+            log_fail_open(logger, ERROR_EVENT, &error, session_id.as_deref());
+            return String::new();
+        }
+    };
+    let usage_capture = usage_capture_for(&parsed);
+    let hook_session_id = match (&observation, usage_capture) {
+        (Some(observation), _) => observation.session_id.clone(),
+        (None, Some(_)) => match prefixed_session_id(&parsed) {
+            Ok(hook_session_id) => hook_session_id,
+            Err(error) => {
+                log_fail_open(logger, ERROR_EVENT, &error, None);
+                return String::new();
+            }
+        },
+        (None, None) => return String::new(),
+    };
+
+    let db = match open_db(
+        repository_root,
+        "Failed to open Agent Trace DB for Claude observation persistence.",
+    )
+    .await
+    {
+        Ok(db) => db,
+        Err(error) => {
+            log_fail_open(
+                logger,
+                DB_OPEN_FAILED_EVENT,
+                &error,
+                Some(hook_session_id.as_str()),
+            );
+            return String::new();
+        }
+    };
+
+    if let Some(observation) = observation {
+        append_lifecycle_observation(&db, &parsed, observation, logger, session_id.as_deref())
+            .await;
+    }
+
+    if let Some(usage_capture) = usage_capture {
+        capture_claude_model_usage(
+            &db,
+            &parsed,
+            usage_capture,
+            &hook_session_id,
+            observed_at_ms,
+            logger,
+        )
+        .await;
+    }
+
+    String::new()
+}
+
+async fn append_lifecycle_observation<L: crate::services::observability::traits::Logger>(
+    db: &RepositoryAgentTraceDb,
+    parsed: &Value,
+    observation: AgentObservation,
+    logger: Option<&L>,
+    session_id: Option<&str>,
+) {
+    if let Some(model_state) = model_state_for(db, parsed, &observation).await {
+        if let Err(error) = persist_claude_model_state(db, model_state).await {
+            log_fail_open(logger, DB_WRITE_FAILED_EVENT, &error, session_id);
+        }
+    }
+
+    if let Err(error) = db
+        .insert_agent_observation(observation)
+        .await
+        .context("Failed to append Claude agent observation.")
+    {
+        log_fail_open(
+            logger,
+            AGENT_OBSERVATION_WRITE_FAILED_EVENT,
+            &error,
+            session_id,
+        );
+    }
+}
+
+fn usage_capture_for(parsed: &Value) -> Option<UsageCapture> {
+    match parsed
+        .get("hook_event_name")
+        .and_then(Value::as_str)?
+        .trim()
+    {
+        STOP_EVENT | STOP_FAILURE_EVENT | USER_PROMPT_SUBMIT_EVENT => {
+            Some(UsageCapture::MainTranscript)
+        }
+        SUBAGENT_STOP_EVENT => Some(UsageCapture::SubagentTranscript),
+        SESSION_END_EVENT => Some(UsageCapture::SessionSweep),
+        _ => None,
+    }
+}
+
+async fn capture_claude_model_usage<L: crate::services::observability::traits::Logger>(
+    db: &RepositoryAgentTraceDb,
+    parsed: &Value,
+    usage_capture: UsageCapture,
+    hook_session_id: &str,
+    observed_at_ms: i64,
+    logger: Option<&L>,
+) {
+    let log_failure = |error: &anyhow::Error| {
+        log_fail_open(
+            logger,
+            USAGE_CAPTURE_FAILED_EVENT,
+            error,
+            Some(hook_session_id),
+        );
+    };
+
+    let (transcript_path, kind) = match usage_transcript(parsed, usage_capture, hook_session_id) {
+        Ok(transcript) => transcript,
+        Err(error) => {
+            log_failure(&error);
+            return;
+        }
+    };
+    if let Err(error) =
+        persist_transcript_usage(db, &transcript_path, kind, hook_session_id, observed_at_ms).await
+    {
+        log_failure(&error);
+    }
+
+    if usage_capture != UsageCapture::SessionSweep {
+        return;
+    }
+    let subagent_transcripts = match claude_subagents_dir(&transcript_path, hook_session_id) {
+        Some(subagents_dir) => subagent_transcripts_in(&subagents_dir),
+        None => Err(anyhow!(
+            "Failed to resolve the Claude subagent transcript directory."
+        )),
+    };
+    let subagent_transcripts = match subagent_transcripts {
+        Ok(subagent_transcripts) => subagent_transcripts,
+        Err(error) => {
+            log_failure(&error);
+            return;
+        }
+    };
+    for subagent_transcript in subagent_transcripts {
+        if let Err(error) = persist_transcript_usage(
+            db,
+            &subagent_transcript,
+            ClaudeTranscriptKind::Subagent,
+            hook_session_id,
+            observed_at_ms,
+        )
+        .await
+        {
+            log_failure(&error);
+        }
+    }
+}
+
+async fn persist_transcript_usage(
+    db: &RepositoryAgentTraceDb,
+    transcript_path: &Path,
+    kind: ClaudeTranscriptKind,
+    hook_session_id: &str,
+    observed_at_ms: i64,
+) -> Result<()> {
+    let snapshots = read_claude_transcript_usage_snapshots(transcript_path, kind)
+        .context("Failed to read Claude model usage from transcript.")?;
+    let inserts = snapshots
+        .into_iter()
+        .map(|entry| ClaudeModelUsageInsert {
+            session_id: hook_session_id.to_string(),
+            agent_id: entry.agent_id,
+            observed_at_ms,
+            snapshot: entry.snapshot,
+        })
+        .collect();
+    db.insert_claude_model_usage_snapshots(inserts)
+        .await
+        .context("Failed to append Claude model usage snapshots.")?;
+    Ok(())
+}
+
+fn usage_transcript(
+    parsed: &Value,
+    usage_capture: UsageCapture,
+    hook_session_id: &str,
+) -> Result<(PathBuf, ClaudeTranscriptKind)> {
+    let payload = parsed.as_object().ok_or_else(|| {
+        anyhow!("Invalid Claude observation payload from STDIN: expected a JSON object.")
+    })?;
+    let transcript_path =
+        || required_non_empty_string(payload, "transcript_path").map(PathBuf::from);
+
+    match usage_capture {
+        UsageCapture::MainTranscript | UsageCapture::SessionSweep => {
+            Ok((transcript_path()?, ClaudeTranscriptKind::Main))
+        }
+        UsageCapture::SubagentTranscript => {
+            let subagent_path = if let Some(path) =
+                optional_non_empty_string(payload, "agent_transcript_path")?
+            {
+                PathBuf::from(path)
+            } else {
+                let transcript_path = transcript_path()?;
+                let agent_id = required_non_empty_string(payload, "agent_id")?;
+                claude_subagent_transcript_path(&transcript_path, hook_session_id, &agent_id)
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "Failed to resolve the Claude subagent transcript path for agent '{agent_id}'."
+                        )
+                    })?
+            };
+            Ok((subagent_path, ClaudeTranscriptKind::Subagent))
+        }
+    }
+}
+
+fn subagent_transcripts_in(subagents_dir: &Path) -> Result<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(subagents_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "Failed to list Claude subagent transcripts in '{}'.",
+                    subagents_dir.display()
+                )
+            })
+        }
+    };
+
+    let mut transcripts = Vec::new();
+    for entry in entries {
+        let path = entry
+            .with_context(|| {
+                format!(
+                    "Failed to list Claude subagent transcripts in '{}'.",
+                    subagents_dir.display()
+                )
+            })?
+            .path();
+        let is_agent_transcript =
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name.strip_prefix("agent-")
+                        .and_then(|rest| rest.strip_suffix(".jsonl"))
+                        .is_some_and(|agent_id| !agent_id.is_empty())
+                });
+        if is_agent_transcript {
+            transcripts.push(path);
+        }
+    }
+    transcripts.sort();
+    Ok(transcripts)
+}
+
+fn prefixed_session_id(parsed: &Value) -> Result<String> {
+    let payload = parsed.as_object().ok_or_else(|| {
+        anyhow!("Invalid Claude observation payload from STDIN: expected a JSON object.")
+    })?;
+    Ok(prefixed_diff_trace_session_id(
+        CLAUDE_TOOL_NAME,
+        required_non_empty_string(payload, "session_id")?.as_str(),
+    ))
+}
+
+async fn model_state_for(
+    db: &RepositoryAgentTraceDb,
+    parsed: &Value,
+    observation: &AgentObservation,
+) -> Option<ClaudeModelStateObservation> {
+    let (model_id, observation_kind, source) = match &observation.payload {
+        AgentObservationPayload::ClaudeSessionStart {
+            model_id: Some(model_id),
+            source,
+        } => (
+            model_id.clone(),
+            ObservationKind::SessionStart,
+            source.clone(),
+        ),
+        AgentObservationPayload::ClaudeSessionStart { model_id: None, .. } => {
+            let transcript_path = parsed
+                .get("transcript_path")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|path| !path.is_empty())?;
+            let model_id = newest_bridge_chain_model(db, Path::new(transcript_path)).await?;
+            (
+                model_id,
+                ObservationKind::SessionStart,
+                String::from("bridge_inherited"),
+            )
+        }
+        AgentObservationPayload::ClaudeModelSwitch {
+            to_model, source, ..
+        } => (
+            to_model.clone(),
+            ObservationKind::PostModelSwitch,
+            source.clone(),
+        ),
+        AgentObservationPayload::ClaudeSessionEnd { .. }
+        | AgentObservationPayload::ClaudePreCompact { .. }
+        | AgentObservationPayload::ClaudePostCompact { .. }
+        | AgentObservationPayload::ClaudePermissionRequest { .. }
+        | AgentObservationPayload::ClaudePermissionDenied { .. }
+        | AgentObservationPayload::ClaudeSubagentStart { .. }
+        | AgentObservationPayload::ClaudeSubagentStop { .. }
+        | AgentObservationPayload::ClaudeModelUsage(_) => return None,
+    };
+
+    Some(ClaudeModelStateObservation {
+        session_id: observation.session_id.clone(),
+        agent_id: observation.agent_id.clone().unwrap_or_default(),
+        model_id,
+        observation_kind,
+        source,
+        observed_at_ms: observation.observed_at_ms,
+    })
+}
+
+pub(super) async fn newest_bridge_chain_model(
+    db: &RepositoryAgentTraceDb,
+    transcript_path: &Path,
+) -> Option<String> {
+    let bridge_session_id =
+        super::claude_bridge_session::extract_claude_bridge_session_id(transcript_path)?;
+    let members = super::claude_bridge_session::find_claude_bridge_chain_session_ids(
+        transcript_path,
+        &bridge_session_id,
+    );
+
+    let mut winner: Option<(i64, String, String)> = None;
+    for member in members {
+        let member_session_id = prefixed_diff_trace_session_id(CLAUDE_TOOL_NAME, &member);
+        let Ok(Some(state)) = db
+            .claude_model_state_by_session_and_agent(&member_session_id, "")
+            .await
+        else {
+            continue;
+        };
+
+        let should_replace = match &winner {
+            None => true,
+            Some((best_ms, best_session_id, _)) => {
+                state.observed_at_ms > *best_ms
+                    || (state.observed_at_ms == *best_ms && member_session_id > *best_session_id)
+            }
+        };
+        if should_replace {
+            winner = Some((state.observed_at_ms, member_session_id, state.model_id));
+        }
+    }
+
+    winner.map(|(_, _, model_id)| model_id)
+}
+
+async fn persist_claude_model_state(
+    db: &RepositoryAgentTraceDb,
+    observation: ClaudeModelStateObservation,
+) -> Result<()> {
+    db.upsert_claude_model_state(observation)
+        .await
+        .context("Failed to persist Claude model-state observation.")?;
+    Ok(())
+}
+
+fn parse_agent_observation(
+    parsed: &Value,
+    observed_at_ms: i64,
+) -> Result<Option<AgentObservation>> {
+    let payload = parsed.as_object().ok_or_else(|| {
+        anyhow!("Invalid Claude observation payload from STDIN: expected a JSON object.")
+    })?;
+
+    let event_name = required_non_empty_string(payload, "hook_event_name")?;
+    let observation_payload = match event_name.as_str() {
+        SESSION_START_EVENT => AgentObservationPayload::ClaudeSessionStart {
+            model_id: optional_model_id(payload, "model")?,
+            source: required_non_empty_string(payload, "source")?,
+        },
+        POST_MODEL_SWITCH_EVENT => AgentObservationPayload::ClaudeModelSwitch {
+            from_model: required_model_id(payload, "from_model")?,
+            to_model: required_model_id(payload, "to_model")?,
+            source: required_non_empty_string(payload, "source")?,
+        },
+        SESSION_END_EVENT => AgentObservationPayload::ClaudeSessionEnd {
+            reason: required_non_empty_string(payload, "reason")?,
+        },
+        PRE_COMPACT_EVENT => AgentObservationPayload::ClaudePreCompact {
+            trigger: required_non_empty_string(payload, "trigger")?,
+        },
+        POST_COMPACT_EVENT => AgentObservationPayload::ClaudePostCompact {
+            trigger: required_non_empty_string(payload, "trigger")?,
+        },
+        PERMISSION_REQUEST_EVENT => AgentObservationPayload::ClaudePermissionRequest {
+            tool_name: required_non_empty_string(payload, "tool_name")?,
+            permission_mode: optional_non_empty_string(payload, "permission_mode")?,
+        },
+        PERMISSION_DENIED_EVENT => AgentObservationPayload::ClaudePermissionDenied {
+            tool_name: required_non_empty_string(payload, "tool_name")?,
+            tool_use_id: required_non_empty_string(payload, "tool_use_id")?,
+            reason: required_non_empty_string(payload, "reason")?,
+            permission_mode: optional_non_empty_string(payload, "permission_mode")?,
+        },
+        SUBAGENT_START_EVENT => AgentObservationPayload::ClaudeSubagentStart {
+            agent_type: optional_non_empty_string(payload, "agent_type")?,
+        },
+        SUBAGENT_STOP_EVENT => AgentObservationPayload::ClaudeSubagentStop {
+            agent_type: optional_non_empty_string(payload, "agent_type")?,
+        },
+        _ => return Ok(None),
+    };
+
+    let session_id = prefixed_diff_trace_session_id(
+        CLAUDE_TOOL_NAME,
+        required_non_empty_string(payload, "session_id")?.as_str(),
+    );
+    let agent_id = match observation_payload {
+        AgentObservationPayload::ClaudeSubagentStart { .. }
+        | AgentObservationPayload::ClaudeSubagentStop { .. } => {
+            Some(required_non_empty_string(payload, "agent_id")?)
+        }
+        _ => optional_agent_id(payload)?,
+    };
+
+    Ok(Some(AgentObservation {
+        session_id,
+        agent_id,
+        harness: CLAUDE_TOOL_NAME,
+        observed_at_ms,
+        payload: observation_payload,
+    }))
+}
+
+fn required_model_id(payload: &serde_json::Map<String, Value>, field_name: &str) -> Result<String> {
+    let value = required_non_empty_string(payload, field_name)?;
+    normalize_claude_model_id(&value).ok_or_else(|| {
+        anyhow!(
+            "Invalid Claude observation payload from STDIN: field '{field_name}' must be a non-empty model identifier."
+        )
+    })
+}
+
+fn optional_model_id(
+    payload: &serde_json::Map<String, Value>,
+    field_name: &str,
+) -> Result<Option<String>> {
+    let Some(value) = payload.get(field_name) else {
+        return Ok(None);
+    };
+
+    if value.is_null() {
+        return Ok(None);
+    }
+
+    let value = value.as_str().ok_or_else(|| {
+        anyhow!(
+            "Invalid Claude observation payload from STDIN: field '{field_name}' must be null or a string."
+        )
+    })?;
+    Ok(normalize_claude_model_id(value))
+}
+
+fn optional_non_empty_string(
+    payload: &serde_json::Map<String, Value>,
+    field_name: &str,
+) -> Result<Option<String>> {
+    let Some(value) = payload.get(field_name).filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+
+    let value = value.as_str().ok_or_else(|| {
+        anyhow!(
+            "Invalid Claude observation payload from STDIN: field '{field_name}' must be null or a string."
+        )
+    })?;
+    let value = value.trim();
+    Ok((!value.is_empty()).then(|| value.to_string()))
+}
+
+fn optional_agent_id(payload: &serde_json::Map<String, Value>) -> Result<Option<String>> {
+    let Some(value) = payload.get("agent_id").filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+
+    let value = value.as_str().ok_or_else(|| {
+        anyhow!(
+            "Invalid Claude observation payload from STDIN: field 'agent_id' must be null or a non-empty string."
+        )
+    })?;
+    let value = value.trim();
+    if value.is_empty() {
+        return Err(anyhow!(
+            "Invalid Claude observation payload from STDIN: field 'agent_id' must be non-empty when present."
+        ));
+    }
+    Ok(Some(value.to_string()))
+}
+
+fn required_non_empty_string(
+    payload: &serde_json::Map<String, Value>,
+    field_name: &str,
+) -> Result<String> {
+    let value = payload.get(field_name).ok_or_else(|| {
+        anyhow!(
+            "Invalid Claude observation payload from STDIN: missing required field '{field_name}'."
+        )
+    })?;
+    let value = value.as_str().ok_or_else(|| {
+        anyhow!(
+            "Invalid Claude observation payload from STDIN: field '{field_name}' must be a non-empty string."
+        )
+    })?;
+    let value = value.trim();
+    if value.is_empty() {
+        return Err(anyhow!(
+            "Invalid Claude observation payload from STDIN: field '{field_name}' must be a non-empty string."
+        ));
+    }
+    Ok(value.to_string())
+}
+
+fn raw_session_id(parsed: &Value) -> Option<String> {
+    parsed
+        .get("session_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn log_fail_open<L: crate::services::observability::traits::Logger>(
+    logger: Option<&L>,
+    event_id: &str,
+    error: &anyhow::Error,
+    session_id: Option<&str>,
+) {
+    if let Some(log) = logger {
+        log.error(event_id, &format!("{error:#}"), &[], session_id);
+    }
+}
+
+#[cfg(test)]
+#[path = "claude_observation/tests.rs"]
+mod tests;

@@ -1,0 +1,820 @@
+use super::repository::RepositoryAgentTraceDb;
+use super::{AgentObservation, AgentObservationPayload};
+
+fn observation(
+    agent_id: Option<&str>,
+    observed_at_ms: i64,
+    payload: AgentObservationPayload,
+) -> AgentObservation {
+    AgentObservation {
+        session_id: String::from("cc_session-a"),
+        agent_id: agent_id.map(str::to_string),
+        harness: "claude",
+        observed_at_ms,
+        payload,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_observation_table_round_trips_tagged_json_payloads() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db = RepositoryAgentTraceDb::new_at(dir.path().join("agent-trace.db"))
+        .await
+        .expect("repository database");
+
+    let columns = db
+        .query_map("PRAGMA table_info(agent_observations)", (), |row| {
+            Ok((row.get::<String>(1)?, row.get::<i64>(3)?))
+        })
+        .await
+        .expect("agent_observations table info");
+    let expected_columns = [
+        ("id", 0),
+        ("observation_id", 1),
+        ("session_id", 1),
+        ("agent_id", 0),
+        ("harness", 1),
+        ("observed_at_ms", 1),
+        ("payload", 1),
+    ]
+    .map(|(name, not_null)| (name.to_string(), not_null));
+    assert_eq!(columns, expected_columns);
+    let recorded = db
+        .query_map(
+            "SELECT id FROM __sce_migrations WHERE id = '009_agent_observations'",
+            (),
+            |row| row.get::<String>(0).map_err(Into::into),
+        )
+        .await
+        .expect("migration ledger");
+    assert_eq!(recorded.len(), 1);
+
+    let cases = [
+        (
+            observation(
+                None,
+                10,
+                AgentObservationPayload::ClaudeSessionStart {
+                    model_id: Some(String::from("claude/claude-opus-5-5")),
+                    source: String::from("startup"),
+                },
+            ),
+            r#"{"type":"claude_session_start","model_id":"claude/claude-opus-5-5","source":"startup"}"#,
+        ),
+        (
+            observation(
+                Some("agent-9"),
+                0,
+                AgentObservationPayload::ClaudeSubagentStop { agent_type: None },
+            ),
+            r#"{"type":"claude_subagent_stop"}"#,
+        ),
+    ];
+    for (input, _) in &cases {
+        db.insert_agent_observation(input.clone())
+            .await
+            .expect("insert agent observation");
+    }
+    let negative_time = observation(None, -1, cases[0].0.payload.clone());
+    assert!(db.insert_agent_observation(negative_time).await.is_err());
+
+    let rows = db
+        .query_map(
+            "SELECT observation_id, session_id, agent_id, harness, observed_at_ms, payload FROM agent_observations ORDER BY id ASC",
+            (),
+            |row| {
+                let observation_id: String = row.get(0)?;
+                assert!(uuid::Uuid::parse_str(&observation_id).is_ok());
+                let payload: String = row.get(5)?;
+                let stored = AgentObservation {
+                    session_id: row.get(1)?,
+                    agent_id: row.get(2)?,
+                    harness: "claude",
+                    observed_at_ms: row.get(4)?,
+                    payload: serde_json::from_str(&payload)?,
+                };
+                Ok((observation_id, row.get::<String>(3)?, stored, payload))
+            },
+        )
+        .await
+        .expect("agent_observations rows");
+    assert_eq!(rows.len(), cases.len());
+    for ((_, harness, stored, payload), (expected, expected_json)) in rows.iter().zip(&cases) {
+        assert_eq!(harness, "claude");
+        assert_eq!(stored, expected);
+        assert_eq!(payload, expected_json);
+    }
+}
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+use sha2::{Digest, Sha256};
+
+use super::{ClaudeModelUsageCounters, ClaudeModelUsageInsert, ClaudeModelUsageSnapshot};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum UsageResolution {
+    Authoritative {
+        counters: ClaudeModelUsageCounters,
+        iterations: Option<Vec<ClaudeModelUsageCounters>>,
+    },
+    Conflicted,
+}
+
+fn counters_dominate(a: &ClaudeModelUsageCounters, b: &ClaudeModelUsageCounters) -> bool {
+    let pairs = [
+        (a.input_tokens, b.input_tokens),
+        (a.output_tokens, b.output_tokens),
+        (a.cache_read_input_tokens, b.cache_read_input_tokens),
+        (a.cache_creation_input_tokens, b.cache_creation_input_tokens),
+        (
+            a.cache_creation_5m_input_tokens,
+            b.cache_creation_5m_input_tokens,
+        ),
+        (
+            a.cache_creation_1h_input_tokens,
+            b.cache_creation_1h_input_tokens,
+        ),
+    ];
+    pairs.into_iter().all(|(a, b)| match (a, b) {
+        (_, None) => true,
+        (Some(a), Some(b)) => a >= b,
+        (None, Some(_)) => false,
+    })
+}
+
+fn snapshot_dominates(a: &ClaudeModelUsageSnapshot, b: &ClaudeModelUsageSnapshot) -> bool {
+    let iterations_dominate = match (&a.iterations, &b.iterations) {
+        (_, None) => true,
+        (Some(a), Some(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| counters_dominate(a, b))
+        }
+        (None, Some(_)) => false,
+    };
+    iterations_dominate && counters_dominate(&a.counters, &b.counters)
+}
+
+fn present_values_agree<'a>(values: impl Iterator<Item = Option<&'a String>>) -> bool {
+    let mut present = values.flatten();
+    present
+        .next()
+        .is_none_or(|first| present.all(|value| value == first))
+}
+
+fn resolve_invocation(snapshots: &[&ClaudeModelUsageSnapshot]) -> UsageResolution {
+    let has_final = snapshots.iter().any(|s| s.stop_reason.is_some());
+    let candidates = snapshots
+        .iter()
+        .filter(|candidate| !has_final || candidate.stop_reason.is_some())
+        .filter(|candidate| {
+            snapshots
+                .iter()
+                .all(|other| snapshot_dominates(candidate, other))
+        })
+        .collect::<Vec<_>>();
+    let Some(first) = candidates.first() else {
+        return UsageResolution::Conflicted;
+    };
+    let identities_agree = present_values_agree(candidates.iter().map(|s| s.request_id.as_ref()))
+        && present_values_agree(candidates.iter().map(|s| s.model_id.as_ref()))
+        && present_values_agree(candidates.iter().map(|s| s.stop_reason.as_ref()));
+    if !identities_agree {
+        return UsageResolution::Conflicted;
+    }
+    UsageResolution::Authoritative {
+        counters: first.counters.clone(),
+        iterations: first.iterations.clone(),
+    }
+}
+
+fn resolve_authoritative_usage(
+    snapshots: &[ClaudeModelUsageSnapshot],
+) -> BTreeMap<String, UsageResolution> {
+    let mut by_invocation = BTreeMap::<&str, Vec<&ClaudeModelUsageSnapshot>>::new();
+    for snapshot in snapshots {
+        by_invocation
+            .entry(snapshot.message_id.as_str())
+            .or_default()
+            .push(snapshot);
+    }
+    by_invocation
+        .into_iter()
+        .map(|(message_id, group)| (message_id.to_string(), resolve_invocation(&group)))
+        .collect()
+}
+
+fn permutations<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
+    if items.len() <= 1 {
+        return vec![items.to_vec()];
+    }
+    let mut all = Vec::new();
+    for index in 0..items.len() {
+        let mut rest = items.to_vec();
+        let head = rest.remove(index);
+        for mut tail in permutations(&rest) {
+            tail.insert(0, head.clone());
+            all.push(tail);
+        }
+    }
+    all
+}
+
+fn resolve_every_permutation(snapshots: &[ClaudeModelUsageSnapshot]) -> UsageResolution {
+    let resolutions = permutations(snapshots)
+        .iter()
+        .map(|order| resolve_authoritative_usage(order))
+        .collect::<Vec<_>>();
+    assert!(
+        resolutions.windows(2).all(|pair| pair[0] == pair[1]),
+        "resolution depends on row order: {resolutions:?}"
+    );
+    let mut resolved = resolutions.into_iter().next().expect("one permutation");
+    assert_eq!(resolved.len(), 1, "fixture holds one invocation");
+    resolved.pop_first().expect("one invocation").1
+}
+
+fn counters(input: u64, output: u64) -> ClaudeModelUsageCounters {
+    ClaudeModelUsageCounters {
+        input_tokens: Some(input),
+        output_tokens: Some(output),
+        ..ClaudeModelUsageCounters::default()
+    }
+}
+
+fn with_cache(read: u64, creation: u64) -> ClaudeModelUsageCounters {
+    ClaudeModelUsageCounters {
+        cache_read_input_tokens: Some(read),
+        cache_creation_input_tokens: Some(creation),
+        ..counters(10, 50)
+    }
+}
+
+fn usage(
+    message_id: &str,
+    stop_reason: Option<&str>,
+    counters: ClaudeModelUsageCounters,
+) -> ClaudeModelUsageSnapshot {
+    ClaudeModelUsageSnapshot {
+        message_id: message_id.to_string(),
+        request_id: Some(format!("req_{message_id}")),
+        model_id: Some(String::from("claude/claude-opus-5-5")),
+        stop_reason: stop_reason.map(str::to_string),
+        counters,
+        iterations: None,
+    }
+}
+
+fn authoritative(counters: ClaudeModelUsageCounters) -> UsageResolution {
+    UsageResolution::Authoritative {
+        counters,
+        iterations: None,
+    }
+}
+
+fn usage_insert(
+    session_id: &str,
+    agent_id: Option<&str>,
+    observed_at_ms: i64,
+    snapshot: &ClaudeModelUsageSnapshot,
+) -> ClaudeModelUsageInsert {
+    ClaudeModelUsageInsert {
+        session_id: session_id.to_string(),
+        agent_id: agent_id.map(str::to_string),
+        observed_at_ms,
+        snapshot: snapshot.clone(),
+    }
+}
+
+type StoredRow = (String, String, Option<String>, i64, String);
+
+async fn stored_rows(db: &RepositoryAgentTraceDb) -> Vec<StoredRow> {
+    db.query_map(
+        "SELECT observation_id, session_id, agent_id, observed_at_ms, payload FROM agent_observations ORDER BY id ASC",
+        (),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+    )
+    .await
+    .expect("agent_observations rows")
+}
+
+async fn stored_usage_payloads(db: &RepositoryAgentTraceDb) -> Vec<ClaudeModelUsageSnapshot> {
+    db.query_map("SELECT payload FROM agent_observations", (), |row| {
+        let payload: String = row.get(0)?;
+        Ok(serde_json::from_str::<AgentObservationPayload>(&payload)?)
+    })
+    .await
+    .expect("agent_observations payloads")
+    .into_iter()
+    .filter_map(|payload| match payload {
+        AgentObservationPayload::ClaudeModelUsage(snapshot) => Some(snapshot),
+        _ => None,
+    })
+    .collect()
+}
+
+async fn usage_db(dir: &tempfile::TempDir) -> RepositoryAgentTraceDb {
+    RepositoryAgentTraceDb::new_at(dir.path().join("agent-trace.db"))
+        .await
+        .expect("repository database")
+}
+
+fn expected_usage_id(payload: &str) -> String {
+    let hex = Sha256::digest(payload.as_bytes())
+        .iter()
+        .fold(String::new(), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        });
+    format!("claude-usage-{hex}")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_model_usage_payload_round_trips_with_absent_measurements_omitted() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db = usage_db(&dir).await;
+
+    let full = ClaudeModelUsageSnapshot {
+        message_id: String::from("msg_full"),
+        request_id: Some(String::from("req_1")),
+        model_id: Some(String::from("claude/claude-opus-5-5")),
+        stop_reason: Some(String::from("end_turn")),
+        counters: ClaudeModelUsageCounters {
+            input_tokens: Some(3),
+            output_tokens: Some(420),
+            cache_read_input_tokens: Some(9_000),
+            cache_creation_input_tokens: Some(700),
+            cache_creation_5m_input_tokens: Some(0),
+            cache_creation_1h_input_tokens: Some(700),
+        },
+        iterations: Some(vec![ClaudeModelUsageCounters {
+            input_tokens: Some(3),
+            output_tokens: Some(420),
+            cache_read_input_tokens: Some(9_000),
+            cache_creation_input_tokens: Some(700),
+            cache_creation_5m_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
+        }]),
+    };
+    let minimal = ClaudeModelUsageSnapshot {
+        message_id: String::from("msg_minimal"),
+        request_id: None,
+        model_id: None,
+        stop_reason: None,
+        counters: ClaudeModelUsageCounters::default(),
+        iterations: None,
+    };
+    let empty_iterations = ClaudeModelUsageSnapshot {
+        message_id: String::from("msg_empty_iterations"),
+        iterations: Some(Vec::new()),
+        counters: ClaudeModelUsageCounters {
+            output_tokens: Some(0),
+            ..ClaudeModelUsageCounters::default()
+        },
+        ..minimal.clone()
+    };
+    let cases = [
+        (
+            full,
+            r#"{"type":"claude_model_usage","message_id":"msg_full","request_id":"req_1","model_id":"claude/claude-opus-5-5","stop_reason":"end_turn","input_tokens":3,"output_tokens":420,"cache_read_input_tokens":9000,"cache_creation_input_tokens":700,"cache_creation_5m_input_tokens":0,"cache_creation_1h_input_tokens":700,"iterations":[{"input_tokens":3,"output_tokens":420,"cache_read_input_tokens":9000,"cache_creation_input_tokens":700}]}"#,
+        ),
+        (
+            minimal,
+            r#"{"type":"claude_model_usage","message_id":"msg_minimal"}"#,
+        ),
+        (
+            empty_iterations,
+            r#"{"type":"claude_model_usage","message_id":"msg_empty_iterations","output_tokens":0,"iterations":[]}"#,
+        ),
+    ];
+
+    let inserts = cases
+        .iter()
+        .map(|(snapshot, _)| usage_insert("cc_session-a", None, 10, snapshot))
+        .collect();
+    assert_eq!(
+        db.insert_claude_model_usage_snapshots(inserts)
+            .await
+            .expect("insert usage"),
+        3
+    );
+
+    let rows = stored_rows(&db).await;
+    assert_eq!(rows.len(), cases.len());
+    for ((observation_id, _, _, _, payload), (snapshot, expected_json)) in rows.iter().zip(&cases) {
+        assert_eq!(payload, expected_json);
+        assert_eq!(observation_id, &expected_usage_id(expected_json));
+        assert_eq!(
+            serde_json::from_str::<AgentObservationPayload>(payload).expect("decode payload"),
+            AgentObservationPayload::ClaudeModelUsage(snapshot.clone())
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_model_usage_copies_share_one_row_whichever_is_inserted_first() {
+    let snapshot = usage("msg_copied", Some("end_turn"), with_cache(100, 20));
+    let original = usage_insert("cc_session-original", None, 10, &snapshot);
+    let copy = usage_insert("cc_session-copy", Some("agent-fork"), 99, &snapshot);
+
+    let mut stored = Vec::new();
+    for (first, second) in [
+        (original.clone(), copy.clone()),
+        (copy.clone(), original.clone()),
+    ] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = usage_db(&dir).await;
+        let first_session = first.session_id.clone();
+        let first_agent = first.agent_id.clone();
+        let first_time = first.observed_at_ms;
+
+        assert_eq!(
+            db.insert_claude_model_usage_snapshots(vec![first])
+                .await
+                .expect("first insert"),
+            1
+        );
+        assert_eq!(
+            db.insert_claude_model_usage_snapshots(vec![second])
+                .await
+                .expect("second insert"),
+            0
+        );
+
+        let rows = stored_rows(&db).await;
+        assert_eq!(rows.len(), 1);
+        let (observation_id, session_id, agent_id, observed_at_ms, payload) = &rows[0];
+        assert_eq!(session_id, &first_session);
+        assert_eq!(agent_id, &first_agent);
+        assert_eq!(*observed_at_ms, first_time);
+        stored.push((observation_id.clone(), payload.clone()));
+    }
+    assert_eq!(stored[0], stored[1]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_model_usage_insert_is_idempotent_and_append_only() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db = usage_db(&dir).await;
+
+    db.insert_agent_observation(observation(
+        None,
+        5,
+        AgentObservationPayload::ClaudeSessionEnd {
+            reason: String::from("clear"),
+        },
+    ))
+    .await
+    .expect("insert lifecycle observation");
+
+    let in_progress = usage("msg_progressive", None, counters(10, 3));
+    let streamed = (0..400)
+        .map(|index| {
+            usage(
+                &format!("msg_{index}"),
+                Some("end_turn"),
+                counters(index, 1),
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut batch = vec![usage_insert("cc_session-a", None, 10, &in_progress)];
+    batch.extend(
+        streamed
+            .iter()
+            .map(|snapshot| usage_insert("cc_session-a", None, 10, snapshot)),
+    );
+    batch.push(usage_insert("cc_session-a", None, 10, &streamed[0]));
+
+    assert_eq!(
+        db.insert_claude_model_usage_snapshots(batch.clone())
+            .await
+            .expect("first insert"),
+        401
+    );
+    let before = stored_rows(&db).await;
+    assert_eq!(before.len(), 402);
+
+    assert_eq!(
+        db.insert_claude_model_usage_snapshots(batch)
+            .await
+            .expect("replay"),
+        0
+    );
+    assert_eq!(stored_rows(&db).await, before);
+
+    let final_snapshot = usage("msg_progressive", Some("end_turn"), counters(10, 120));
+    assert_eq!(
+        db.insert_claude_model_usage_snapshots(vec![
+            usage_insert("cc_session-a", None, 20, &in_progress),
+            usage_insert("cc_session-a", None, 20, &final_snapshot),
+        ])
+        .await
+        .expect("new snapshot"),
+        1
+    );
+    let after = stored_rows(&db).await;
+    assert_eq!(after.len(), 403);
+    assert_eq!(&after[..before.len()], &before[..]);
+
+    let lifecycle_id = uuid::Uuid::parse_str(&after[0].0).expect("lifecycle UUID");
+    assert_eq!(lifecycle_id.get_version_num(), 7);
+    assert!(after[1..]
+        .iter()
+        .all(|(id, ..)| id.starts_with("claude-usage-") && uuid::Uuid::parse_str(id).is_err()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_model_usage_concurrent_inserts_store_one_row_per_id() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("agent-trace.db");
+    drop(
+        RepositoryAgentTraceDb::new_at(&path)
+            .await
+            .expect("repository database"),
+    );
+    let snapshots = (0..200)
+        .map(|index| {
+            usage(
+                &format!("msg_{index}"),
+                Some("end_turn"),
+                counters(1, index),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    let writers = (0..4)
+        .map(|writer| {
+            let path = path.clone();
+            let inserts = snapshots
+                .iter()
+                .map(|snapshot| {
+                    usage_insert(&format!("cc_session-{writer}"), None, writer, snapshot)
+                })
+                .collect::<Vec<_>>();
+            tokio::spawn(async move {
+                let db = RepositoryAgentTraceDb::open_for_hooks_without_migrations_at(&path)
+                    .await
+                    .expect("independent handle");
+                db.insert_claude_model_usage_snapshots(inserts)
+                    .await
+                    .expect("concurrent insert")
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut inserted = 0;
+    for writer in writers {
+        inserted += writer.await.expect("writer task");
+    }
+
+    let db = RepositoryAgentTraceDb::open_for_hooks_without_migrations_at(&path)
+        .await
+        .expect("reader handle");
+    let rows = stored_rows(&db).await;
+    assert_eq!(inserted, 200);
+    assert_eq!(rows.len(), 200);
+    let distinct = rows
+        .iter()
+        .map(|(id, ..)| id.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(distinct.len(), 200);
+}
+
+#[test]
+fn claude_model_usage_resolution_by_dominance_and_finality() {
+    let cases = [
+        (
+            vec![
+                usage("msg_1", None, counters(10, 3)),
+                usage("msg_1", Some("end_turn"), counters(10, 120)),
+            ],
+            authoritative(counters(10, 120)),
+        ),
+        (
+            vec![
+                usage("msg_1", None, counters(10, 3)),
+                usage("msg_1", None, counters(10, 7)),
+            ],
+            authoritative(counters(10, 7)),
+        ),
+        (
+            vec![
+                usage("msg_1", None, counters(12, 3)),
+                usage("msg_1", None, counters(10, 7)),
+            ],
+            UsageResolution::Conflicted,
+        ),
+        (
+            vec![
+                usage("msg_1", Some("end_turn"), with_cache(100, 20)),
+                usage("msg_1", Some("end_turn"), counters(10, 50)),
+            ],
+            authoritative(with_cache(100, 20)),
+        ),
+        (
+            vec![
+                usage("msg_1", Some("end_turn"), with_cache(100, 20)),
+                usage("msg_1", Some("end_turn"), counters(10, 60)),
+            ],
+            UsageResolution::Conflicted,
+        ),
+        (
+            vec![
+                usage("msg_1", None, counters(10, 90)),
+                usage("msg_1", Some("end_turn"), counters(10, 50)),
+            ],
+            UsageResolution::Conflicted,
+        ),
+        (
+            vec![
+                usage("msg_1", Some("end_turn"), with_cache(200, 100)),
+                usage("msg_1", Some("end_turn"), with_cache(100, 200)),
+            ],
+            UsageResolution::Conflicted,
+        ),
+        (
+            vec![
+                usage("msg_1", Some("end_turn"), with_cache(100, 100)),
+                usage("msg_1", Some("end_turn"), with_cache(200, 100)),
+                usage("msg_1", None, with_cache(50, 100)),
+            ],
+            authoritative(with_cache(200, 100)),
+        ),
+    ];
+
+    for (snapshots, expected) in cases {
+        assert_eq!(
+            resolve_every_permutation(&snapshots),
+            expected,
+            "{snapshots:?}"
+        );
+    }
+}
+
+#[test]
+fn claude_model_usage_identity_disagreement_among_candidates_is_conflicted() {
+    let opus = usage("msg_1", Some("end_turn"), counters(10, 50));
+    let cases = [
+        (
+            ClaudeModelUsageSnapshot {
+                model_id: Some(String::from("claude/claude-sonnet-5-5")),
+                ..opus.clone()
+            },
+            UsageResolution::Conflicted,
+        ),
+        (
+            ClaudeModelUsageSnapshot {
+                request_id: Some(String::from("req_other")),
+                ..opus.clone()
+            },
+            UsageResolution::Conflicted,
+        ),
+        (
+            ClaudeModelUsageSnapshot {
+                stop_reason: Some(String::from("tool_use")),
+                ..opus.clone()
+            },
+            UsageResolution::Conflicted,
+        ),
+        (
+            ClaudeModelUsageSnapshot {
+                request_id: None,
+                model_id: None,
+                ..opus.clone()
+            },
+            authoritative(counters(10, 50)),
+        ),
+    ];
+
+    for (other, expected) in cases {
+        assert_eq!(
+            resolve_every_permutation(&[opus.clone(), other.clone()]),
+            expected,
+            "{other:?}"
+        );
+    }
+}
+
+#[test]
+fn claude_model_usage_iterations_are_compared_by_position() {
+    let iterations = |values: &[(u64, u64)]| {
+        Some(
+            values
+                .iter()
+                .map(|&(input, output)| counters(input, output))
+                .collect::<Vec<_>>(),
+        )
+    };
+    let with_iterations = |values: &[(u64, u64)]| ClaudeModelUsageSnapshot {
+        iterations: iterations(values),
+        ..usage("msg_1", Some("end_turn"), counters(10, 50))
+    };
+    let cases = [
+        (
+            [
+                usage("msg_1", Some("end_turn"), counters(10, 50)),
+                with_iterations(&[(4, 20), (10, 50)]),
+            ],
+            UsageResolution::Authoritative {
+                counters: counters(10, 50),
+                iterations: iterations(&[(4, 20), (10, 50)]),
+            },
+        ),
+        (
+            [
+                with_iterations(&[(10, 50)]),
+                with_iterations(&[(4, 20), (10, 50)]),
+            ],
+            UsageResolution::Conflicted,
+        ),
+        (
+            [
+                with_iterations(&[(4, 20), (10, 50)]),
+                with_iterations(&[(10, 50), (4, 20)]),
+            ],
+            UsageResolution::Conflicted,
+        ),
+    ];
+
+    for (snapshots, expected) in cases {
+        assert_eq!(
+            resolve_every_permutation(&snapshots),
+            expected,
+            "{snapshots:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_model_usage_resolved_totals_match_hand_computed_fixture() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db = usage_db(&dir).await;
+
+    let streamed = usage("msg_streamed", Some("end_turn"), with_cache(1_000, 200));
+    let progressive_partial = usage("msg_progressive", None, counters(5, 2));
+    let progressive_final = usage("msg_progressive", Some("tool_use"), counters(5, 80));
+    let interrupted = usage("msg_interrupted", None, counters(7, 3));
+    let forked_parent = usage("msg_fork_parent", Some("tool_use"), counters(11, 30));
+    let subagent_own = usage("msg_subagent", Some("end_turn"), counters(13, 40));
+
+    let main = "cc_session-main";
+    let main_transcript = vec![
+        usage_insert(main, None, 10, &streamed),
+        usage_insert(main, None, 10, &streamed),
+        usage_insert(main, None, 10, &streamed),
+        usage_insert(main, None, 10, &progressive_partial),
+        usage_insert(main, None, 10, &progressive_final),
+        usage_insert(main, None, 10, &interrupted),
+        usage_insert(main, None, 10, &forked_parent),
+    ];
+    let subagent_transcript = vec![
+        usage_insert(main, Some("agent-1"), 20, &forked_parent),
+        usage_insert(main, Some("agent-1"), 20, &subagent_own),
+    ];
+    let copied_session = main_transcript
+        .iter()
+        .map(|input| usage_insert("cc_session-copy", None, 30, &input.snapshot))
+        .collect::<Vec<_>>();
+
+    for batch in [main_transcript, subagent_transcript, copied_session] {
+        db.insert_claude_model_usage_snapshots(batch)
+            .await
+            .expect("insert fixture batch");
+    }
+    assert_eq!(stored_rows(&db).await.len(), 6);
+
+    let resolved = resolve_authoritative_usage(&stored_usage_payloads(&db).await);
+    assert_eq!(resolved.len(), 5);
+    let mut totals = ClaudeModelUsageCounters::default();
+    for resolution in resolved.values() {
+        let UsageResolution::Authoritative { counters, .. } = resolution else {
+            panic!("fixture invocation is conflicted: {resolution:?}");
+        };
+        for (total, value) in [
+            (&mut totals.input_tokens, counters.input_tokens),
+            (&mut totals.output_tokens, counters.output_tokens),
+            (
+                &mut totals.cache_read_input_tokens,
+                counters.cache_read_input_tokens,
+            ),
+            (
+                &mut totals.cache_creation_input_tokens,
+                counters.cache_creation_input_tokens,
+            ),
+        ] {
+            if let Some(value) = value {
+                *total = Some(total.unwrap_or(0) + value);
+            }
+        }
+    }
+
+    assert_eq!(
+        totals,
+        ClaudeModelUsageCounters {
+            input_tokens: Some(10 + 5 + 7 + 11 + 13),
+            output_tokens: Some(50 + 80 + 3 + 30 + 40),
+            cache_read_input_tokens: Some(1_000),
+            cache_creation_input_tokens: Some(200),
+            ..ClaudeModelUsageCounters::default()
+        }
+    );
+}

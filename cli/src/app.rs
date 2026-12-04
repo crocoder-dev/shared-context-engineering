@@ -16,7 +16,11 @@ const MIN_WORKER_THREADS: usize = 2;
 const RUNTIME_SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
 const REPEATED_COMMAND_DISPATCH_ERROR: &str =
     "Command lifecycle telemetry attempted to execute command dispatch more than once";
-const CLAUDE_ONLY_HOOK_SUBCOMMANDS: [&str; 2] = ["claude-mutation-scope", "claude-model-state"];
+const CLAUDE_ONLY_HOOK_SUBCOMMANDS: [&str; 3] = [
+    "claude-mutation-scope",
+    "claude-observation",
+    "claude-model-state",
+];
 const SHARED_CLAUDE_HOOK_SUBCOMMANDS: [&str; 2] = ["diff-trace", "conversation-trace"];
 const CLAUDE_HOOK_CALLER_MARKERS: [&str; 2] = ["CLAUDECODE", "CLAUDE_PROJECT_DIR"];
 

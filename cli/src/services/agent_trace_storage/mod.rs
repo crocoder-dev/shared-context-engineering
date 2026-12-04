@@ -695,6 +695,24 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn agent_observations_setup_adds_table_to_pre_009_database() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("agent-trace.db");
+        create_pre_intersection_removal_db(&path).await;
+
+        let (db, _metadata) =
+            open_repository_db_concurrently_safe(&path, PRE_REMOVAL_REPOSITORY_ID)
+                .await
+                .expect("setup open");
+
+        assert!(table_exists(&db, "agent_observations").await);
+        assert!(applied_migration_ids(&db)
+            .await
+            .iter()
+            .any(|id| id == "009_agent_observations"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn agent_trace_storage_maintenance_open_of_missing_db_creates_nothing() {
         let repository = tempfile::tempdir().expect("repository dir");
         let state_root = tempfile::tempdir().expect("state root");

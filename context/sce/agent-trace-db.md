@@ -13,6 +13,11 @@
 - `ObservationKind`: the two persisted lifecycle values `SessionStart` (`session_start`) and `PostModelSwitch` (`post_model_switch`).
 - `upsert_claude_model_state()`: guarded latest-locally-observed register write. Strictly older observations are ignored; equal timestamps prefer `PostModelSwitch`, then use deterministic model/source lexical tie-breaks for same-kind observations, making identical replays no-ops.
 - `claude_model_state_by_session_and_agent()`: exact `(session_id, agent_id)` lookup returning the typed observation or no row; it does not broaden the scope to another agent.
+- `AgentObservationPayload`: internally tagged serde enum (`type` tag, snake_case variant names) stored as JSON in `agent_observations.payload`. Variant names carry the harness. `ClaudeSessionStart { model_id: Option<String>, source }` omits `model_id` when it is absent. `ClaudeModelSwitch { from_model, to_model, source }` carries both models. The lifecycle variants are `ClaudeSessionEnd { reason }`, `ClaudePreCompact { trigger }`, `ClaudePostCompact { trigger }`, `ClaudePermissionRequest { tool_name, permission_mode? }`, `ClaudePermissionDenied { tool_name, tool_use_id, reason, permission_mode? }`, `ClaudeSubagentStart { agent_type? }`, and `ClaudeSubagentStop { agent_type? }`. Optional fields are omitted from the stored JSON when they are absent or empty. `PermissionDenied` keeps `tool_use_id` so a row can link to a part; `PermissionRequest` has no `tool_use_id`. A new observation type is a new variant, not a new table or migration.
+- `AgentObservation`: owned insert payload with `session_id`, nullable `agent_id` (`None` for the main agent), `harness`, non-negative `observed_at_ms`, and `AgentObservationPayload`.
+- `insert_agent_observation()`: plain append-only `INSERT` that generates a UUID v7 `observation_id` at write time. A replayed event appends a new row. No code path updates or deletes `agent_observations` rows.
+- `ClaudeModelUsage(ClaudeModelUsageSnapshot)`: the `claude_model_usage` variant. It stores one usage snapshot of one Claude model invocation. `ClaudeModelUsageSnapshot` holds the required `message_id`, optional `request_id`, `model_id`, and `stop_reason`, the flattened `ClaudeModelUsageCounters`, and optional `iterations` (a list of `ClaudeModelUsageCounters` with no model ID). `ClaudeModelUsageCounters` holds optional `input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `cache_creation_5m_input_tokens`, and `cache_creation_1h_input_tokens`. An absent measurement is omitted from the stored JSON and is never stored as `0`. The payload holds no session, agent, or timestamp.
+- `insert_claude_model_usage_snapshots(Vec<ClaudeModelUsageInsert>)`: idempotent batch insert for usage snapshots. `ClaudeModelUsageInsert` holds `session_id`, nullable `agent_id`, `observed_at_ms`, and the snapshot. Each row gets `observation_id` `claude-usage-<sha256 hex of the serialized payload>` and `harness` `claude`. Statements hold at most 150 rows and use `ON CONFLICT (observation_id) DO NOTHING`. The function returns the number of inserted rows. Every copy of one snapshot stores one row. That row keeps `session_id`, `agent_id`, and `observed_at_ms` from the first successful insert. The insert has no production caller yet. See [Claude usage snapshot selection](#claude-usage-snapshot-selection).
 - `insert_diff_trace()`: domain-specific insert helper using parameterized SQL.
 - `recent_diff_trace_patches(cutoff_time_ms, end_time_ms)`: chronological `diff_traces` read helper for rows in the inclusive window `time_ms >= cutoff_time_ms AND time_ms <= end_time_ms`; parses raw patch text through `parse_patch` and skips malformed rows without failing the query.
 - `CommitTimeCutoff` / `recent_diff_trace_patches_before_commit(lower_time_ms, cutoff)`: the post-commit direct-evidence reader; same row parsing, but restricted to the commit-time cutoff (see [Recent patch reads](#recent-patch-reads)).
@@ -50,6 +55,24 @@ adapter boundary end to end: migration `005` stores scope provenance,
 post-commit reads it for mutation projection, and `agent_traces.trace_json`
 contains the model and canonical session link without adding mutation evidence
 to `diff_traces`.
+
+## Claude usage snapshot selection
+
+One `message_id` can have several stored usage snapshots. Consumers must resolve them with this rule. The rule must not read `observation_id`, timestamps, or row order, and it must not invent, estimate, or sum counters.
+
+- A snapshot is final when it has a `stop_reason`.
+- Snapshot A dominates snapshot B when every measurement present in B is present in A with a value greater than or equal to B's. Measurements are the six top-level counters and, by position, the counters of each `iterations` entry. An `iterations` list present in B must be present in A with the same length.
+- A candidate dominates every other snapshot of the invocation. When a final snapshot exists, only final snapshots are candidates.
+- The authoritative measurement set is the candidates' shared measurement set. Present `request_id`, `model_id`, and `stop_reason` values must agree across candidates.
+- The invocation is conflicted when it has no candidate or when those values disagree. A conflicted invocation contributes no measurements.
+
+The rule exists only as a test helper in `agent_observation_tests.rs`. No production read or aggregation API exists. See [the content-addressed usage snapshot decision](../decisions/2026-12-04-content-addressed-claude-usage-snapshots.md).
+
+Usage snapshots have these known limitations:
+
+- For an invocation with more than one `iterations` entry, `model_id` is the model of the final attempt only. The model of an earlier fallback attempt is unknown.
+- Copied session history is not recognized as a copy. When the original session was captured first, the copy adds no row. Otherwise the copying session owns those snapshots.
+- An interrupted subagent without `SubagentStop` is recorded only when a `SessionEnd` sweep for its session completes. See [agent-trace-hooks-command-routing.md](agent-trace-hooks-command-routing.md).
 
 ## Non-goals
 
@@ -89,12 +112,13 @@ SCE creates one Agent Trace DB per logical Git repository on demand through setu
 - `004_mutation_trace_protocol`, `005_mutation_scope_provenance` (insert-once `mutation_trace_scope_provenance`) and `006_mutation_trace_health_invariant` (rebuilds the worktree/event tables with the `tainted`/`failure_kind` `CHECK`) — mutation-trace tables; see [mutation-trace-store.md](../cli/mutation-trace-store.md) and [mutation-scope-provenance.md](../cli/mutation-scope-provenance.md).
 - `007_commit_patch_id.sql` (migration ID `007_commit_patch_id`) — additive `ALTER TABLE agent_traces ADD COLUMN commit_patch_id TEXT`. Existing rows keep their IDs, URLs, and `trace_json` unchanged and read `commit_patch_id IS NULL`; there is no historical backfill. The column holds an optional Git patch-equivalence fingerprint for the original commit, never a unique commit identity.
 - `008_remove_post_commit_patch_intersections.sql` (migration ID `008_remove_post_commit_patch_intersections`) — `DROP TABLE IF EXISTS post_commit_patch_intersections`. The migration discards historical intersection rows and preserves all other tables, rows, identities, and migration records. See [2026-12-03-do-not-persist-intermediate-direct-evidence-projections.md](../decisions/2026-12-03-do-not-persist-intermediate-direct-evidence-projections.md).
+- `009_agent_observations.sql` (migration ID `009_agent_observations`) — additive append-only `agent_observations` table. Each row stores one typed agent-harness observation. The table is local only: no export reader, `sce sync` stream, or backend reads it, and it has no secondary index.
 
 The former checkout-scoped `AGENT_TRACE_MIGRATIONS` constant and its 15-file `cli/migrations/agent-trace/` chain (`001_create_diff_traces` … `015_add_diff_traces_payload_type`) were removed by the `retire-legacy-agent-trace-db` plan; `build.rs` auto-discovers migration directories, so deleting the directory dropped the constant on regeneration. The repository schema captures the same tables/columns/indexes/triggers that the old incremental chain produced.
 
 ### Migration-003 upgrade note
 
-Repositories created before `003_claude_model_state` must rerun `sce setup` to apply the additive migration. Hook runtimes, including `sce hooks claude-model-state`, never run migrations and instead surface the existing `Run 'sce setup'.` guidance until setup completes.
+Repositories created before `003_claude_model_state` must rerun `sce setup` to apply the additive migration. Hook runtimes, including `sce hooks claude-observation`, never run migrations and instead surface the existing `Run 'sce setup'.` guidance until setup completes.
 
 ### Migration-007 upgrade note
 
@@ -103,6 +127,10 @@ Repositories created before `007_commit_patch_id` must rerun `sce setup`, whose 
 ### Migration-008 upgrade note
 
 Repositories created before `008_remove_post_commit_patch_intersections` must rerun `sce setup` to drop the retired table. Repeated setup is idempotent. Until setup reruns, hook runtimes fail with `Run 'sce setup'.` and do not migrate, and `sce doctor` reports the schema as not ready. Downgrade is not supported: an older CLI binary sees `008_remove_post_commit_patch_intersections` as an unexpected ledger entry and reports the schema as not ready.
+
+### Migration-009 upgrade note
+
+Repositories created before `009_agent_observations` must rerun `sce setup` to create the `agent_observations` table. Repeated setup is idempotent. Until setup reruns, hook runtimes fail with `Run 'sce setup'.` and do not migrate, and `sce doctor` reports the schema as not ready. Downgrade is not supported: an older CLI binary sees `009_agent_observations` as an unexpected ledger entry and reports the schema as not ready.
 
 The shared `TursoDb` runner records applied IDs in the database-local `__sce_migrations` table. Migration SQL is executed with `execute_batch`, so the one-file repository baseline can contain multiple statements while still recording one migration ID.
 
@@ -149,7 +177,7 @@ The active `post-commit` hook flow persists no intermediate direct-evidence proj
 - No `context/tmp` artifact is written for conversation traces.
 - The generated OpenCode agent-trace plugin sends mixed-batch envelopes for conversation traces with `tool_name: "opencode"`: regular `message` and `message.part` events each carry one per-item `type`, while diff-backed `message` events send one envelope containing the synthetic parent message item plus patch part items. Pi sends `tool_name: "pi"` in its message-end and synthetic patch envelopes.
 
-`sce hooks session-model` is no longer a supported command route, generated Claude settings no longer produce `SessionStart` model-attribution events, and the Agent Trace DB adapter no longer exposes a `session_models` API or fresh-schema table. `sce hooks claude-model-state` is the separate Claude-specific lifecycle intake; it writes only the non-exported `claude_model_state` register and does not restore the generic session-model route. See [agent-trace-hooks-command-routing.md](agent-trace-hooks-command-routing.md).
+`sce hooks session-model` is no longer a supported command route, generated Claude settings no longer produce `SessionStart` model-attribution events, and the Agent Trace DB adapter no longer exposes a `session_models` API or fresh-schema table. `sce hooks claude-observation` is the separate Claude-specific lifecycle intake; it writes the non-exported `claude_model_state` register for `SessionStart` and `PostModelSwitch`, appends one `agent_observations` row per recognized event, and does not restore the generic session-model route. See [agent-trace-hooks-command-routing.md](agent-trace-hooks-command-routing.md).
 
 `sce hooks codex`'s `UserPromptSubmit` and `Stop` arms are each a second, independent writer into `messages` and `parts`, calling the shared `insert_conversation_event` atomic primitive (see above) rather than the plain `insert_messages`/`insert_parts` calls — not a Codex-specific adapter, since the primitive itself is schema-agnostic and reusable. They store `cx_`-prefixed session IDs and a deterministic `cx:<turn_id>:user`/`cx:<turn_id>:assistant` message ID rather than a generated UUID. Its `PostToolUse(apply_patch)` arm is likewise a second, independent writer into `diff_traces`, reusing `insert_diff_trace` with `tool_name = "codex"`, `tool_version = NULL`, and `payload_type = "patch"` — not a new adapter, and no schema migration. See [codex-integration-runtime.md](codex-integration-runtime.md).
 

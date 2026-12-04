@@ -462,8 +462,15 @@ mod tests {
         json!({
             "$schema": "https://json.schemastore.org/claude-code-settings.json",
             "hooks": {
-                "SessionStart": [sce_hook_entry("sce hooks claude-model-state")],
-                "PostModelSwitch": [sce_hook_entry("sce hooks claude-model-state")],
+                "SessionStart": [sce_hook_entry("sce hooks claude-observation")],
+                "PostModelSwitch": [sce_hook_entry("sce hooks claude-observation")],
+                "SessionEnd": [sce_hook_entry("sce hooks claude-observation")],
+                "PreCompact": [sce_hook_entry("sce hooks claude-observation")],
+                "PostCompact": [sce_hook_entry("sce hooks claude-observation")],
+                "PermissionRequest": [sce_hook_entry("sce hooks claude-observation")],
+                "PermissionDenied": [sce_hook_entry("sce hooks claude-observation")],
+                "SubagentStart": [sce_hook_entry("sce hooks claude-observation")],
+                "SubagentStop": [sce_hook_entry("sce hooks claude-observation")],
                 "PreToolUse": [sce_hook_entry("sce policy bash")],
                 "PostToolUse": [
                     sce_hook_entry("sce hooks diff-trace"),
@@ -608,14 +615,16 @@ mod tests {
     }
 
     #[test]
-    fn replaces_stale_claude_model_state_commands_without_touching_user_hooks() {
+    fn replaces_stale_claude_model_state_command_with_claude_observation_without_touching_user_hooks(
+    ) {
         let existing = json!({
             "hooks": {
                 "SessionStart": [
                     user_hook_entry(),
-                    sce_hook_entry("sce hooks session-model")
+                    sce_hook_entry("sce hooks claude-model-state")
                 ],
-                "PostModelSwitch": [sce_hook_entry("sce hooks old-model-state")]
+                "PostModelSwitch": [sce_hook_entry("sce hooks claude-model-state")],
+                "PreCompact": [user_hook_entry()]
             }
         });
 
@@ -626,13 +635,21 @@ mod tests {
             merged["hooks"]["SessionStart"].as_array().unwrap(),
             &[
                 user_hook_entry(),
-                sce_hook_entry("sce hooks claude-model-state")
+                sce_hook_entry("sce hooks claude-observation")
             ]
         );
         assert_eq!(
             merged["hooks"]["PostModelSwitch"].as_array().unwrap(),
-            &[sce_hook_entry("sce hooks claude-model-state")]
+            &[sce_hook_entry("sce hooks claude-observation")]
         );
+        assert_eq!(
+            merged["hooks"]["PreCompact"].as_array().unwrap(),
+            &[
+                user_hook_entry(),
+                sce_hook_entry("sce hooks claude-observation")
+            ]
+        );
+        assert!(!merged.to_string().contains("claude-model-state"));
     }
 
     #[test]

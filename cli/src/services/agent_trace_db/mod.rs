@@ -1,5 +1,9 @@
 use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
 use turso::Value as TursoValue;
+use uuid::Uuid;
 
 use crate::services::{
     db::{DbSpec, TursoDb},
@@ -12,6 +16,9 @@ use serde_json::Value;
 pub mod lifecycle;
 
 pub mod repository;
+
+#[cfg(test)]
+mod agent_observation_tests;
 
 #[cfg(test)]
 pub(crate) mod transaction_tests;
@@ -121,6 +128,22 @@ FROM claude_model_state
 WHERE session_id = ?1 AND agent_id = ?2
 LIMIT 1";
 
+pub const INSERT_AGENT_OBSERVATION_SQL: &str = "INSERT INTO agent_observations (
+    observation_id,
+    session_id,
+    agent_id,
+    harness,
+    observed_at_ms,
+    payload
+) VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+
+const AGENT_OBSERVATION_COLUMNS: &str =
+    "observation_id, session_id, agent_id, harness, observed_at_ms, payload";
+const AGENT_OBSERVATION_PARAMS_PER_ROW: usize = 6;
+const CLAUDE_MODEL_USAGE_ROWS_PER_STATEMENT: usize = 150;
+const CLAUDE_MODEL_USAGE_OBSERVATION_ID_PREFIX: &str = "claude-usage-";
+const CLAUDE_HARNESS: &str = "claude";
+
 const CONVERSATION_EVENT_OPERATION_NAME: &str = "insert conversation event";
 const CONVERSATION_EVENT_RETRY_HINT: &str = "retry after the database lock clears; if the issue persists, stop other SCE processes using this database and rerun the command";
 
@@ -166,6 +189,101 @@ pub struct ClaudeModelStateObservation {
     pub observation_kind: ObservationKind,
     pub source: String,
     pub observed_at_ms: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::enum_variant_names)]
+pub enum AgentObservationPayload {
+    ClaudeSessionStart {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_id: Option<String>,
+        source: String,
+    },
+    ClaudeModelSwitch {
+        from_model: String,
+        to_model: String,
+        source: String,
+    },
+    ClaudeSessionEnd {
+        reason: String,
+    },
+    ClaudePreCompact {
+        trigger: String,
+    },
+    ClaudePostCompact {
+        trigger: String,
+    },
+    ClaudePermissionRequest {
+        tool_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permission_mode: Option<String>,
+    },
+    ClaudePermissionDenied {
+        tool_name: String,
+        tool_use_id: String,
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permission_mode: Option<String>,
+    },
+    ClaudeSubagentStart {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_type: Option<String>,
+    },
+    ClaudeSubagentStop {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_type: Option<String>,
+    },
+    ClaudeModelUsage(ClaudeModelUsageSnapshot),
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+pub struct ClaudeModelUsageSnapshot {
+    pub message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
+    #[serde(flatten)]
+    pub counters: ClaudeModelUsageCounters,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iterations: Option<Vec<ClaudeModelUsageCounters>>,
+}
+
+#[derive(Clone, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[allow(clippy::struct_field_names)]
+pub struct ClaudeModelUsageCounters {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_5m_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_1h_input_tokens: Option<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClaudeModelUsageInsert {
+    pub session_id: String,
+    pub agent_id: Option<String>,
+    pub observed_at_ms: i64,
+    pub snapshot: ClaudeModelUsageSnapshot,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AgentObservation {
+    pub session_id: String,
+    pub agent_id: Option<String>,
+    pub harness: &'static str,
+    pub observed_at_ms: i64,
+    pub payload: AgentObservationPayload,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -322,6 +440,83 @@ async fn upsert_claude_model_state_with<M: DbSpec>(
         ),
     )
     .await
+}
+
+async fn insert_agent_observation_with<M: DbSpec>(
+    db: &TursoDb<M>,
+    input: AgentObservation,
+) -> Result<u64> {
+    let payload = serde_json::to_string(&input.payload)
+        .context("failed to serialize agent observation payload")?;
+    db.execute(
+        INSERT_AGENT_OBSERVATION_SQL,
+        (
+            Uuid::now_v7().to_string(),
+            input.session_id,
+            input.agent_id,
+            input.harness,
+            input.observed_at_ms,
+            payload,
+        ),
+    )
+    .await
+}
+
+fn claude_model_usage_observation_row(
+    snapshot: ClaudeModelUsageSnapshot,
+) -> Result<(String, String)> {
+    let payload = serde_json::to_string(&AgentObservationPayload::ClaudeModelUsage(snapshot))
+        .context("failed to serialize Claude model usage payload")?;
+    let observation_id = Sha256::digest(payload.as_bytes()).iter().fold(
+        String::from(CLAUDE_MODEL_USAGE_OBSERVATION_ID_PREFIX),
+        |mut id, byte| {
+            let _ = write!(id, "{byte:02x}");
+            id
+        },
+    );
+    Ok((observation_id, payload))
+}
+
+async fn insert_claude_model_usage_snapshots_with<M: DbSpec>(
+    db: &TursoDb<M>,
+    inputs: Vec<ClaudeModelUsageInsert>,
+) -> Result<u64> {
+    let mut inserted = 0;
+    let mut inputs = inputs.into_iter().peekable();
+
+    while inputs.peek().is_some() {
+        let mut params = Vec::with_capacity(
+            CLAUDE_MODEL_USAGE_ROWS_PER_STATEMENT * AGENT_OBSERVATION_PARAMS_PER_ROW,
+        );
+        let mut rows = Vec::with_capacity(CLAUDE_MODEL_USAGE_ROWS_PER_STATEMENT);
+
+        for (row_index, input) in inputs
+            .by_ref()
+            .take(CLAUDE_MODEL_USAGE_ROWS_PER_STATEMENT)
+            .enumerate()
+        {
+            let (observation_id, payload) = claude_model_usage_observation_row(input.snapshot)?;
+            let param_start = row_index * AGENT_OBSERVATION_PARAMS_PER_ROW + 1;
+            rows.push(numbered_placeholders(
+                param_start,
+                AGENT_OBSERVATION_PARAMS_PER_ROW,
+            ));
+            params.push(TursoValue::Text(observation_id));
+            params.push(TursoValue::Text(input.session_id));
+            params.push(input.agent_id.map_or(TursoValue::Null, TursoValue::Text));
+            params.push(TursoValue::Text(String::from(CLAUDE_HARNESS)));
+            params.push(TursoValue::Integer(input.observed_at_ms));
+            params.push(TursoValue::Text(payload));
+        }
+
+        let sql = format!(
+            "INSERT INTO agent_observations ({AGENT_OBSERVATION_COLUMNS})\nVALUES {}\nON CONFLICT (observation_id) DO NOTHING",
+            rows.join(", ")
+        );
+        inserted += db.execute_idempotent_write(&sql, params).await?;
+    }
+
+    Ok(inserted)
 }
 
 async fn claude_model_state_by_session_and_agent_with<M: DbSpec>(
