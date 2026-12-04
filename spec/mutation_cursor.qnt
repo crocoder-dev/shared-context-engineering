@@ -894,7 +894,6 @@ module mutation_cursor {
 
   action recoverNeeded(worktree: WorktreeId): bool = {
     val state = worktrees.get(worktree)
-    val abandonLiveScopes = state.failureKind != Healthy or externalTaint.contains(worktree)
 
     all {
       worktrees' = worktrees.set(worktree, {
@@ -904,34 +903,12 @@ module mutation_cursor {
         failureKind: Healthy,
         needsRebaseline: false,
       }),
-      scopes' = if (abandonLiveScopes) {
-        SCOPES.mapBy(scopeId => {
-          val oldScope = scopes.get(scopeId)
-          if (
-            oldScope.worktreeId == worktree and
-            isLive(oldScope.status)
-          ) {
-            {
-              status: Abandoned,
-              actorKind: oldScope.actorKind,
-              worktreeId: oldScope.worktreeId,
-            }
-          } else {
-            oldScope
-          }
-        })
-      } else {
-        scopes
-      },
+      scopes' = scopes,
       worktreeTrees' = worktreeTrees,
       externalTaint' = externalTaint.exclude(Set(worktree)),
       processedEvents' = processedEvents,
       scopeStartCount' = scopeStartCount,
-      everTerminal' = if (abandonLiveScopes) {
-        everTerminal.union(liveScopesOn(worktree))
-      } else {
-        everTerminal
-      },
+      everTerminal' = everTerminal,
       attempts' = attempts,
       cursorHistory' = cursorHistory.union(Set({
         worktreeId: worktree,
@@ -1249,6 +1226,11 @@ module mutation_cursor {
     )
   })
 
+  val AbandonedScopesWereExplicitlyAbandoned = SCOPES.forall(scope =>
+    scopes.get(scope).status == Abandoned implies
+      abandonHistory.exists(checkpoint => checkpoint.scope == scope)
+  )
+
   val AbandonHistoryUniquePerWorktreeRevisionScope =
     abandonHistory.forall(left => {
       abandonHistory.forall(right => {
@@ -1472,6 +1454,7 @@ module mutation_cursor {
     ProtocolHistoryHasCurrentState,
     ScopeHistoryUniquePerWorktreeRevision,
     AbandonCreatesRebaselineRequirement,
+    AbandonedScopesWereExplicitlyAbandoned,
     AbandonHistoryUniquePerWorktreeRevisionScope,
     MutationEventsMatchCursorHistory,
     MutationEventsCrossOnlyTrustworthyProtocolStates,
@@ -1675,14 +1658,14 @@ module mutation_cursor {
       .expect(mutationEvents.size() == 0)
       .expect(Safety)
 
-  run testRecoveryInvalidatesActiveScopes =
+  run testSnapshotTaintRecoveryPreservesLiveScopes =
     init
       .then(prepare(Attempt0, Start({ scope: Scope0, event: Event0 })))
       .then(commitAttempt(Attempt0))
       .then(taint(WT0))
       .then(mutate(WT0, Tree1))
       .then(recover(WT0))
-      .expect(scopes.get(Scope0).status == Abandoned)
+      .expect(scopes.get(Scope0).status == Active)
       .expect(worktrees.get(WT0).cursorTree == Tree1)
       .expect(mutationEvents.size() == 0)
       .then(prepare(Attempt1, Start({ scope: Scope1, event: Event1 })))
@@ -1693,7 +1676,7 @@ module mutation_cursor {
       .expect(
         mutationEvents.exists(event =>
           event.afterTree == Tree2 and
-          event.attribution == AiExclusive(Scope1)
+          event.attribution == AiContended
         )
       )
       .expect(Safety)
@@ -1761,7 +1744,7 @@ module mutation_cursor {
       .expect(taintHistory.contains(durableProtocolStateFor(WT0)))
       .expect(Safety)
 
-  run testExternalTaintRecoveryAbandonsScopeAndBaselines =
+  run testExternalTaintRecoveryPreservesScopeAndBaselines =
     init
       .then(prepare(Attempt0, Start({ scope: Scope0, event: Event0 })))
       .then(commitAttempt(Attempt0))
@@ -1776,9 +1759,33 @@ module mutation_cursor {
         checkpoint.observedTree == Tree2 and
         checkpoint.clearedExternalTaint
       ))
-      .expect(scopes.get(Scope0).status == Abandoned)
+      .expect(scopes.get(Scope0).status == Active)
       .expect(mutationEvents.size() == 0)
       .expect(evidenceAttempts.size() == 0)
+      .expect(Safety)
+
+  run testReplayedStartRecoveryKeepsOverlappingScopeContended =
+    init
+      .then(prepare(Attempt0, Start({ scope: Scope0, event: Event0 })))
+      .then(commitAttempt(Attempt0))
+      .then(databaseFailure(WT0))
+      .then(mutate(WT0, Tree1))
+      .then(recover(WT0))
+      .then(prepare(Attempt1, Start({ scope: Scope1, event: Event1 })))
+      .then(commitAttempt(Attempt1))
+      .expect(scopes.get(Scope0).status == Active)
+      .expect(scopes.get(Scope1).status == Active)
+      .expect(mutationEvents.size() == 0)
+      .then(mutate(WT0, Tree2))
+      .then(prepare(Attempt2, Advance({ scope: Scope1, event: Event2 })))
+      .then(commitAttempt(Attempt2))
+      .expect(
+        mutationEvents.exists(event =>
+          event.afterTree == Tree2 and
+          event.activeScopes == Set(Scope0, Scope1) and
+          event.attribution == AiContended
+        )
+      )
       .expect(Safety)
 
   run testStandaloneAbandonmentRequiresRebaseline =
@@ -2213,7 +2220,7 @@ module mutation_cursor {
       .expect(worktrees.get(WT0).revision == 2)
       .expect(scopes.get(Scope0).status == Active)
       .expect(worktrees.get(WT1).cursorTree == Tree2)
-      .expect(scopes.get(Scope3).status == Abandoned)
+      .expect(scopes.get(Scope3).status == Active)
       .expect(Safety)
 
   run testMbtDriverTransportsNonDefaultArguments =

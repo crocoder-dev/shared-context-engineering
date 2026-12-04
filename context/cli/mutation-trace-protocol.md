@@ -72,10 +72,10 @@ source of truth and do not consult `tainted` to decide health:
 - `taint` is a guarded no-op when `failure_kind != Healthy` or the worktree is
   externally tainted.
 - `recover` runs when `failure_kind != Healthy || external_taint ||
-  needs_rebaseline`. It takes the strong path (abandon every live scope on the
-  worktree) when `failure_kind != Healthy || external_taint`, and the weak path
-  (keep live scopes) only when `failure_kind == Healthy`, the worktree is not
-  externally tainted, and `needs_rebaseline` is set.
+  needs_rebaseline`. In every case it rebaselines the cursor and clears the
+  failure state without changing any scope's status: a failed invocation is no
+  evidence that another scope's execution stopped editing, so live scopes stay
+  `Active` until their own `Close` or an explicit `abandon`.
 - The runtime coordinator's recovery admission uses the same predicate (see
   [mutation-trace-runtime-coordinator.md](mutation-trace-runtime-coordinator.md)).
 

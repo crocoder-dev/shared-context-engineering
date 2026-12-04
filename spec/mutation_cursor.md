@@ -39,7 +39,7 @@ Hook replay identity is scoped by `ScopeId` and `EventId` through `EventKey`. Th
 
 A snapshot failure occurs while the database is healthy. `taint(worktree)` therefore records `SnapshotFailure` in the durable worktree state and increments the worktree revision. This invalidates speculative attempts that were already prepared before the failure. It does not quarantine later attempts: once a subsequent snapshot is prepared against the tainted state and the normal freshness checks pass, it may advance the cursor. Because failure states weaken attribution, any evidence emitted while tainted is `IneligibleUnscoped` until recovery.
 
-`failureKind` is the semantic source of truth for snapshot health. `tainted` is a redundant stored bit that `FailureKindMatchesTaint` (and `MutationFailureKindMatchesTaint` for mutation events) proves equal to `failureKind != Healthy`. Every semantic health decision reads `failureKind`: `taint` and `verifyTaint` are guarded on `failureKind != Healthy`, `recover` and `verifyRecover` admit on `failureKind != Healthy or externalTaint or needsRebaseline`, and `recoverNeeded` abandons live scopes exactly when `failureKind != Healthy or externalTaint`. Reads of `tainted` only copy it forward, construct a `MutationEvent`, or state the equality invariants. On every reachable state the two readings agree, so this choice changes no reachable behavior; it fixes which field the implementation must trust when the stored pair could disagree.
+`failureKind` is the semantic source of truth for snapshot health. `tainted` is a redundant stored bit that `FailureKindMatchesTaint` (and `MutationFailureKindMatchesTaint` for mutation events) proves equal to `failureKind != Healthy`. Every semantic health decision reads `failureKind`: `taint` and `verifyTaint` are guarded on `failureKind != Healthy`, and `recover` and `verifyRecover` admit on `failureKind != Healthy or externalTaint or needsRebaseline`. Reads of `tainted` only copy it forward, construct a `MutationEvent`, or state the equality invariants. On every reachable state the two readings agree, so this choice changes no reachable behavior; it fixes which field the implementation must trust when the stored pair could disagree.
 
 Database unavailability is different. `databaseFailure(worktree)` changes only:
 
@@ -75,37 +75,23 @@ durable DB protocol state remains unchanged
 externalTaint contains the worktree
 ```
 
-While externally tainted, normal attempts cannot commit evidence. Recovery represents the next successful SCE invocation. The same recovery action also handles a healthy worktree marked `needsRebaseline`; in that case it preserves surviving active scopes because only the skipped interval is ambiguous:
+While externally tainted, normal attempts cannot commit evidence. Recovery represents the next successful SCE invocation. One recovery action handles snapshot failure (`failureKind != Healthy`), external taint, and a healthy worktree marked `needsRebaseline` identically:
 
 ```text
-observe current worktree
-    ↓
-establish current tree as the new cursor baseline
-    ↓
-produce no evidence for the skipped interval
-    ↓
-clear needsRebaseline
-```
-
-For external taint or snapshot failure (`failureKind != Healthy`), recovery retains the stronger existing behavior of abandoning active scopes. Weak recovery, which preserves live scopes, applies only when `failureKind == Healthy`, the worktree is not externally tainted, and `needsRebaseline` is set. The recovery path is:
-
-```text
-observe taint or externalTaint
+observe taint, externalTaint, or needsRebaseline
     ↓
 snapshot current worktree
     ↓
 establish current tree as the new cursor baseline
     ↓
-produce no evidence for the recovery baseline
-    ↓
-abandon every active scope on the worktree
+produce no evidence for the skipped interval
     ↓
 commit recovery to DB
     ↓
-clear the taint/failure state and externalTaint
+clear the taint/failure state, needsRebaseline, and externalTaint
 ```
 
-Taint or external-taint recovery abandons active scopes because no trustworthy normal close boundary was observed. Healthy `needsRebaseline` recovery instead preserves surviving active scopes: only the ambiguous skipped interval is discarded, and those scopes may resume attribution after the new baseline. No filesystem details, SQLite/Turso internals, retries, or OS crash timing are modeled.
+Recovery never changes scope status; every active scope survives it. Only the skipped cursor interval is ambiguous, and discarding it is what removes the risk. A failed or killed invocation is not evidence that any other scope's execution has ended. An overlapping agent may still be editing the worktree, so abandoning its scope would make the next started scope look exclusive for edits it did not make (`testReplayedStartRecoveryKeepsOverlappingScopeContended`). A scope therefore leaves `Active` only at its own `Close` or through an explicit `abandon` backed by positive staleness evidence (`AbandonedScopesWereExplicitlyAbandoned`). A scope whose execution really died during the failure stays `Active` until that happens. That errs toward `AiContended` or `IneligibleUnscoped`, never toward a false `AiExclusive`. No filesystem details, SQLite/Turso internals, retries, or OS crash timing are modeled.
 
 ## Scope lifecycle
 
@@ -160,7 +146,7 @@ The model includes safety properties covering:
 - database failure not mutating durable protocol state;
 - external taint not strengthening attribution;
 - recovery baseline before clearing external taint;
-- recovery abandoning active scopes;
+- recovery preserving active scopes, so a scope is `Abandoned` only through explicit abandonment;
 - closed and abandoned terminality;
 - same-actor and different-actor contention;
 - `AiExclusive` requiring exactly one active scope;
@@ -171,7 +157,7 @@ The model includes safety properties covering:
 - a `Close` from `NeverSeen` never receiving positive attribution (`CloseFromNeverSeenNeverGetsPositiveAttribution`, checked against the verification-only `closeFromNeverSeenHistory` keyed by worktree and revision; `AttributionMatchesObservedScopes` requires `IneligibleUnscoped` for those events before any active-scope check);
 - CAS/replay safety and cursor/evidence consistency.
 
-Deterministic runs cover database-unavailable state preservation, external-taint recovery, abandoned-scope non-reactivation, same-actor and different-actor contention, an unconfirmed Codex, OpenCode, or Pi scope blocking cross-harness contention, a `Flush` never confirming a Codex, OpenCode, or Pi scope, a Codex, OpenCode, or Pi `Close` confirming both exclusive and contended attribution, a second live confirmation-required scope suppressing a confirming `Close` (including a mixed OpenCode + Codex pair, and a mixed Pi + Codex pair), a terminal Codex scope not suppressing later attribution, and a `Close` of a never-started Codex scope over a tree change while a Claude scope is active yielding `IneligibleUnscoped` rather than `AiExclusive` of the Claude scope, with the closed scope ending `Closed` and the cursor advancing (`testCloseFromNeverSeenNeverGetsPositiveAttribution`).
+Deterministic runs cover database-unavailable state preservation, external-taint and snapshot-taint recovery preserving live scopes, a replayed `Start` whose inherited-taint recovery keeps an overlapping scope `AiContended`, abandoned-scope non-reactivation, same-actor and different-actor contention, an unconfirmed Codex, OpenCode, or Pi scope blocking cross-harness contention, a `Flush` never confirming a Codex, OpenCode, or Pi scope, a Codex, OpenCode, or Pi `Close` confirming both exclusive and contended attribution, a second live confirmation-required scope suppressing a confirming `Close` (including a mixed OpenCode + Codex pair, and a mixed Pi + Codex pair), a terminal Codex scope not suppressing later attribution, and a `Close` of a never-started Codex scope over a tree change while a Claude scope is active yielding `IneligibleUnscoped` rather than `AiExclusive` of the Claude scope, with the closed scope ending `Closed` and the cursor advancing (`testCloseFromNeverSeenNeverGetsPositiveAttribution`).
 
 ## Implementation refinement
 
