@@ -115,28 +115,29 @@ constant, not a second one). A competitor that closed the scope meanwhile
 therefore settles as `AlreadyTerminal`, never as a second abandonment
 overwriting it.
 
-## Why a missing or `NeverSeen` target forces strong recovery
+## Why a missing or `NeverSeen` target forces recovery
 
 `MissingScope` and `NeverSeenScope` leave the external-taint marker armed, so
-the next `coordinate()` performs *inherited-taint* recovery — and
-`protocol::recover` abandons **every** live scope on a worktree recovering from
-external taint, not only the one named here.
+the next `coordinate()` performs *inherited-taint* recovery. That recovery
+rebaselines the cursor to the observed tree and emits no evidence for the
+unobserved interval, on behalf of every scope on the worktree.
 
 That is deliberate. A missing row means the scope's `Start` never committed
 while its execution may well have run and edited files; a `NeverSeen` row means
 the identity exists but no accepted `Start` was ever observed. Neither proves
 the execution mutated nothing, and the runtime cannot bound what happened inside
-that interval, so it cannot let any scope keep an exclusivity claim spanning it.
+that interval, so no scope may keep an exclusivity claim spanning it.
 
-The cost is a false negative: legitimately live scopes on the same worktree can
-be abandoned by a recovery they did nothing to cause, and their in-flight
-evidence is discarded. That is accepted because the alternative is a false
-positive — attributing an interval exclusively to a scope while an unobserved
-execution may have been mutating the same worktree. **Attribution safety
-outranks preserving potentially valid evidence.**
-
-This does not contradict the normal `Abandoned` outcome: that one sets only
-`needs_rebaseline`, whose recovery preserves live scopes by design.
+Recovery does **not** abandon the other live scopes. A failed or unobserved
+invocation is no evidence that any other execution has stopped editing the
+worktree. Abandoning a scope whose agent is still running would make the next
+started scope look `AiExclusive` for edits it did not make, which is exactly
+the false positive this path exists to prevent. Live scopes stay `Active` and
+keep contending until their own `Close` or an explicit abandonment
+([`spec/mutation_cursor.md`](../../spec/mutation_cursor.md),
+`AbandonedScopesWereExplicitlyAbandoned`). The cost of a missing or `NeverSeen`
+target is therefore only the discarded interval: in-flight evidence for every
+scope on the worktree up to the recovery baseline.
 
 ## Fence completion semantics
 
@@ -201,7 +202,7 @@ covering what a single-module test with no real Git cannot:
   `mutation_trace_events` row at any revision.
 - **An unrelated live scope survives it.** With B legitimately `Active` across
   `abandon_scope(A)`, B is still `Active` after its next `Advance` — the
-  `needs_rebaseline` recovery preserves live scopes, unlike the external-taint
+  `needs_rebaseline` recovery preserves live scopes, as does the external-taint
   recovery a `RecoveryRequired` outcome forces (above).
 - **Wrong checkout.** Abandoning worktree A's scope through worktree B's
   checkout is `WorktreeIdentityMismatch`; neither worktree's revision moves and

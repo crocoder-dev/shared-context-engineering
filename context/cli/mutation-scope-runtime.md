@@ -163,14 +163,14 @@ error that carries an already-settled outcome: the durable transition **did**
 succeed and only the trailing marker clear failed. Read `completed` rather than
 retrying the abandonment.
 
-## D1: a missing or `NeverSeen` target forces conservative strong recovery
+## D1: a missing or `NeverSeen` target forces conservative recovery
 
 `abandon_scope()` on a `ScopeId` with no durable row (`MissingScope`), or one
 whose row is still `NeverSeen` (`NeverSeenScope`), returns `RecoveryRequired` and
 **leaves the external-taint marker armed**. The next `coordinate()` on that
-worktree therefore performs *inherited-taint* recovery — and `protocol::recover`
-abandons **every** live scope on a worktree recovering from external taint, not
-only the scope the adapter named.
+worktree therefore performs *inherited-taint* recovery: the cursor is
+rebaselined and the whole unobserved interval is discarded for every scope on
+the worktree, not only the scope the adapter named.
 
 ```text
 execution lifecycle not durably observed
@@ -187,13 +187,18 @@ well have run and edited files; a `NeverSeen` row means the identity exists but
 no accepted `Start` was ever observed for it. Neither proves the execution
 mutated nothing, and the runtime cannot bound what happened inside that interval.
 
-**The tradeoff, stated plainly:** this is a false-negative cost. Legitimately
-live scopes on the same worktree can be abandoned by a recovery they did nothing
-to cause, and the evidence for their in-flight intervals is discarded. That cost
-is accepted because the alternative is a false positive — attributing an interval
-exclusively to a scope while an unobserved execution may have been mutating the
-same worktree. **Attribution safety outranks preserving potentially valid
-evidence.**
+**The tradeoff, stated plainly:** this is a false-negative cost. The evidence
+for other live scopes' in-flight intervals is discarded by a recovery they did
+nothing to cause. That cost is accepted because the alternative is a false
+positive: attributing an interval exclusively to a scope while an unobserved
+execution may have been mutating the same worktree. **Attribution safety
+outranks preserving potentially valid evidence.**
+
+Recovery never abandons those live scopes, though. A failed invocation is no
+evidence that another execution has stopped editing, and abandoning a
+still-running scope would hand its later edits to the next started scope as
+`AiExclusive`. Live scopes stay `Active`, so overlapping work stays
+`AiContended`, until their own `Close` or an explicit abandonment.
 
 This is why an adapter must not call `abandon_scope()` speculatively on
 `ScopeId`s it cannot vouch for: the cost of a wrong guess is paid by other,

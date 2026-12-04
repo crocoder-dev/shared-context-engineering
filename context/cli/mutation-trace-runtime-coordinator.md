@@ -277,7 +277,7 @@ attributes to the scope it is about to close; two live scopes yield
 OpenCode) remains at the boundary, regardless of matching or differing
 `ActorKind`; a CAS conflict
 reloads and recomputes without a second capture or pin; `needs_rebaseline`
-recovery preserves live scopes while taint recovery abandons them; and the
+recovery and taint recovery both preserve live scopes; and the
 taint-retry loop taints an existing worktree, survives a losing CAS before
 committing on retry, reports `persisted_taint: false` once exhausted, makes
 no write when no worktree row exists yet, and still finds and taints a

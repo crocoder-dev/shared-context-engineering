@@ -139,7 +139,7 @@ invocation-local `external_taint_pending` flag. While that flag is set, each
 freshly loaded projection is overlaid with `protocol::database_failure` before
 the recovery check, so `protocol::recover` performs exactly one conservative
 recovery against the single already-captured snapshot — cursor rebaselined to
-the observed tree, revision advanced once, live scopes abandoned, no
+the observed tree, revision advanced once, live scopes kept `Active`, no
 `MutationEvent` for the fenced interval — and the triggering boundary is then
 processed against the recovered state. A worktree with no durable row yet is
 baselined against the observed tree first, then recovered the same way.
@@ -172,10 +172,10 @@ overlay until it applies, and the flag clearing so a post-recovery boundary-CAS
 retry does not recover again.
 `a_failure_after_recovery_before_boundary_commit_leaves_marker_and_forces_later_recovery`
 uses the `after_recovery` seam to prove the recovery-committed / boundary-failed
-window: the recovery is durable (cursor rebaselined, scope abandoned, revision
+window: the recovery is durable (cursor rebaselined, scope still `Active`, revision
 advanced), the triggering boundary is unprocessed with no `MutationEvent`, the
 on-disk marker survives, and a later `coordinate()` inherits it and recovers
-conservatively again without resurrecting the abandoned scope.
+conservatively again while the scope stays `Active`.
 The former `runtime/tests.rs` test
 `a_marker_clear_failure_after_a_durable_boundary_keeps_the_marker_for_a_later_recovery`
 proves an attributable `Advance` commits durably, the returned

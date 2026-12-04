@@ -1649,7 +1649,7 @@ fn abandon_is_a_no_op_when_the_scopes_worktree_has_no_durable_state() {
 }
 
 #[test]
-fn recover_from_snapshot_taint_abandons_live_scopes_and_rebaselines_cursor() {
+fn recover_from_snapshot_taint_preserves_live_scopes_and_rebaselines_cursor() {
     let mut state = ProtocolState::default();
     state.worktrees.insert(
         worktree("wt0"),
@@ -1691,12 +1691,8 @@ fn recover_from_snapshot_taint_abandons_live_scopes_and_rebaselines_cursor() {
     );
 
     assert_eq!(
-        next.scopes.get(&scope("scope0")).unwrap().status,
-        ScopeStatus::Abandoned
-    );
-    assert_eq!(
-        next.scopes.get(&scope("scope0")).unwrap().worktree_id,
-        worktree("wt0")
+        next.scopes.get(&scope("scope0")),
+        state.scopes.get(&scope("scope0"))
     );
     assert_eq!(
         next.scopes.get(&scope("scope1")),
@@ -1714,7 +1710,7 @@ fn recover_from_snapshot_taint_abandons_live_scopes_and_rebaselines_cursor() {
 }
 
 #[test]
-fn recover_from_external_taint_abandons_live_scopes_and_clears_external_taint() {
+fn recover_from_external_taint_preserves_live_scopes_and_clears_external_taint() {
     let mut state = ProtocolState::default();
     state
         .worktrees
@@ -1735,14 +1731,11 @@ fn recover_from_external_taint_abandons_live_scopes_and_clears_external_taint() 
     assert!(!recovered.needs_rebaseline);
 
     assert!(!next.external_taint.contains(&worktree("wt0")));
-    assert_eq!(
-        next.scopes.get(&scope("scope0")).unwrap().status,
-        ScopeStatus::Abandoned
-    );
+    assert_eq!(next.scopes, state.scopes);
 }
 
 #[test]
-fn a_tainted_live_pi_scope_is_abandoned_by_recover_and_a_fresh_pi_scope_can_still_confirm() {
+fn a_tainted_live_pi_scope_survives_recover_and_keeps_suppressing_a_fresh_pi_close() {
     let mut state = ProtocolState::default();
     state
         .worktrees
@@ -1761,9 +1754,12 @@ fn a_tainted_live_pi_scope_is_abandoned_by_recover_and_a_fresh_pi_scope_can_stil
 
     assert_eq!(
         recovered.scopes.get(&scope("pi-a")).unwrap().status,
-        ScopeStatus::Abandoned
+        ScopeStatus::Active
     );
-    assert!(live_scopes_on(&recovered, &worktree("wt0")).is_empty());
+    assert_eq!(
+        live_scopes_on(&recovered, &worktree("wt0")),
+        BTreeSet::from([scope("pi-a")])
+    );
 
     let recovered_worktree = recovered.worktrees.get(&worktree("wt0")).unwrap();
     assert_eq!(recovered_worktree.cursor_tree, tree("tree1"));
@@ -1812,8 +1808,15 @@ fn a_tainted_live_pi_scope_is_abandoned_by_recover_and_a_fresh_pi_scope_can_stil
         tree("tree2"),
     );
 
-    assert_eq!(closed.active_scopes, BTreeSet::from([scope("pi-b")]));
-    assert_eq!(closed.attribution, Attribution::AiExclusive(scope("pi-b")));
+    assert_eq!(
+        closed.active_scopes,
+        BTreeSet::from([scope("pi-a"), scope("pi-b")])
+    );
+    assert_eq!(
+        closed.attribution,
+        Attribution::IneligibleUnscoped,
+        "the surviving unconfirmed Pi scope may still be mutating the worktree"
+    );
 }
 
 #[test]
@@ -1851,7 +1854,7 @@ fn recover_with_only_needs_rebaseline_preserves_live_scopes() {
 }
 
 #[test]
-fn recover_reads_health_from_failure_kind_and_takes_the_strong_path_when_tainted_disagrees() {
+fn recover_reads_health_from_failure_kind_when_tainted_disagrees_and_preserves_live_scopes() {
     let mut state = ProtocolState::default();
     state.worktrees.insert(
         worktree("wt0"),
@@ -1860,7 +1863,7 @@ fn recover_reads_health_from_failure_kind_and_takes_the_strong_path_when_tainted
             revision: 5,
             tainted: false,
             failure_kind: FailureKind::SnapshotFailure,
-            needs_rebaseline: true,
+            needs_rebaseline: false,
         },
     );
     state.scopes.insert(
@@ -1878,7 +1881,7 @@ fn recover_reads_health_from_failure_kind_and_takes_the_strong_path_when_tainted
     assert!(!recovered.needs_rebaseline);
     assert_eq!(
         next.scopes.get(&scope("scope0")).unwrap().status,
-        ScopeStatus::Abandoned
+        ScopeStatus::Active
     );
 }
 
@@ -2012,7 +2015,7 @@ fn attribution_transitions_from_contended_to_exclusive_across_a_close_boundary()
 }
 
 #[test]
-fn taint_then_recover_abandons_live_scopes_and_rebaselines_cursor() {
+fn taint_then_recover_preserves_live_scopes_and_rebaselines_cursor() {
     let mut state = ProtocolState::default();
     state
         .worktrees
@@ -2037,7 +2040,7 @@ fn taint_then_recover_abandons_live_scopes_and_rebaselines_cursor() {
     assert!(!recovered_worktree.needs_rebaseline);
     assert_eq!(
         recovered.scopes.get(&scope("scope0")).unwrap().status,
-        ScopeStatus::Abandoned
+        ScopeStatus::Active
     );
 }
 
