@@ -11,17 +11,19 @@ transcript with bounded memory and appends usage snapshots on `Stop`,
 `StopFailure`, `SubagentStop`, `SessionEnd`, and `UserPromptSubmit`.
 
 Insertion is idempotent without transcript cursors or new state. The
-`observation_id` of a usage snapshot is a deterministic hash of the snapshot's
-invocation identity and measurements. It excludes the session, the agent, the
-transcript timestamp, and the hook time. A multi-row
+`observation_id` of a usage snapshot is a deterministic hash of the whole stored
+payload. The payload holds no session, agent, transcript timestamp, or hook
+time, so every copy of one snapshot has the same ID and the same stored content,
+whichever copy is inserted first. A multi-row
 `INSERT ... ON CONFLICT (observation_id) DO NOTHING` against the existing
 `UNIQUE` constraint ignores every snapshot already stored. The hash is only a
 deduplication key. It never selects a snapshot. The table stays append-only. A
-different snapshot of the same invocation is a new row. Each snapshot stores the
-transcript timestamp and its completeness, so a later consumer can select the
-authoritative snapshot per invocation. This plan adds no production read or
-aggregation API; tests prove the selection semantics, and ClickHouse implements
-the aggregation later. This extends `context/plans/agent-observations.md` and
+different snapshot of the same invocation is a new row. The authoritative
+snapshot of an invocation is defined by finality and measurement dominance, not
+by timestamps or row order. An invocation whose snapshots conflict has no
+authoritative snapshot. This plan adds no production read or aggregation API;
+tests prove the selection semantics, and ClickHouse implements the aggregation
+later. This extends `context/plans/agent-observations.md` and
 `context/plans/claude-lifecycle-observations.md`. It needs no migration.
 
 ### Transcript evidence (inspected 2026-12-04)
@@ -38,6 +40,11 @@ architecture of that plan is not reused.
   and the usage. A record written before the stream finishes has
   `message.stop_reason: null` and a smaller `output_tokens`. 12 invocations had
   only such records, for example `output_tokens: 3`, which is an interrupted call.
+  No local invocation had records with different usage. Every record of every
+  invocation carried the same set of usage fields. In the local data, two
+  snapshots of one invocation were therefore never observed together. A
+  conflict between snapshots is not expected, and the selection rule treats it
+  as unresolved instead of guessing.
 - **Usage fields.** `usage` holds `input_tokens`, `output_tokens`,
   `cache_read_input_tokens`, `cache_creation_input_tokens`, an optional
   `cache_creation` object with `ephemeral_5m_input_tokens` and
@@ -60,8 +67,9 @@ architecture of that plan is not reused.
   with a `user` record.
 - **Copied session history.** A session started from another session's history
   copied that history into a new transcript. Each copied record kept its `uuid`,
-  `timestamp`, `message`, and `requestId`; only `sessionId` changed. The copy
-  holds no fork marker or origin field. Recovering the original owner would
+  `timestamp`, `message`, and `requestId`; only `sessionId` changed. The
+  forked-subagent copy also kept the original `timestamp` and `message`. The
+  session copy holds no fork marker or origin field. Recovering the original owner would
   require searching sibling transcripts for the same record `uuid`.
 - **Ownership otherwise.** Subagent invocations live only in the subagent
   transcript. No `message.id` appeared in more than one transcript except in the
@@ -80,17 +88,34 @@ How this plan is proven complete. Each criterion is observable and names the
 check that proves it. `/validate` runs these checks; no task in the stack
 performs final validation.
 
-- [ ] AC1: A `ClaudeModelUsage` payload round-trips through `agent_observations.payload` as tagged JSON (`"type":"claude_model_usage"`). It carries `message_id` and `transcript_timestamp_ms`, and optionally `request_id`, `model_id`, `stop_reason`, `input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `cache_creation_5m_input_tokens`, `cache_creation_1h_input_tokens`, and `iterations`. Each `iterations` entry carries the same optional counters and no model ID. A measurement absent from the transcript is absent from the stored JSON. It is never stored as `0`.
+- [ ] AC1: A `ClaudeModelUsage` payload round-trips through `agent_observations.payload` as tagged JSON (`"type":"claude_model_usage"`). It carries `message_id`, and optionally `request_id`, `model_id`, `stop_reason`, `input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `cache_creation_5m_input_tokens`, `cache_creation_1h_input_tokens`, and `iterations`. Each `iterations` entry carries the same optional counters and no model ID. A measurement absent from the transcript is absent from the stored JSON. It is never stored as `0`.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_model_usage`
-- [ ] AC2: Transcript extraction streams the whole file one record at a time with the existing 1 MiB record cap. It yields one snapshot per distinct (`message.id`, measurements, `stop_reason`) combination, with `transcript_timestamp_ms` from the first record that carries it. Streamed records with identical usage collapse to one snapshot. A `stop_reason: null` record and a later final record yield two snapshots. Records without `message.id`, synthetic records, records without `usage`, malformed lines, oversized lines, and an unterminated last line yield no snapshot. A record with more than one `usage.iterations` entry keeps the top-level counters and every iteration's counters unchanged and unsummed. `model_id` is the record's `message.model`. The bounded model-resolution reader is unchanged.
+- [ ] AC2: Transcript extraction streams the whole file one record at a time with the existing 1 MiB record cap. It yields one snapshot per distinct payload, that is, per distinct combination of `message.id`, `requestId`, model, `stop_reason`, and measurements. The payload holds no timestamp. Streamed records with identical usage collapse to one snapshot. A `stop_reason: null` record and a later final record yield two snapshots. Records without `message.id`, synthetic records, records without `usage`, malformed lines, oversized lines, and an unterminated last line yield no snapshot. A record with more than one `usage.iterations` entry keeps the top-level counters and every iteration's counters unchanged and unsummed. `model_id` is the record's `message.model`. The bounded model-resolution reader is unchanged.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_model_usage`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_transcript`
 - [ ] AC3: Usage ownership comes from the transcript, not from hook timing. A main-transcript snapshot is stored with the hook's session and `agent_id = NULL`. A subagent-transcript snapshot is stored with the record's `agentId`. In a subagent transcript, assistant records before the first `user` record are copied fork context and yield no snapshot, so the forked parent invocation is stored only from the parent's main transcript, whichever hook runs first.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_model_usage`
-- [ ] AC4: Usage insertion is idempotent. Replaying a hook adds no row. Rescanning a transcript whose snapshots are stored adds no row. A copied session transcript that repeats stored snapshots adds no row. A new snapshot of a stored invocation adds one row and changes no existing row. Concurrent writers that offer the same snapshots store one row per `observation_id`. No code path updates or deletes an `agent_observations` row.
+- [ ] AC4: Usage insertion is idempotent. Replaying a hook adds no row. Rescanning a transcript whose snapshots are stored adds no row. A copied session transcript that repeats stored snapshots adds no row. Inserting an original snapshot and its copy in either order stores one row with the same `observation_id` and a byte-identical `payload`. The row's `session_id`, `agent_id`, and `observed_at_ms` keep the values from the first successful insert. A new snapshot of a stored invocation adds one row and changes no existing row. Concurrent writers that offer the same snapshots store one row per `observation_id`. No code path updates or deletes an `agent_observations` row.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_model_usage`; `rg -n -i '(update|delete).*agent_observations' cli/src cli/migrations` returns no match.
-- [ ] AC5: The stored snapshots support one authoritative snapshot per `message_id` without using `observation_id`. The rule, implemented only as a test helper, selects: a snapshot with a `stop_reason` over one without; then the later `transcript_timestamp_ms`; then more measurements present; then the larger `output_tokens`. A test proves that a snapshot with cache measurements is never discarded for one without them, that the result does not depend on row order, and that summing the selected snapshots of a fixture with streamed, progressive, interrupted, forked-subagent, and copied-session records equals the hand-computed per-invocation totals.
+- [ ] AC5: For each `message_id`, the stored snapshots resolve to either one authoritative measurement set or an explicit conflict. The rule is implemented only as a test helper. It reads no `observation_id`, timestamp, or row order, and it never invents, estimates, or sums counters.
+  - Definitions:
+    - A snapshot is final when it has a `stop_reason`.
+    - Snapshot A dominates snapshot B when every measurement present in B is also present in A with a value greater than or equal to B's. Measurements are the six top-level counters and, by position, the counters of each `iterations` entry. An iteration list that is present in B must be present in A with the same length.
+  - Selection:
+    - A candidate is a snapshot that dominates every other snapshot of the invocation. When the invocation has a final snapshot, only final snapshots are candidates.
+    - Candidates dominate each other, so all candidates have identical measurements. The result is that measurement set. Present values of `request_id`, `model_id`, and `stop_reason` must agree across all candidates.
+    - The invocation is conflicted when there is no candidate or when those identity values disagree. A conflicted invocation has no authoritative snapshot and contributes no measurements.
+  - The rule follows the transcript evidence. Within one invocation, a later streamed record never drops a usage field and never lowers a counter. A snapshot that holds more measurements, or higher values, is therefore the later and more complete one. Snapshots that break this pattern cannot be ordered from the stored data, so the rule reports a conflict.
+  - Tests prove these cases:
+    - A final snapshot wins over an in-progress snapshot that it dominates.
+    - An older final snapshot with cache counters and a newer final snapshot without them, which the older one dominates, resolve to the snapshot with cache counters.
+    - If no final snapshot dominates all snapshots, the invocation is conflicted.
+    - Incomparable final snapshots with `cache_read_input_tokens`/`cache_creation_input_tokens` of 200/100 and 100/200 make the invocation conflicted.
+    - Final snapshots with cache read/creation of 100/100 and 200/100 resolve to the 200/100 snapshot.
+    - Identical measurement sets with disagreeing `model_id` make the invocation conflicted.
+    - The result is the same for every permutation of the input rows.
+    - Summing the resolved measurement sets of a fixture with streamed, progressive, interrupted, forked-subagent, and copied-session records equals the hand-computed per-invocation totals.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_model_usage`; `rg -n 'fn .*authoritative' cli/src` matches only `#[cfg(test)]` code.
-- [ ] AC6: `sce hooks claude-observation` appends usage snapshots from the main transcript on `Stop`, `StopFailure`, and `UserPromptSubmit`; from the agent's own transcript on `SubagentStop`; and from the main transcript plus every `subagents/agent-*.jsonl` transcript of the session on `SessionEnd`. `SubagentStop` and `SessionEnd` still append their lifecycle observation. Generated Claude settings register `claude-observation` on `Stop`, `StopFailure`, and `UserPromptSubmit`, and the generated output is in sync.
+- [ ] AC6: `sce hooks claude-observation` appends usage snapshots from the main transcript on `Stop`, `StopFailure`, and `UserPromptSubmit`; from the agent's own transcript on `SubagentStop`; and from the main transcript plus every `subagents/agent-*.jsonl` transcript of the session on `SessionEnd`. `SubagentStop` and `SessionEnd` still append their lifecycle observation. Recovery of an interrupted subagent without `SubagentStop` is best effort. Only a `SessionEnd` sweep reads subagent transcripts. Generated Claude settings register `claude-observation` on `Stop`, `StopFailure`, and `UserPromptSubmit`, and the generated output is in sync.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_observation`; `nix run .#pkl-check-generated`
 - [ ] AC7: Usage capture fails open. A missing, unreadable, or malformed transcript logs an error and returns empty hook output, and the lifecycle observation is still appended. Usage capture writes no file outside the Agent Trace DB, and no export reader or `sce sync` path reads `agent_observations`.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_observation`; `rg -n 'agent_observations' cli/src/services/agent_trace_export cli/src/services/sync cli/src/services/agent_trace_sync` returns no match.
@@ -110,7 +135,7 @@ which criterion they map to.
 
 ### Context sync
 
-- `context/sce/agent-trace-db.md`: the `ClaudeModelUsage` variant, the deterministic usage `observation_id`, the idempotent batch insert, and the authoritative-snapshot rule that consumers must apply.
+- `context/sce/agent-trace-db.md`: the `ClaudeModelUsage` variant, the deterministic usage `observation_id`, the idempotent batch insert, the authoritative-snapshot and conflict rule that consumers must apply, and the documented limitations: fallback-iteration model identity, copied-session ownership, and best-effort subagent recovery.
 - `context/sce/agent-trace-db-schema.md`: `observation_id` is UUID v7 for lifecycle observations and a content hash for usage snapshots.
 - `context/sce/agent-trace-hooks-command-routing.md`: `claude-observation` usage capture per event, ownership rules, and the new `Stop`, `StopFailure`, and `UserPromptSubmit` registrations.
 - `context/sce/claude-model-resolver.md`: the usage reader streams the whole transcript; the model-resolution tail window is unchanged.
@@ -138,29 +163,41 @@ Persist this field in every plan; this is durable plan state, not chat state:
 ## Assumptions
 
 - The invocation key is `message.id`. It is required. A record without it is skipped. Local data had no assistant record without it.
-- The usage `observation_id` is `claude-usage-` followed by the lowercase SHA-256 hex digest of the serialized payload without `transcript_timestamp_ms`. Copies of one snapshot can carry different timestamps, and they must still collide. Lifecycle observations keep UUID v7 IDs.
-- `transcript_timestamp_ms` is the record `timestamp` in Unix milliseconds. A record without a parseable timestamp yields no snapshot, because a snapshot without transcript order cannot be ranked.
-- An interrupted invocation keeps its in-progress snapshot as the authoritative one. It undercounts output tokens that the transcript never recorded. The value stays as recorded and is not estimated.
+- The usage `observation_id` is `claude-usage-` followed by the lowercase SHA-256 hex digest of the serialized payload. Lifecycle observations keep UUID v7 IDs.
+- The payload stores no transcript timestamp. Copied records kept their original timestamps in the observed session and subagent copies, but a stored timestamp would still depend on which copy was inserted first if a copy ever differed. Selection does not need a timestamp, because finality and measurement dominance order the snapshots of one invocation.
+- An interrupted invocation has only in-progress snapshots. The dominating one is authoritative. It undercounts output tokens that the transcript never recorded. The value stays as recorded and is not estimated.
+- The local data held no invocation with two different snapshots. The dominance rule therefore rests on the streaming behavior that Dash0 documents and on the 12 interrupted calls. It does not rest on an observed progressive pair. Real conflicts, if any, surface as conflicted invocations and are not resolved silently.
 - `model_id` uses the existing `normalize_claude_model_id` form (`claude/<model>`). For an invocation with more than one iteration, `model_id` is the model of the final attempt only. The iterations keep their measurements, but which model consumed them is unknown. This limitation is documented in `context/sce/agent-trace-db.md`.
 - Copied session history is not recognized as a copy. Its snapshots collide with the original's rows when the original session's usage was captured first. A copy is always created after the original's turns ended, so the original's `Stop` normally captured them first. If the original was never captured in this repository database, for example before SCE was installed, the copied session owns those snapshots. This limitation is documented instead of searching sibling transcripts.
 - Full-transcript streaming may store history that predates SCE installation once. It is counted once, not twice.
 - Every hook offers every snapshot of the scanned transcript. The insert is split into statements below the SQLite parameter limit; each statement is idempotent. Pre-filtering stored IDs is an optimization and waits for the T02 measurement.
-- `UserPromptSubmit` recovers only the main transcript. Interrupted subagents without `SubagentStop` are recovered by the `SessionEnd` sweep. If `SessionEnd` exceeds its 1.5 s hook timeout, a later resume's hooks capture the rest.
+- `UserPromptSubmit`, `Stop`, and `StopFailure` read only the main transcript. Subagent transcripts are read only on that subagent's `SubagentStop` and by a `SessionEnd` sweep. Recovery of an interrupted subagent without `SubagentStop` is therefore best effort. It succeeds only when a `SessionEnd` sweep for that session completes. A sweep that exceeds the 1.5 s hook timeout, or a session that never emits `SessionEnd`, can leave those snapshots unrecorded. A resumed session recovers them only if it later reaches a `SessionEnd` that completes. This limitation is documented, and no extra recovery mechanism is added.
 - Every Claude hook payload carries `transcript_path`. `SubagentStop` resolves the subagent transcript from `agent_transcript_path` when present, otherwise from `claude_subagent_transcript_path`.
 
 ## Task stack
 
 - [ ] T01: `Store idempotent Claude model usage snapshots` (status:todo)
   - Task ID: T01
-  - Scope: In — the `ClaudeModelUsage` variant of `AgentObservationPayload` and its iteration type, with `Option` measurements omitted when absent; the deterministic `claude-usage-<sha256>` observation ID over the payload without `transcript_timestamp_ms`; `RepositoryAgentTraceDb::insert_claude_model_usage_snapshots`, multi-row `INSERT ... ON CONFLICT (observation_id) DO NOTHING` statements in the style of `insert_messages_with`, split below the parameter limit; a `#[cfg(test)]` authoritative-snapshot helper implementing the AC5 rule; tests in `agent_observation_tests.rs`, including concurrent inserts from independent handles. Out — transcript parsing, hook wiring, production read APIs, migrations.
+  - Scope: In — the `ClaudeModelUsage` variant of `AgentObservationPayload` and its iteration type, with `Option` measurements omitted when absent; the deterministic `claude-usage-<sha256>` observation ID over the whole payload; `RepositoryAgentTraceDb::insert_claude_model_usage_snapshots`, multi-row `INSERT ... ON CONFLICT (observation_id) DO NOTHING` statements in the style of `insert_messages_with`, split below the parameter limit; a `#[cfg(test)]` helper that returns a resolved measurement set or a conflict per `message_id` under the AC5 rule; tests in `agent_observation_tests.rs`, including concurrent inserts from independent handles. Out — transcript parsing, hook wiring, production read APIs, migrations.
   - Dependencies: none
-  - Done when: the variant round-trips with absent fields omitted; snapshots that differ only in timestamp, session, or agent share one ID; inserting the same snapshots twice adds no row; a distinct snapshot adds one row; concurrent inserts store one row per ID; the test helper applies the AC5 rule without reading `observation_id`; lifecycle observations still get UUID v7 IDs.
+  - Done when:
+    - The variant round-trips with absent fields omitted.
+    - The same snapshot offered under different session or agent IDs shares one ID.
+    - Replaying an original snapshot and its copy in both insertion orders (original then copy, copy then original) stores one row with the same `observation_id` and a byte-identical `payload`. Its `session_id`, `agent_id`, and `observed_at_ms` keep the values from the first successful insert.
+    - Inserting the same snapshots twice adds no row, and a distinct snapshot adds one row.
+    - Concurrent inserts store one row per ID.
+    - The test helper passes every AC5 case, including:
+      - a newer final snapshot that lacks measurements the older one has, which resolves to the older one when it dominates and is conflicted otherwise;
+      - incomparable final snapshots with cache read/creation of 200/100 and 100/200, which are conflicted;
+      - final snapshots with cache read/creation of 100/100 and 200/100, which resolve to the 200/100 snapshot.
+    - Every row permutation gives the same result, and the helper reads no `observation_id`.
+    - Lifecycle observations still get UUID v7 IDs.
   - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_model_usage`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_observation`
   - Context synchronization: pending
 
 - [ ] T02: `Stream Claude usage snapshots from transcripts` (status:todo)
   - Task ID: T02
-  - Scope: In — a streaming function in `claude_transcript.rs` that reads the whole transcript one record at a time through `read_capped_record`; skips an unterminated last line, malformed and oversized lines, non-assistant records, records without `message.id`, `usage`, or a parseable `timestamp`, `<synthetic>` records, and assistant records before the first `user` record of a subagent transcript; preserves top-level and iteration measurements unsummed; and returns deduplicated `ClaudeModelUsage` snapshots with the record `agentId`. Fixture tests cover streamed duplicates, progressive and interrupted snapshots, missing `requestId`, missing `cache_creation`, multiple iterations, a forked-subagent transcript, a copied session transcript, a compaction replay, a partial last line, and a usage record beyond the old 4 MiB window. Record the release-build time and peak memory over the largest local transcript and a 64 MiB synthetic transcript in this task's completion record. Out — database writes, hook wiring, and changes to the model-resolution reader.
+  - Scope: In — a streaming function in `claude_transcript.rs` that reads the whole transcript one record at a time through `read_capped_record`; skips an unterminated last line, malformed and oversized lines, non-assistant records, records without `message.id` or `usage`, `<synthetic>` records, and assistant records before the first `user` record of a subagent transcript; preserves top-level and iteration measurements unsummed; and returns deduplicated `ClaudeModelUsage` snapshots with the record `agentId`. Fixture tests cover streamed duplicates, progressive and interrupted snapshots, missing `requestId`, missing `cache_creation`, multiple iterations, a forked-subagent transcript, a copied session transcript, a compaction replay, a partial last line, and a usage record beyond the old 4 MiB window. Record the release-build time and peak memory over the largest local transcript and a 64 MiB synthetic transcript in this task's completion record. Out — database writes, hook wiring, and changes to the model-resolution reader.
   - Dependencies: T01
   - Done when: each AC2 and AC3 extraction case has a passing test; the existing `claude_transcript` tests pass unchanged; the measurements are recorded.
   - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_model_usage`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_transcript`
@@ -170,10 +207,11 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Task ID: T03
   - Scope: In — `claude_observation.rs`: recognize `Stop`, `StopFailure`, and `UserPromptSubmit` as usage-only events; select transcripts per AC6; insert snapshots after the lifecycle observation when one applies; log failures fail-open with a dedicated event ID; register `claude-observation` on `Stop`, `StopFailure`, and `UserPromptSubmit` in `config/pkl/renderers/claude-content.pkl` and regenerate outputs. Out — changes to lifecycle variants, model state, or other hooks.
   - Dependencies: T01, T02
-  - Done when: hook tests cover each event's transcript selection, replay with no new rows, a resumed session that rescans stored history with no new rows, a late-flushed snapshot captured by the next `UserPromptSubmit`, an interrupted subagent captured by `SessionEnd`, parallel subagents with separate `SubagentStop` events, a forked subagent whose `SubagentStop` runs before the parent's `Stop` with the parent invocation stored under the main agent, and fail-open on a missing transcript; generated settings are in sync.
+  - Done when: hook tests cover each event's transcript selection, replay with no new rows, a resumed session that rescans stored history with no new rows, a late-flushed snapshot captured by the next `UserPromptSubmit`, an interrupted subagent captured by a completed `SessionEnd` sweep, an interrupted subagent that `UserPromptSubmit` and `Stop` do not capture, parallel subagents with separate `SubagentStop` events, a forked subagent whose `SubagentStop` runs before the parent's `Stop` with the parent invocation stored under the main agent, and fail-open on a missing transcript; generated settings are in sync.
   - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_observation`; `nix run .#pkl-check-generated`
   - Context synchronization: pending
 
 ## Open questions
 
 - The forked-subagent rule (skip assistant records before the first `user` record) rests on one local forked-subagent transcript. If more samples show copied context in another layout, the rule needs revision before T02 lands. A real forked-subagent fixture captured during T02 would settle it.
+- Read literally, "If no final snapshot dominates all snapshots, the invocation is conflicted" also covers an interrupted invocation that has no final snapshot. The Selection bullets and the interrupted-invocation assumption instead resolve that case to its dominating in-progress snapshot. Should the sentence apply only when the invocation has a final snapshot?
