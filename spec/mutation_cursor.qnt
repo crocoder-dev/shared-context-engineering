@@ -1028,7 +1028,8 @@ module mutation_cursor {
         not(after.needsRebaseline) and
         predecessorsOf(after).exists(before =>
           before.cursorTree == event.beforeTree and
-          not(before.needsRebaseline)
+          not(before.needsRebaseline) and
+          before.liveScopes == event.activeScopes
         )
       )
     )
@@ -1046,24 +1047,32 @@ module mutation_cursor {
       not(before.liveScopes.contains(boundaryScope(event.boundary)))
     )
 
-  val AttributionMatchesObservedScopes = mutationEvents.forall(event => {
-    if (isCloseFromNeverSeenEvent(event)) {
-      event.attribution == IneligibleUnscoped
-    } else if (event.failureKind != Healthy) {
-      event.attribution == IneligibleUnscoped
-    } else if (event.activeScopes.size() == 0) {
-      event.attribution == IneligibleUnscoped
-    } else if (hasUnconfirmedRequiredScope(event.activeScopes, event.boundary)) {
-      event.attribution == IneligibleUnscoped
-    } else if (event.activeScopes.size() == 1) {
-      match event.attribution {
-        | AiExclusive(scope) => event.activeScopes.contains(scope)
-        | _ => false
+  val AttributionMatchesObservedScopes = mutationEvents.forall(event =>
+    protocolHistory.exists(before => {
+      val observed = before.liveScopes
+
+      and {
+        before.worktreeId == event.worktreeId,
+        before.revision == event.revision - 1,
+        if (isClose(event.boundary) and not(observed.contains(boundaryScope(event.boundary)))) {
+          event.attribution == IneligibleUnscoped
+        } else if (event.failureKind != Healthy) {
+          event.attribution == IneligibleUnscoped
+        } else if (observed.size() == 0) {
+          event.attribution == IneligibleUnscoped
+        } else if (hasUnconfirmedRequiredScope(observed, event.boundary)) {
+          event.attribution == IneligibleUnscoped
+        } else if (observed.size() == 1) {
+          match event.attribution {
+            | AiExclusive(scope) => observed.contains(scope)
+            | _ => false
+          }
+        } else {
+          event.attribution == AiContended
+        },
       }
-    } else {
-      event.attribution == AiContended
-    }
-  })
+    })
+  )
 
   val AiExclusiveRequiresExactlyOneActiveScope = mutationEvents.forall(event => {
     match event.attribution {
@@ -1969,6 +1978,41 @@ module mutation_cursor {
       .expect(worktrees.get(WT1).cursorTree == Tree2)
       .expect(scopes.get(Scope3).status == Active)
       .expect(Safety)
+
+  run negativeTestIncorrectActiveScopeEvidenceIsRejected =
+    init
+      .then(prepare(Attempt0, Start({ scope: Scope0, event: Event0 })))
+      .then(commitAttempt(Attempt0))
+      .then(prepare(Attempt1, Start({ scope: Scope1, event: Event1 })))
+      .then(commitAttempt(Attempt1))
+      .then(mutate(WT0, Tree1))
+      .then(prepare(Attempt2, Flush(WT0)))
+      .then(commitAttempt(Attempt2))
+      .expect(mutationEvents.forall(event =>
+        event.activeScopes == Set(Scope0, Scope1) and
+        event.attribution == AiContended
+      ))
+      .expect(Safety)
+      .then(all {
+        worktrees' = worktrees,
+        scopes' = scopes,
+        worktreeTrees' = worktreeTrees,
+        externalTaint' = externalTaint,
+        processedEvents' = processedEvents,
+        attempts' = attempts,
+        protocolHistory' = protocolHistory,
+        taintHistory' = taintHistory,
+        evidenceAttempts' = evidenceAttempts,
+        mutationEvents' = mutationEvents.map(event =>
+          event.with("activeScopes", Set(Scope0)).with("attribution", AiExclusive(Scope0))
+        ),
+        mbtAction' = MbtStutter,
+      })
+      .expect(AiExclusiveRequiresExactlyOneActiveScope)
+      .expect(NoPositiveAttributionWithUnconfirmedRequiredScope)
+      .expect(not(MutationEventsCrossOnlyTrustworthyProtocolStates))
+      .expect(not(AttributionMatchesObservedScopes))
+      .expect(not(Safety))
 
   run testMbtDriverTransportsNonDefaultArguments =
     init

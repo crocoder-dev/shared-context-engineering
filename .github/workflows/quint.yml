@@ -78,7 +78,7 @@ jobs:
         # no output) on this spec instead of running every named `run`
         # scenario — matching every top-level `test...`-named `run` is the
         # explicit selection that actually exercises them.
-        run: nix run .#quint -- test spec/mutation_cursor.qnt --match '^test.*'
+        run: nix run .#quint -- test spec/mutation_cursor.qnt --match '^(test|negativeTest).*'
 
       - name: Randomized Quint safety check
         run: >
