@@ -119,11 +119,9 @@ describes. This mapping exists only inside the test-only `mbt` module.
 - `mutation_events: BTreeSet<MutationEvent>`, each with its full field set
 
 Every verification-only history the spec tracks for its own invariant
-checking (`cursorHistory`, `protocolHistory`, `scopeHistory`,
-`abandonHistory`, `startHistory`, `closeFromNeverSeenHistory`,
-`recoveryHistory`, `taintHistory`, `evidenceAttempts`, `scopeStartCount`,
-`everTerminal`, `mbtAction`) has no field in `ModelState` and is listed as an
-`IgnoredAny` field in `WireModelState`, the same way `mbtAction` is.
+checking (`protocolHistory`, `taintHistory`, `evidenceAttempts`, `mbtAction`)
+has no field in `ModelState` and is listed as an `IgnoredAny` field in
+`WireModelState`, the same way `mbtAction` is.
 
 ## `randomPrepare` stays one `step` branch
 
@@ -150,24 +148,22 @@ dedicated no-op method rather than being inlined.
 
 [`mbt/tests.rs`](../../cli/src/services/mutation_trace/mbt/tests.rs) wires:
 
-- One non-default-values smoke replay (`WT1`/`Tree3`/`Attempt5`/`Flush(WT1)`,
-  scenario `testMbtDriverTransportsNonDefaultArguments`), proving the driver
-  transports a trace's actual concrete arguments rather than guessing or
-  defaulting them.
-- All eight named deterministic scenarios already defined in the spec
-  (`testStartObservesBeforeActivation`, `testCloseObservesBeforeDeactivation`,
-  `testContendedIntervalsRemainAiContended`,
-  `testNoChangeHookReplayCannotStealFutureChange`,
-  `testConcurrentObservationsHaveOneWinner`,
-  `testTaintInvalidatesPreparedObservation`, `testRecoveryEstablishesBaseline`,
-  `testClosedScopeCannotReactivate`) via `#[quint_test]`, expressed as the
-  same semantic-action call chains the spec already uses — no duplicated
-  scenario logic in Rust.
-- The two guarded-no-op regressions (`testMbtGuardedPrepareInvokesRealPrepare`,
-  `testMbtGuardedRecoverInvokesRealRecover`).
+- `mutation_cursor_all_named_scenarios_refine_rust_protocol`, a single
+  `#[quint_test(test = "test.*", max_samples = 1)]` wildcard that replays
+  every `test`-prefixed `run` in the spec. quint-connect anchors the pattern
+  as `^test.*$` and emits one trace per matching scenario, so this covers the
+  non-default-values smoke replay
+  (`testMbtDriverTransportsNonDefaultArguments`), the guarded-no-op
+  regressions (`testMbtGuardedPrepareInvokesRealPrepare`,
+  `testMbtGuardedRecoverInvokesRealRecover`), and every named deterministic
+  scenario, without duplicating scenario logic in Rust. Per-scenario wrappers
+  are redundant with it and are not kept.
+- `negativeTest`-prefixed scenarios forge durable evidence to prove an
+  invariant rejects it. They do not refine the Rust protocol by design and
+  are excluded from the wildcard by their prefix.
 - `mutation_cursor_generated_traces_refine_rust_protocol`, a
-  `#[quint_run(max_samples = 500, max_steps = 30)]` test comparing
-  `ModelState` against Quint's own state after every step across 500
+  `#[quint_run(max_samples = 200, max_steps = 30)]` test comparing
+  `ModelState` against Quint's own state after every step across 200
   randomized traces up to 30 steps deep. Reproducible by fixing `QUINT_SEED`
   and re-running — the same seed always regenerates the same trace set.
 
@@ -222,7 +218,7 @@ resolve the model via `../spec/mutation_cursor.qnt` relative to the
 top-level `spec/` tree (it is not part of Crane's common Cargo sources).
 
 Quint CI continues to pin Quint via the flake and separately runs the named
-`test.*` scenarios, the typecheck, and the randomized safety check. The workflow uses `--match '^test.*'` because omitting `--match`
+`test.*` and `negativeTest.*` scenarios, the typecheck, and the randomized safety check. The workflow uses `--match '^(test|negativeTest).*'` because omitting `--match`
 silently selects zero named scenarios on this spec.
 
 ## Non-goals

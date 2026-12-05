@@ -8,7 +8,8 @@ use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
 use crate::services::managed_telemetry::trace_export::{in_child_span, ManagedChildSpan};
 use crate::services::mutation_trace::protocol;
 use crate::services::mutation_trace::store::{
-    CasResult, DurableTransition, MutationTraceStore, ScopeProvenance,
+    ensure_same_provenance_session, ensure_scope_identity, CasResult, DurableTransition,
+    MutationTraceStore, ScopeProvenance,
 };
 use crate::services::mutation_trace::types::{
     self, ActorKind, AttemptId, Boundary, EventId, FailureKind, MutationEvent, ScopeId,
@@ -392,21 +393,25 @@ where
         .await
         .map_err(CoordinateError::Other)?;
 
-    let registered_scope = match hook_identity(boundary) {
-        Some((scope, actor_kind)) => Some(
-            store
-                .register_scope(scope, worktree_id, actor_kind)
-                .await
-                .map_err(CoordinateError::ScopeIdentityConflict)?,
-        ),
-        None => None,
+    let durable_scope = load_hook_scope(store, worktree_id, boundary).await?;
+    let new_scope = if durable_scope.is_none() {
+        never_seen_hook_scope(boundary, worktree_id)
+    } else {
+        None
     };
-
-    register_start_provenance(store, boundary, registered_scope.as_ref()).await?;
+    let new_provenance =
+        start_provenance_to_register(store, boundary, durable_scope.as_ref(), new_scope.is_some())
+            .await?;
 
     let type_boundary = into_protocol_boundary(boundary, worktree_id);
-    let scope_ref = types::boundary_scope(&type_boundary);
-    let event_key_ref = types::boundary_event_key(&type_boundary);
+    let (scope_ref, event_key_ref) = if new_scope.is_some() {
+        (None, None)
+    } else {
+        (
+            types::boundary_scope(&type_boundary),
+            types::boundary_event_key(&type_boundary),
+        )
+    };
 
     let mut external_taint_pending = inherited_external_taint;
 
@@ -424,6 +429,9 @@ where
         after_load(attempt_index);
 
         let mut state = projection.into_protocol_state();
+        if let Some((scope, scope_state)) = &new_scope {
+            state.scopes.insert(scope.clone(), scope_state.clone());
+        }
 
         if external_taint_pending {
             state = protocol::database_failure(&state, worktree_id);
@@ -468,20 +476,21 @@ where
         );
         let outcome = protocol::commit(&prepared, &attempt);
 
-        match DurableTransition::between(&state, &outcome.state, worktree_id)
+        let Some(transition) = DurableTransition::between(&state, &outcome.state, worktree_id)
             .map_err(CoordinateError::Other)?
-        {
-            Some(transition) => match store
-                .commit(&transition)
-                .await
-                .map_err(CoordinateError::Other)?
-            {
-                CasResult::Applied => {
-                    return Ok(build_outcome(worktree_id, observed_tree, &outcome))
-                }
-                CasResult::Conflict => {}
-            },
-            None => return Ok(build_outcome(worktree_id, observed_tree, &outcome)),
+        else {
+            return Ok(build_outcome(worktree_id, observed_tree, &outcome));
+        };
+        let transition = with_scope_registration(
+            transition,
+            new_scope.as_ref(),
+            new_provenance.as_ref(),
+            &outcome.state,
+        )?;
+
+        match commit_boundary(store, &transition, new_scope.as_ref()).await? {
+            CasResult::Applied => return Ok(build_outcome(worktree_id, observed_tree, &outcome)),
+            CasResult::Conflict => {}
         }
     }
 
@@ -490,36 +499,119 @@ where
     })
 }
 
-async fn register_start_provenance(
+fn with_scope_registration(
+    transition: DurableTransition,
+    new_scope: Option<&(ScopeId, types::ScopeState)>,
+    new_provenance: Option<&ScopeProvenance>,
+    after: &types::ProtocolState,
+) -> Result<DurableTransition, CoordinateError> {
+    let transition = match new_scope {
+        Some((scope, _)) => transition
+            .registering_scope(scope, after)
+            .map_err(CoordinateError::Other)?,
+        None => transition,
+    };
+    Ok(match new_provenance {
+        Some(provenance) => transition.registering_scope_provenance(provenance.clone()),
+        None => transition,
+    })
+}
+
+async fn load_hook_scope(
+    store: &MutationTraceStore<'_>,
+    worktree_id: &WorktreeId,
+    boundary: &RuntimeBoundary,
+) -> Result<Option<types::ScopeState>, CoordinateError> {
+    let Some((scope, actor_kind)) = hook_identity(boundary) else {
+        return Ok(None);
+    };
+    let Some(scope_state) = store
+        .load_scope(scope)
+        .await
+        .map_err(CoordinateError::Other)?
+    else {
+        return Ok(None);
+    };
+    ensure_scope_identity(scope, scope_state, worktree_id, actor_kind)
+        .map(Some)
+        .map_err(CoordinateError::ScopeIdentityConflict)
+}
+
+async fn start_provenance_to_register(
     store: &MutationTraceStore<'_>,
     boundary: &RuntimeBoundary,
-    registered_scope: Option<&types::ScopeState>,
-) -> Result<(), CoordinateError> {
+    durable_scope: Option<&types::ScopeState>,
+    inserts_scope: bool,
+) -> Result<Option<ScopeProvenance>, CoordinateError> {
     let Some((scope, provenance)) = start_provenance(boundary) else {
-        return Ok(());
+        return Ok(None);
     };
+
+    let requested = ScopeProvenance {
+        scope_id: scope.clone(),
+        session_id: provenance.session_id.clone(),
+        model_id: provenance.model_id.clone(),
+    };
+    if inserts_scope {
+        return Ok(Some(requested));
+    }
 
     let stored = store
         .load_scope_provenance(scope)
         .await
         .map_err(CoordinateError::ScopeProvenanceRegistration)?;
     let before_admission =
-        registered_scope.is_some_and(|scope_state| scope_state.status == ScopeStatus::NeverSeen);
+        durable_scope.is_some_and(|scope_state| scope_state.status == ScopeStatus::NeverSeen);
 
-    if stored.is_none() && !before_admission {
-        return Ok(());
+    match stored {
+        Some(stored) => ensure_same_provenance_session(&stored, &requested)
+            .map(|()| None)
+            .map_err(CoordinateError::ScopeProvenanceRegistration),
+        None if before_admission => Ok(Some(requested)),
+        None => Ok(None),
     }
+}
 
-    store
-        .register_scope_provenance(&ScopeProvenance {
-            scope_id: scope.clone(),
-            session_id: provenance.session_id.clone(),
-            model_id: provenance.model_id.clone(),
-        })
-        .await
-        .map_err(CoordinateError::ScopeProvenanceRegistration)?;
+fn never_seen_hook_scope(
+    boundary: &RuntimeBoundary,
+    worktree_id: &WorktreeId,
+) -> Option<(ScopeId, types::ScopeState)> {
+    hook_identity(boundary).map(|(scope, actor_kind)| {
+        (
+            scope.clone(),
+            types::ScopeState {
+                status: ScopeStatus::NeverSeen,
+                actor_kind,
+                worktree_id: worktree_id.clone(),
+            },
+        )
+    })
+}
 
-    Ok(())
+async fn commit_boundary(
+    store: &mut MutationTraceStore<'_>,
+    transition: &DurableTransition,
+    new_scope: Option<&(ScopeId, types::ScopeState)>,
+) -> Result<CasResult, CoordinateError> {
+    let source = match store.commit(transition).await {
+        Ok(result) => return Ok(result),
+        Err(source) => source,
+    };
+    let Some((scope, scope_state)) = new_scope else {
+        return Err(CoordinateError::Other(source));
+    };
+    Err(match store.load_scope(scope).await {
+        Ok(Some(existing)) => match ensure_scope_identity(
+            scope,
+            existing,
+            &scope_state.worktree_id,
+            scope_state.actor_kind,
+        ) {
+            Err(conflict) => CoordinateError::ScopeIdentityConflict(conflict),
+            Ok(_) => CoordinateError::Other(source),
+        },
+        Ok(None) | Err(_) => CoordinateError::Other(source),
+    })
 }
 
 fn needs_recovery(state: &types::ProtocolState, worktree_id: &WorktreeId) -> bool {

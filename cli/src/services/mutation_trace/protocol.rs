@@ -391,8 +391,6 @@ pub fn recover(
         return state.clone();
     };
 
-    let abandon_live_scopes = unhealthy || externally_tainted;
-
     let mut next = state.clone();
     next.worktrees.insert(
         worktree.clone(),
@@ -405,21 +403,5 @@ pub fn recover(
         },
     );
     next.external_taint.remove(worktree);
-
-    if abandon_live_scopes {
-        for (scope_id, scope_state) in &state.scopes {
-            if scope_state.worktree_id == *worktree && scope_state.is_live() {
-                next.scopes.insert(
-                    scope_id.clone(),
-                    ScopeState {
-                        status: ScopeStatus::Abandoned,
-                        actor_kind: scope_state.actor_kind,
-                        worktree_id: scope_state.worktree_id.clone(),
-                    },
-                );
-            }
-        }
-    }
-
     next
 }

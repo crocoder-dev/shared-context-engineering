@@ -24,7 +24,9 @@ use super::support::{
 use super::{failing_write, pin_orphan, Fixture, NOW};
 use crate::services::hooks::mutation_scope::MutationScopePayload;
 use crate::services::mutation_trace::runtime::{advise_after_completed_boundary, RuntimeBoundary};
-use crate::services::mutation_trace::types::ScopeStatus;
+use crate::services::mutation_trace::types::{
+    ActorKind, Attribution, EventId, ScopeId, ScopeStatus,
+};
 
 const REMOTE: &str = "https://example.invalid/org/repo-a.git";
 const SCOPE: &str = "scope-1";
@@ -493,8 +495,8 @@ async fn ref_reconciliation_marker_clear_failure_after_commit_keeps_taint_for_th
     let recovered = durable_snapshot(&fixture.db_path(), &main_worktree(), SCOPE).await;
     assert_eq!(
         recovered.scope,
-        Some(ScopeStatus::Abandoned),
-        "inherited taint conservatively abandons the live scope"
+        Some(ScopeStatus::Active),
+        "inherited taint recovery never abandons a live scope"
     );
     assert!(recovered.worktree.revision >= after_fault.worktree.revision + 2);
     assert!(!recovered.worktree.tainted);
@@ -740,4 +742,52 @@ async fn ref_reconciliation_advisory_failures_after_a_real_commit_never_change_t
         );
         assert!(!marker.exists().expect("marker"), "{case}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replayed_start_recovery_keeps_an_overlapping_live_scope_contended() {
+    let fixture = started_fixture().await;
+    let git_dir = git_dir_of(&fixture).await;
+    let marker = ExternalTaintMarker::new(&git_dir);
+    marker
+        .persist()
+        .expect("arm the fence a killed start hook leaves behind");
+
+    super::support::write_file(&fixture.root, "during-gap.txt", "overlapping\n");
+    hook_ok(&fixture, start_payload("scope-s", "start-s")).await;
+    assert!(!marker.exists().expect("marker"));
+
+    let after_replay = durable_snapshot(&fixture.db_path(), &main_worktree(), SCOPE).await;
+    assert_eq!(after_replay.scope, Some(ScopeStatus::Active));
+    let replayed = durable_snapshot(&fixture.db_path(), &main_worktree(), "scope-s").await;
+    assert_eq!(replayed.scope, Some(ScopeStatus::Active));
+
+    super::support::write_file(&fixture.root, "after-replay.txt", "overlapping\n");
+    let outcome = coordinate_inner(
+        &fixture.root,
+        &RuntimeBoundary::Advance {
+            scope: ScopeId("scope-s".to_string()),
+            event: EventId("advance-s".to_string()),
+            actor_kind: ActorKind::ClaudeCode,
+        },
+        async || writer(&fixture.db_path()).await,
+        WORKTREE_LOCK_TIMEOUT,
+        || {},
+        |_attempt| {},
+        |_attempt| Ok(()),
+    )
+    .await
+    .expect("advance completes");
+
+    let event = outcome
+        .mutation_event
+        .expect("the overlapping edit is observed");
+    assert_eq!(
+        event.active_scopes,
+        std::collections::BTreeSet::from([
+            ScopeId(SCOPE.to_string()),
+            ScopeId("scope-s".to_string()),
+        ])
+    );
+    assert_eq!(event.attribution, Attribution::AiContended);
 }

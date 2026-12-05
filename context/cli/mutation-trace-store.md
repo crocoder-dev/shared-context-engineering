@@ -189,7 +189,9 @@ These are pure reads: no schema change, no migration, no write path.
 ## Write path
 
 `MutationTraceStore::commit(&mut self, transition: &DurableTransition) -> Result<CasResult>`
-(the store holds an exclusive `&mut` to the DB) translates the transition into one worktree CAS `UPDATE`, zero or more scope
+(the store holds an exclusive `&mut` to the DB) translates the transition into one worktree CAS `UPDATE`, an optional
+new-scope `INSERT` and new-provenance `INSERT` (see
+[Scope registration](#scope-registration)), zero or more scope
 status `UPDATE`s, an optional processed-event `INSERT`, and an optional
 mutation-event `INSERT` plus its active-scope `INSERT`s — all run through
 `TursoDb::execute_transactional_cas_batch` inside exactly one
@@ -199,7 +201,10 @@ treats its affected-row count as the outcome (`0` rows → no-op commit,
 `CasResult::Conflict`; `1` row → every other statement runs,
 `CasResult::Applied`). Every non-guard statement also carries
 `expect_rows_affected(1)`, which fails the transaction deterministically on an
-unexpected affected-row count. A `(scope_id, event_id)` replay is a distinct
+unexpected affected-row count. The one exception is the event's
+`mutation_trace_event_active_scopes` rows, written by a single multi-row
+`INSERT ... VALUES (?, ?, ?), ...` that expects exactly one affected row per
+active scope (and is omitted when the event has no active scope). A `(scope_id, event_id)` replay is a distinct
 failure path: the processed-event `INSERT`'s `PRIMARY KEY` constraint rejects
 it as a SQL error before any row-count check applies. Both paths roll back
 the transaction and propagate out of `commit()` as `Err`, never as
@@ -212,29 +217,48 @@ whole transaction from a fresh `BEGIN IMMEDIATE` under the Agent Trace write-con
 policy ([shared-turso-db.md](../sce/shared-turso-db.md)); any other deterministic failure
 propagates out of `commit()` as `Err`, never as `CasResult::Conflict`.
 
-`DurableTransition`'s six fields are private — `between()` is the only way to
+`DurableTransition`'s fields are private — `between()` is the only way to
 construct one outside `store.rs`, so `commit()` can trust the structural
 invariants `between()` already proved (single worktree, revision advances by
 exactly one, at most one new processed/mutation event) without re-validating
-them.
+them. The two registration builders below only add inserts to a transition
+`between()` produced.
 
 ## Initialization
 
-`initialize_worktree`/`register_scope` are idempotent idle-inserts (`INSERT ... ON
-CONFLICT DO NOTHING` via `execute_idempotent_write`) outside the CAS commit path:
-`initialize_worktree` never overwrites an existing cursor, and
-`register_scope` requires the referenced worktree to already have a durable
-row and never auto-creates it. An existing scope is returned unchanged only
-when its stored `worktree_id` and `actor_kind` match the request; a mismatch
-returns `Err`.
+`initialize_worktree` is a read-first idempotent idle-insert outside the CAS
+commit path, so the common case of an already-existing row costs one read and no
+write. It reads the worktree row and only when it is absent runs
+`INSERT ... ON CONFLICT DO NOTHING` via `execute_idempotent_write`; it never
+overwrites an existing cursor.
 
-`register_scope_provenance`/`load_scope_provenance` are the matching insert-once
-seams for the separate `mutation_trace_scope_provenance` table; registration
-requires an already-registered scope and never creates one implicitly. Both
-seams are status-blind — deciding *whether* a `Start` may create provenance from
-the `ScopeState` `register_scope` returns is the runtime's admission-bounded
-rule, not the store's. See
-[mutation-scope provenance](mutation-scope-provenance.md).
+## Scope registration
+
+A scope row is never written on its own. The runtime reads the scope with
+`load_scope` and validates an existing row's `worktree_id`/`actor_kind` with
+`ensure_scope_identity`. A missing row is projected into the protocol state as
+`NeverSeen` — the protocol's initial scope state — and
+`DurableTransition::registering_scope(scope, after)` turns that scope's status
+change into a plain `INSERT` of its post-commit state (`Active` for `Start`,
+`Closed` for an out-of-order `Close`, `NeverSeen` for an out-of-order
+`Advance`). `registering_scope_provenance(provenance)` adds the guarded
+provenance `INSERT ... SELECT ... WHERE EXISTS (scope row) ON CONFLICT DO
+NOTHING`. Both run inside the boundary's CAS transaction, after the worktree
+guard, and expect exactly one affected row, so:
+
+- a stale revision (`CasResult::Conflict`) writes neither row;
+- a scope inserted concurrently by another worktree fails the primary key and
+  rolls back the scope, provenance, worktree, processed-event and mutation-event
+  writes together;
+- process termination before or during the transaction leaves no scope or
+  provenance row, exactly as if the boundary had never run.
+
+The recovery transition that may precede the boundary commit never carries
+registration. Both registration builders are status-blind — deciding *whether*
+a `Start` may create provenance is the runtime's admission-bounded rule, not the
+store's. See [mutation-scope provenance](mutation-scope-provenance.md).
+`register_scope`/`register_scope_provenance` (idle-inserts of a `NeverSeen`
+scope and of provenance) remain only as `#[cfg(test)]` fixture seams.
 
 The store boundary is covered end to end by adapter regressions: the mutation
 event is written through the protocol tables, scope provenance is read during

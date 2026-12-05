@@ -39,7 +39,7 @@ Hook replay identity is scoped by `ScopeId` and `EventId` through `EventKey`. Th
 
 A snapshot failure occurs while the database is healthy. `taint(worktree)` therefore records `SnapshotFailure` in the durable worktree state and increments the worktree revision. This invalidates speculative attempts that were already prepared before the failure. It does not quarantine later attempts: once a subsequent snapshot is prepared against the tainted state and the normal freshness checks pass, it may advance the cursor. Because failure states weaken attribution, any evidence emitted while tainted is `IneligibleUnscoped` until recovery.
 
-`failureKind` is the semantic source of truth for snapshot health. `tainted` is a redundant stored bit that `FailureKindMatchesTaint` (and `MutationFailureKindMatchesTaint` for mutation events) proves equal to `failureKind != Healthy`. Every semantic health decision reads `failureKind`: `taint` and `verifyTaint` are guarded on `failureKind != Healthy`, `recover` and `verifyRecover` admit on `failureKind != Healthy or externalTaint or needsRebaseline`, and `recoverNeeded` abandons live scopes exactly when `failureKind != Healthy or externalTaint`. Reads of `tainted` only copy it forward, construct a `MutationEvent`, or state the equality invariants. On every reachable state the two readings agree, so this choice changes no reachable behavior; it fixes which field the implementation must trust when the stored pair could disagree.
+`failureKind` is the semantic source of truth for snapshot health. `tainted` is a redundant stored bit that `FailureKindMatchesTaint` (and `MutationFailureKindMatchesTaint` for mutation events) proves equal to `failureKind != Healthy`. Every semantic health decision reads `failureKind`: `taint` and `verifyTaint` are guarded on `failureKind != Healthy`, and `recover` and `verifyRecover` admit on `failureKind != Healthy or externalTaint or needsRebaseline`. Reads of `tainted` only copy it forward, construct a `MutationEvent`, or state the equality invariants. On every reachable state the two readings agree, so this choice changes no reachable behavior; it fixes which field the implementation must trust when the stored pair could disagree.
 
 Database unavailability is different. `databaseFailure(worktree)` changes only:
 
@@ -75,37 +75,23 @@ durable DB protocol state remains unchanged
 externalTaint contains the worktree
 ```
 
-While externally tainted, normal attempts cannot commit evidence. Recovery represents the next successful SCE invocation. The same recovery action also handles a healthy worktree marked `needsRebaseline`; in that case it preserves surviving active scopes because only the skipped interval is ambiguous:
+While externally tainted, normal attempts cannot commit evidence. Recovery represents the next successful SCE invocation. One recovery action handles snapshot failure (`failureKind != Healthy`), external taint, and a healthy worktree marked `needsRebaseline` identically:
 
 ```text
-observe current worktree
-    ↓
-establish current tree as the new cursor baseline
-    ↓
-produce no evidence for the skipped interval
-    ↓
-clear needsRebaseline
-```
-
-For external taint or snapshot failure (`failureKind != Healthy`), recovery retains the stronger existing behavior of abandoning active scopes. Weak recovery, which preserves live scopes, applies only when `failureKind == Healthy`, the worktree is not externally tainted, and `needsRebaseline` is set. The recovery path is:
-
-```text
-observe taint or externalTaint
+observe taint, externalTaint, or needsRebaseline
     ↓
 snapshot current worktree
     ↓
 establish current tree as the new cursor baseline
     ↓
-produce no evidence for the recovery baseline
-    ↓
-abandon every active scope on the worktree
+produce no evidence for the skipped interval
     ↓
 commit recovery to DB
     ↓
-clear the taint/failure state and externalTaint
+clear the taint/failure state, needsRebaseline, and externalTaint
 ```
 
-Taint or external-taint recovery abandons active scopes because no trustworthy normal close boundary was observed. Healthy `needsRebaseline` recovery instead preserves surviving active scopes: only the ambiguous skipped interval is discarded, and those scopes may resume attribution after the new baseline. No filesystem details, SQLite/Turso internals, retries, or OS crash timing are modeled.
+Recovery never changes scope status; every active scope survives it. Only the skipped cursor interval is ambiguous, and discarding it is what removes the risk. A failed or killed invocation is not evidence that any other scope's execution has ended. An overlapping agent may still be editing the worktree, so abandoning its scope would make the next started scope look exclusive for edits it did not make (`testReplayedStartRecoveryKeepsOverlappingScopeContended`). A scope therefore leaves `Active` only at its own `Close` or through an explicit `abandon` backed by positive staleness evidence (`AbandonedScopesWereExplicitlyAbandoned`). A scope whose execution really died during the failure stays `Active` until that happens. That errs toward `AiContended` or `IneligibleUnscoped`, never toward a false `AiExclusive`. No filesystem details, SQLite/Turso internals, retries, or OS crash timing are modeled.
 
 ## Scope lifecycle
 
@@ -151,6 +137,19 @@ While a worktree has any unconfirmed live confirmation-required scope, the whole
 
 This deliberately produces a false negative (real contention reported as ineligible) rather than a false positive (a zombie scope reported as contending or exclusive).
 
+## Verification ledger
+
+`protocolHistory` is the single verification-only ledger of durable protocol transitions. Every transition that advances a worktree revision appends exactly one `ProtocolCheckpoint` recording the resulting cursor, `needsRebaseline`, the live scope set on that worktree, and the `ProtocolStep` that caused it (`GenesisStep`, `BoundaryStep(boundary)`, `TaintStep`, `AbandonStep(scope)`, or `RecoveryStep`). Revisions are contiguous per worktree, so each checkpoint's predecessor is the state immediately before its transition, and `ProtocolHistoryHasCurrentState` ties the latest checkpoint, including its live set, to the current durable state. Scope lifecycle changes always advance the revision, so none can escape the ledger.
+
+Cursor ancestry, scope activation and termination, abandonment, recovery baselines, and close-from-`NeverSeen` detection are all read from this one ledger rather than from separate per-concern histories:
+
+- `LiveScopesChangeOnlyThroughOwnTransition`: between consecutive checkpoints a scope may leave the live set only at its own `Close` boundary or its own `AbandonStep`, and may enter it only at its own `Start`. Recovery, snapshot failure, other scopes' boundaries, and `Flush` therefore cannot end a scope under any terminal status, which is strictly stronger than a check keyed on the `Abandoned` status alone.
+- `AbandonedScopesWereExplicitlyAbandoned`: an `Abandoned` scope has an `AbandonStep(scope)` checkpoint. Only `abandon` writes that step, and each checkpoint carries exactly one step, so no other transition can supply this evidence.
+- `AbandonCreatesRebaselineRequirement`: an `AbandonStep(scope)` removes a previously live scope, keeps the cursor, sets `needsRebaseline`, and leaves the scope `Abandoned`.
+- `MutationEventsCrossOnlyTrustworthyProtocolStates`: every mutation event sits on a `BoundaryStep` checkpoint for its own boundary whose predecessor holds its `beforeTree` and whose live scopes exactly equal the event's `activeScopes`, with neither side needing rebaseline. Recovery, taint, and abandonment checkpoints therefore never carry evidence for a skipped interval, and an event cannot report a live set that the ledger does not record.
+- `AttributionMatchesObservedScopes`: attribution is recomputed from the predecessor checkpoint's live scopes, not from the event's self-reported `activeScopes`. The event-local checks (`AiExclusiveRequiresExactlyOneActiveScope` and the confirmation-required-scope checks) remain, but are only trustworthy because of the two ledger checks above. `negativeTestIncorrectActiveScopeEvidenceIsRejected` forges an internally consistent `AiExclusive` event over a contended interval: the event-local checks accept it, and both ledger checks reject it.
+- `TerminalScopesStayTerminal` and `ScopeStartedAtMostOnce`: a scope that a checkpoint ended is terminal, and a scope enters the live set at most once.
+
 ## Verification properties and scenarios
 
 The model includes safety properties covering:
@@ -160,7 +159,7 @@ The model includes safety properties covering:
 - database failure not mutating durable protocol state;
 - external taint not strengthening attribution;
 - recovery baseline before clearing external taint;
-- recovery abandoning active scopes;
+- recovery preserving active scopes, so a scope is `Abandoned` only through explicit abandonment;
 - closed and abandoned terminality;
 - same-actor and different-actor contention;
 - `AiExclusive` requiring exactly one active scope;
@@ -168,10 +167,10 @@ The model includes safety properties covering:
 - no positive attribution while an unconfirmed live confirmation-required scope exists;
 - a boundary that does not confirm a live confirmation-required scope never contending with it;
 - two or more live confirmation-required scopes suppressing attribution even at a confirming `Close`;
-- a `Close` from `NeverSeen` never receiving positive attribution (`CloseFromNeverSeenNeverGetsPositiveAttribution`, checked against the verification-only `closeFromNeverSeenHistory` keyed by worktree and revision; `AttributionMatchesObservedScopes` requires `IneligibleUnscoped` for those events before any active-scope check);
+- a `Close` from `NeverSeen` never receiving positive attribution (`CloseFromNeverSeenNeverGetsPositiveAttribution`, detected from the event's predecessor checkpoint, in which the closed scope was not live; `AttributionMatchesObservedScopes` requires `IneligibleUnscoped` for those events before any active-scope check);
 - CAS/replay safety and cursor/evidence consistency.
 
-Deterministic runs cover database-unavailable state preservation, external-taint recovery, abandoned-scope non-reactivation, same-actor and different-actor contention, an unconfirmed Codex, OpenCode, or Pi scope blocking cross-harness contention, a `Flush` never confirming a Codex, OpenCode, or Pi scope, a Codex, OpenCode, or Pi `Close` confirming both exclusive and contended attribution, a second live confirmation-required scope suppressing a confirming `Close` (including a mixed OpenCode + Codex pair, and a mixed Pi + Codex pair), a terminal Codex scope not suppressing later attribution, and a `Close` of a never-started Codex scope over a tree change while a Claude scope is active yielding `IneligibleUnscoped` rather than `AiExclusive` of the Claude scope, with the closed scope ending `Closed` and the cursor advancing (`testCloseFromNeverSeenNeverGetsPositiveAttribution`).
+Deterministic runs cover database-unavailable state preservation, external-taint and snapshot-taint recovery preserving live scopes, a replayed `Start` whose inherited-taint recovery keeps an overlapping scope `AiContended`, abandoned-scope non-reactivation, same-actor and different-actor contention, an unconfirmed Codex, OpenCode, or Pi scope blocking cross-harness contention, a `Flush` never confirming a Codex, OpenCode, or Pi scope, a Codex, OpenCode, or Pi `Close` confirming both exclusive and contended attribution, a second live confirmation-required scope suppressing a confirming `Close` (including a mixed OpenCode + Codex pair, and a mixed Pi + Codex pair), a terminal Codex scope not suppressing later attribution, and a `Close` of a never-started Codex scope over a tree change while a Claude scope is active yielding `IneligibleUnscoped` rather than `AiExclusive` of the Claude scope, with the closed scope ending `Closed` and the cursor advancing (`testCloseFromNeverSeenNeverGetsPositiveAttribution`).
 
 ## Implementation refinement
 
@@ -186,7 +185,7 @@ The Rust/SQL implementation should map these model elements explicitly:
 | `processedEvents` | durable replay/idempotency key table or column |
 | `scopes` | durable scope lifecycle records, including abandonment |
 | `attempts` | transient speculative observation state |
-| `cursorHistory` | verification ledger; production may use mutation/evidence rows |
+| `protocolHistory` | verification ledger; production may use mutation/evidence rows |
 | `mutationEvents` | durable mutation evidence and attribution |
 
 The transaction that accepts an attempt is the linearization point: it must validate revision, cursor, and replay identity before writing evidence, advancing the cursor, and changing lifecycle state atomically. Database-unavailable handling is outside that transaction because the transaction cannot update the durable protocol state.
