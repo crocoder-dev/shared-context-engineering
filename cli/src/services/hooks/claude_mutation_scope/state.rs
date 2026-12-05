@@ -52,6 +52,17 @@ pub(crate) struct AdapterState {
     pub attempts: Vec<AdapterAttempt>,
 }
 
+impl AdapterState {
+    pub(crate) fn is_blocked_only_by_pending_abandon(&self) -> bool {
+        self.recovery_pending
+            && !self.attempts.is_empty()
+            && self
+                .attempts
+                .iter()
+                .all(|attempt| attempt.phase == AttemptPhase::PendingAbandon)
+    }
+}
+
 impl Default for AdapterState {
     fn default() -> Self {
         AdapterState {
@@ -318,16 +329,7 @@ pub(crate) async fn mark_recovery_pending_and_pending_abandon(
 
 pub(crate) async fn reprove_pending_abandon(git_dir: &Path) -> Result<Option<Vec<AdapterAttempt>>> {
     with_locked_state(git_dir, |state| {
-        if !state.recovery_pending || state.attempts.is_empty() {
-            return Ok(StateTransaction::Unchanged(None));
-        }
-
-        let every_attempt_is_pending_abandon = state
-            .attempts
-            .iter()
-            .all(|attempt| attempt.phase == AttemptPhase::PendingAbandon);
-
-        if !every_attempt_is_pending_abandon {
+        if !state.is_blocked_only_by_pending_abandon() {
             return Ok(StateTransaction::Unchanged(None));
         }
 

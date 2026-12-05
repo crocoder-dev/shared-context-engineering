@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use anyhow::{anyhow, Result};
 
@@ -38,6 +39,10 @@ pub(super) const MODEL_STATE_UNAVAILABLE_EVENT: &str =
 pub(super) const PROVENANCE_MODEL_FILL_FAILED_EVENT: &str =
     "sce.hooks.claude_mutation_scope.provenance_model_fill_failed";
 pub(super) const ROUTE_UNRESOLVED_EVENT: &str = "sce.hooks.claude_mutation_scope.route_unresolved";
+pub(super) const RECOVERY_AUTO_REPAIR_EVENT: &str =
+    "sce.hooks.claude_mutation_scope.recovery_auto_repair";
+pub(super) const RECOVERY_REPAIR_ABANDON_FAILED_EVENT: &str =
+    "sce.hooks.claude_mutation_scope.recovery_repair_abandon_failed";
 
 fn log_route_unresolved<L: crate::services::observability::traits::Logger>(
     logger: Option<&L>,
@@ -676,7 +681,20 @@ pub(super) async fn apply_recovery_barrier<L: crate::services::observability::tr
     }
 
     if !state.attempts.is_empty() {
-        return BarrierOutcome::Deny;
+        if !state.is_blocked_only_by_pending_abandon() {
+            return BarrierOutcome::Deny;
+        }
+        let Some(repaired) =
+            auto_repair_blocked(git_dir, repository_root, state.attempts.len(), logger, seam).await
+        else {
+            return BarrierOutcome::Deny;
+        };
+        if !repaired.recovery_pending {
+            return BarrierOutcome::Proceed;
+        }
+        if !repaired.attempts.is_empty() {
+            return BarrierOutcome::Deny;
+        }
     }
 
     match seam(repository_root, &flush_payload(), logger).await {
@@ -697,6 +715,61 @@ pub(super) async fn apply_recovery_barrier<L: crate::services::observability::tr
             BarrierOutcome::Deny
         }
     }
+}
+
+async fn auto_repair_blocked<L: crate::services::observability::traits::Logger>(
+    git_dir: &Path,
+    repository_root: &Path,
+    attempts_before: usize,
+    logger: Option<&L>,
+    seam: &impl std::ops::AsyncFn(&Path, &str, Option<&L>) -> Result<String>,
+) -> Option<state::AdapterState> {
+    let started = Instant::now();
+    let repair = repair_blocked(git_dir, repository_root, logger, seam).await;
+    let reread = state::read_state(git_dir).await;
+    let duration_ms = started.elapsed().as_millis().to_string();
+    let attempts_before = attempts_before.to_string();
+
+    let repair_result = match &repair {
+        Ok(RepairOutcome::Repaired) => "repaired",
+        Ok(RepairOutcome::NoOp) => "no_op",
+        Err(_) => "error",
+    };
+    let (outcome, attempts_remaining) = match &reread {
+        Ok(state) if !state.recovery_pending => ("recovered", 0),
+        Ok(state) if state.attempts.is_empty() => ("flush_required", 0),
+        Ok(state) => ("still_blocked", state.attempts.len()),
+        Err(_) => ("state_unreadable", 0),
+    };
+    let failure = match (&reread, &repair) {
+        (Err(error), _) | (Ok(_), Err(error)) => Some(error.to_string()),
+        (Ok(_), Ok(_)) if outcome == "still_blocked" => {
+            Some("Outstanding attempts remain after repair.".to_owned())
+        }
+        (Ok(_), Ok(_)) => None,
+    };
+
+    if let Some(log) = logger {
+        let attempts_remaining = attempts_remaining.to_string();
+        let fields = [
+            ("outcome", outcome),
+            ("repair_result", repair_result),
+            ("attempts_before", attempts_before.as_str()),
+            ("attempts_remaining", attempts_remaining.as_str()),
+            ("duration_ms", duration_ms.as_str()),
+        ];
+        match failure {
+            Some(reason) => log.warn(RECOVERY_AUTO_REPAIR_EVENT, &reason, &fields, None),
+            None => log.info(
+                RECOVERY_AUTO_REPAIR_EVENT,
+                "Automatic recovery repair completed.",
+                &fields,
+                None,
+            ),
+        }
+    }
+
+    reread.ok()
 }
 
 pub(super) async fn establish_start<L: crate::services::observability::traits::Logger>(
@@ -930,11 +1003,18 @@ pub(crate) async fn repair_blocked<L: crate::services::observability::traits::Lo
 
     let mut any_failed = false;
     for attempt in &attempts {
-        if abandon_marked_attempt(git_dir, repository_root, &attempt.scope_id, logger, seam)
-            .await
-            .is_err()
+        if let Err(error) =
+            abandon_marked_attempt(git_dir, repository_root, &attempt.scope_id, logger, seam).await
         {
             any_failed = true;
+            if let Some(log) = logger {
+                log.warn(
+                    RECOVERY_REPAIR_ABANDON_FAILED_EVENT,
+                    &error.to_string(),
+                    &[("scope_id", attempt.scope_id.as_str())],
+                    Some(&attempt.session_id),
+                );
+            }
         }
     }
 
