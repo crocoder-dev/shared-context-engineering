@@ -13,7 +13,7 @@ as:
 | --- | --- | --- |
 | `recovery_pending == false` | `Healthy` | no persisted recovery barrier is armed |
 | `recovery_pending == true && attempts.is_empty()` | `Recovering` | the recovery barrier's own flush path can clear this automatically |
-| `recovery_pending == true && attempts` non-empty | `Blocked` | the recovery barrier's flush path never runs from this shape, and nothing else advances it |
+| `recovery_pending == true && attempts` non-empty | `Blocked` | the barrier denies; it self-repairs on the next tracked `PreToolUse` only when every attempt is `pending_abandon` |
 | `read_state` fails (malformed JSON, unsupported version, read error) | `Invalid` | the state cannot be safely interpreted |
 
 **Healthy** covers the absence of a state file (`read_state`'s default) as
@@ -33,21 +33,18 @@ normal, self-healing admission path with no manual intervention.
 **Blocked** (`recovery_pending == true && attempts` non-empty) is the exact
 shape of the incident that motivated this classifier and the wider
 `doctor-mutation-scope-health` plan. `apply_recovery_barrier()` sees
-`recovery_pending == true` with non-empty `attempts` and returns `Deny`. From
-the ordinary hook lifecycle alone, nothing retries the abandon that left
-those attempts stale, removes them, flushes, or clears `recovery_pending` —
-the barrier's only self-healing transition (flush) is gated on
-`attempts.is_empty()`, which this shape never satisfies. So once the hook
-invocation that produced this persisted state has returned, every subsequent
-ordinary mutation-capable `PreToolUse` continues to deny without advancing
-recovery through that path alone — a durable repository-wide lockout, not
-merely "currently denied." The `doctor-mutation-scope-fix` plan adds a
-separate, `doctor`-invoked repair path (`assess_repairability`/
-`repair_blocked`) for exactly this shape once every outstanding attempt
-already carries durable `pending_abandon` evidence; that repair path is not
-part of the ordinary hook lifecycle this classifier observes, and is not yet
-wired into `sce doctor --fix` as of this classifier's own read-only
-behavior.
+`recovery_pending == true` with non-empty `attempts`. When every outstanding
+attempt already carries durable `pending_abandon` evidence
+(`AdapterState::is_blocked_only_by_pending_abandon`, the same predicate behind
+`assess_repairability`'s `AutoFixable`), the barrier runs `repair_blocked`
+once in-line and admits the tool if the re-read state shows recovery cleared,
+so this shape usually heals on the next tracked `PreToolUse` without `sce
+doctor --fix` (see
+[the recovery barrier](claude-mutation-scope-integration.md#abandonment-cleanup-signals)).
+It stays `Blocked` across invocations when a seam `abandon` keeps failing, or
+when any attempt is `pending_start`/`active`: those are never inferred stale,
+so the barrier denies until that attempt's own terminal event retires it.
+`sce doctor --fix` still offers the same repair for the `AutoFixable` case.
 
 **Invalid** applies when `state::read_state` cannot safely read or parse the
 state file — malformed JSON or an unsupported/invalid persisted version, per

@@ -182,12 +182,30 @@ On Claude Code `2.1.258`, `StopFailure` and `WorktreeRemove` were not observed
 to fire (T01); their handlers/registrations are kept best-effort but correctness
 depends only on `Stop`, `UserPromptSubmit`, `SubagentStop`, and `SessionEnd`.
 
-**The recovery barrier.** While `recovery_pending` is armed and known attempts
-are still outstanding, new mutation-capable `PreToolUse` is denied (fail-closed
-shape). When `recovery_pending == true AND attempts.is_empty()`, the adapter
-runs one `{"operation":"flush"}` through the seam — one worktree-level
-recovery/rebaseline boundary. Only a successful `flush` clears
-`recovery_pending`; a failed `flush` stays fail-closed.
+**The recovery barrier.** A healthy `PreToolUse` (`recovery_pending == false`)
+does one state read and nothing else. While `recovery_pending` is armed and
+known attempts are still outstanding, new mutation-capable `PreToolUse` is
+denied (fail-closed shape) — unless every outstanding attempt is already
+`pending_abandon`. In that shape the barrier calls `repair_blocked` once (the
+same repair `sce doctor --fix` uses: re-prove the shape under the state lock,
+release it, retry each attempt's seam `abandon`, clear `recovery_pending` only
+if no attempts remain), then re-reads the persisted state rather than trusting
+the repair's return value, because a concurrent hook may have repaired,
+re-armed, or admitted attempts meanwhile. Cleared → the original tool proceeds
+through normal admission; armed with no attempts → the flush path below;
+anything else → deny. A `pending_start` or `active` attempt is never treated as
+stale, so its presence still denies until its own terminal event retires it.
+Clearing without a `flush` is safe because each successful `abandon` sets the
+worktree's `needs_rebaseline`, so the admitted tool's `Start` discards the
+uncertain interval. Each repair logs one `recovery_auto_repair` event
+(`outcome`, `repair_result`, `attempts_before`, `attempts_remaining`,
+`duration_ms`; `info` on success, `warn` with the reason otherwise) to the SCE
+log only, and each failed per-attempt `abandon` logs
+`recovery_repair_abandon_failed`. When `recovery_pending == true AND
+attempts.is_empty()`, the adapter runs one `{"operation":"flush"}` through the
+seam — one worktree-level recovery/rebaseline boundary. Only a successful
+`flush` clears `recovery_pending`; a failed `flush` stays fail-closed. Each
+`PreToolUse` attempts at most one repair and one flush; no retries or loops.
 
 ## Mutation-scope health
 

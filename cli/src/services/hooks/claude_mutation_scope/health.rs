@@ -18,16 +18,7 @@ pub(crate) async fn assess_repairability(git_dir: &Path) -> Repairability {
         return Repairability::ManualOnly;
     };
 
-    if !state.recovery_pending || state.attempts.is_empty() {
-        return Repairability::ManualOnly;
-    }
-
-    let every_attempt_is_pending_abandon = state
-        .attempts
-        .iter()
-        .all(|attempt| attempt.phase == state::AttemptPhase::PendingAbandon);
-
-    if every_attempt_is_pending_abandon {
+    if state.is_blocked_only_by_pending_abandon() {
         Repairability::AutoFixable
     } else {
         Repairability::ManualOnly
@@ -79,6 +70,6 @@ pub(crate) async fn classify_health(git_dir: &Path) -> MutationScopeAdapterHealt
     MutationScopeAdapterHealth::new(
         ActorKind::ClaudeCode,
         MutationScopeHealthStatus::Blocked,
-        "Recovery is pending with unresolved attempts; the recovery barrier's flush path only runs once attempts are empty, so future tracked PreToolUse calls deny without self-clearing.",
+        "Recovery is pending with unresolved attempts; the next tracked PreToolUse retries abandonment only when every attempt is already PendingAbandon, so a live or uncertain attempt keeps tracked PreToolUse calls denied until its own terminal event retires it.",
     )
 }
