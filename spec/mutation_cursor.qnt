@@ -56,49 +56,20 @@ module mutation_cursor {
     afterTree: TreeId,
   }
 
-  type CursorCheckpoint = {
-    worktreeId: WorktreeId,
-    revision: int,
-    cursorTree: TreeId,
-  }
+  type ProtocolStep =
+    | GenesisStep
+    | BoundaryStep(Boundary)
+    | TaintStep
+    | AbandonStep(ScopeId)
+    | RecoveryStep({ observedTree: TreeId, clearedExternalTaint: bool })
 
   type ProtocolCheckpoint = {
     worktreeId: WorktreeId,
     revision: int,
     cursorTree: TreeId,
     needsRebaseline: bool,
-  }
-
-  type ScopeCheckpoint = {
-    worktreeId: WorktreeId,
-    revision: int,
-    scope: ScopeId,
-    status: ScopeStatus,
-  }
-
-  type AbandonCheckpoint = {
-    worktreeId: WorktreeId,
-    revision: int,
-    scope: ScopeId,
-    cursorTree: TreeId,
-  }
-
-  type StartCheckpoint = {
-    worktreeId: WorktreeId,
-    revision: int,
-    preservedScopes: Set[ScopeId],
-  }
-
-  type CloseFromNeverSeenCheckpoint = {
-    worktreeId: WorktreeId,
-    revision: int,
-  }
-
-  type RecoveryCheckpoint = {
-    worktreeId: WorktreeId,
-    revision: int,
-    observedTree: TreeId,
-    clearedExternalTaint: bool,
+    liveScopes: Set[ScopeId],
+    step: ProtocolStep,
   }
 
   type MutationEvent = {
@@ -270,31 +241,73 @@ module mutation_cursor {
       Scope6
     }
 
+  pure def liveScopesIn(scopeStates: ScopeId -> ScopeState, worktree: WorktreeId): Set[ScopeId] =
+    SCOPES.filter(scope => {
+      val state = scopeStates.get(scope)
+      state.worktreeId == worktree and isLive(state.status)
+    })
+
+  pure def mkCheckpoint(
+    worktree: WorktreeId,
+    state: WorktreeState,
+    scopeStates: ScopeId -> ScopeState,
+    step: ProtocolStep
+  ): ProtocolCheckpoint = {
+    worktreeId: worktree,
+    revision: state.revision,
+    cursorTree: state.cursorTree,
+    needsRebaseline: state.needsRebaseline,
+    liveScopes: liveScopesIn(scopeStates, worktree),
+    step: step,
+  }
+
+  pure def stepEndsScope(step: ProtocolStep, scope: ScopeId): bool =
+    match step {
+      | BoundaryStep(boundary) => isClose(boundary) and boundaryScope(boundary) == scope
+      | AbandonStep(abandoned) => abandoned == scope
+      | _ => false
+    }
+
+  pure def stepStartsScope(step: ProtocolStep, scope: ScopeId): bool =
+    match step {
+      | BoundaryStep(boundary) => isStart(boundary) and boundaryScope(boundary) == scope
+      | _ => false
+    }
+
+  pure def isAbandonStep(step: ProtocolStep): bool =
+    match step {
+      | AbandonStep(_) => true
+      | _ => false
+    }
+
   var worktrees: WorktreeId -> WorktreeState
   var scopes: ScopeId -> ScopeState
   var worktreeTrees: WorktreeId -> TreeId
   var externalTaint: Set[WorktreeId]
   var processedEvents: Set[EventKey]
-  var scopeStartCount: ScopeId -> int
-  var everTerminal: Set[ScopeId]
   var attempts: AttemptId -> AttemptState
-  var cursorHistory: Set[CursorCheckpoint]
   var protocolHistory: Set[ProtocolCheckpoint]
-  var scopeHistory: Set[ScopeCheckpoint]
-  var abandonHistory: Set[AbandonCheckpoint]
-  var startHistory: Set[StartCheckpoint]
-  var closeFromNeverSeenHistory: Set[CloseFromNeverSeenCheckpoint]
-  var recoveryHistory: Set[RecoveryCheckpoint]
   var taintHistory: Set[DurableProtocolCheckpoint]
   var evidenceAttempts: Set[AttemptId]
   var mutationEvents: Set[MutationEvent]
   var mbtAction: MbtAction
 
-  def liveScopesOn(worktree: WorktreeId): Set[ScopeId] =
-    SCOPES.filter(scope => {
-      val state = scopes.get(scope)
-      state.worktreeId == worktree and isLive(state.status)
-    })
+  def liveScopesOn(worktree: WorktreeId): Set[ScopeId] = liveScopesIn(scopes, worktree)
+
+  def predecessorsOf(checkpoint: ProtocolCheckpoint): Set[ProtocolCheckpoint] =
+    protocolHistory.filter(before =>
+      before.worktreeId == checkpoint.worktreeId and
+      before.revision == checkpoint.revision - 1
+    )
+
+  def abandonCheckpoints: Set[ProtocolCheckpoint] =
+    protocolHistory.filter(checkpoint => isAbandonStep(checkpoint.step))
+
+  def activationsOf(scope: ScopeId): Set[ProtocolCheckpoint] =
+    protocolHistory.filter(checkpoint =>
+      checkpoint.liveScopes.contains(scope) and
+      predecessorsOf(checkpoint).exists(before => not(before.liveScopes.contains(scope)))
+    )
 
   def durableProtocolStateFor(worktree: WorktreeId): DurableProtocolCheckpoint = {
     worktreeId: worktree,
@@ -381,58 +394,41 @@ module mutation_cursor {
     boundary: boundary,
   }
 
-  action init: bool = all {
-    worktrees' = WORKTREES.mapBy(_ => {
+  action init: bool = {
+    val initialWorktree = {
       cursorTree: Tree0,
       revision: 0,
       tainted: false,
       failureKind: Healthy,
       needsRebaseline: false,
-    }),
-    scopes' = SCOPES.mapBy(scope => {
+    }
+    val initialScopes = SCOPES.mapBy(scope => {
       status: NeverSeen,
       actorKind: scopeActor(scope),
       worktreeId: scopeWorktree(scope),
-    }),
-    worktreeTrees' = WORKTREES.mapBy(_ => Tree0),
-    externalTaint' = Set(),
-    processedEvents' = Set(),
-    scopeStartCount' = SCOPES.mapBy(_ => 0),
-    everTerminal' = Set(),
-    attempts' = ATTEMPTS.mapBy(_ => {
-      status: Available,
-      boundary: Flush(WT0),
-      expectedRevision: 0,
-      beforeTree: Tree0,
-      afterTree: Tree0,
-    }),
-    cursorHistory' = Set(
-      { worktreeId: WT0, revision: 0, cursorTree: Tree0 },
-      { worktreeId: WT1, revision: 0, cursorTree: Tree0 }
-    ),
-    protocolHistory' = Set(
-      {
-        worktreeId: WT0,
-        revision: 0,
-        cursorTree: Tree0,
-        needsRebaseline: false,
-      },
-      {
-        worktreeId: WT1,
-        revision: 0,
-        cursorTree: Tree0,
-        needsRebaseline: false,
-      }
-    ),
-    scopeHistory' = Set(),
-    abandonHistory' = Set(),
-    startHistory' = Set(),
-    closeFromNeverSeenHistory' = Set(),
-    recoveryHistory' = Set(),
-    taintHistory' = Set(),
-    evidenceAttempts' = Set(),
-    mutationEvents' = Set(),
-    mbtAction' = MbtInit,
+    })
+
+    all {
+      worktrees' = WORKTREES.mapBy(_ => initialWorktree),
+      scopes' = initialScopes,
+      worktreeTrees' = WORKTREES.mapBy(_ => Tree0),
+      externalTaint' = Set(),
+      processedEvents' = Set(),
+      attempts' = ATTEMPTS.mapBy(_ => {
+        status: Available,
+        boundary: Flush(WT0),
+        expectedRevision: 0,
+        beforeTree: Tree0,
+        afterTree: Tree0,
+      }),
+      protocolHistory' = WORKTREES.map(worktree =>
+        mkCheckpoint(worktree, initialWorktree, initialScopes, GenesisStep)
+      ),
+      taintHistory' = Set(),
+      evidenceAttempts' = Set(),
+      mutationEvents' = Set(),
+      mbtAction' = MbtInit,
+    }
   }
 
   action mbtStutterAs(taken: MbtAction): bool = all {
@@ -441,16 +437,8 @@ module mutation_cursor {
     worktreeTrees' = worktreeTrees,
     externalTaint' = externalTaint,
     processedEvents' = processedEvents,
-    scopeStartCount' = scopeStartCount,
-    everTerminal' = everTerminal,
     attempts' = attempts,
-    cursorHistory' = cursorHistory,
     protocolHistory' = protocolHistory,
-    scopeHistory' = scopeHistory,
-    abandonHistory' = abandonHistory,
-    startHistory' = startHistory,
-    closeFromNeverSeenHistory' = closeFromNeverSeenHistory,
-    recoveryHistory' = recoveryHistory,
     taintHistory' = taintHistory,
     evidenceAttempts' = evidenceAttempts,
     mutationEvents' = mutationEvents,
@@ -465,16 +453,8 @@ module mutation_cursor {
     worktreeTrees' = worktreeTrees.set(worktree, newTree),
     externalTaint' = externalTaint,
     processedEvents' = processedEvents,
-    scopeStartCount' = scopeStartCount,
-    everTerminal' = everTerminal,
     attempts' = attempts,
-    cursorHistory' = cursorHistory,
     protocolHistory' = protocolHistory,
-    scopeHistory' = scopeHistory,
-    abandonHistory' = abandonHistory,
-    startHistory' = startHistory,
-    closeFromNeverSeenHistory' = closeFromNeverSeenHistory,
-    recoveryHistory' = recoveryHistory,
     taintHistory' = taintHistory,
     evidenceAttempts' = evidenceAttempts,
     mutationEvents' = mutationEvents,
@@ -491,8 +471,6 @@ module mutation_cursor {
       worktreeTrees' = worktreeTrees,
       externalTaint' = externalTaint,
       processedEvents' = processedEvents,
-      scopeStartCount' = scopeStartCount,
-      everTerminal' = everTerminal,
       attempts' = attempts.set(attempt, {
         status: Prepared,
         boundary: boundary,
@@ -500,13 +478,7 @@ module mutation_cursor {
         beforeTree: state.cursorTree,
         afterTree: worktreeTrees.get(worktree),
       }),
-      cursorHistory' = cursorHistory,
       protocolHistory' = protocolHistory,
-      scopeHistory' = scopeHistory,
-      abandonHistory' = abandonHistory,
-      startHistory' = startHistory,
-      closeFromNeverSeenHistory' = closeFromNeverSeenHistory,
-      recoveryHistory' = recoveryHistory,
       taintHistory' = taintHistory,
       evidenceAttempts' = evidenceAttempts,
       mutationEvents' = mutationEvents,
@@ -576,44 +548,25 @@ module mutation_cursor {
         worktreeTrees' = worktreeTrees,
         externalTaint' = externalTaint,
         processedEvents' = processedEvents,
-        scopeStartCount' = scopeStartCount,
-        everTerminal' = everTerminal,
-        attempts' = attempts.set(attempt, {
-          status: if (planned.status == Prepared) Rejected else planned.status,
-          boundary: planned.boundary,
-          expectedRevision: planned.expectedRevision,
-          beforeTree: planned.beforeTree,
-          afterTree: planned.afterTree,
-        }),
-        cursorHistory' = cursorHistory,
+        attempts' = attempts.set(
+          attempt,
+          planned.with("status", if (planned.status == Prepared) Rejected else planned.status)
+        ),
         protocolHistory' = protocolHistory,
-        scopeHistory' = scopeHistory,
-        abandonHistory' = abandonHistory,
-        startHistory' = startHistory,
-        closeFromNeverSeenHistory' = closeFromNeverSeenHistory,
-        recoveryHistory' = recoveryHistory,
         taintHistory' = taintHistory,
         evidenceAttempts' = evidenceAttempts,
         mutationEvents' = mutationEvents,
         mbtAction' = MbtCommit({ attempt: attempt }),
       }
     } else {
-      val nextScope =
+      val nextScopes =
         if (isStart(boundary) and currentScope.status == NeverSeen) {
-          scopes.set(scope, {
-            status: Active,
-            actorKind: currentScope.actorKind,
-            worktreeId: worktree,
-          })
+          scopes.set(scope, currentScope.with("status", Active))
         } else if (
           isClose(boundary) and
           (currentScope.status == NeverSeen or isLive(currentScope.status))
         ) {
-          scopes.set(scope, {
-            status: Closed,
-            actorKind: currentScope.actorKind,
-            worktreeId: worktree,
-          })
+          scopes.set(scope, currentScope.with("status", Closed))
         } else {
           scopes
         }
@@ -623,119 +576,31 @@ module mutation_cursor {
         } else {
           state.cursorTree
         }
-      val nextWorktrees =
-        if (advancesRevision) {
-          worktrees.set(worktree, {
-            cursorTree: nextCursor,
-            revision: state.revision + 1,
-            tainted: state.tainted,
-            failureKind: state.failureKind,
-            needsRebaseline: state.needsRebaseline,
-          })
-        } else {
-          worktrees
-        }
-      val nextHistory =
-        if (advancesRevision) {
-          cursorHistory.union(Set({
-            worktreeId: worktree,
-            revision: state.revision + 1,
-            cursorTree: nextCursor,
-          }))
-        } else {
-          cursorHistory
-        }
-      val nextProtocolHistory =
-        if (advancesRevision) {
-          protocolHistory.union(Set({
-            worktreeId: worktree,
-            revision: state.revision + 1,
-            cursorTree: nextCursor,
-            needsRebaseline: nextWorktrees.get(worktree).needsRebaseline,
-          }))
-        } else {
-          protocolHistory
-        }
-      val nextScopeHistory =
-        if (isStart(boundary) and currentScope.status == NeverSeen) {
-          scopeHistory.union(
-            SCOPES.filter(scopeId => scopeWorktree(scopeId) == worktree).map(
-              scopeId => {
-                worktreeId: worktree,
-                revision: state.revision + 1,
-                scope: scopeId,
-                status: nextScope.get(scopeId).status,
-              }
-            )
-          )
-        } else {
-          scopeHistory
-        }
-      val nextStartHistory =
-        if (isStart(boundary) and currentScope.status == NeverSeen) {
-          startHistory.union(Set({
-            worktreeId: worktree,
-            revision: state.revision + 1,
-            preservedScopes: live,
-          }))
-        } else {
-          startHistory
-        }
-      val nextCloseFromNeverSeenHistory =
-        if (isClose(boundary) and currentScope.status == NeverSeen) {
-          closeFromNeverSeenHistory.union(Set({
-            worktreeId: worktree,
-            revision: state.revision + 1,
-          }))
-        } else {
-          closeFromNeverSeenHistory
-        }
-      val nextEvidenceAttempts =
-        if (changed) evidenceAttempts.union(Set(attempt)) else evidenceAttempts
-      val nextProcessed =
-        if (isHook(boundary)) {
-          processedEvents.union(Set(boundaryEventKey(boundary)))
-        } else {
-          processedEvents
-        }
-      val nextStartCount =
-        if (isStart(boundary) and currentScope.status == NeverSeen) {
-          scopeStartCount.set(scope, scopeStartCount.get(scope) + 1)
-        } else {
-          scopeStartCount
-        }
-      val nextTerminal =
-        if (isClose(boundary) and
-          (currentScope.status == NeverSeen or isLive(currentScope.status))) {
-          everTerminal.union(Set(scope))
-        } else {
-          everTerminal
-        }
+      val nextState = state.with("cursorTree", nextCursor).with("revision", state.revision + 1)
 
       all {
-        worktrees' = nextWorktrees,
-        scopes' = nextScope,
+        worktrees' = if (advancesRevision) worktrees.set(worktree, nextState) else worktrees,
+        scopes' = nextScopes,
         worktreeTrees' = worktreeTrees,
         externalTaint' = externalTaint,
-        processedEvents' = nextProcessed,
-        scopeStartCount' = nextStartCount,
-        everTerminal' = nextTerminal,
-        attempts' = attempts.set(attempt, {
-          status: Committed,
-          boundary: planned.boundary,
-          expectedRevision: planned.expectedRevision,
-          beforeTree: planned.beforeTree,
-          afterTree: planned.afterTree,
-        }),
-        cursorHistory' = nextHistory,
-        protocolHistory' = nextProtocolHistory,
-        scopeHistory' = nextScopeHistory,
-        abandonHistory' = abandonHistory,
-        startHistory' = nextStartHistory,
-        closeFromNeverSeenHistory' = nextCloseFromNeverSeenHistory,
-        recoveryHistory' = recoveryHistory,
+        processedEvents' =
+          if (isHook(boundary)) {
+            processedEvents.union(Set(boundaryEventKey(boundary)))
+          } else {
+            processedEvents
+          },
+        attempts' = attempts.set(attempt, planned.with("status", Committed)),
+        protocolHistory' =
+          if (advancesRevision) {
+            protocolHistory.union(Set(
+              mkCheckpoint(worktree, nextState, nextScopes, BoundaryStep(boundary))
+            ))
+          } else {
+            protocolHistory
+          },
         taintHistory' = taintHistory,
-        evidenceAttempts' = nextEvidenceAttempts,
+        evidenceAttempts' =
+          if (changed) evidenceAttempts.union(Set(attempt)) else evidenceAttempts,
         mutationEvents' = mutationEvents.union(emitted),
         mbtAction' = MbtCommit({ attempt: attempt }),
       }
@@ -744,38 +609,21 @@ module mutation_cursor {
 
   action taintHealthy(worktree: WorktreeId): bool = {
     val state = worktrees.get(worktree)
+    val nextState = state
+      .with("revision", state.revision + 1)
+      .with("tainted", true)
+      .with("failureKind", SnapshotFailure)
 
     all {
-      worktrees' = worktrees.set(worktree, {
-        cursorTree: state.cursorTree,
-        revision: state.revision + 1,
-        tainted: true,
-        failureKind: SnapshotFailure,
-        needsRebaseline: state.needsRebaseline,
-      }),
+      worktrees' = worktrees.set(worktree, nextState),
       scopes' = scopes,
       worktreeTrees' = worktreeTrees,
       externalTaint' = externalTaint,
       processedEvents' = processedEvents,
-      scopeStartCount' = scopeStartCount,
-      everTerminal' = everTerminal,
       attempts' = attempts,
-      cursorHistory' = cursorHistory.union(Set({
-        worktreeId: worktree,
-        revision: state.revision + 1,
-        cursorTree: state.cursorTree,
-      })),
-      protocolHistory' = protocolHistory.union(Set({
-        worktreeId: worktree,
-        revision: state.revision + 1,
-        cursorTree: state.cursorTree,
-        needsRebaseline: state.needsRebaseline,
-      })),
-      scopeHistory' = scopeHistory,
-      abandonHistory' = abandonHistory,
-      startHistory' = startHistory,
-      closeFromNeverSeenHistory' = closeFromNeverSeenHistory,
-      recoveryHistory' = recoveryHistory,
+      protocolHistory' = protocolHistory.union(Set(
+        mkCheckpoint(worktree, nextState, scopes, TaintStep)
+      )),
       taintHistory' = taintHistory,
       evidenceAttempts' = evidenceAttempts,
       mutationEvents' = mutationEvents,
@@ -799,16 +647,8 @@ module mutation_cursor {
     worktreeTrees' = worktreeTrees,
     externalTaint' = externalTaint.union(Set(worktree)),
     processedEvents' = processedEvents,
-    scopeStartCount' = scopeStartCount,
-    everTerminal' = everTerminal,
     attempts' = attempts,
-    cursorHistory' = cursorHistory,
     protocolHistory' = protocolHistory,
-    scopeHistory' = scopeHistory,
-    abandonHistory' = abandonHistory,
-    startHistory' = startHistory,
-    closeFromNeverSeenHistory' = closeFromNeverSeenHistory,
-    recoveryHistory' = recoveryHistory,
     taintHistory' = taintHistory.union(Set(durableProtocolStateFor(worktree))),
     evidenceAttempts' = evidenceAttempts,
     mutationEvents' = mutationEvents,
@@ -826,52 +666,21 @@ module mutation_cursor {
     val oldScope = scopes.get(scope)
     val worktree = oldScope.worktreeId
     val state = worktrees.get(worktree)
+    val nextState = state
+      .with("revision", state.revision + 1)
+      .with("needsRebaseline", true)
+    val nextScopes = scopes.set(scope, oldScope.with("status", Abandoned))
 
     all {
-      worktrees' = worktrees.set(worktree, {
-        cursorTree: state.cursorTree,
-        revision: state.revision + 1,
-        tainted: state.tainted,
-        failureKind: state.failureKind,
-        needsRebaseline: true,
-      }),
-      scopes' = scopes.set(scope, {
-        status: Abandoned,
-        actorKind: oldScope.actorKind,
-        worktreeId: oldScope.worktreeId,
-      }),
+      worktrees' = worktrees.set(worktree, nextState),
+      scopes' = nextScopes,
       worktreeTrees' = worktreeTrees,
       externalTaint' = externalTaint,
       processedEvents' = processedEvents,
-      scopeStartCount' = scopeStartCount,
-      everTerminal' = everTerminal.union(Set(scope)),
       attempts' = attempts,
-      cursorHistory' = cursorHistory.union(Set({
-        worktreeId: worktree,
-        revision: state.revision + 1,
-        cursorTree: state.cursorTree,
-      })),
-      protocolHistory' = protocolHistory.union(Set({
-        worktreeId: worktree,
-        revision: state.revision + 1,
-        cursorTree: state.cursorTree,
-        needsRebaseline: true,
-      })),
-      scopeHistory' = scopeHistory.union(Set({
-        worktreeId: worktree,
-        revision: state.revision + 1,
-        scope: scope,
-        status: Abandoned,
-      })),
-      abandonHistory' = abandonHistory.union(Set({
-        worktreeId: worktree,
-        revision: state.revision + 1,
-        scope: scope,
-        cursorTree: state.cursorTree,
-      })),
-      startHistory' = startHistory,
-      closeFromNeverSeenHistory' = closeFromNeverSeenHistory,
-      recoveryHistory' = recoveryHistory,
+      protocolHistory' = protocolHistory.union(Set(
+        mkCheckpoint(worktree, nextState, nextScopes, AbandonStep(scope))
+      )),
       taintHistory' = taintHistory,
       evidenceAttempts' = evidenceAttempts,
       mutationEvents' = mutationEvents,
@@ -894,43 +703,29 @@ module mutation_cursor {
 
   action recoverNeeded(worktree: WorktreeId): bool = {
     val state = worktrees.get(worktree)
+    val observedTree = worktreeTrees.get(worktree)
+    val nextState = {
+      cursorTree: observedTree,
+      revision: state.revision + 1,
+      tainted: false,
+      failureKind: Healthy,
+      needsRebaseline: false,
+    }
+    val step = RecoveryStep({
+      observedTree: observedTree,
+      clearedExternalTaint: externalTaint.contains(worktree),
+    })
 
     all {
-      worktrees' = worktrees.set(worktree, {
-        cursorTree: worktreeTrees.get(worktree),
-        revision: state.revision + 1,
-        tainted: false,
-        failureKind: Healthy,
-        needsRebaseline: false,
-      }),
+      worktrees' = worktrees.set(worktree, nextState),
       scopes' = scopes,
       worktreeTrees' = worktreeTrees,
       externalTaint' = externalTaint.exclude(Set(worktree)),
       processedEvents' = processedEvents,
-      scopeStartCount' = scopeStartCount,
-      everTerminal' = everTerminal,
       attempts' = attempts,
-      cursorHistory' = cursorHistory.union(Set({
-        worktreeId: worktree,
-        revision: state.revision + 1,
-        cursorTree: worktreeTrees.get(worktree),
-      })),
-      protocolHistory' = protocolHistory.union(Set({
-        worktreeId: worktree,
-        revision: state.revision + 1,
-        cursorTree: worktreeTrees.get(worktree),
-        needsRebaseline: false,
-      })),
-      scopeHistory' = scopeHistory,
-      abandonHistory' = abandonHistory,
-      startHistory' = startHistory,
-      closeFromNeverSeenHistory' = closeFromNeverSeenHistory,
-      recoveryHistory' = recoveryHistory.union(Set({
-        worktreeId: worktree,
-        revision: state.revision + 1,
-        observedTree: worktreeTrees.get(worktree),
-        clearedExternalTaint: externalTaint.contains(worktree),
-      })),
+      protocolHistory' = protocolHistory.union(Set(
+        mkCheckpoint(worktree, nextState, scopes, step)
+      )),
       taintHistory' = taintHistory,
       evidenceAttempts' = evidenceAttempts,
       mutationEvents' = mutationEvents,
@@ -1114,9 +909,11 @@ module mutation_cursor {
       (worktrees.get(worktree).failureKind != Healthy)
   })
 
-  val TerminalScopesStayTerminal = everTerminal.forall(scope => {
-    isTerminal(scopes.get(scope).status)
-  })
+  val TerminalScopesStayTerminal = protocolHistory.forall(checkpoint =>
+    SCOPES.forall(scope =>
+      stepEndsScope(checkpoint.step, scope) implies isTerminal(scopes.get(scope).status)
+    )
+  )
 
   val DatabaseFailureDoesNotMutateDurableProtocolState =
     externalTaint.forall(worktree =>
@@ -1129,13 +926,14 @@ module mutation_cursor {
   })
 
   val RecoveryClearsExternalTaintOnlyAfterBaseline =
-    recoveryHistory.forall(recovery =>
-      recovery.clearedExternalTaint implies
-        cursorHistory.exists(cursor =>
-          cursor.worktreeId == recovery.worktreeId and
-          cursor.revision == recovery.revision and
-          cursor.cursorTree == recovery.observedTree
-        )
+    protocolHistory.forall(checkpoint =>
+      match checkpoint.step {
+        | RecoveryStep(recovery) =>
+          recovery.clearedExternalTaint implies
+            checkpoint.cursorTree == recovery.observedTree and
+            not(checkpoint.needsRebaseline)
+        | _ => true
+      }
     )
 
   val ScopeActorIdentityIsStable = SCOPES.forall(scope => {
@@ -1143,7 +941,7 @@ module mutation_cursor {
   })
 
   val ScopeStartedAtMostOnce = SCOPES.forall(scope => {
-    scopeStartCount.get(scope) >= 0 and scopeStartCount.get(scope) <= 1
+    activationsOf(scope).size() <= 1
   })
 
   val NoNoopMutationEvents = mutationEvents.forall(event => {
@@ -1161,21 +959,6 @@ module mutation_cursor {
     })
   })
 
-  val CursorHistoryUniquePerWorktreeRevision = cursorHistory.forall(left => {
-    cursorHistory.forall(right => {
-      (left.worktreeId == right.worktreeId and left.revision == right.revision)
-      implies left == right
-    })
-  })
-
-  val CursorHistoryHasCurrentState = WORKTREES.forall(worktree => {
-    cursorHistory.exists(checkpoint =>
-      checkpoint.worktreeId == worktree and
-      checkpoint.revision == worktrees.get(worktree).revision and
-      checkpoint.cursorTree == worktrees.get(worktree).cursorTree
-    )
-  })
-
   val ProtocolHistoryUniquePerWorktreeRevision = protocolHistory.forall(left => {
     protocolHistory.forall(right => {
       (left.worktreeId == right.worktreeId and left.revision == right.revision)
@@ -1183,95 +966,72 @@ module mutation_cursor {
     })
   })
 
+  val ProtocolHistoryIsContiguous = protocolHistory.forall(checkpoint =>
+    if (checkpoint.revision == 0) {
+      checkpoint.step == GenesisStep
+    } else {
+      checkpoint.revision > 0 and predecessorsOf(checkpoint).size() > 0
+    }
+  )
+
   val ProtocolHistoryHasCurrentState = WORKTREES.forall(worktree => {
     protocolHistory.exists(checkpoint =>
       checkpoint.worktreeId == worktree and
       checkpoint.revision == worktrees.get(worktree).revision and
       checkpoint.cursorTree == worktrees.get(worktree).cursorTree and
-      checkpoint.needsRebaseline == worktrees.get(worktree).needsRebaseline
+      checkpoint.needsRebaseline == worktrees.get(worktree).needsRebaseline and
+      checkpoint.liveScopes == liveScopesOn(worktree)
     )
   })
 
-  val ScopeHistoryUniquePerWorktreeRevision = scopeHistory.forall(left => {
-    scopeHistory.forall(right => {
-      (left.worktreeId == right.worktreeId and
-        left.revision == right.revision and
-        left.scope == right.scope) implies left == right
-    })
-  })
-
-  val AbandonCreatesRebaselineRequirement = abandonHistory.forall(abandon => {
-    protocolHistory.exists(checkpoint =>
-      checkpoint.worktreeId == abandon.worktreeId and
-      checkpoint.revision == abandon.revision and
-      checkpoint.cursorTree == abandon.cursorTree and
-      checkpoint.needsRebaseline
-    ) and
-    cursorHistory.exists(checkpoint =>
-      checkpoint.worktreeId == abandon.worktreeId and
-      checkpoint.revision == abandon.revision - 1 and
-      checkpoint.cursorTree == abandon.cursorTree
-    ) and
-    scopeHistory.exists(checkpoint =>
-      checkpoint.worktreeId == abandon.worktreeId and
-      checkpoint.revision == abandon.revision and
-      checkpoint.scope == abandon.scope and
-      checkpoint.status == Abandoned
-    ) and
-    mutationEvents.forall(event =>
-      not(
-        event.worktreeId == abandon.worktreeId and
-        event.revision == abandon.revision
+  val LiveScopesChangeOnlyThroughOwnTransition = protocolHistory.forall(after =>
+    predecessorsOf(after).forall(before =>
+      before.liveScopes.exclude(after.liveScopes).forall(scope =>
+        stepEndsScope(after.step, scope)
+      ) and
+      after.liveScopes.exclude(before.liveScopes).forall(scope =>
+        stepStartsScope(after.step, scope)
       )
     )
-  })
+  )
+
+  val AbandonCreatesRebaselineRequirement = protocolHistory.forall(checkpoint =>
+    match checkpoint.step {
+      | AbandonStep(scope) =>
+        checkpoint.needsRebaseline and
+        not(checkpoint.liveScopes.contains(scope)) and
+        scopes.get(scope).status == Abandoned and
+        predecessorsOf(checkpoint).forall(before =>
+          before.cursorTree == checkpoint.cursorTree and
+          before.liveScopes.contains(scope)
+        )
+      | _ => true
+    }
+  )
 
   val AbandonedScopesWereExplicitlyAbandoned = SCOPES.forall(scope =>
     scopes.get(scope).status == Abandoned implies
-      abandonHistory.exists(checkpoint => checkpoint.scope == scope)
+      protocolHistory.exists(checkpoint => checkpoint.step == AbandonStep(scope))
   )
-
-  val AbandonHistoryUniquePerWorktreeRevisionScope =
-    abandonHistory.forall(left => {
-      abandonHistory.forall(right => {
-        (left.worktreeId == right.worktreeId and
-          left.revision == right.revision and
-          left.scope == right.scope) implies left == right
-      })
-    })
-
-  val MutationEventsMatchCursorHistory = mutationEvents.forall(event => {
-    cursorHistory.exists(before =>
-      before.worktreeId == event.worktreeId and
-      before.revision == event.revision - 1 and
-      before.cursorTree == event.beforeTree
-    ) and
-    cursorHistory.exists(after =>
-      after.worktreeId == event.worktreeId and
-      after.revision == event.revision and
-      after.cursorTree == event.afterTree
-    )
-  })
 
   val MutationFailureKindMatchesTaint = mutationEvents.forall(event => {
     event.tainted == (event.failureKind != Healthy)
   })
 
   val MutationEventsCrossOnlyTrustworthyProtocolStates =
-    mutationEvents.forall(event => {
-      protocolHistory.exists(before =>
-        before.worktreeId == event.worktreeId and
-        before.revision == event.revision - 1 and
-        before.cursorTree == event.beforeTree and
-        not(before.needsRebaseline)
-      ) and
+    mutationEvents.forall(event =>
       protocolHistory.exists(after =>
         after.worktreeId == event.worktreeId and
         after.revision == event.revision and
+        after.step == BoundaryStep(event.boundary) and
         after.cursorTree == event.afterTree and
-        not(after.needsRebaseline)
+        not(after.needsRebaseline) and
+        predecessorsOf(after).exists(before =>
+          before.cursorTree == event.beforeTree and
+          not(before.needsRebaseline)
+        )
       )
-    })
+    )
 
   val NeedsRebaselineSuppressesAttribution = WORKTREES.forall(worktree => {
     worktrees.get(worktree).needsRebaseline implies
@@ -1279,9 +1039,11 @@ module mutation_cursor {
   })
 
   def isCloseFromNeverSeenEvent(event: MutationEvent): bool =
-    closeFromNeverSeenHistory.exists(checkpoint =>
-      checkpoint.worktreeId == event.worktreeId and
-      checkpoint.revision == event.revision
+    isClose(event.boundary) and
+    protocolHistory.exists(before =>
+      before.worktreeId == event.worktreeId and
+      before.revision == event.revision - 1 and
+      not(before.liveScopes.contains(boundaryScope(event.boundary)))
     )
 
   val AttributionMatchesObservedScopes = mutationEvents.forall(event => {
@@ -1352,18 +1114,6 @@ module mutation_cursor {
     mutationEvents.forall(event =>
       isCloseFromNeverSeenEvent(event) implies
         event.attribution == IneligibleUnscoped
-    )
-
-  val StartDoesNotAbandonExistingScopes =
-    startHistory.forall(start =>
-      start.preservedScopes.forall(scope =>
-        scopeHistory.exists(checkpoint =>
-          checkpoint.worktreeId == start.worktreeId and
-          checkpoint.revision == start.revision and
-          checkpoint.scope == scope and
-          checkpoint.status == Active
-        )
-      )
     )
 
   val RejectedAttemptsDoNotCommitEvidence = ATTEMPTS.forall(id => {
@@ -1448,15 +1198,12 @@ module mutation_cursor {
 
   val SafetyHistory = and {
     MutationEventUniquePerWorktreeRevision,
-    CursorHistoryUniquePerWorktreeRevision,
-    CursorHistoryHasCurrentState,
     ProtocolHistoryUniquePerWorktreeRevision,
+    ProtocolHistoryIsContiguous,
     ProtocolHistoryHasCurrentState,
-    ScopeHistoryUniquePerWorktreeRevision,
+    LiveScopesChangeOnlyThroughOwnTransition,
     AbandonCreatesRebaselineRequirement,
     AbandonedScopesWereExplicitlyAbandoned,
-    AbandonHistoryUniquePerWorktreeRevisionScope,
-    MutationEventsMatchCursorHistory,
     MutationEventsCrossOnlyTrustworthyProtocolStates,
     RecoveryClearsExternalTaintOnlyAfterBaseline,
   }
@@ -1469,7 +1216,6 @@ module mutation_cursor {
     UnconfirmedRequiredScopeBlocksCrossHarnessAttribution,
     MultipleLiveRequiredScopesSuppressPositiveAttribution,
     CloseFromNeverSeenNeverGetsPositiveAttribution,
-    StartDoesNotAbandonExistingScopes,
   }
 
   val Safety = and {
@@ -1739,7 +1485,7 @@ module mutation_cursor {
       .expect(worktrees.get(WT0).revision == 1)
       .expect(not(worktrees.get(WT0).needsRebaseline))
       .expect(scopes.get(Scope0).status == Active)
-      .expect(abandonHistory.size() == 0)
+      .expect(abandonCheckpoints.size() == 0)
       .expect(externalTaint.contains(WT0))
       .expect(taintHistory.contains(durableProtocolStateFor(WT0)))
       .expect(Safety)
@@ -1753,11 +1499,11 @@ module mutation_cursor {
       .then(recover(WT0))
       .expect(worktrees.get(WT0).cursorTree == Tree2)
       .expect(not(externalTaint.contains(WT0)))
-      .expect(recoveryHistory.exists(checkpoint =>
+      .expect(protocolHistory.exists(checkpoint =>
         checkpoint.worktreeId == WT0 and
         checkpoint.revision == worktrees.get(WT0).revision and
-        checkpoint.observedTree == Tree2 and
-        checkpoint.clearedExternalTaint
+        checkpoint.step == RecoveryStep({ observedTree: Tree2, clearedExternalTaint: true }) and
+        checkpoint.liveScopes == Set(Scope0)
       ))
       .expect(scopes.get(Scope0).status == Active)
       .expect(mutationEvents.size() == 0)
@@ -1799,11 +1545,12 @@ module mutation_cursor {
       .expect(worktrees.get(WT0).cursorTree == Tree0)
       .expect(worktrees.get(WT0).needsRebaseline)
       .expect(mutationEvents.size() == 0)
-      .expect(abandonHistory.exists(checkpoint =>
+      .expect(protocolHistory.exists(checkpoint =>
         checkpoint.worktreeId == WT0 and
-        checkpoint.scope == Scope0 and
+        checkpoint.step == AbandonStep(Scope0) and
         checkpoint.revision == worktrees.get(WT0).revision and
-        checkpoint.cursorTree == Tree0
+        checkpoint.cursorTree == Tree0 and
+        checkpoint.liveScopes == Set(Scope1)
       ))
       .then(prepare(Attempt2, Flush(WT0)))
       .then(commitAttempt(Attempt2))
@@ -1850,8 +1597,8 @@ module mutation_cursor {
       .then(prepare(Attempt1, Start({ scope: Scope0, event: Event1 })))
       .then(commitAttempt(Attempt1))
       .expect(scopes.get(Scope0).status == Abandoned)
-      .expect(scopeStartCount.get(Scope0) == 1)
-      .expect(abandonHistory.size() == 1)
+      .expect(activationsOf(Scope0).size() == 1)
+      .expect(abandonCheckpoints.size() == 1)
       .expect(Safety)
 
   run testSameActorStartKeepsExistingScopeContended =

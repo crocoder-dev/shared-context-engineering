@@ -137,6 +137,18 @@ While a worktree has any unconfirmed live confirmation-required scope, the whole
 
 This deliberately produces a false negative (real contention reported as ineligible) rather than a false positive (a zombie scope reported as contending or exclusive).
 
+## Verification ledger
+
+`protocolHistory` is the single verification-only ledger of durable protocol transitions. Every transition that advances a worktree revision appends exactly one `ProtocolCheckpoint` recording the resulting cursor, `needsRebaseline`, the live scope set on that worktree, and the `ProtocolStep` that caused it (`GenesisStep`, `BoundaryStep(boundary)`, `TaintStep`, `AbandonStep(scope)`, or `RecoveryStep`). Revisions are contiguous per worktree, so each checkpoint's predecessor is the state immediately before its transition, and `ProtocolHistoryHasCurrentState` ties the latest checkpoint, including its live set, to the current durable state. Scope lifecycle changes always advance the revision, so none can escape the ledger.
+
+Cursor ancestry, scope activation and termination, abandonment, recovery baselines, and close-from-`NeverSeen` detection are all read from this one ledger rather than from separate per-concern histories:
+
+- `LiveScopesChangeOnlyThroughOwnTransition`: between consecutive checkpoints a scope may leave the live set only at its own `Close` boundary or its own `AbandonStep`, and may enter it only at its own `Start`. Recovery, snapshot failure, other scopes' boundaries, and `Flush` therefore cannot end a scope under any terminal status, which is strictly stronger than a check keyed on the `Abandoned` status alone.
+- `AbandonedScopesWereExplicitlyAbandoned`: an `Abandoned` scope has an `AbandonStep(scope)` checkpoint. Only `abandon` writes that step, and each checkpoint carries exactly one step, so no other transition can supply this evidence.
+- `AbandonCreatesRebaselineRequirement`: an `AbandonStep(scope)` removes a previously live scope, keeps the cursor, sets `needsRebaseline`, and leaves the scope `Abandoned`.
+- `MutationEventsCrossOnlyTrustworthyProtocolStates`: every mutation event sits on a `BoundaryStep` checkpoint for its own boundary whose predecessor holds its `beforeTree`, with neither side needing rebaseline. Recovery, taint, and abandonment checkpoints therefore never carry evidence for a skipped interval.
+- `TerminalScopesStayTerminal` and `ScopeStartedAtMostOnce`: a scope that a checkpoint ended is terminal, and a scope enters the live set at most once.
+
 ## Verification properties and scenarios
 
 The model includes safety properties covering:
@@ -154,7 +166,7 @@ The model includes safety properties covering:
 - no positive attribution while an unconfirmed live confirmation-required scope exists;
 - a boundary that does not confirm a live confirmation-required scope never contending with it;
 - two or more live confirmation-required scopes suppressing attribution even at a confirming `Close`;
-- a `Close` from `NeverSeen` never receiving positive attribution (`CloseFromNeverSeenNeverGetsPositiveAttribution`, checked against the verification-only `closeFromNeverSeenHistory` keyed by worktree and revision; `AttributionMatchesObservedScopes` requires `IneligibleUnscoped` for those events before any active-scope check);
+- a `Close` from `NeverSeen` never receiving positive attribution (`CloseFromNeverSeenNeverGetsPositiveAttribution`, detected from the event's predecessor checkpoint, in which the closed scope was not live; `AttributionMatchesObservedScopes` requires `IneligibleUnscoped` for those events before any active-scope check);
 - CAS/replay safety and cursor/evidence consistency.
 
 Deterministic runs cover database-unavailable state preservation, external-taint and snapshot-taint recovery preserving live scopes, a replayed `Start` whose inherited-taint recovery keeps an overlapping scope `AiContended`, abandoned-scope non-reactivation, same-actor and different-actor contention, an unconfirmed Codex, OpenCode, or Pi scope blocking cross-harness contention, a `Flush` never confirming a Codex, OpenCode, or Pi scope, a Codex, OpenCode, or Pi `Close` confirming both exclusive and contended attribution, a second live confirmation-required scope suppressing a confirming `Close` (including a mixed OpenCode + Codex pair, and a mixed Pi + Codex pair), a terminal Codex scope not suppressing later attribution, and a `Close` of a never-started Codex scope over a tree change while a Claude scope is active yielding `IneligibleUnscoped` rather than `AiExclusive` of the Claude scope, with the closed scope ending `Closed` and the cursor advancing (`testCloseFromNeverSeenNeverGetsPositiveAttribution`).
@@ -172,7 +184,7 @@ The Rust/SQL implementation should map these model elements explicitly:
 | `processedEvents` | durable replay/idempotency key table or column |
 | `scopes` | durable scope lifecycle records, including abandonment |
 | `attempts` | transient speculative observation state |
-| `cursorHistory` | verification ledger; production may use mutation/evidence rows |
+| `protocolHistory` | verification ledger; production may use mutation/evidence rows |
 | `mutationEvents` | durable mutation evidence and attribution |
 
 The transaction that accepts an attempt is the linearization point: it must validate revision, cursor, and replay identity before writing evidence, advancing the cursor, and changing lifecycle state atomically. Database-unavailable handling is outside that transaction because the transaction cannot update the durable protocol state.

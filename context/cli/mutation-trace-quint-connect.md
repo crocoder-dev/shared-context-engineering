@@ -119,11 +119,9 @@ describes. This mapping exists only inside the test-only `mbt` module.
 - `mutation_events: BTreeSet<MutationEvent>`, each with its full field set
 
 Every verification-only history the spec tracks for its own invariant
-checking (`cursorHistory`, `protocolHistory`, `scopeHistory`,
-`abandonHistory`, `startHistory`, `closeFromNeverSeenHistory`,
-`recoveryHistory`, `taintHistory`, `evidenceAttempts`, `scopeStartCount`,
-`everTerminal`, `mbtAction`) has no field in `ModelState` and is listed as an
-`IgnoredAny` field in `WireModelState`, the same way `mbtAction` is.
+checking (`protocolHistory`, `taintHistory`, `evidenceAttempts`, `mbtAction`)
+has no field in `ModelState` and is listed as an `IgnoredAny` field in
+`WireModelState`, the same way `mbtAction` is.
 
 ## `randomPrepare` stays one `step` branch
 
