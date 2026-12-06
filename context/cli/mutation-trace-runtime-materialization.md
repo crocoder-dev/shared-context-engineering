@@ -2,9 +2,9 @@
 
 How the finite, pre-populated Quint `SCOPES`/`WORKTREES` universes map onto
 the Rust protocol's unbounded identity space: the coordinator/store layer
-materializes scope and worktree state, and
-[`protocol.rs`](mutation-trace-protocol.md) only transitions identities that
-already exist.
+projects scope identities and materializes durable worktree/scope state, and
+[`protocol.rs`](mutation-trace-protocol.md) only transitions identities present
+in its input state.
 
 ## Scope materialization
 
@@ -16,28 +16,18 @@ evaluated, `scopeActor`/`scopeWorktree` already resolve for that scope — its
 identity is a static fact of the model, not something a transition
 establishes.
 
-This module's `ScopeId` is an unbounded runtime string (see "Refinement
-decisions vs. the Quint model" in [mutation-trace-protocol.md](mutation-trace-protocol.md)), so `ProtocolState.scopes` cannot be prepopulated with
-every possible scope the way `init` does. Materializing a newly observed
-scope's durable identity — `status: NeverSeen`, its `actor_kind`, and its
-`worktree_id` — is therefore an **adapter/store responsibility, not a
-protocol transition**:
+Production ScopeIds are unbounded strings. The coordinator reads and validates
+an existing durable scope, or constructs an in-memory `ScopeState` with
+`status: NeverSeen` and the canonical actor/worktree identity supplied by the
+boundary. The projected scope is added to `ProtocolState.scopes` before
+`prepare` / `commit`; the pure protocol never creates or infers identities.
 
-- Quint: a finite universe means every `ScopeState` value already exists at
-  `init`.
-- Rust production: an unbounded identifier space means `ScopeState` is
-  lazily materialized by the persistence/adapter layer *before* the scope's
-  `ScopeId` is ever passed into `prepare`/`commit`.
-
-Before invoking the pure protocol with a hook boundary (`Start`/`Advance`/
-`Close`) that references a `ScopeId`, the surrounding coordinator/store
-projection must ensure that scope already exists in `ProtocolState.scopes`.
-`prepare`/`commit` do not infer identity from hook context, command type, or
-any other heuristic: they never choose a default worktree, choose a default
-actor, or synthesize a new `NeverSeen` scope. `boundary_worktree` returning
-`None` for an unregistered scope, and `prepare`/`commit`'s resulting no-op,
-are exactly this boundary — a missing `ScopeId` is unresolved protocol
-input, not a scope the protocol may create.
+A new scope row is inserted only in the boundary's own CAS transaction,
+with its post-transition status (`Active` for Start, `Closed` for an
+out-of-order Close, `NeverSeen` for an out-of-order Advance). Eligible Start
+provenance is inserted in that same transaction. Recovery does not register
+either row. A failed CAS or interrupted transaction leaves no partial
+registration; the normal per-worktree lock serializes same-worktree calls.
 
 ### Identity immutability
 
@@ -60,17 +50,21 @@ the protocol-side half is that no transition in `protocol.rs` ever writes
 
 ### Missing scope vs. `NeverSeen` scope
 
-These are not equivalent:
+Distinguish the pure kernel's input from the database representation:
 
-- A **missing** `ScopeId` (absent from `ProtocolState.scopes`) means its
-  identity has not been materialized — invalid/unresolved protocol input.
-- An **existing** `ScopeState { status: NeverSeen, .. }` is a known,
-  materialized scope identity that simply has not yet had an accepted
-  `Start`.
+- A missing entry in `ProtocolState.scopes` is unresolved kernel input.
+  `boundary_worktree` returns `None`; the pure kernel does not synthesize it.
+- A projected or stored `NeverSeen` scope is a resolved identity whose
+  Start has not been accepted.
+- For a hook boundary, an absent durable scope row projects to `NeverSeen`,
+  which is the Quint initial state. No separately durable initial row is
+  required. A durable `NeverSeen` row can still exist after an out-of-order
+  Advance or from an older binary.
 
-The production entry path never calls `prepare`/`commit` with the first
-case; the no-op behavior for a missing scope is a defensive kernel property,
-not a path the coordinator is expected to exercise.
+Abandonment deliberately does not synthesize a missing scope. Both missing
+and durable `NeverSeen` targets return `RecoveryRequired` with their
+respective reasons, without registration. See
+[scope abandonment](mutation-trace-scope-abandonment.md).
 
 ## Worktree materialization
 
@@ -87,7 +81,7 @@ level up from scope identity, and governs `taint`/`database_failure`/
   domain, not evidence that an arbitrary unknown worktree is valid protocol
   input.
 - **Rust production**: `WorktreeId` is an unbounded opaque runtime string, so
-  `ProtocolState.worktrees` contains only worktrees a future coordinator/
+  `ProtocolState.worktrees` contains only worktrees the coordinator/
   store layer has actually materialized. Every pure protocol action requires
   its target `WorktreeId` to already exist in `ProtocolState.worktrees`; an
   unknown `WorktreeId` is invalid/unresolved kernel input and causes a
@@ -118,7 +112,7 @@ committed durably — the coordinator surfaces that as
 `CoordinateOutcome` so no evidence is lost, and leaves the marker armed so the
 next invocation still promotes it to protocol `external_taint`.
 
-Future responsibility split (mirrors "Scope materialization" above):
+Responsibility split (mirrors "Scope materialization" above):
 the coordinator/store layer resolves/materializes worktree identity/state and
 loads a `ProtocolState`; `protocol.rs` only transitions already-known ones.
 

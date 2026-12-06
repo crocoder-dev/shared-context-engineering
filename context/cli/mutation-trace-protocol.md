@@ -3,9 +3,9 @@
 Pure Rust refinement of the verified `spec/mutation_cursor.qnt` protocol, living
 at `cli/src/services/mutation_trace/`. `protocol.rs` is invoked only through the
 `runtime/` layer; that runtime is now driven by the generic
-`sce hooks mutation-scope` CLI ingress, with no concrete harness lifecycle
-adapter wired. `store.rs` provides the real database call site
-(see "Target end-state architecture" below).
+`sce hooks mutation-scope` CLI ingress and concrete Claude Code, Codex,
+OpenCode, and Pi lifecycle adapters. `store.rs` provides the real database call site
+(see "Runtime architecture" below).
 
 ## Current state
 
@@ -36,6 +36,10 @@ to the scope it is about to close. A `Close` whose scope was `NeverSeen`
 whatever else is live: its `Start` was never durably observed, so it can
 neither confirm nor attribute; acceptance, cursor movement and the `Closed`
 transition are unchanged.
+
+Codex, OpenCode, and Pi require boundary confirmation; an unconfirmed live
+scope suppresses positive attribution. Claude Code does not require that
+confirmation (`requires_boundary_confirmation`).
 
 ## Module layout
 
@@ -82,10 +86,8 @@ source of truth and do not consult `tainted` to decide health:
 Within the protocol kernel and coordinator, non-test reads of `tainted` only
 copy or materialize the redundant bit into a new `WorktreeState` or
 `MutationEvent`. The mutation-attribution read path
-(`runtime::mutation_attribution::transition_origin`) still checks both
-`tainted` and `failure_kind`; the `mutation-cursor-health-invariant` plan's
-T03 removes that remaining semantic `tainted` read once store decoding
-validates the pair. The Quint model's `taint`, `recover`, `recoverNeeded`,
+(`runtime::mutation_attribution::transition_origin`) also uses only
+`failure_kind` for health; store decoding validates the redundant pair. The Quint model's `taint`, `recover`, `recoverNeeded`,
 `verifyTaint`, and `verifyRecover` guard on `failureKind` in the same way.
 
 See [mutation-trace-revision-refinement.md](mutation-trace-revision-refinement.md)
@@ -143,16 +145,15 @@ unbounded Rust identity space, identity immutability, and missing scope vs.
 `NeverSeen` scope) lives in
 [`mutation-trace-runtime-materialization.md`](mutation-trace-runtime-materialization.md).
 
-## Target end-state architecture
+## Runtime architecture
 
 The plan's file split anticipated three seams beyond `protocol.rs`. `store.rs`,
 `runtime/git_snapshot.rs`, and `coordinator.rs` (with its public `coordinate()`
-entrypoint) now all exist as real call sites, covered by cross-module
-integration tests. The generic command ingress is implemented — the
+entrypoint) are implemented. The runtime has production-path tests under
+`runtime/ref_maintenance/tests/`, alongside the protocol and store tests. The generic command ingress is implemented — the
 `sce hooks mutation-scope` command drives `coordinate()` / `abandon_scope()` —
-the Claude Code, Codex, and OpenCode lifecycle adapters are wired (OpenCode via a
-generated plugin installed by `sce setup`), so only the Pi adapter remains future
-work; `protocol.rs` itself stays pure and unaware of any CLI or harness concept:
+the Claude Code, Codex, OpenCode, and Pi lifecycle adapters are wired
+(OpenCode and Pi via their generated integrations); `protocol.rs` itself stays pure and unaware of any CLI or harness concept:
 
 ```mermaid
 flowchart LR
@@ -171,8 +172,8 @@ flowchart LR
 owns the lock, the external-taint fence, the caller-supplied DB provider, one
 Git snapshot, and a bounded CAS-retry loop; `store.rs` never remaps an existing
 `ScopeId`'s `actor_kind`/`worktree_id`; `protocol.rs` assumes referenced scopes
-already exist and stays free of any Git object, DB row, or CAS transaction
-concept. `runtime::ref_reconciliation` / `runtime::ref_maintenance`
+exist in the projected protocol state (not necessarily as durable rows) and
+stays free of any Git object, DB row, or CAS transaction concept. `runtime::ref_reconciliation` / `runtime::ref_maintenance`
 ([`mutation-trace-ref-reconciliation.md`](mutation-trace-ref-reconciliation.md))
 is imperative durability maintenance *outside* the verified protocol — it never
 advances the cursor, chooses attribution, changes scope state, or creates a
