@@ -17,7 +17,7 @@ default the `004` tables use. It deliberately does not duplicate `actor_kind`,
 it stores no `agent_id`.
 
 `session_id` holds a canonical SCE session identity verbatim (`cc_` for Claude,
-`cx_` for Codex); `model_id` is already normalized by its producer and may be
+`cx_` for Codex, `oc_` for OpenCode, `pi_` for Pi); `model_id` is already normalized by its producer and may be
 `NULL`. Unknown model information is `NULL`, never guessed.
 
 ## Provenance is not protocol state
@@ -34,7 +34,7 @@ ownership; scope provenance only describes the owning scope.
 
 `DurableTransition::registering_scope_provenance(ScopeProvenance { scope_id,
 session_id, model_id })` is the write seam: `MutationTraceStore::commit` inserts
-the row inside the CAS transaction, after the worktree guard and the owning
+the row inside the CAS transaction, after the worktree guard and, when needed, the owning
 scope's insert, expecting exactly one affected row. A CAS conflict or any
 failure in that transaction writes no provenance. The idle-insert
 `register_scope_provenance` remains only as a `#[cfg(test)]` fixture seam.
@@ -88,7 +88,7 @@ parser requires a JSON object, accepts only `session_id` and `model_id`
 (anything else is `unexpected field 'provenance.<key>'`), requires a non-blank
 `session_id`, and reads `model_id` as an optional value where an absent key and
 an explicit `null` both mean "no model". A blank or whitespace-only `model_id`
-is rejected rather than coerced: both shipped producers normalize an unknown
+is rejected rather than coerced: the shipped producers normalize an unknown
 model to an absent value, so a blank string is malformed input, not an
 expression of "unknown". `advance`, `close`, `flush`, and `abandon` reject the
 key outright, so the ingress establishes provenance only at admission and never
@@ -107,7 +107,10 @@ both.
 
 Provenance is supplied by the harness adapter, never by the generic ingress,
 which stays harness-neutral. Each producer canonicalizes its own session and
-normalizes its own model before the `Start` leaves the adapter.
+normalizes its own model before the `Start` leaves the adapter. OpenCode and Pi
+also provide admission-time session and model provenance; see their
+[OpenCode integration](opencode-mutation-scope-integration.md) and
+[Pi integration](pi-mutation-scope-integration.md) contracts.
 
 The [Codex adapter](codex-mutation-scope-integration.md) reads both values off
 the same tracked `PreToolUse` payload it already parses: `session_id` becomes

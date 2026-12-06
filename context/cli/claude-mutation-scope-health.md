@@ -13,7 +13,7 @@ as:
 | --- | --- | --- |
 | `recovery_pending == false` | `Healthy` | no persisted recovery barrier is armed |
 | `recovery_pending == true && attempts.is_empty()` | `Recovering` | the recovery barrier's own flush path can clear this automatically |
-| `recovery_pending == true && attempts` non-empty | `Blocked` | the barrier denies; it self-repairs on the next tracked `PreToolUse` only when every attempt is `pending_abandon` |
+| `recovery_pending == true && attempts` non-empty | `Blocked` | the next tracked `PreToolUse` attempts safe repair if every attempt is `pending_abandon`; otherwise it denies |
 | `read_state` fails (malformed JSON, unsupported version, read error) | `Invalid` | the state cannot be safely interpreted |
 
 **Healthy** covers the absence of a state file (`read_state`'s default) as
@@ -63,10 +63,10 @@ There is a narrow window in which a currently executing hook has already
 persisted `recovery_pending = true` with non-empty `attempts` but is still
 about to complete its abandon/remove sequence — the classifier does not
 attempt to prove global process liveness across that window. `Blocked` means
-that, if the operation that produced the observed durable state has stopped
-progressing, future ordinary adapter lifecycle events have no self-healing
-path from that state — not a claim that no process anywhere could possibly
-still be mid-write.
+that the observed state has unresolved attempts behind the recovery barrier.
+It does not prove that a process is no longer progressing, nor that the state
+requires manual repair. A pending-abandon-only state can self-repair; a live
+or uncertain attempt cannot be abandoned without its own terminal evidence.
 
 ## Related context
 

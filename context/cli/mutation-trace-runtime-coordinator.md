@@ -1,331 +1,147 @@
 # Mutation-trace runtime coordinator (`mutation_trace::runtime`)
 
-The imperative-shell layer that connects the verified, pure
-mutation-cursor protocol kernel ([`protocol.rs`](mutation-trace-protocol.md))
-and its persistence layer ([`store.rs`](mutation-trace-store.md)) to a real
-Git worktree, built by the `mutation-cursor-runtime-coordinator` plan
-(`context/plans/mutation-cursor-runtime-coordinator.md`).
+The imperative shell connects the pure [mutation-cursor protocol](mutation-trace-protocol.md)
+and [store](mutation-trace-store.md) to a real Git worktree. The generic
+`sce hooks mutation-scope` ingress drives `coordinate()` and `abandon_scope()`;
+Claude Code, Codex, OpenCode, and Pi all have concrete lifecycle adapters.
+The runtime does not insert into `diff_traces`. Worktree identity comes from
+Git topology, not a checkout registry.
 
-`cli/src/services/mutation_trace/runtime/` is a private submodule
-(`pub(crate) mod runtime;` in `mutation_trace/mod.rs`), registered under the
-same `#[allow(dead_code)]` precedent as the rest of `mutation_trace`. Every
-submodule is declared privately in `runtime/mod.rs`, which re-exports
-`coordinate` and `abandon_scope` at `pub(crate)` — reachable crate-wide, contract
-in [`mutation-scope-runtime.md`](mutation-scope-runtime.md). `coordinate()` and
-`abandon_scope()` are now driven by the generic `sce hooks mutation-scope` CLI
-ingress. Snapshot-ref reconciliation stays `runtime`-internal and runs only through
-`sce doctor --fix`, and the mutation runtime does not itself insert into `diff_traces`. Concrete Claude Code,
-Codex, and OpenCode adapters are wired to the seam (OpenCode reachable in
-production via a generated plugin installed by `sce setup`); Pi remains future work.
+## Runtime boundaries
 
-`runtime` depends on `protocol`/`store`/`types` only, and has no dependency
-on any checkout-identity service — that service was removed from SCE
-entirely (see [`checkout-identity.md`](checkout-identity.md)) and never
-existed alongside this coordinator on `main`. Worktree identity is derived
-directly from Git's own topology inside `runtime/git_snapshot.rs`.
+The private modules in `cli/src/services/mutation_trace/runtime/` include:
 
-## Current code surface
+- `worktree_lock.rs` — bounded per-worktree OS advisory lock at
+  `<git-dir>/sce/mutation-cursor.lock`. Acquisition polls `File::try_lock()`
+  every 100 ms; the normal boundary timeout is 10 s. A leftover lock file
+  alone is not ownership. Lock leases protect in-flight pin/delete workers.
+- `git_snapshot.rs` — isolated snapshot capture with a temporary index, tree
+  diff/read operations, and SCE-owned snapshot pins in the shared Git object
+  database. See [snapshot service](mutation-trace-snapshot-service.md).
+  The main worktree resolves to `WorktreeId("main")`; a linked worktree uses
+  Git's assigned `worktrees/<name>` identity, sanitized for ref names.
+- `protected_worktree.rs` — the shared lock and write-ahead taint fence;
+  see [protected worktree](mutation-trace-protected-worktree.md).
+- `coordinator.rs` — snapshot capture, pure protocol transitions, and
+  durable CAS commits.
+- `scope_runtime.rs` — [explicit abandonment](mutation-trace-scope-abandonment.md),
+  without snapshot capture or pinning.
+- `external_mutation_guard.rs` — the separate long-lived external-mutation
+  guard used for Pi's human Bash execution. Its recovery uses the internal
+  `coordinate_on_held_worktree` path rather than reacquiring the lock.
+  See [external mutation guard](mutation-trace-external-mutation-guard.md).
+- `ref_reconciliation.rs` / `ref_maintenance.rs` — explicit snapshot-ref
+  maintenance through `sce doctor --fix`, not automatic reclamation.
+  See [ref reconciliation](mutation-trace-ref-reconciliation.md).
 
-The per-worktree runtime lock, the isolated Git snapshot service (which also
-derives `WorktreeId` from Git topology), the coordinator's internal
-protocol-integration pipeline, and the public, lock-wrapped `coordinate()`
-entrypoint that owns the external-taint fence and DB provider around that
-pipeline all exist (the former cross-module integration tests in `runtime/tests.rs` were removed;
-see Testing boundary). Only harness/command wiring remains.
+The boundary and adapter contract lives in
+[mutation-scope runtime](mutation-scope-runtime.md). `RuntimeBoundary::Start`
+may carry optional `StartProvenance`; the scope-carrying variants use
+canonical scope/event/actor identities. `Flush` carries no scope or caller
+supplied worktree identity.
 
-- `cli/src/services/mutation_trace/runtime/worktree_lock.rs` —
-  `WorktreeLock::acquire_async(git_dir: &Path, timeout: Duration) ->
-  Result<WorktreeLock, WorktreeLockError>` opens/creates
-  `<git_dir>/sce/mutation-cursor.lock` and polls `std::fs::File::try_lock()`
-  on a 100ms interval against the caller-supplied bounded `timeout`, rather
-  than calling the blocking `File::lock()` directly. A held `WorktreeLock`
-  releases the OS lock when dropped (RAII). Timing out returns a distinct,
-  matchable `WorktreeLockError::TimedOut { path, timeout }` variant, separate
-  from `WorktreeLockError::Io` (file-open or other I/O failure). The lock
-  file's mere on-disk existence is never treated as ownership — only a
-  successful OS-level `try_lock()` counts, so a leftover lock file with no
-  active OS lock held against it never blocks a fresh acquirer.
-- `cli/src/services/mutation_trace/runtime/git_snapshot.rs` —
-  `GitSnapshotService::new(repository_root: &Path) -> Result<GitSnapshotService>`
-  resolves `git_dir` once via `git rev-parse --absolute-git-dir`, so
-  `git_dir` is always an absolute path — even when the caller's
-  `repository_root` is relative, which matters because every Git subprocess
-  this service spawns runs with `cwd = repository_root` and
-  `GIT_DIR = git_dir`; a relative `git_dir` would otherwise be resolved by
-  the child process against its own already-`repository_root`-joined `cwd`,
-  double-joining the path. `capture_tree(&self) -> Result<TreeId>` snapshots
-  the current worktree (staged, unstaged, untracked, and deleted state,
-  respecting `.gitignore`) into the repository's normal, shared Git object
-  database, never touching the real index or working tree: it reserves a
-  unique `<git-dir>/sce/tmp/index-<uuid>` path via an RAII guard (never
-  pre-creating the file), probes `HEAD` via a dedicated `head_exists`
-  helper that inspects the Git exit status directly — status `0` means
-  `HEAD` resolves, status `1` is `--verify --quiet`'s documented "does not
-  resolve" signal (a genuinely unborn `HEAD`), and every other status
-  propagates as an error rather than being treated as empty, since HEAD
-  absence is a normal Git state but a HEAD-probe failure is a snapshot
-  failure — then runs `git read-tree HEAD` or, on a genuinely unborn `HEAD`,
-  the explicit `git read-tree --empty` (never a bare/absent index file),
-  then `git add -A -- .`, then `git write-tree`, all with only
-  `GIT_DIR`/`GIT_INDEX_FILE` set — no `GIT_OBJECT_DIRECTORY`/
-  `GIT_ALTERNATE_OBJECT_DIRECTORIES` override anywhere. `TreeId` is an opaque
-  string; nothing assumes a fixed length, so a SHA-256 repository needs no
-  special handling. `pin_tree(&self, worktree_id, tree) -> Result<()>` makes
-  a tree durable by creating
-  `refs/sce/mutation-cursor/<worktree_id>/<tree-sha>` via `git update-ref` —
-  create-only and idempotent for the same `(worktree_id, tree)` pair — which
-  is what makes a pinned tree survive `git gc --prune=now`/`git prune
-  --expire=now`, unlike an unpinned, unreachable tree in the same repository.
-  `diff_trees(&self, before, after) -> Result<String>` runs `git diff
-  --binary --full-index --no-ext-diff --no-textconv` between two tree SHAs,
-  returning the raw diff text `patch.rs::parse_patch` already knows how to
-  parse. It also exposes worktree-scoped `list_pins` inventory with distinct
-  Git and malformed-ref errors, and `delete_pins` conditional-atomic batch
-  deletion through one `git update-ref --no-deref --stdin` transaction. Pin
-  refs are required to remain direct refs; symbolic refs are malformed and
-  rejected, and a ref moved after inventory aborts the whole batch before any
-  deletion. The full snapshot/ref-reconciliation
-  contract is also documented in
-  [`mutation-trace-snapshot-service.md`](mutation-trace-snapshot-service.md).
-  `coordinator.rs` is its only caller, via the `SnapshotCapture` trait
-  below. This file also exposes `resolve_git_dir(repository_root) ->
-  Result<PathBuf>` (`pub(super)`, the same `--absolute-git-dir` resolution
-  `GitSnapshotService::new` uses internally, now reusable by `coordinator.rs`
-  for lock-path resolution — one canonical Git-dir implementation, not a
-  duplicate) and `resolve_worktree_id(repository_root) ->
-  Result<WorktreeId>` (`pub(super)`): it additionally resolves `git rev-parse
-  --path-format=absolute --git-common-dir` and compares it against
-  `resolve_git_dir`'s result. When they match, the checkout is the main
-  worktree and the identity is `WorktreeId("main")`. When they differ, the
-  checkout is a linked worktree — Git's own `--absolute-git-dir` for a linked
-  worktree is `<git-common-dir>/worktrees/<name>`, a name Git assigns and
-  keeps stable for the life of that worktree — so the identity is
-  `WorktreeId("worktrees/<name>")`, with `<name>` restricted to
-  ASCII-alphanumeric/`-`/`_`/`.` (any other character replaced with `_`) so
-  it can never produce an invalid or surprising
-  `refs/sce/mutation-cursor/<worktree-id>/...` ref. This derivation reads
-  only Git's own state — no file is created or read under `<git-dir>/sce/`,
-  and no identity is generated or persisted anywhere.
-- `cli/src/services/mutation_trace/runtime/ref_reconciliation.rs` and
-  `ref_maintenance.rs` — the conservative per-worktree snapshot-ref maintenance
-  pass. `reconcile_with_held_lock` is the single lock-held algorithm and
-  `reconcile_explicit` (single `WorktreeLock` acquisition, verified-existing
-  Agent Trace DB, state recorded under the same lock) is its only production
-  entrypoint, called by `sce doctor --fix`. It deletes only pins whose tree is a
-  durable root of **no** worktree, first repairs local roots that lack a pin
-  (prunes events whose snapshot trees are absent from the object store, re-pins
-  present trees, fails closed if the worktree's own cursor tree is absent), and
-  writes no taint marker. Its only `mutation_trace_*` writes are that
-  CAS-guarded prune. Only the namespace of the
-  currently resolvable worktree is inventoried; refs owned by removed linked
-  worktrees survive (deferred follow-up). Full contract in
-  [`mutation-trace-ref-reconciliation.md`](mutation-trace-ref-reconciliation.md).
-- `cli/src/services/mutation_trace/runtime/protected_worktree.rs` — the shared
-  safety prefix every runtime entrypoint runs behind (`ProtectedWorktree`:
-  resolve `git_dir` → `WorktreeLock` → external-taint fence → Git-derived
-  `WorktreeId`, plus an explicit `complete()` as the only thing that clears the
-  marker). Full contract in [`mutation-trace-protected-worktree.md`](mutation-trace-protected-worktree.md).
-- `cli/src/services/mutation_trace/runtime/scope_runtime.rs` — the second
-  protected entrypoint, `abandon_scope(repository_root, scope, open_db)`, which
-  retires an unobserved scope without capturing or pinning a Git snapshot. It
-  classifies durable scope state before applying `protocol::abandon`, retries
-  CAS conflicts from fresh state, and clears the shared fence only after a
-  settled outcome. Full contract in
-  [`mutation-trace-scope-abandonment.md`](mutation-trace-scope-abandonment.md).
-- `cli/src/services/mutation_trace/runtime/coordinator.rs` — the composition
-  point that drives `protocol.rs`/`store.rs`/`git_snapshot.rs` together. Its
-  `SnapshotCapture` trait (`capture(&self) -> Result<TreeId>`, `pin(&self,
-  worktree_id, tree) -> Result<()>`) is the one dependency-injection seam the
-  pipeline introduces for determinism; `GitSnapshotService` implements it
-  directly, and the module's own tests use a fake, call-counting
-  implementation instead of real concurrent Git processes.
-  `RuntimeBoundary` is a hook/flush boundary in already-canonical runtime
-  identities (`Start`/`Advance`/`Close` carry `{ scope, event, actor_kind }`;
-  `Flush` carries nothing — its worktree is always the invocation's own
-  already-resolved one, never caller-supplied) and documents the
-  `(ScopeId, EventId)` replay-identity contract a future harness adapter must
-  uphold. The public `coordinate(repository_root, boundary, open_db) ->
-  Result<CoordinateOutcome, CoordinateError>` entrypoint owns the whole
-  protected operation. It does **not** receive an already-open DB handle:
-  `open_db: impl FnOnce() -> anyhow::Result<RepositoryAgentTraceDb>` is a
-  caller-supplied provider it invokes itself, so DB acquisition falls inside
-  the external-taint fence. The critical section is the `ProtectedWorktree`
-  prefix above — no caller-supplied `WorktreeId` or `Boundary` is ever
-  accepted — then `open_db()`, `GitSnapshotService`, the internal
-  generic-over-`SnapshotCapture` pipeline, and `ProtectedWorktree::complete()`
-  only on a successful outcome; `ProtectedWorktreeError` maps onto exactly the
-  `CoordinateError` variants that step already produced. Identity flows
-  `repository_root → git_dir / git_common_dir → WorktreeLock → Git-derived
-  WorktreeId`; the DB is not on that chain. (`coordinate()` is a one-line
-  delegation to the `pub(super) coordinate_inner(.., on_lock_contention,
-  after_load, after_recovery)` test seam — reachable from `runtime::tests`,
-  invisible outside `runtime`; production passes a no-op for all three.
-  `after_load: impl FnMut(u32)` fires each CAS attempt after `load_worktree` and
-  before the real `store.commit` CAS; the reconciliation pin→CAS lock-race
-  regression uses it to pause a real `coordinate()` between `pin` and CAS. No
-  production behavior change.) A `WorktreeLock` acquisition failure surfaces
-  as `CoordinateError::LockAcquisition`; pre-commit marker-I/O and DB-provider
-  failures have their own fail-closed variants, and a
-  post-commit `marker.clear()` failure surfaces as
-  `CoordinateError::MarkerClearAfterCommit { source, committed }` — the
-  boundary did commit, so the durable `CoordinateOutcome` (with any
-  `MutationEvent`) rides along in `committed` rather than being lost, and the
-  marker stays armed. See
-  [`mutation-trace-external-taint.md`](mutation-trace-external-taint.md) for the
-  fence ordering, the safety invariant, and the `CoordinateError` variants.
-  The pipeline does, per invocation: capture and pin
+## Protected coordination
 
-  exactly one Git snapshot; on failure, run a bounded taint-retry loop instead
-  (below) and return without touching the rest of the pipeline; on success,
-  idempotently materialize the worktree row and, for hook boundaries, the
-  scope row; then loop (bounded, `MAX_CAS_RETRY_ATTEMPTS = 5`, no backoff):
-  load durable state fresh, recover first if the worktree's `failure_kind`
-  is not `Healthy`, it needs rebaseline, or it inherited an external-taint marker (overlaid as
-  `database_failure`; its CAS commit reuses the one captured tree), then
-  `prepare`/`commit` the triggering boundary against that state (a second CAS
-  commit) — reloading and recomputing from scratch on `Conflict`, without ever
-  re-capturing or re-pinning. A settled no-op result (a stale, rejected, or
-  replayed attempt) is a successful return, not an error.
+`coordinate(repository_root, boundary, open_db)` runs the following under
+one held worktree lock:
 
-  A capture or pin failure is handled by its own bounded taint-retry loop: a
-  fresh `load_worktree` on every iteration, always evaluated after the
-  failure, never before it — so a worktree another caller materializes
-  concurrently while this invocation's own capture is still in flight is
-  still found and correctly tainted. No durable worktree row on that fresh
-  read means no taint to record (`persisted_taint: false`, no write); an
-  already-unhealthy no-op reports `failure_kind != Healthy` instead of assuming
-  success; otherwise the loop commits the taint transition and retries on
-  `Conflict`, reporting `persisted_taint: false` only once every bounded
-  attempt has been exhausted.
+1. Acquire `ProtectedWorktree`: resolve Git directory, acquire lock, arm
+   external-taint marker, derive worktree identity.
+2. Invoke the caller-supplied async DB provider inside the fence. Construct
+   `GitSnapshotService` and capture and pin exactly one observed tree.
+3. Persist the boundary using the algorithm below.
+4. Clear the marker via `ProtectedWorktree::complete()` only on success.
 
-The runtime lock guards every runtime entrypoint's critical section
-(external-taint marker arming/clearing, snapshot capture where applicable,
-worktree/scope materialization, recovery, and the CAS retry loop):
-`coordinate()` and `abandon_scope()` acquire it before their protected work and
-hold it until the call returns. The separate `ref_maintenance::reconcile_explicit`
-pass acquires this same lock exactly once, before inventorying pins, reading
-durable roots, or deleting refs, with a bounded 10 s wait; a boundary arriving
-meanwhile waits up to `WORKTREE_LOCK_TIMEOUT` and then fails before durable
-completion. The hook-path advisory takes the lock with a zero-wait `try_lock`
-only after `coordinate()` has returned. `<git-dir>/sce/mutation-cursor.lock`
-remains worktree-specific because `git_dir` itself is worktree-specific for linked
-worktrees (`resolve_git_dir` resolves each worktree's own
-`--absolute-git-dir`), so each worktree has an independent critical section.
+A capture/pin failure takes the separate bounded taint-retry path, not the
+normal boundary path. It reads durable worktree state after the failure on
+each iteration: no existing row means no taint write; an already-unhealthy
+row is already tainted; otherwise commit the taint transition and retry CAS
+conflicts. The failure reports whether taint was persisted.
 
-On-disk layout so far:
+A lock acquisition failure is `CoordinateError::LockAcquisition`; marker
+I/O and DB-provider failures fail closed. A failure clearing the marker after
+durable completion is `MarkerClearAfterCommit { source, committed }`:
+the committed outcome (including any mutation event) is retained and the
+marker remains armed. See [external taint](mutation-trace-external-taint.md).
+
+## Boundary persistence
+
+`persist_boundary` initializes the worktree row if absent, reads the
+referenced scope with `load_scope`, and validates an existing scope's
+worktree/actor identity. It does **not** pre-register a scope or provenance
+row. For a missing scope it constructs an in-memory `NeverSeen` scope with
+the boundary's canonical identity; for a provenance-carrying Start it
+validates stored session identity and determines whether a new row may be
+admitted.
+
+Within the bounded CAS loop (`MAX_CAS_RETRY_ATTEMPTS = 5`):
+
+1. Load a fresh worktree projection, including the referenced durable scope
+   and processed-event key where applicable. Add the projected `NeverSeen`
+   scope when no durable row exists.
+2. Overlay inherited external taint as database failure. If unhealthy,
+   externally tainted, or needing rebaseline, recover against the same
+   captured tree and commit that recovery separately. Recovery discards
+   the uncertain interval, keeps all scope statuses unchanged, and does
+   not register the new scope or provenance. Once recovery commits, do
+   not re-inject inherited taint on subsequent boundary CAS retries.
+3. Run pure `prepare` / `commit` and derive `DurableTransition::between`.
+   A settled no-op returns successfully without a boundary write.
+4. Attach new scope registration and eligible Start provenance to that
+   boundary transition. `store.commit` inserts them inside the same CAS
+   transaction as protocol changes and processed/mutation evidence. The
+   new scope is inserted with its resulting status, not an intermediate
+   durable `NeverSeen` status.
+5. On CAS conflict reload and recompute without another snapshot or pin.
+   A cross-worktree scope registration collision rolls back the transaction
+   and is classified as an identity conflict when the competing row is
+   found to have a different identity.
+
+The normal existing-worktree Start/Close execution uses two write
+transactions; a processed replay writes nothing in the healthy case.
+Initialization and recovery may require additional transactions.
+See [runtime materialization](mutation-trace-runtime-materialization.md),
+[store](mutation-trace-store.md), and
+[provenance](mutation-scope-provenance.md).
+
+## Concurrency and disk layout
+
+Each linked worktree has its own Git directory and independent lock, while
+the Agent Trace DB and Git object database are repository-scoped. The explicit
+ref-maintenance pass acquires the same worktree lock once, with a bounded 10 s
+wait; it repairs missing local pins or prunes unavailable historical evidence
+before deleting only unreferenced pins. It fails closed for a missing cursor
+tree. The hook advisory only tries the lock without waiting after the
+boundary completes. See [ref reconciliation](mutation-trace-ref-reconciliation.md)
+for the repository-wide root checks and retired-worktree limitation.
 
 ```text
 <worktree-git-dir>/sce/
-├── mutation-cursor.lock        (runtime::worktree_lock)
-├── mutation-cursor-tainted     (runtime::external_taint, empty; existence = fence armed)
-└── tmp/
-    └── index-<uuid>            (runtime::git_snapshot, ephemeral per capture)
+├── mutation-cursor.lock
+├── mutation-cursor-tainted
+└── tmp/index-<uuid>
 
-<repository's normal, shared object database>       (runtime::git_snapshot writes here directly)
-<repository's normal, shared refs namespace>
-└── refs/sce/mutation-cursor/<worktree-id>/<tree-sha>   (runtime::git_snapshot, create-only per invocation; orphan/unreferenced pins reclaimed by runtime::ref_maintenance only through sce doctor --fix and only for the namespace of a currently resolvable worktree, every pin for a current or historical durable mutation-cursor root retained; refs owned by removed linked worktrees are unreachable, future repository-scoped work)
+<repository's shared Git refs>
+└── refs/sce/mutation-cursor/<worktree-id>/<tree-sha>
 ```
 
-## Testing boundary
+## Verification boundary
 
-`WorktreeLock`'s inline `#[cfg(test)] mod tests` in `worktree_lock.rs` covers
-contention (a second acquirer blocks until the first releases), independence
-across distinct worktree paths, timing out with a distinct matchable error
-while the lock is still held, and a leftover lock file with no active OS lock
-never blocking a fresh acquirer — each test uses a unique
-`std::env::temp_dir()` path, following the same filesystem-touching
-inline-unit-test precedent already used in
-`cli/src/services/mutation_trace/store.rs` (see `context/patterns.md`).
+The pure protocol has Quint model-based tests in `mutation_trace/mbt` and
+unit regressions in `mutation_trace/tests.rs`. Store regressions cover atomic
+scope/provenance admission, CAS rollback, cross-worktree registration races,
+and out-of-order boundaries. The production-path tests in
+`runtime/ref_maintenance/tests/coordination.rs` exercise real coordination
+against a parked maintenance pass, marker-clear failure, and replayed Start
+recovery preserving overlapping live scopes and contended attribution.
 
-`ProtectedWorktree`'s inline tests use RAII `tempfile::TempDir` fixtures over
-real `git init` repositories; coverage in
-[`mutation-trace-protected-worktree.md`](mutation-trace-protected-worktree.md#testing-boundary).
+`coordinate_inner` exposes runtime-private contention, after-load, and
+after-recovery seams; the normal entrypoint passes no-ops. The
+`SnapshotCapture` trait abstracts async capture and lease-protected pinning.
+There is no `runtime/tests.rs` cross-module suite or inline coordinator test
+module at present. The snapshot and protected-worktree contracts document
+their own tests.
 
-`scope_runtime`'s inline tests use the same RAII fixtures and a real temporary
-Agent Trace DB; coverage in
-[`mutation-trace-scope-abandonment.md`](mutation-trace-scope-abandonment.md#testing-boundary).
-
-`GitSnapshotService`'s inline `#[cfg(test)] mod tests` in `git_snapshot.rs`
-uses the same precedent, extended to real per-test `git init` repositories:
-index/working-tree preservation across staged/unstaged/untracked/deleted
-state, `.gitignore` exclusion, unborn-`HEAD` capture with and without files,
-an unexpected `HEAD`-probe failure (a corrupted/missing `.git/HEAD`)
-propagating as an error rather than a false empty-baseline capture, a
-relative `repository_root` still resolving `git_dir` absolute, survival
-after the temp index file is gone, `git gc --prune=now`/`git prune
---expire=now` survival for a pinned tree versus reclamation of a distinct
-unpinned tree in the same repository, `pin_tree` idempotency, `diff_trees` output shape, worktree-scoped pin
-inventory (including malformed target/name/path and Git-failure cases), and
-SHA-conditioned batch deletion (including empty batches and whole-transaction
-abort when a ref moved after inventory). It also covers
-`resolve_worktree_id`: a normal repository always resolves to
-`WorktreeId("main")`, stable across repeated calls; two linked worktrees of
-one repository each resolve to a distinct `WorktreeId("worktrees/<name>")`,
-distinct from `"main"` and from each other, also stable across repeated calls;
-and resolving a worktree id never creates any file or directory under
-`<git-dir>/sce/`.
-
-`coordinator.rs`'s inline `#[cfg(test)] mod tests` exercises the internal
-pipeline against a real temp-file `RepositoryAgentTraceDb`, using a fake,
-call-counting `SnapshotCapture` (or, for CAS-conflict scenarios, real OS
-threads racing separate DB handles against one on-disk database): first
-observation establishes a baseline with no evidence; an edit observed between
-`Start` and `Advance` commits exactly one `AiExclusive` event; replaying an
-identical `(scope, event)` boundary is a no-op, not a duplicate; `Close`
-attributes to the scope it is about to close; two live scopes yield
-`AiContended` when no unconfirmed live confirmation-required scope (Codex or
-OpenCode) remains at the boundary, regardless of matching or differing
-`ActorKind`; a CAS conflict
-reloads and recomputes without a second capture or pin; `needs_rebaseline`
-recovery and taint recovery both preserve live scopes; and the
-taint-retry loop taints an existing worktree, survives a losing CAS before
-committing on retry, reports `persisted_taint: false` once exhausted, makes
-no write when no worktree row exists yet, and still finds and taints a
-worktree another caller materializes concurrently during this invocation's
-own failing capture. Further tests drive the public `coordinate()` against
-real repositories: the critical-section serialization (a worker's
-`coordinate_inner` observes the real `TryLockError::WouldBlock` branch while a
-first `WorktreeLock` is held, then acquires and returns `Ok` once it drops); and
-the external-taint fence — a successful call clears the marker, while a snapshot
-failure, a non-snapshot failure, a DB-provider `Err`, and an un-armable marker
-each leave it present (the last failing closed before the DB provider runs). A
-further test drives the private `after_recovery` seam to inject a failure at the
-recovery-committed / boundary-not-yet-prepared transition, proving the recovery
-durable, the boundary unprocessed with no `MutationEvent`, the marker still
-present, and a later `coordinate()` re-recovering off it; another proves an
-attributable `Advance` that commits then fails its trailing `marker.clear()`
-surfaces `MarkerClearAfterCommit` with the matching committed outcome. The
-The `after_load` seam was used by the removed reconciliation pin→CAS lock-race regression and is unused while that suite is gone.
-
-There is no `runtime/tests.rs` cross-module integration suite. Coverage of
-`coordinate()` / `abandon_scope()` rests on the Quint MBT suite in
-`mutation_trace/mbt`, the `mutation_trace` unit tests and the inline
-`worktree_lock.rs` / `git_snapshot.rs` tests. Reconciliation has its own
-production-path and concurrency suite under `ref_maintenance/tests/` (see
-[`mutation-trace-ref-reconciliation.md`](mutation-trace-ref-reconciliation.md)),
-including tests that drive the real coordinator against a parked pass.
-
-## Status
-
-The `ProtectedWorktree` prefix, lock, snapshot service, protocol-integration
-pipeline, the public `coordinate()` entrypoint (prefix → DB provider → pipeline
-→ `complete()` on success), and the second `abandon_scope()` entrypoint sharing
-that prefix are all implemented and both `pub(crate)` re-exported from
-`runtime/mod.rs` ([`mutation-scope-runtime.md`](mutation-scope-runtime.md)),
-with the former `runtime/tests.rs` end-to-end coverage removed (see Testing boundary) and both entrypoints
-driven together; an inherited external-taint marker is overlaid onto
-`database_failure` recovery on the next invocation. The generic
-`sce hooks mutation-scope` CLI ingress now drives both entrypoints
-(`start`/`advance`/`close`/`flush` → `coordinate()`, `abandon` → `abandon_scope()`);
-the concrete Claude Code, Codex, and OpenCode lifecycle adapters drive that
-ingress (OpenCode via a generated plugin installed by `sce setup`), while Pi
-remains future work.
-
-See also: [`mutation-trace-protocol.md`](mutation-trace-protocol.md),
-[`mutation-trace-store.md`](mutation-trace-store.md),
-[`mutation-trace-external-taint.md`](mutation-trace-external-taint.md)
-(the `<git-dir>/sce/mutation-cursor-tainted` write-ahead fence),
-[`mutation-trace-protected-worktree.md`](mutation-trace-protected-worktree.md)
-(the shared prefix that arms it),
-[`mutation-trace-scope-abandonment.md`](mutation-trace-scope-abandonment.md),
-[`checkout-identity.md`](checkout-identity.md).
+The [atomic registration report](../reports/mutation-scope-atomic-registration.md)
+records the measured write reduction and integrity checks. Its measurements
+are historical evidence, not a claim about all future workloads.
