@@ -72,6 +72,18 @@ pub struct AgentTraceAgentTraceExportRow {
     pub commit_patch_id: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentTraceAgentObservationExportRow {
+    pub source_row_id: i64,
+    pub observation_id: String,
+    pub session_id: String,
+    pub agent_id: Option<String>,
+    pub harness: String,
+    pub observed_at_ms: i64,
+    pub payload: String,
+}
+
 const SELECT_MESSAGES_AFTER_SQL: &str =
     "SELECT id, session_id, message_id, role, generated_at_unix_ms
 FROM messages
@@ -89,6 +101,13 @@ LIMIT ?2";
 const SELECT_AGENT_TRACES_AFTER_SQL: &str =
     "SELECT id, agent_trace_id, commit_id, commit_time_ms, trace_json, url, remote_url, commit_patch_id
 FROM agent_traces
+WHERE id > ?1
+ORDER BY id ASC
+LIMIT ?2";
+
+const SELECT_AGENT_OBSERVATIONS_AFTER_SQL: &str =
+    "SELECT id, observation_id, session_id, agent_id, harness, observed_at_ms, payload
+FROM agent_observations
 WHERE id > ?1
 ORDER BY id ASC
 LIMIT ?2";
@@ -176,6 +195,38 @@ impl<'a> AgentTraceExportReader<'a> {
 
         Ok(rows)
     }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "consumed once sce sync uploads the agent_observations stream"
+        )
+    )]
+    pub async fn read_agent_observations_after(
+        &self,
+        cursor: i64,
+        limit: usize,
+    ) -> Result<Vec<AgentTraceAgentObservationExportRow>> {
+        validate_cursor(cursor)?;
+        validate_limit(limit)?;
+
+        let rows = self
+            .db
+            .query_map(
+                SELECT_AGENT_OBSERVATIONS_AFTER_SQL,
+                (cursor, limit_as_i64(limit)),
+                agent_observation_export_row_from_turso,
+            )
+            .await?;
+
+        for row in &rows {
+            validate_js_safe_integer(row.source_row_id)?;
+            validate_js_safe_integer(row.observed_at_ms)?;
+        }
+
+        Ok(rows)
+    }
 }
 
 fn message_export_row_from_turso(row: &turso::Row) -> Result<AgentTraceMessageExportRow> {
@@ -232,6 +283,32 @@ fn agent_trace_export_row_from_turso(row: &turso::Row) -> Result<AgentTraceAgent
     })
 }
 
+fn agent_observation_export_row_from_turso(
+    row: &turso::Row,
+) -> Result<AgentTraceAgentObservationExportRow> {
+    Ok(AgentTraceAgentObservationExportRow {
+        source_row_id: row.get(0).context("failed to read agent_observations.id")?,
+        observation_id: row
+            .get(1)
+            .context("failed to read agent_observations.observation_id")?,
+        session_id: row
+            .get(2)
+            .context("failed to read agent_observations.session_id")?,
+        agent_id: row
+            .get(3)
+            .context("failed to read agent_observations.agent_id")?,
+        harness: row
+            .get(4)
+            .context("failed to read agent_observations.harness")?,
+        observed_at_ms: row
+            .get(5)
+            .context("failed to read agent_observations.observed_at_ms")?,
+        payload: row
+            .get(6)
+            .context("failed to read agent_observations.payload")?,
+    })
+}
+
 fn message_role_from_column(value: &str) -> Result<MessageRole> {
     match value {
         "user" => Ok(MessageRole::User),
@@ -246,7 +323,8 @@ fn limit_as_i64(limit: usize) -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::AgentTraceExportReader;
+    use super::{AgentTraceAgentObservationExportRow, AgentTraceExportReader};
+    use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
     use crate::services::agent_trace_db::transaction_tests::open;
     use crate::services::agent_trace_db::AgentTraceInsert;
 
@@ -298,5 +376,102 @@ mod tests {
                 && row["commitId"].is_string()
                 && row["sourceRowId"].is_i64()
                 && row["remoteUrl"] == "https://example.test/repo.git"));
+    }
+
+    const RAW_OBSERVATION_PAYLOAD: &str = "{ \"z\":1,\n\t\"type\" : \"claude_session_start\"}";
+
+    async fn insert_observation(db: &RepositoryAgentTraceDb, id: i64, agent_id: Option<&str>) {
+        db.execute(
+            "INSERT INTO agent_observations
+             (id, observation_id, session_id, agent_id, harness, observed_at_ms, payload)
+             VALUES (?1, ?2, 'cc_session-a', ?3, 'claude', ?4, ?5)",
+            (
+                id,
+                format!("obs-{id}"),
+                agent_id,
+                1_000 + id,
+                RAW_OBSERVATION_PAYLOAD,
+            ),
+        )
+        .await
+        .expect("insert agent observation");
+    }
+
+    fn source_row_ids(rows: &[AgentTraceAgentObservationExportRow]) -> Vec<i64> {
+        rows.iter().map(|row| row.source_row_id).collect()
+    }
+
+    #[tokio::test]
+    async fn read_agent_observations_after_exports_raw_payload_with_exact_keys() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = open(&dir.path().join("agent-trace.db")).await;
+        insert_observation(&db, 1, None).await;
+        insert_observation(&db, 2, Some("agent-9")).await;
+
+        let rows = AgentTraceExportReader::new(&db)
+            .read_agent_observations_after(0, 100)
+            .await
+            .expect("read agent observations");
+
+        assert_eq!(source_row_ids(&rows), [1, 2]);
+        assert_eq!(rows[1].agent_id.as_deref(), Some("agent-9"));
+
+        let main_agent = serde_json::to_value(&rows[0]).expect("serialize row");
+        let main_agent = main_agent.as_object().expect("row object");
+        let mut keys: Vec<&str> = main_agent.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "agentId",
+                "harness",
+                "observationId",
+                "observedAtMs",
+                "payload",
+                "sessionId",
+                "sourceRowId",
+            ]
+        );
+        assert!(main_agent["agentId"].is_null());
+        assert_eq!(main_agent["sourceRowId"], 1);
+        assert_eq!(main_agent["observationId"], "obs-1");
+        assert_eq!(main_agent["sessionId"], "cc_session-a");
+        assert_eq!(main_agent["harness"], "claude");
+        assert_eq!(main_agent["observedAtMs"], 1_001);
+        assert_eq!(
+            main_agent["payload"].as_str().map(str::as_bytes),
+            Some(RAW_OBSERVATION_PAYLOAD.as_bytes())
+        );
+    }
+
+    #[tokio::test]
+    async fn read_agent_observations_after_pages_by_cursor_and_limit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = open(&dir.path().join("agent-trace.db")).await;
+        for id in [3, 5, 8, 13, 21] {
+            insert_observation(&db, id, None).await;
+        }
+        let reader = AgentTraceExportReader::new(&db);
+
+        let first = reader
+            .read_agent_observations_after(4, 2)
+            .await
+            .expect("first page");
+        assert_eq!(source_row_ids(&first), [5, 8]);
+
+        let second = reader
+            .read_agent_observations_after(8, 2)
+            .await
+            .expect("second page");
+        assert_eq!(source_row_ids(&second), [13, 21]);
+
+        let after_last = reader
+            .read_agent_observations_after(21, 2)
+            .await
+            .expect("page after last row");
+        assert!(after_last.is_empty());
+
+        assert!(reader.read_agent_observations_after(-1, 2).await.is_err());
+        assert!(reader.read_agent_observations_after(0, 0).await.is_err());
     }
 }

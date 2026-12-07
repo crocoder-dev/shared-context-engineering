@@ -87,13 +87,18 @@ Persist this field in every plan; this is durable plan state, not chat state:
 
 ## Task stack
 
-- [ ] T01: `Read agent observations incrementally in the export reader` (status:todo)
+- [x] T01: `Read agent observations incrementally in the export reader` (status:done)
   - Task ID: T01
   - Scope: In — `AgentTraceAgentObservationExportRow` with camelCase serialization; `SELECT_AGENT_OBSERVATIONS_AFTER_SQL`; `read_agent_observations_after` with cursor, limit, and JS-safe validation of `source_row_id` and `observed_at_ms`; the row mapper; reader tests for serialization (exact keys, `agentId` null, raw `payload` bytes from a non-canonical payload inserted directly through SQL) and incremental reads (non-zero cursor, limit smaller than backlog, empty result after the last ID), using `transaction_tests::open`. Out — the control-plane client, sync orchestration, the observation writer, and any schema change.
   - Dependencies: none
   - Done when: the reader returns agent observation rows after a cursor in `id` order with every column unchanged, and the new reader tests pass.
   - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace_export`.
-  - Context synchronization: pending
+  - Completed: 2026-12-07
+  - Files changed: `cli/src/services/agent_trace_export/mod.rs`
+  - Result: Added `AgentTraceAgentObservationExportRow` (camelCase; `agentId` serializes as `null` for main-agent rows), `SELECT_AGENT_OBSERVATIONS_AFTER_SQL`, `read_agent_observations_after` with cursor, limit, and JS-safe validation of `source_row_id` and `observed_at_ms`, and the row mapper. Added two tests that insert rows through raw SQL. One checks the exact key set, the null `agentId`, and byte-equal non-canonical `payload`. The other checks the cursor-4 limit-2 page `[5, 8]`, the next page `[13, 21]`, an empty page after the last ID, and rejection of an invalid cursor or limit. Deviation: the reader method carries `#[cfg_attr(not(test), expect(dead_code, ...))]` because no non-test caller exists before T03. The `expect` fails the build once a caller exists, so T03 must remove it.
+  - Verify outcome: `agent_trace_export` tests passed (3 passed, 0 failed). Also passed: `fmt -- --check`; `clippy --all-targets -- -D warnings`.
+  - Context impact: localized. The new public reader method and DTO in `agent_trace_export`. `context/sce/agent-trace-export-readers.md` is the affected durable context. No sync stream exists yet, so the stream-level context claims stay accurate until T03.
+  - Context synchronization: synced
 
 - [ ] T02: `Add the agent_observations stream to the control-plane client` (status:todo)
   - Task ID: T02
