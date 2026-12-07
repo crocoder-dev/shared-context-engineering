@@ -3,7 +3,8 @@ pub mod control_plane;
 use std::fmt;
 
 use crate::services::agent_trace_export::{
-    AgentTraceAgentTraceExportRow, AgentTraceMessageExportRow, AgentTracePartExportRow,
+    AgentTraceAgentObservationExportRow, AgentTraceAgentTraceExportRow, AgentTraceMessageExportRow,
+    AgentTracePartExportRow,
 };
 use crate::services::error::AuthStorageFailure;
 use control_plane::ControlPlaneError;
@@ -27,6 +28,12 @@ impl AgentTraceExportRow for AgentTracePartExportRow {
 }
 
 impl AgentTraceExportRow for AgentTraceAgentTraceExportRow {
+    fn source_row_id(&self) -> i64 {
+        self.source_row_id
+    }
+}
+
+impl AgentTraceExportRow for AgentTraceAgentObservationExportRow {
     fn source_row_id(&self) -> i64 {
         self.source_row_id
     }

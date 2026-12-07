@@ -503,6 +503,7 @@ fn cursor_for_stream(cursors: &AgentTraceCursors, stream: IngestionStream) -> i6
         IngestionStream::Messages => cursors.messages,
         IngestionStream::Parts => cursors.parts,
         IngestionStream::AgentTraces => cursors.agent_traces,
+        IngestionStream::AgentObservations => cursors.agent_observations,
     }
 }
 
@@ -1000,7 +1001,9 @@ mod tests {
                     json!({"cursors": {
                         "messages": cursor("messages"),
                         "parts": cursor("parts"),
+                        "diffTraces": 0,
                         "agentTraces": cursor("agent_traces"),
+                        "agentObservations": cursor("agent_observations"),
                     }})
                 };
                 write_scripted_response(&mut stream, 200, &payload);
@@ -1365,7 +1368,9 @@ mod contract_tests {
                     json!({"cursors": {
                         "messages": 0,
                         "parts": 0,
+                        "diffTraces": 0,
                         "agentTraces": agent_traces_cursor,
+                        "agentObservations": 0,
                     }})
                 } else {
                     let rows = body["rows"].as_array().cloned().unwrap_or_default();

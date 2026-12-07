@@ -106,8 +106,9 @@ sink, emits no progress on stderr, and emits this JSON-only stdout shape:
 ```
 
 `streams` contains exactly the three remote streams. There is no
-`streams.diffTraces` entry: `diff_traces` is a local-only capture stream and the
-control plane `/state` response carries no `diffTraces` cursor.
+`streams.diffTraces` entry: `diff_traces` is a local-only capture stream. The
+control plane `/state` response still carries a `diffTraces` cursor, and the
+client ignores it.
 
 Authentication refresh, conflict reconciliation, ambiguous batch recovery,
 terminal protocol failures, ownership rejection, and sanitized control-plane
