@@ -37,6 +37,7 @@ pub struct StreamSyncReports {
     pub messages: StreamSyncReport,
     pub parts: StreamSyncReport,
     pub agent_traces: StreamSyncReport,
+    pub agent_observations: StreamSyncReport,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -229,7 +230,7 @@ where
     let progress = Rc::new(RefCell::new(progress));
     let terminated = Cell::new(false);
 
-    let (messages, parts, agent_traces) = join_three_to_completion(
+    let (messages, parts, agent_traces, agent_observations) = Box::pin(join_four_to_completion(
         sync_one_stream(
             client,
             repository_id,
@@ -266,7 +267,19 @@ where
             Rc::clone(&progress),
             &terminated,
         ),
-    )
+        sync_one_stream(
+            client,
+            repository_id,
+            source_instance_id,
+            IngestionStream::AgentObservations,
+            state.cursors.agent_observations,
+            "agent_observations",
+            async |cursor, limit| reader.read_agent_observations_after(cursor, limit).await,
+            async |request| client.ingest_agent_observations(&request).await,
+            Rc::clone(&progress),
+            &terminated,
+        ),
+    ))
     .await?;
 
     Ok(AgentTraceSyncReport {
@@ -276,34 +289,40 @@ where
             messages,
             parts,
             agent_traces,
+            agent_observations,
         },
     })
 }
 
-async fn join_three_to_completion<A, B, C, OA, OB, OC, E>(
+async fn join_four_to_completion<A, B, C, D, OA, OB, OC, OD, E>(
     a: A,
     b: B,
     c: C,
-) -> Result<(OA, OB, OC), E>
+    d: D,
+) -> Result<(OA, OB, OC, OD), E>
 where
     A: Future<Output = Result<OA, E>>,
     B: Future<Output = Result<OB, E>>,
     C: Future<Output = Result<OC, E>>,
+    D: Future<Output = Result<OD, E>>,
 {
     let mut a = Box::pin(a);
     let mut b = Box::pin(b);
     let mut c = Box::pin(c);
+    let mut d = Box::pin(d);
     let mut a_state = JoinSlot::Running;
     let mut b_state = JoinSlot::Running;
     let mut c_state = JoinSlot::Running;
+    let mut d_state = JoinSlot::Running;
     let mut first_error = None;
 
     poll_fn(|context| {
         a_state.poll(a.as_mut(), context, &mut first_error);
         b_state.poll(b.as_mut(), context, &mut first_error);
         c_state.poll(c.as_mut(), context, &mut first_error);
+        d_state.poll(d.as_mut(), context, &mut first_error);
 
-        if !(a_state.is_done() && b_state.is_done() && c_state.is_done()) {
+        if !(a_state.is_done() && b_state.is_done() && c_state.is_done() && d_state.is_done()) {
             return Poll::Pending;
         }
         if let Some(error) = first_error.take() {
@@ -313,6 +332,7 @@ where
             a_state.take_output(),
             b_state.take_output(),
             c_state.take_output(),
+            d_state.take_output(),
         )))
     })
     .await
@@ -522,9 +542,11 @@ mod tests {
     use serde_json::{json, Value};
     use tokio::sync::{oneshot, Notify};
 
-    use super::{join_three_to_completion, sync_one_stream, StreamSyncReport, TraceSyncError};
+    use super::{join_four_to_completion, sync_one_stream, StreamSyncReport, TraceSyncError};
     use crate::services::agent_trace_db::MessageRole;
-    use crate::services::agent_trace_export::AgentTraceMessageExportRow;
+    use crate::services::agent_trace_export::{
+        AgentTraceAgentObservationExportRow, AgentTraceMessageExportRow,
+    };
     use crate::services::agent_trace_sync::control_plane::{
         AgentTraceIngestionBatchRequest, AgentTraceIngestionBatchResponse,
         AuthenticatedControlPlaneClient, ControlPlaneError, CredentialStore, IngestionStream,
@@ -541,6 +563,10 @@ mod tests {
     const TEST_BATCH_TIMEOUT: Duration = Duration::from_millis(500);
     const TEST_DEADLINE: Duration = Duration::from_secs(10);
     const STALL_SAFETY_BOUND: Duration = Duration::from_secs(10);
+
+    fn idle<E>() -> std::future::Ready<Result<(), E>> {
+        std::future::ready(Ok(()))
+    }
 
     #[tokio::test]
     async fn sibling_failure_does_not_cancel_in_flight_credential_save() {
@@ -575,7 +601,7 @@ mod tests {
             }
         };
 
-        let mut join = std::pin::pin!(join_three_to_completion(failing, saving, succeeding));
+        let mut join = std::pin::pin!(join_four_to_completion(failing, saving, succeeding, idle()));
 
         let probe = tokio::time::timeout(NOT_COMPLETED_PROBE, join.as_mut()).await;
         assert!(
@@ -601,6 +627,29 @@ mod tests {
             role: MessageRole::User,
             generated_at_unix_ms: source_row_id,
         }
+    }
+
+    fn observation_row(source_row_id: i64) -> AgentTraceAgentObservationExportRow {
+        AgentTraceAgentObservationExportRow {
+            source_row_id,
+            observation_id: format!("observation-{source_row_id}"),
+            session_id: "session".to_string(),
+            agent_id: None,
+            harness: "claude".to_string(),
+            observed_at_ms: source_row_id,
+            payload: r#"{"type":"claude_session_start","model_id":"claude/claude-opus-5-5","source":"startup"}"#
+                .to_string(),
+        }
+    }
+
+    fn observation_backlog_after(
+        cursor: i64,
+        rows: i64,
+    ) -> Vec<AgentTraceAgentObservationExportRow> {
+        (cursor < rows)
+            .then(|| observation_row(cursor + 1))
+            .into_iter()
+            .collect()
     }
 
     #[tokio::test]
@@ -662,11 +711,9 @@ mod tests {
             Rc::clone(&progress),
             &terminated,
         );
-        let idle = async { Ok::<_, TraceSyncError>(()) };
-
         let result = tokio::time::timeout(
             TEST_DEADLINE,
-            join_three_to_completion(failing, sibling, idle),
+            join_four_to_completion(failing, sibling, idle(), idle()),
         )
         .await
         .expect("sync finishes within the test deadline");
@@ -696,7 +743,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn first_terminal_error_wins_when_sibling_also_fails_and_third_stream_stops_backlog() {
+    #[allow(clippy::too_many_lines)]
+    async fn first_terminal_error_wins_when_sibling_also_fails_and_backlogged_streams_stop() {
         let client = unreachable_client();
         let mut reporter = NoopProgressReporter;
         let progress = Rc::new(RefCell::new(&mut reporter));
@@ -706,6 +754,8 @@ mod tests {
         let second_ingests = Cell::new(0usize);
         let third_reads = Cell::new(0usize);
         let third_ingests = Cell::new(0usize);
+        let fourth_reads = Cell::new(0usize);
+        let fourth_ingests = Cell::new(0usize);
 
         let failing = sync_one_stream(
             &client,
@@ -716,7 +766,7 @@ mod tests {
             "messages",
             async |cursor, _limit| Ok(vec![message_row(cursor + 1)]),
             async |_request| {
-                while in_flight.get() < 2 {
+                while in_flight.get() < 3 {
                     tokio::task::yield_now().await;
                 }
                 Err(ControlPlaneError::Forbidden("denied".to_string()))
@@ -780,7 +830,35 @@ mod tests {
             &terminated,
         );
 
-        let result = join_three_to_completion(failing, second_failing, backlogged).await;
+        let backlogged_observations = sync_one_stream(
+            &client,
+            "repo",
+            "source",
+            IngestionStream::AgentObservations,
+            0,
+            "agent_observations",
+            async |cursor, _limit| {
+                fourth_reads.set(fourth_reads.get() + 1);
+                Ok(observation_backlog_after(cursor, BACKLOG_ROWS))
+            },
+            async |request| {
+                fourth_ingests.set(fourth_ingests.get() + 1);
+                in_flight.set(in_flight.get() + 1);
+                while !terminated.get() {
+                    tokio::task::yield_now().await;
+                }
+                Ok(AgentTraceIngestionBatchResponse {
+                    accepted: request.rows.len(),
+                    cursor: request.rows[0].source_row_id,
+                })
+            },
+            Rc::clone(&progress),
+            &terminated,
+        );
+
+        let result =
+            join_four_to_completion(failing, second_failing, backlogged, backlogged_observations)
+                .await;
 
         assert!(matches!(
             result,
@@ -793,6 +871,77 @@ mod tests {
         assert_eq!(second_ingests.get(), 1);
         assert_eq!(third_reads.get(), 1);
         assert_eq!(third_ingests.get(), 1);
+        assert_eq!(fourth_reads.get(), 1);
+        assert_eq!(fourth_ingests.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn agent_observations_terminal_failure_stops_sibling_streams() {
+        let client = unreachable_client();
+        let mut reporter = NoopProgressReporter;
+        let progress = Rc::new(RefCell::new(&mut reporter));
+        let terminated = Cell::new(false);
+        let sibling_read_started = Cell::new(false);
+        let sibling_ingests = Cell::new(0usize);
+
+        let sibling = sync_one_stream(
+            &client,
+            "repo",
+            "source",
+            IngestionStream::Messages,
+            0,
+            "messages",
+            async |cursor, _limit| {
+                sibling_read_started.set(true);
+                while !terminated.get() {
+                    tokio::task::yield_now().await;
+                }
+                Ok(backlog_after(cursor, BACKLOG_ROWS))
+            },
+            async |request| {
+                sibling_ingests.set(sibling_ingests.get() + 1);
+                Ok(AgentTraceIngestionBatchResponse {
+                    accepted: request.rows.len(),
+                    cursor: request.rows[0].source_row_id,
+                })
+            },
+            Rc::clone(&progress),
+            &terminated,
+        );
+        let failing = sync_one_stream(
+            &client,
+            "repo",
+            "source",
+            IngestionStream::AgentObservations,
+            0,
+            "agent_observations",
+            async |cursor, _limit| Ok(observation_backlog_after(cursor, BACKLOG_ROWS)),
+            async |_request| {
+                while !sibling_read_started.get() {
+                    tokio::task::yield_now().await;
+                }
+                Err(ControlPlaneError::Forbidden("denied".to_string()))
+            },
+            Rc::clone(&progress),
+            &terminated,
+        );
+
+        let result = tokio::time::timeout(
+            TEST_DEADLINE,
+            join_four_to_completion(sibling, idle(), idle(), failing),
+        )
+        .await
+        .expect("sync finishes within the test deadline");
+
+        assert!(matches!(
+            result,
+            Err(TraceSyncError::Stream {
+                stream: "agent_observations",
+                source: StreamSyncError::Terminal(ControlPlaneError::Forbidden(_)),
+            })
+        ));
+        assert!(terminated.get());
+        assert_eq!(sibling_ingests.get(), 0);
     }
 
     struct CountingEmptyCredentialStore {
@@ -876,9 +1025,7 @@ mod tests {
             Rc::clone(&progress),
             &terminated,
         );
-        let idle = async { Ok::<_, TraceSyncError>(()) };
-
-        let result = join_three_to_completion(failing, sibling, idle).await;
+        let result = join_four_to_completion(failing, sibling, idle(), idle()).await;
 
         assert!(matches!(
             result,
@@ -917,6 +1064,7 @@ mod tests {
     #[derive(Clone, Copy, Debug)]
     enum BatchReply {
         Accept,
+        Conflict,
         Stall,
         CommitThenStall,
         HeadersThenStall,
@@ -1034,6 +1182,9 @@ mod tests {
                         &json!({"accepted": rows.len(), "cursor": last_row_id}),
                     );
                 }
+                Some(BatchReply::Conflict) => {
+                    write_scripted_response(&mut stream, 409, &json!({"error": "cursor mismatch"}));
+                }
                 Some(BatchReply::Stall) => self.stall(stream),
                 Some(BatchReply::CommitThenStall) => {
                     self.commit(&stream_name, last_row_id);
@@ -1097,10 +1248,10 @@ mod tests {
 
     fn write_scripted_response(stream: &mut TcpStream, status: u16, payload: &Value) {
         let payload = payload.to_string();
-        let reason = if status == 200 {
-            "OK"
-        } else {
-            "Internal Server Error"
+        let reason = match status {
+            200 => "OK",
+            409 => "Conflict",
+            _ => "Internal Server Error",
         };
         let response = format!(
             "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
@@ -1215,6 +1366,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn agent_observations_conflict_reconciles_only_the_agent_observations_cursor() {
+        let server = ScriptedControlPlane::start(&[BatchReply::Conflict, BatchReply::Accept]);
+        server.shared.commit("messages", 7);
+        server.shared.commit("parts", 5);
+        server.shared.commit("agent_traces", 3);
+        server.shared.commit("agent_observations", 1);
+        let client = server.client();
+        let mut reporter = NoopProgressReporter;
+        let terminated = Cell::new(false);
+
+        let sync = sync_one_stream(
+            &client,
+            "repo",
+            "source",
+            IngestionStream::AgentObservations,
+            0,
+            "agent_observations",
+            async |cursor, _limit| Ok(observation_backlog_after(cursor, 2)),
+            async |request| client.ingest_agent_observations(&request).await,
+            Rc::new(RefCell::new(&mut reporter)),
+            &terminated,
+        );
+        let report = tokio::time::timeout(TEST_DEADLINE, sync)
+            .await
+            .expect("sync finishes within the test deadline")
+            .expect("sync converges after reconciliation");
+
+        assert_eq!(server.expected_cursors("agent_observations"), [0, 1]);
+        assert_eq!(report.initial_cursor, 0);
+        assert_eq!(report.final_cursor, 2);
+        assert_eq!(report.uploaded, 1);
+        assert_eq!(report.batches, 1);
+        assert_eq!(server.state_requests(), 1);
+    }
+
+    #[tokio::test]
     async fn terminal_failure_is_reported_after_sibling_batch_times_out() {
         let server = ScriptedControlPlane::start(&[BatchReply::Stall]);
         let client = server.client();
@@ -1253,11 +1440,9 @@ mod tests {
             Rc::clone(&progress),
             &terminated,
         );
-        let idle = async { Ok::<_, TraceSyncError>(()) };
-
         let result = tokio::time::timeout(
             TEST_DEADLINE,
-            join_three_to_completion(failing, stalled, idle),
+            join_four_to_completion(failing, stalled, idle(), idle()),
         )
         .await
         .expect("sync finishes within the test deadline");
@@ -1286,6 +1471,7 @@ mod contract_tests {
     use serde_json::{json, Value};
 
     use super::run_sync_async;
+    use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
     use crate::services::agent_trace_db::transaction_tests::{message, open, part};
     use crate::services::agent_trace_db::{AgentTraceInsert, DiffTraceInsert};
     use crate::services::agent_trace_export::AgentTraceExportReader;
@@ -1320,13 +1506,19 @@ mod contract_tests {
 
     type CapturedRequests = Arc<Mutex<Vec<(String, Value)>>>;
 
-    fn start_control_plane() -> (String, CapturedRequests) {
-        start_control_plane_with_agent_traces_cursor(0)
+    #[derive(Clone, Copy, Default)]
+    struct RemoteCursors {
+        messages: i64,
+        parts: i64,
+        agent_traces: i64,
+        agent_observations: i64,
     }
 
-    fn start_control_plane_with_agent_traces_cursor(
-        agent_traces_cursor: i64,
-    ) -> (String, CapturedRequests) {
+    fn start_control_plane() -> (String, CapturedRequests) {
+        start_control_plane_with_cursors(RemoteCursors::default())
+    }
+
+    fn start_control_plane_with_cursors(cursors: RemoteCursors) -> (String, CapturedRequests) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind control plane");
         let base_url = format!("http://{}", listener.local_addr().expect("server addr"));
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -1366,11 +1558,11 @@ mod contract_tests {
 
                 let payload = if path.ends_with("/state") {
                     json!({"cursors": {
-                        "messages": 0,
-                        "parts": 0,
+                        "messages": cursors.messages,
+                        "parts": cursors.parts,
                         "diffTraces": 0,
-                        "agentTraces": agent_traces_cursor,
-                        "agentObservations": 0,
+                        "agentTraces": cursors.agent_traces,
+                        "agentObservations": cursors.agent_observations,
                     }})
                 } else {
                     let rows = body["rows"].as_array().cloned().unwrap_or_default();
@@ -1395,6 +1587,27 @@ mod contract_tests {
         (base_url, requests)
     }
 
+    async fn insert_observation(db: &RepositoryAgentTraceDb, id: i64) {
+        db.execute(
+            "INSERT INTO agent_observations
+             (id, observation_id, session_id, agent_id, harness, observed_at_ms, payload)
+             VALUES (?1, ?2, 'cc_session-a', NULL, 'claude', ?3, '{\"type\":\"claude_session_start\"}')",
+            (id, format!("obs-{id}"), 1_000 + id),
+        )
+        .await
+        .expect("insert agent observation");
+    }
+
+    fn batch_streams(requests: &[(String, Value)]) -> Vec<&str> {
+        let mut streams: Vec<&str> = requests
+            .iter()
+            .filter(|(path, _)| path.ends_with("/batch"))
+            .map(|(_, body)| body["stream"].as_str().expect("stream field"))
+            .collect();
+        streams.sort_unstable();
+        streams
+    }
+
     fn test_client(base_url: String) -> AuthenticatedControlPlaneClient<FixedCredentialStore> {
         AuthenticatedControlPlaneClient::with_credential_store(
             reqwest::Client::builder()
@@ -1409,7 +1622,7 @@ mod contract_tests {
     }
 
     #[tokio::test]
-    async fn sync_uploads_only_three_streams_and_skips_local_diff_traces() {
+    async fn sync_uploads_four_streams_and_skips_local_diff_traces() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut db = open(&dir.path().join("agent-trace.db")).await;
         db.insert_conversation_event(message("m1"), part("m1"))
@@ -1437,6 +1650,7 @@ mod contract_tests {
         })
         .await
         .expect("insert diff trace");
+        insert_observation(&db, 1).await;
 
         let (base_url, requests) = start_control_plane();
         let client = test_client(base_url);
@@ -1448,17 +1662,82 @@ mod contract_tests {
             .expect("sync converges");
 
         let requests = requests.lock().expect("requests lock").clone();
-        let mut streams: Vec<&str> = requests
-            .iter()
-            .filter(|(path, _)| path.ends_with("/batch"))
-            .map(|(_, body)| body["stream"].as_str().expect("stream field"))
-            .collect();
-        streams.sort_unstable();
-        assert_eq!(streams, ["agent_traces", "messages", "parts"]);
+        assert_eq!(
+            batch_streams(&requests),
+            ["agent_observations", "agent_traces", "messages", "parts"]
+        );
 
         assert_eq!(report.streams.messages.uploaded, 1);
         assert_eq!(report.streams.parts.uploaded, 1);
         assert_eq!(report.streams.agent_traces.uploaded, 1);
+        assert_eq!(report.streams.agent_observations.uploaded, 1);
+        assert_eq!(report.streams.agent_observations.final_cursor, 1);
+    }
+
+    #[tokio::test]
+    async fn agent_observations_cursor_is_independent_of_other_stream_cursors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut db = open(&dir.path().join("agent-trace.db")).await;
+        db.insert_conversation_event(message("m1"), part("m1"))
+            .await
+            .expect("insert message and part");
+        for id in [2, 5, 9, 14] {
+            insert_observation(&db, id).await;
+        }
+
+        let (base_url, requests) = start_control_plane_with_cursors(RemoteCursors {
+            messages: 0,
+            parts: 1,
+            agent_traces: 3,
+            agent_observations: 5,
+        });
+        let client = test_client(base_url);
+        let reader = AgentTraceExportReader::new(&db);
+        let mut reporter = NoopProgressReporter;
+
+        let report = run_sync_async("repo", "source", &reader, &client, &mut reporter)
+            .await
+            .expect("sync converges");
+
+        let requests = requests.lock().expect("requests lock").clone();
+        assert_eq!(batch_streams(&requests), ["agent_observations", "messages"]);
+        let observation_batches: Vec<&Value> = requests
+            .iter()
+            .filter(|(path, body)| {
+                path.ends_with("/batch") && body["stream"] == "agent_observations"
+            })
+            .map(|(_, body)| body)
+            .collect();
+        assert_eq!(observation_batches.len(), 1);
+        assert_eq!(observation_batches[0]["expectedCursor"], 5);
+        let source_row_ids: Vec<i64> = observation_batches[0]["rows"]
+            .as_array()
+            .expect("rows array")
+            .iter()
+            .map(|row| row["sourceRowId"].as_i64().expect("sourceRowId"))
+            .collect();
+        assert_eq!(source_row_ids, [9, 14]);
+
+        let streams = &report.streams;
+        assert_eq!(
+            [
+                (
+                    streams.messages.initial_cursor,
+                    streams.messages.final_cursor
+                ),
+                (streams.parts.initial_cursor, streams.parts.final_cursor),
+                (
+                    streams.agent_traces.initial_cursor,
+                    streams.agent_traces.final_cursor
+                ),
+                (
+                    streams.agent_observations.initial_cursor,
+                    streams.agent_observations.final_cursor
+                ),
+            ],
+            [(0, 1), (1, 1), (3, 3), (5, 14)]
+        );
+        assert_eq!(streams.agent_observations.uploaded, 2);
     }
 
     #[tokio::test]
@@ -1487,7 +1766,10 @@ mod contract_tests {
             .expect("insert agent trace");
         }
 
-        let (base_url, requests) = start_control_plane_with_agent_traces_cursor(1);
+        let (base_url, requests) = start_control_plane_with_cursors(RemoteCursors {
+            agent_traces: 1,
+            ..RemoteCursors::default()
+        });
         let client = test_client(base_url);
         let reader = AgentTraceExportReader::new(&db);
         let mut reporter = NoopProgressReporter;
@@ -1497,13 +1779,7 @@ mod contract_tests {
             .expect("sync converges");
 
         let requests = requests.lock().expect("requests lock").clone();
-        let mut streams: Vec<&str> = requests
-            .iter()
-            .filter(|(path, _)| path.ends_with("/batch"))
-            .map(|(_, body)| body["stream"].as_str().expect("stream field"))
-            .collect();
-        streams.sort_unstable();
-        assert_eq!(streams, ["agent_traces"]);
+        assert_eq!(batch_streams(&requests), ["agent_traces"]);
 
         let rows: Vec<Value> = requests
             .iter()

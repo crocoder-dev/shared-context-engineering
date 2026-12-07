@@ -27,8 +27,8 @@ impl<E> ProgressReporter<E> for NoopProgressReporter {
     fn report(&mut self, _event: E) {}
 }
 
-const STREAM_LABELS: [&str; 3] = ["messages", "parts", "agent_traces"];
-const STREAM_LABEL_WIDTH: usize = 15;
+const STREAM_LABELS: [&str; 4] = ["messages", "parts", "agent_traces", "agent_observations"];
+const STREAM_LABEL_WIDTH: usize = 18;
 const STEADY_TICK_INTERVAL: Duration = Duration::from_millis(100);
 
 pub struct IndicatifProgressReporter<'a, W> {

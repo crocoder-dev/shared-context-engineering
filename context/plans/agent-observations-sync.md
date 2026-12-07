@@ -27,19 +27,19 @@ How this plan is proven complete. Each criterion is observable and names the
 check that proves it. `/validate` runs these checks; no task in the stack
 performs final validation.
 
-- [ ] AC1: `AgentTraceExportReader::read_agent_observations_after(cursor, limit)` returns `agent_observations` rows with `id > cursor`, in ascending `id` order, at most `limit` rows. It applies the same cursor, limit, and JS-safe integer validation as the other reader methods, and it validates `sourceRowId` and `observedAtMs`.
+- [x] AC1: `AgentTraceExportReader::read_agent_observations_after(cursor, limit)` returns `agent_observations` rows with `id > cursor`, in ascending `id` order, at most `limit` rows. It applies the same cursor, limit, and JS-safe integer validation as the other reader methods, and it validates `sourceRowId` and `observedAtMs`.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace_export` passes, including a test that reads with a non-zero cursor and a limit smaller than the backlog and asserts the returned IDs.
-- [ ] AC2: Each agent observation export row serializes with exactly the camelCase keys `sourceRowId`, `observationId`, `sessionId`, `agentId`, `harness`, `observedAtMs`, and `payload`. `agentId` is always present and is `null` for main-agent rows. `payload` is a JSON string whose bytes equal the stored column value, including non-canonical whitespace and key order.
+- [x] AC2: Each agent observation export row serializes with exactly the camelCase keys `sourceRowId`, `observationId`, `sessionId`, `agentId`, `harness`, `observedAtMs`, and `payload`. `agentId` is always present and is `null` for main-agent rows. `payload` is a JSON string whose bytes equal the stored column value, including non-canonical whitespace and key order.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace_export` passes, including a serialization test that inserts a non-canonical payload string directly through SQL and asserts byte equality and the exact key set.
-- [ ] AC3: The control-plane client decodes `/state` with four cursors (`messages`, `parts`, `agentTraces`, `agentObservations`), validates each one as a JS-safe integer, and posts agent observation batches with `"stream": "agent_observations"` through the existing batch path.
+- [x] AC3: The control-plane client decodes `/state` with four cursors (`messages`, `parts`, `agentTraces`, `agentObservations`), validates each one as a JS-safe integer, and posts agent observation batches with `"stream": "agent_observations"` through the existing batch path.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml control_plane` passes, including the updated four-cursor decode test and the out-of-range cursor rejection test.
-- [ ] AC4: `sce sync` uploads local agent observation rows after the authoritative `agentObservations` cursor, and it uploads the other three streams in the same run. The report contains `agent_observations`, the JSON output contains `streams.agentObservations`, and text mode shows an `agent_observations` progress row aligned with the other rows. The text heading reports `Agent Trace already synced.` only when all four streams uploaded zero rows.
+- [x] AC4: `sce sync` uploads local agent observation rows after the authoritative `agentObservations` cursor, and it uploads the other three streams in the same run. The report contains `agent_observations`, the JSON output contains `streams.agentObservations`, and text mode shows an `agent_observations` progress row aligned with the other rows. The text heading reports `Agent Trace already synced.` only when all four streams uploaded zero rows.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::sync` passes, including a test that seeds all four remote streams, asserts the batch streams sent, and asserts `report.streams.agent_observations`; and the updated `render_sync` JSON test that lists four streams.
-- [ ] AC5: The `agentObservations` cursor is independent of the other cursors. A test starts the control plane with an `agentObservations` cursor that differs from the other cursors. Sync sends no already-acknowledged agent observation rows. Each stream's `initialCursor` and `finalCursor` match only its own cursor.
+- [x] AC5: The `agentObservations` cursor is independent of the other cursors. A test starts the control plane with an `agentObservations` cursor that differs from the other cursors. Sync sends no already-acknowledged agent observation rows. Each stream's `initialCursor` and `finalCursor` match only its own cursor.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::sync` passes, including the cursor-independence test.
-- [ ] AC6: The four streams keep the existing failure and completion semantics. A terminal failure in any stream stops sibling streams from starting further batches, in-flight sibling work completes, and the first observed error is returned after all four streams finish. A `409` or ambiguous `agent_observations` batch reconciles through `/state` and replaces only the `agentObservations` cursor.
+- [x] AC6: The four streams keep the existing failure and completion semantics. A terminal failure in any stream stops sibling streams from starting further batches, in-flight sibling work completes, and the first observed error is returned after all four streams finish. A `409` or ambiguous `agent_observations` batch reconciles through `/state` and replaces only the `agentObservations` cursor.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::sync` passes, including the existing sibling-failure tests updated to four streams and an `agent_observations` reconciliation test that uses the existing scripted control plane.
-- [ ] AC7: The change adds no migration, table, local cursor, dependency, background process, or generic stream abstraction, and it does not change the observation capture path or writer.
+- [x] AC7: The change adds no migration, table, local cursor, dependency, background process, or generic stream abstraction, and it does not change the observation capture path or writer.
   - Validate: `git diff --stat fix-mutation-scope -- cli/migrations cli/Cargo.toml cli/Cargo.lock cli/src/services/hooks cli/src/services/agent_trace_db` is empty.
 
 ### Full validation
@@ -113,14 +113,62 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Context impact: localized. The client gains a fourth stream variant, cursor, and batch method, but `sce sync` does not start the stream yet. The durable claims about stream count and the `/state` response in `context/cli/agent-trace-sync-command.md` and `context/cli/sync-command.md` are the affected areas.
   - Context synchronization: synced
 
-- [ ] T03: `Synchronize agent_observations as a fourth concurrent sce sync stream` (status:todo)
+- [x] T03: `Synchronize agent_observations as a fourth concurrent sce sync stream` (status:done)
   - Task ID: T03
   - Scope: In — a fourth `sync_one_stream` call in `run_sync_async`; `join_four_to_completion`; `StreamSyncReports.agent_observations`; the `agentObservations` JSON entry and four-stream heading rule in `render_sync.rs`; the `agent_observations` progress label and the widened `STREAM_LABEL_WIDTH`; updates to existing join and sibling-failure tests for four futures; new tests in the existing sync test modules for successful four-stream sync, `agentObservations` cursor independence, and `agent_observations` conflict or ambiguous-batch recovery through the scripted control plane. Out — changes to `sync_stream`, the reconciliation bound, the retry policy, credential handling, batch size, or the capture path.
   - Dependencies: T02
   - Done when: `sce sync` uploads agent observation rows alongside the other three streams with unchanged failure and completion semantics, the report and both output formats include `agent_observations`, and the new and updated tests pass.
   - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::sync`; `nix develop -c ./scripts/run-cli-cargo.sh clippy --manifest-path cli/Cargo.toml --all-targets -- -D warnings`.
-  - Context synchronization: pending
+  - Completed: 2026-12-07
+  - Files changed: `cli/src/services/sync/sync.rs`, `cli/src/services/sync/render_sync.rs`, `cli/src/services/sync/progress.rs`, `cli/src/services/agent_trace_export/mod.rs`, `cli/src/services/agent_trace_sync/control_plane.rs`
+  - Result: `run_sync_async` now starts a fourth `sync_one_stream` for `IngestionStream::AgentObservations`. It starts from `state.cursors.agent_observations` and uses `read_agent_observations_after` and `ingest_agent_observations`. `join_three_to_completion` became `join_four_to_completion` with a fourth `JoinSlot`. `StreamSyncReports` gained `agent_observations`. JSON output gained `streams.agentObservations`. The text heading counts all four streams. The progress labels gained `agent_observations`, and `STREAM_LABEL_WIDTH` grew from 15 to 18. The T01 and T02 `expect(dead_code)` attributes were removed. Tests changed as follows:
+    - The four-future join call sites were updated.
+    - The three-stream sibling-failure test now has a fourth backlogged `agent_observations` stream.
+    - A new test makes `agent_observations` fail terminally in the fourth join slot and checks that sibling ingestion stops and the error is returned.
+    - The scripted control plane gained a `409` `Conflict` reply. A new test checks that an `agent_observations` conflict reconciles to the `agentObservations` cursor (1), not to the other committed cursors (7, 5, 3).
+    - The contract test `sync_uploads_four_streams_and_skips_local_diff_traces` now uploads one row from each of the four streams.
+    - A new contract test, `agent_observations_cursor_is_independent_of_other_stream_cursors`, starts with remote cursors 0/1/3/5. It checks that the only observation batch has `expectedCursor` 5 and rows `[9, 14]`, and that the per-stream initial and final cursors are `(0,1)`, `(1,1)`, `(3,3)`, and `(5,14)`.
+    - The render tests now cover the four-stream JSON shape and the four-stream heading rule.
+  - Deviation: clippy `large_futures` failed after the fourth stream was added, so `run_sync_async` now awaits `Box::pin(join_four_to_completion(...))`. The extended sibling-failure test carries `#[allow(clippy::too_many_lines)]`.
+  - Verify outcome: `services::sync` tests passed (16 passed, 0 failed). `clippy --all-targets -- -D warnings` passed. Also passed: `fmt -- --check`, `control_plane` tests (21 passed), and `agent_trace_export` tests (3 passed).
+  - Context impact: cross-domain. `sce sync` now uploads four remote streams. Affected durable context: `context/cli/sync-command.md`, `context/cli/agent-trace-sync-command.md`, `context/sce/agent-trace-export-readers.md`, `context/sce/agent-trace-db.md`, `context/glossary.md`, and the `context/context-map.md` annotations listed under Context sync.
+  - Context synchronization: synced
 
 ## Open questions
 
 None. The merged Control Plane PR defines the API contract, and usage snapshot resolution stays downstream.
+
+## Validation Report
+
+**Status:** validated  
+**Date:** 2026-12-07
+
+### Commands run
+
+- `nix develop -c ./scripts/run-cli-cargo.sh fmt --manifest-path cli/Cargo.toml -- --check` -> exit 0 (no formatting differences)
+- `nix develop -c ./scripts/run-cli-cargo.sh clippy --manifest-path cli/Cargo.toml --all-targets -- -D warnings` -> exit 0 (no warnings)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml` -> exit 0 (985 + 2 + 1 passed, 0 failed)
+- `nix flake check` -> exit 0 (all checks passed on x86_64-linux; other systems omitted by default)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace_export` -> exit 0 (3 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml control_plane` -> exit 0 (21 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::sync` -> exit 0 (16 passed)
+- `git diff --stat fix-mutation-scope -- cli/migrations cli/Cargo.toml cli/Cargo.lock cli/src/services/hooks cli/src/services/agent_trace_db` -> exit 0 (empty output)
+
+### Success-criteria verification
+
+- [x] AC1: Incremental reader with cursor, limit, and JS-safe validation -> `read_agent_observations_after_pages_by_cursor_and_limit` passed (non-zero cursor, limit below backlog, asserted IDs)
+- [x] AC2: Exact camelCase key set, null `agentId`, byte-equal raw `payload` -> `read_agent_observations_after_exports_raw_payload_with_exact_keys` passed
+- [x] AC3: Four-cursor `/state` decode, cursor validation, `agent_observations` batch -> `state_response_ignores_diff_traces_and_decodes_four_stream_cursors`, `state_response_rejects_out_of_range_cursor`, `state_response_rejects_out_of_range_agent_observations_cursor`, `agent_observations_batch_posts_stream_and_raw_payload_rows` passed
+- [x] AC4: Four-stream upload, report, JSON, progress, heading rule -> `sync_uploads_four_streams_and_skips_local_diff_traces`, `json_report_lists_the_four_synchronized_streams`, `text_heading_reports_already_synced_only_when_all_four_streams_uploaded_nothing` passed
+- [x] AC5: Independent `agentObservations` cursor -> `agent_observations_cursor_is_independent_of_other_stream_cursors` passed
+- [x] AC6: Unchanged failure/completion semantics and isolated reconciliation -> `agent_observations_terminal_failure_stops_sibling_streams`, `first_terminal_error_wins_when_sibling_also_fails_and_backlogged_streams_stop`, `agent_observations_conflict_reconciles_only_the_agent_observations_cursor` passed
+- [x] AC7: No migration, dependency, or capture-path change -> scoped `git diff --stat fix-mutation-scope` produced empty output
+
+### Failed checks and follow-ups
+
+- None.
+
+### Residual risks
+
+- `nix flake check` ran only for x86_64-linux; darwin and aarch64 systems were not checked.
+- Interop with the live Control Plane `agent_observations` endpoint is covered by stubbed contract tests only.
