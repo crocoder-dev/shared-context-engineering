@@ -484,13 +484,6 @@ impl<S: CredentialStore> AuthenticatedControlPlaneClient<S> {
         self.post_batch(request).await
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "consumed once sce sync uploads the agent_observations stream"
-        )
-    )]
     pub async fn ingest_agent_observations(
         &self,
         request: &AgentTraceIngestionBatchRequest<AgentTraceAgentObservationExportRow>,

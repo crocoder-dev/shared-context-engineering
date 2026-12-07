@@ -196,13 +196,6 @@ impl<'a> AgentTraceExportReader<'a> {
         Ok(rows)
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "consumed once sce sync uploads the agent_observations stream"
-        )
-    )]
     pub async fn read_agent_observations_after(
         &self,
         cursor: i64,

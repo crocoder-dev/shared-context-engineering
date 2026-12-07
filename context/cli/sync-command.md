@@ -57,16 +57,17 @@ flowchart LR
 The command resolves repository storage through `agent_trace_storage`, builds an
 `AuthenticatedControlPlaneClient` from stored WorkOS credentials and the
 resolved `control_plane_base_url`, then performs one authoritative `/state`
-request before starting the three concurrent remote stream state machines:
-`messages`, `parts`, and `agent_traces`. Batches and cursor refreshes remain
+request before starting the four concurrent remote stream state machines:
+`messages`, `parts`, `agent_traces`, and `agent_observations`. Batches and cursor refreshes remain
 sequential within each stream, and final reporting retains the fixed stream
-order. The three remote streams execute concurrently and are all driven to
+order. The four remote streams execute concurrently and are all driven to
 terminal completion once started. The first observed stream error is returned
 after the remaining started streams finish, preventing sibling cancellation from
 interrupting credential persistence or other in-flight stream cleanup.
 
-The local database has four capture streams (`messages`, `parts`,
-`diff_traces`, `agent_traces`); `sce sync` remotely synchronizes three of them. `diff_traces`
+The local database has five capture streams (`messages`, `parts`,
+`diff_traces`, `agent_traces`, `agent_observations`); `sce sync` remotely
+synchronizes four of them. `diff_traces`
 stays local: sync never reads its rows, sends no batch with
 `"stream": "diff_traces"`, and emits no progress event for it. See
 [Agent Trace sync architecture](agent-trace-sync-command.md#local-capture-streams-versus-remote-streams)
@@ -80,12 +81,12 @@ authoritative control-plane cursors.
 ## Output contract
 
 The final text report contains only a completion heading after the progress
-display. It says `Agent Trace already synced.` when the three remote streams
-(`messages`, `parts`, `agent_traces`) uploaded zero rows; otherwise it says
-`Agent Trace sync complete.`. During text mode, three progress rows are created
-immediately in the fixed order `messages`, `parts`, `agent_traces`; there is no
-`diff_traces` row. Each row uses a 15-column
-stream-label field, starts at `0 rows uploaded`, and has its own steady spinner.
+display. It says `Agent Trace already synced.` when all four remote streams
+(`messages`, `parts`, `agent_traces`, `agent_observations`) uploaded zero rows;
+otherwise it says `Agent Trace sync complete.`. During text mode, four progress
+rows are created immediately in the fixed order `messages`, `parts`,
+`agent_traces`, `agent_observations`; there is no `diff_traces` row. Each row
+uses an 18-column stream-label field, starts at `0 rows uploaded`, and has its own steady spinner.
 Accepted batches update only their stream's cumulative count. A stream replaces
 its spinner with a styled `✓` and its final count as soon as that stream's
 sync future completes. Redirected/non-TTY stderr uses stable aligned plain
@@ -100,12 +101,13 @@ sink, emits no progress on stderr, and emits this JSON-only stdout shape:
   "streams": {
     "messages": {"uploaded": 0, "initialCursor": 0, "finalCursor": 0, "batches": 0},
     "parts": {"uploaded": 0, "initialCursor": 0, "finalCursor": 0, "batches": 0},
-    "agentTraces": {"uploaded": 0, "initialCursor": 0, "finalCursor": 0, "batches": 0}
+    "agentTraces": {"uploaded": 0, "initialCursor": 0, "finalCursor": 0, "batches": 0},
+    "agentObservations": {"uploaded": 0, "initialCursor": 0, "finalCursor": 0, "batches": 0}
   }
 }
 ```
 
-`streams` contains exactly the three remote streams. There is no
+`streams` contains exactly the four remote streams. There is no
 `streams.diffTraces` entry: `diff_traces` is a local-only capture stream. The
 control plane `/state` response still carries a `diffTraces` cursor, and the
 client ignores it.
@@ -155,3 +157,4 @@ architecture.
 - [Trace-sync progress stream contract](../decisions/2026-08-13-trace-sync-progress-stream-contract.md)
 - [Automatic Agent Trace synchronization](agent-trace-auto-sync.md)
 - [Retire diff_traces from remote sync through a staged compatibility gate](../decisions/2026-10-01-retire-diff-traces-remote-sync-compatibility-gate.md)
+- [Sync agent_observations as a fourth remote stream](../decisions/2026-12-07-sync-agent-observations-as-fourth-remote-stream.md)
