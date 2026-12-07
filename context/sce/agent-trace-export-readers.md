@@ -12,7 +12,7 @@ flowchart LR
 
 - **SCE local source DB** — the existing repository-scoped `RepositoryAgentTraceDb` (see [agent-trace-db.md](agent-trace-db.md)), written by the hook/lifecycle paths already documented there. This reader does not change its writer, schema, or migrations.
 - **Incremental export reader** — `AgentTraceExportReader<'a>`, described below. Read-only, stateless across calls, no network.
-- **Control-plane client** — `sce sync` (see [agent-trace-sync-command.md](../cli/agent-trace-sync-command.md)) composes this reader with the authenticated control-plane HTTP client; the reader itself remains unaware of that caller. `sce sync` consumes all three reader methods (`read_messages_after`, `read_parts_after`, `read_agent_traces_after`).
+- **Control-plane client** — `sce sync` (see [agent-trace-sync-command.md](../cli/agent-trace-sync-command.md)) composes this reader with the authenticated control-plane HTTP client; the reader itself remains unaware of that caller. `sce sync` consumes three reader methods (`read_messages_after`, `read_parts_after`, `read_agent_traces_after`). It does not call `read_agent_observations_after`.
 
 ## Composition point
 
@@ -31,13 +31,13 @@ let rows = reader.read_messages_after(cursor, limit).await?;
 
 ## Reader contract
 
-Three async methods, one per remote sync stream, sharing one shape: `(cursor: i64, limit: usize) -> Result<Vec<...>>`, awaiting the DB query and row materialization, running
+Four async methods, one per exported table, sharing one shape: `(cursor: i64, limit: usize) -> Result<Vec<...>>`, awaiting the DB query and row materialization, running
 
 ```sql
 SELECT ... FROM <table> WHERE id > ?1 ORDER BY id ASC LIMIT ?2
 ```
 
-against `messages`, `parts`, and `agent_traces` respectively (`read_messages_after`, `read_parts_after`, `read_agent_traces_after`). `diff_traces` is a local-only capture stream with no reader method. `cursor` is the last server-accepted `id` for that stream; the reader makes no gap or contiguity assumption about IDs. `claude_model_state` is local attribution state outside these three reader methods and has no reader method or sync cursor. `agent_traces.trace_json` is returned raw and unmodified — no patch parsing, no JSON reparsing.
+against `messages`, `parts`, `agent_traces`, and `agent_observations` respectively (`read_messages_after`, `read_parts_after`, `read_agent_traces_after`, `read_agent_observations_after`). `diff_traces` is a local-only capture stream with no reader method. `cursor` is the last server-accepted `id` for that stream; the reader makes no gap or contiguity assumption about IDs. `claude_model_state` is local attribution state outside these reader methods and has no reader method or sync cursor. `agent_traces.trace_json` is returned raw and unmodified — no patch parsing, no JSON reparsing.
 
 Every call validates, before executing any query:
 
@@ -48,9 +48,11 @@ and validates, per returned row before returning:
 
 - every exportable numeric field falls within `0..=9_007_199_254_740_991` (`Number.MAX_SAFE_INTEGER`), rejecting out-of-range rows instead of truncating or casting.
 
-Each stream has an owned `serde::Serialize` export-row DTO (`AgentTraceMessageExportRow`, `AgentTracePartExportRow`, `AgentTraceAgentTraceExportRow`) with `#[serde(rename_all = "camelCase")]` matching the shipped control-plane ingestion contract; `sourceRowId` is the local `id` unmodified.
+Each stream has an owned `serde::Serialize` export-row DTO (`AgentTraceMessageExportRow`, `AgentTracePartExportRow`, `AgentTraceAgentTraceExportRow`, `AgentTraceAgentObservationExportRow`) with `#[serde(rename_all = "camelCase")]` matching the shipped control-plane ingestion contract; `sourceRowId` is the local `id` unmodified.
 
 `AgentTraceAgentTraceExportRow` carries `commit_patch_id: Option<String>`, read from the nullable `agent_traces.commit_patch_id` column (migration `007_commit_patch_id`, see [agent-trace-db.md](agent-trace-db.md)) and returned unchanged. It always serializes as `commitPatchId`: a lowercase hex Git patch ID string, or `null` when the post-commit fingerprint was unavailable (empty commit, merge commit, helper failure) or the row predates migration `007`. The field is never omitted, and adding it does not change `traceJson` bytes, the other existing fields, or `sourceRowId` ordering.
+
+`AgentTraceAgentObservationExportRow` serializes with exactly the keys `sourceRowId`, `observationId`, `sessionId`, `agentId`, `harness`, `observedAtMs`, and `payload`. `agentId` is always present and is `null` for main-agent rows. `payload` is a JSON string whose bytes equal the stored `agent_observations.payload` column. The reader does not parse or canonicalize it. The reader validates `sourceRowId` and `observedAtMs` as JS-safe integers.
 
 ## What does not exist
 
