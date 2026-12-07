@@ -8,7 +8,8 @@ use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 
 use crate::services::agent_trace_export::{
-    self, AgentTraceAgentTraceExportRow, AgentTraceMessageExportRow, AgentTracePartExportRow,
+    self, AgentTraceAgentObservationExportRow, AgentTraceAgentTraceExportRow,
+    AgentTraceMessageExportRow, AgentTracePartExportRow,
 };
 use crate::services::auth::{self, AuthError, TokenResponse};
 use crate::services::db::encryption_key::CredentialAccess;
@@ -23,6 +24,7 @@ pub enum IngestionStream {
     Messages,
     Parts,
     AgentTraces,
+    AgentObservations,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -38,6 +40,7 @@ pub struct AgentTraceCursors {
     pub messages: i64,
     pub parts: i64,
     pub agent_traces: i64,
+    pub agent_observations: i64,
 }
 
 impl AgentTraceCursors {
@@ -46,6 +49,7 @@ impl AgentTraceCursors {
             ("messages", self.messages),
             ("parts", self.parts),
             ("agentTraces", self.agent_traces),
+            ("agentObservations", self.agent_observations),
         ] {
             agent_trace_export::validate_js_safe_integer(value).map_err(|error| {
                 ControlPlaneError::InvalidResponse(format!("cursors.{name} is invalid: {error}"))
@@ -480,6 +484,20 @@ impl<S: CredentialStore> AuthenticatedControlPlaneClient<S> {
         self.post_batch(request).await
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "consumed once sce sync uploads the agent_observations stream"
+        )
+    )]
+    pub async fn ingest_agent_observations(
+        &self,
+        request: &AgentTraceIngestionBatchRequest<AgentTraceAgentObservationExportRow>,
+    ) -> Result<AgentTraceIngestionBatchResponse, ControlPlaneError> {
+        self.post_batch(request).await
+    }
+
     async fn post_batch<T>(
         &self,
         request: &AgentTraceIngestionBatchRequest<T>,
@@ -744,9 +762,12 @@ mod tests {
     use tokio::sync::{Notify, Semaphore};
 
     use super::{
-        AgentTraceCursors, AgentTraceIngestionStateRequest, AgentTraceIngestionStateResponse,
-        AuthenticatedControlPlaneClient, ControlPlaneError, CredentialStore,
+        AgentTraceCursors, AgentTraceIngestionBatchRequest, AgentTraceIngestionBatchResponse,
+        AgentTraceIngestionStateRequest, AgentTraceIngestionStateResponse,
+        AuthenticatedControlPlaneClient, ControlPlaneError, CredentialStore, IngestionStream,
     };
+    use crate::services::agent_trace_db::AgentObservationPayload;
+    use crate::services::agent_trace_export::AgentTraceAgentObservationExportRow;
     use crate::services::auth::TokenResponse;
     use crate::services::token_storage::StoredTokens;
 
@@ -1053,6 +1074,7 @@ mod tests {
                 }
                 let mut body = vec![0u8; content_length];
                 let _ = reader.read_exact(&mut body);
+                head.push_str(&String::from_utf8_lossy(&body));
                 *thread_captured.lock().expect("capture lock") = head;
                 let response = format!(
                     "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
@@ -1555,10 +1577,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn state_response_decodes_three_stream_cursors() {
-        let state = request_state(r#"{"cursors":{"messages":1,"parts":2,"agentTraces":4}}"#)
-            .await
-            .expect("valid state");
+    async fn state_response_ignores_diff_traces_and_decodes_four_stream_cursors() {
+        let state = request_state(
+            r#"{"cursors":{"messages":1,"parts":2,"diffTraces":16,"agentTraces":4,"agentObservations":8}}"#,
+        )
+        .await
+        .expect("valid state");
 
         assert_eq!(
             state.cursors,
@@ -1566,19 +1590,141 @@ mod tests {
                 messages: 1,
                 parts: 2,
                 agent_traces: 4,
+                agent_observations: 8,
             }
         );
     }
 
     #[tokio::test]
+    async fn state_response_does_not_validate_ignored_diff_traces_cursor() {
+        let state = request_state(
+            r#"{"cursors":{"messages":1,"parts":2,"diffTraces":-1,"agentTraces":4,"agentObservations":8}}"#,
+        )
+        .await
+        .expect("diffTraces is ignored, so its value is never validated");
+
+        assert_eq!(state.cursors.agent_observations, 8);
+    }
+
+    #[tokio::test]
     async fn state_response_rejects_out_of_range_cursor() {
-        let error = request_state(r#"{"cursors":{"messages":1,"parts":-1,"agentTraces":4}}"#)
-            .await
-            .expect_err("negative parts cursor");
+        let error = request_state(
+            r#"{"cursors":{"messages":1,"parts":-1,"diffTraces":16,"agentTraces":4,"agentObservations":8}}"#,
+        )
+        .await
+        .expect_err("negative parts cursor");
 
         assert!(
             matches!(&error, ControlPlaneError::InvalidResponse(reason) if reason.contains("cursors.parts")),
             "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn state_response_rejects_out_of_range_agent_observations_cursor() {
+        let error = request_state(
+            r#"{"cursors":{"messages":1,"parts":2,"diffTraces":16,"agentTraces":4,"agentObservations":9007199254740992}}"#,
+        )
+        .await
+        .expect_err("agentObservations cursor above JS-safe range");
+
+        assert!(
+            matches!(&error, ControlPlaneError::InvalidResponse(reason) if reason.contains("cursors.agentObservations")),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn state_response_without_agent_observations_cursor_is_rejected() {
+        let error = request_state(
+            r#"{"cursors":{"messages":1,"parts":2,"diffTraces":16,"agentTraces":4}}"#,
+        )
+        .await
+        .expect_err("missing agentObservations cursor");
+
+        assert!(
+            matches!(&error, ControlPlaneError::InvalidResponse(_)),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_observations_batch_posts_stream_and_raw_payload_rows() {
+        const RAW_PAYLOAD: &str = "{\"source\": \"startup\",\n  \"model_id\":\"claude/claude-opus-5-5\",  \"type\":\"claude_session_start\"}";
+        let parsed: AgentObservationPayload =
+            serde_json::from_str(RAW_PAYLOAD).expect("valid observation payload");
+        assert_eq!(
+            parsed,
+            AgentObservationPayload::ClaudeSessionStart {
+                model_id: Some("claude/claude-opus-5-5".to_string()),
+                source: "startup".to_string(),
+            }
+        );
+        assert_ne!(
+            serde_json::to_string(&parsed).expect("canonical payload"),
+            RAW_PAYLOAD,
+            "fixture must be non-canonical to prove raw preservation"
+        );
+        let (base_url, captured) = start_capture_server("200 OK", r#"{"accepted":1,"cursor":13}"#);
+        let client = AuthenticatedControlPlaneClient::with_credential_store(
+            reqwest::Client::builder()
+                .tls_certs_only(Vec::new())
+                .build()
+                .expect("test http client"),
+            base_url,
+            "http://127.0.0.1:1",
+            "client",
+            FixedStore,
+        );
+
+        let response = client
+            .ingest_agent_observations(&AgentTraceIngestionBatchRequest {
+                repository_id: "repo".to_string(),
+                source_instance_id: "source".to_string(),
+                stream: IngestionStream::AgentObservations,
+                expected_cursor: 5,
+                rows: vec![AgentTraceAgentObservationExportRow {
+                    source_row_id: 13,
+                    observation_id: "obs-13".to_string(),
+                    session_id: "session-a".to_string(),
+                    agent_id: None,
+                    harness: "claude".to_string(),
+                    observed_at_ms: 1_700_000_000_123,
+                    payload: RAW_PAYLOAD.to_string(),
+                }],
+            })
+            .await
+            .expect("accepted batch");
+
+        assert_eq!(
+            response,
+            AgentTraceIngestionBatchResponse {
+                accepted: 1,
+                cursor: 13,
+            }
+        );
+        let captured = captured.lock().expect("capture lock").clone();
+        let (head, body) = captured
+            .split_once("\r\n\r\n")
+            .expect("request head and body");
+        assert!(
+            head.starts_with("POST /agent-trace/ingestion/batch "),
+            "{head}"
+        );
+        let body: serde_json::Value = serde_json::from_str(body).expect("JSON body");
+        assert_eq!(body["stream"], "agent_observations");
+        assert_eq!(body["expectedCursor"], 5);
+        assert_eq!(
+            body["rows"],
+            serde_json::json!([{
+                "sourceRowId": 13,
+                "observationId": "obs-13",
+                "sessionId": "session-a",
+                "agentId": null,
+                "harness": "claude",
+                "observedAtMs": 1_700_000_000_123_i64,
+                "payload": RAW_PAYLOAD,
+            }])
         );
     }
 }

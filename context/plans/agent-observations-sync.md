@@ -100,13 +100,18 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Context impact: localized. The new public reader method and DTO in `agent_trace_export`. `context/sce/agent-trace-export-readers.md` is the affected durable context. No sync stream exists yet, so the stream-level context claims stay accurate until T03.
   - Context synchronization: synced
 
-- [ ] T02: `Add the agent_observations stream to the control-plane client` (status:todo)
+- [x] T02: `Add the agent_observations stream to the control-plane client` (status:done)
   - Task ID: T02
   - Scope: In — `IngestionStream::AgentObservations`; `AgentTraceCursors.agent_observations` (`agentObservations`) with validation; `ingest_agent_observations` over the existing `post_batch`; the `cursor_for_stream` arm in `sync.rs` required for the build; the `AgentTraceExportRow` impl for `AgentTraceAgentObservationExportRow`; updates to the existing `/state` decode and out-of-range tests and to test control-plane stubs so their `/state` payloads include `agentObservations`. Out — starting the `agent_observations` stream in `sce sync`, report and progress changes.
   - Dependencies: T01
   - Done when: the client decodes four cursors, rejects an invalid `agentObservations` cursor, can post an `agent_observations` batch, and all existing tests pass with four-cursor `/state` stubs.
   - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml control_plane`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::sync`.
-  - Context synchronization: pending
+  - Completed: 2026-12-07
+  - Files changed: `cli/src/services/agent_trace_sync/control_plane.rs`, `cli/src/services/agent_trace_sync/mod.rs`, `cli/src/services/sync/sync.rs`
+  - Result: Added `IngestionStream::AgentObservations` (serialized as `agent_observations`). Added `AgentTraceCursors.agent_observations` (`agentObservations`), which `validate` checks as a JS-safe integer. Added `ingest_agent_observations` over `post_batch`, the `AgentTraceExportRow` impl for `AgentTraceAgentObservationExportRow`, and the `cursor_for_stream` arm. Every `/state` test uses the actual five-field Control Plane response, which includes `diffTraces`. The decode test checks that the client ignores `diffTraces` and decodes four distinct cursors. A separate test checks that an invalid `diffTraces` value is not validated. New tests reject an out-of-range `agentObservations` cursor and a `/state` response that lacks `agentObservations`. A new batch test checks the request path, `"stream":"agent_observations"`, `expectedCursor`, and the exact row JSON, including `agentId: null`. Its `payload` is a valid `claude_session_start` observation with non-canonical whitespace and key order, and the test checks that the string is sent unchanged. The test capture server now appends the request body to the captured head. Both `/state` stubs in `sync.rs` return five cursors, including `diffTraces` and `agentObservations`. Deviation: `ingest_agent_observations` carries `#[cfg_attr(not(test), expect(dead_code, ...))]` until T03 adds its caller, and T03 must remove it.
+  - Verify outcome: `control_plane` tests passed (21 passed, 0 failed). `services::sync` tests passed (12 passed, 0 failed). Also passed: `fmt -- --check`; `clippy --all-targets -- -D warnings`.
+  - Context impact: localized. The client gains a fourth stream variant, cursor, and batch method, but `sce sync` does not start the stream yet. The durable claims about stream count and the `/state` response in `context/cli/agent-trace-sync-command.md` and `context/cli/sync-command.md` are the affected areas.
+  - Context synchronization: synced
 
 - [ ] T03: `Synchronize agent_observations as a fourth concurrent sce sync stream` (status:todo)
   - Task ID: T03

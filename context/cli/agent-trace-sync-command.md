@@ -37,7 +37,9 @@ The three remote streams (`messages`, `parts`, `agent_traces`) start concurrentl
 
 `diff_traces` stays local with no remote upload. Its table, hook ingress, structured-patch reconstruction, post-commit direct evidence, staged-diff AI-overlap, and attribution are unaffected by sync, and sync neither reads nor changes its rows.
 
-The `/state` response is `{"cursors": {"messages", "parts", "agentTraces"}}`; the client decodes exactly those three cursors and has no `diff_traces` ingestion stream, batch client, export reader, or export row DTO.
+The `/state` response is `{"cursors": {"messages", "parts", "diffTraces", "agentTraces", "agentObservations"}}`. The client consumes only the four supported cursors: `messages`, `parts`, `agentTraces`, and `agentObservations`. It requires each of them and validates each one as a JS-safe integer. A response that omits a supported cursor or carries an out-of-range supported cursor fails with `ControlPlaneError::InvalidResponse`. The client ignores `diffTraces` and does not validate its value. The client has no `diff_traces` ingestion stream, batch client, export reader, or export row DTO.
+
+The control-plane client supports the `agent_observations` ingestion stream (`IngestionStream::AgentObservations`). `ingest_agent_observations` posts `AgentTraceAgentObservationExportRow` batches with `"stream": "agent_observations"` through the shared batch path. `sce sync` does not start an `agent_observations` stream yet, so the remote `sce sync` streams stay at three.
 
 ### Release gate
 
@@ -51,11 +53,11 @@ flowchart TD
     P3 --> CR["Compatibility-removal phase:<br/>remove /state.cursors.diffTraces and the retained client/server surfaces"]
 ```
 
-The compatibility-removal phase is complete on both sides. The Control Plane removed `cursors.diffTraces` from `/state` and rejects `diff_traces` batches, and the client no longer decodes that cursor or carries any `diff_traces` protocol surface. SCE clients released before this change still require `cursors.diffTraces` and fail `sce sync` with an unexpected-response error against the current Control Plane; they must upgrade. The decision is recorded in [Retire diff_traces from remote sync through a staged compatibility gate](../decisions/2026-10-01-retire-diff-traces-remote-sync-compatibility-gate.md).
+The client side of the compatibility-removal phase is complete. The client does not decode `cursors.diffTraces` and carries no `diff_traces` protocol surface. The Control Plane `/state` response still returns `cursors.diffTraces`, and the client ignores it. Removing `cursors.diffTraces` from `/state` is a Control Plane change that does not affect the current client. The decision is recorded in [Retire diff_traces from remote sync through a staged compatibility gate](../decisions/2026-10-01-retire-diff-traces-remote-sync-compatibility-gate.md).
 
 ### Commit patch ID field
 
-Each `agent_traces` batch row carries an optional `commitPatchId` (lowercase hex Git patch ID or `null`, always present) taken unchanged from the local `agent_traces.commit_patch_id` column; see [agent-trace-export-readers.md](../sce/agent-trace-export-readers.md) and [agent-trace-hooks-command-routing.md](../sce/agent-trace-hooks-command-routing.md) for how it is captured. It rides the existing `agent_traces` stream: there is no fourth remote stream, no new cursor, and no change to `/state`, batch validation, retry, or conflict reconciliation.
+Each `agent_traces` batch row carries an optional `commitPatchId` (lowercase hex Git patch ID or `null`, always present) taken unchanged from the local `agent_traces.commit_patch_id` column; see [agent-trace-export-readers.md](../sce/agent-trace-export-readers.md) and [agent-trace-hooks-command-routing.md](../sce/agent-trace-hooks-command-routing.md) for how it is captured. It rides the existing `agent_traces` stream: it adds no stream or cursor and does not change `/state`, batch validation, retry, or conflict reconciliation.
 
 - **Release dependency:** a Control Plane receiver that accepts and persists optional `commitPatchId` must be deployed before releasing an SCE version that exports it. The current server decoder may strip an unknown field while still acknowledging the row, and acknowledged rows are never re-sent.
 - **No backfill:** rows the server acknowledged before the upgrade are not replayed, because sync resumes from the authoritative server cursor. Rows captured before migration `007` export `commitPatchId: null`. Re-sending historical fingerprints would require an explicit later backfill or change stream, not cursor rewinding.
