@@ -3513,7 +3513,7 @@ dependencies = [
 
 [[package]]
 name = "shared-context-engineering"
-version = "0.4.0-pre-alpha-v16"
+version = "0.4.0-pre-alpha-v17"
 dependencies = [
  "anyhow",
  "apple-native-keyring-store",
