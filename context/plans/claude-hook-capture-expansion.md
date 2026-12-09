@@ -1,0 +1,484 @@
+# Plan: claude-hook-capture-expansion
+
+## Change summary
+
+This plan extends local Claude Code capture so that SCE stores most of the information that standard Claude Code hooks deliver. It builds on the existing intakes and changes none of their architecture:
+
+- `sce hooks conversation-trace` stays the only writer of Claude `messages` and `parts`.
+- `sce hooks claude-observation` stays the only writer of Claude `agent_observations`. It also writes the subagent final response.
+- The plan adds no table, column, migration, database, background process, file watcher, transcript read, sync stream, Claude mod, or control-plane change. The database schema is unchanged.
+
+The new capture covers:
+
+- Successful executions of every tool.
+- Attempted tool calls (`PreToolUse`).
+- Model-visible tool results (`PostToolBatch`).
+- Complete tool payloads, with the 16 KiB cut removed.
+- Prompt expansions (`UserPromptExpansion`).
+- Every subagent final response (`SubagentStop`).
+- The SCE version, always, and the Claude Code version that `PATH` resolves.
+- Additional fields on the existing lifecycle observations.
+- New lifecycle observations for `Stop`, `UserPromptSubmit`, and the additional Claude lifecycle hooks that this plan validates at runtime.
+
+Claude events on `conversation-trace` become silent on stdout, including the existing `UserPromptSubmit` capture. SCE diagnostics then no longer reach the model context.
+
+All new capture is local-only. In current SCE binaries, the local-only boundary fails closed at two layers:
+
+1. **Identity namespace.** Every new message and part uses a `message_id` that starts with `cc:local:`. Every new-variant observation uses an `observation_id` that starts with `local-`. `AgentTraceExportReader` excludes both prefixes in SQL. `read_parts_after` also exports only an explicit allowlist of existing part types.
+2. **Typed projection.** Exported `mcp_tool` and `tool_failure` part text, and every exported observation payload, is re-serialized from a typed remote projection. Unknown fields and local-only fields are never copied. A row that does not deserialize, has an unknown variant, or cannot be projected is withheld. Its original bytes are never uploaded, and the reader pages past it so the stream keeps moving.
+
+**Downgrade limitation.** SCE does not support a downgrade after expanded local capture is enabled. An SCE binary older than this plan does not know the `cc:local:` and `local-` namespaces. Its `sce sync` can upload local-only records. The user accepted this risk. The plan documents the limitation and adds no compatibility check, migration, or enforcement mechanism.
+
+Durable capture uses synchronous hooks with explicit short timeouts. Unfinished async hooks can be terminated when a headless session exits. Runtime validation must use real Claude Code sessions, interactive and headless (`claude -p`), on the installed version and on a newer release. Validation covers completeness, ordering, DB contention, and latency. A hook that cannot be produced on a validated version is deferred and is not registered.
+
+The plan reuses the existing types throughout:
+
+- `ToolCallPart` and `ToolCallOutcome` (`cli/src/services/hooks/tool_call_part.rs`).
+- `ConversationEvent` (`claude_transforms.rs`).
+- `insert_conversation_event`, generalized to an ordered list in one transaction.
+- `AgentObservationPayload`, which gains optional fields and typed variants with parser branches in `claude_observation.rs`.
+
+### Verified hook contract (source: https://code.claude.com/docs/en/hooks, read 2026-12-09; local Claude Code 2.1.309)
+
+This section records documentation only. It is not runtime evidence. T01 replaces each claim with a captured real payload, or defers the claim. Field names are verbatim.
+
+- Common fields:
+  - `session_id`.
+  - `prompt_id`, absent before the first user input.
+  - `transcript_path` and `cwd`.
+  - `permission_mode`. "Not all events receive this field."
+  - `effort.level`, on tool-context events.
+  - `hook_event_name`.
+  - `agent_id` and `agent_type`, inside a subagent.
+  No field or environment variable exposes the Claude Code version.
+- `PreToolUse`: `tool_name`, `tool_input`, `tool_use_id`, and optional `mcp_server` (v2.1.274+). Exit 0 with empty stdout gives no decision.
+- `PostToolUse`: `tool_input`, `tool_response`, `tool_use_id`, and optional `duration_ms` and `mcp_server`. No `is_error` field exists.
+- `PostToolUseFailure`: `error`, optional `is_interrupt`, optional `duration_ms`, `tool_use_id`, and `mcp_server`.
+- `PostToolBatch`:
+  - Shape: `tool_calls[]`, where each item has `tool_name`, `tool_input`, `tool_use_id`, and `tool_response`.
+  - `tool_response` is the model-visible `tool_result` content.
+  - Items have no per-item duration and no error flag.
+  - Exit 2 stops the agentic loop.
+- `UserPromptExpansion`: `expansion_type`, `command_name`, `command_args`, `command_source`, and `prompt`. No expansion ID exists. Plain stdout reaches the model context.
+- `UserPromptSubmit`: `prompt` and optional `session_title`. Plain stdout reaches the model context.
+- `Stop`: `stop_hook_active`, `last_assistant_message`, `background_tasks[]` (`id`, `type`, `status`, `description`, and optional `command`, `agent_type`, `server`, `tool`, `name`), and `session_crons[]` (`id`, `schedule`, `recurring`, `prompt`).
+- `SubagentStart`: `agent_id` and `agent_type`. No parent-agent field exists.
+- `SubagentStop`:
+  - Fields: `stop_hook_active`, `agent_id`, `agent_type`, `agent_transcript_path`, `last_assistant_message`, `background_tasks`, and `session_crons`.
+  - No completion ID is documented.
+  - With SubagentHandback (v2.1.271+), `last_assistant_message` is the closing text.
+- `SessionStart`: `source`, and optional `model`, `agent_type`, and `session_title`. On resume or fork it also has `seconds_since_last_response`, `context_tokens`, `prompt_cache_likely_expired`, and `estimated_cache_write_usd` (v2.1.251+).
+- `SessionEnd`: `reason` only.
+- `PreCompact`: `trigger` and `custom_instructions`. `PostCompact`: `trigger` and `compact_summary`.
+- `PermissionRequest`: `tool_name`, `tool_input`, optional `permission_suggestions`, and `mcp_server`. No `tool_use_id` exists.
+- `PermissionDenied`: `tool_name`, `tool_input`, `tool_use_id`, `reason`, and `mcp_server`. Only auto-mode classifier denials fire it.
+- `PreModelSwitch` and `PostModelSwitch` (v2.1.251+): identical fields — `from_model`, `to_model`, `requested_model`, `source`, `context_tokens`, `prompt_cache_warm`, `cache_ttl`, `estimated_cache_write_usd`, and `pricing`. A `PreModelSwitch` timeout blocks the switch.
+- `InstructionsLoaded`: `file_path`, `memory_type`, `load_reason`, and optional `globs`, `trigger_file_path`, and `parent_file_path`. Claude runs it asynchronously.
+- `ConfigChange`: `source` and optional `file_path`.
+- `CwdChanged`: `old_cwd` and `new_cwd`.
+- `DirectoryAdded`: `directory` and `source`. Claude runs it in the background.
+- `PreSkillShellCommand` (v2.1.332+, not available on 2.1.309): `tool_name`, `tool_input.command`, `tool_use_id`, `command_name`, `command_source`, and `invoked_by`. Async is not allowed.
+- `TaskCreated` and `TaskCompleted`: `task_id`, `task_subject`, and optional `task_description`, `teammate_name`, `team_name`, and `agent_id` (v2.1.290+).
+- `TeammateIdle`: `teammate_name`, `team_name`, and optional `agent_id`.
+- `Elicitation`: `mcp_server_name`, `message`, and optional `mode`, `url`, `elicitation_id`, and `requested_schema`.
+- `ElicitationResult`: `mcp_server_name`, `action`, and optional `mode`, `elicitation_id`, and `content`.
+- `Notification`: `message`, optional `title`, and `notification_type`.
+- `Setup`: `trigger`.
+- `WorktreeRemove`: `worktree_path`. `claude-mutation-scope` already registers this event.
+- `WorktreeCreate`: registration replaces default worktree creation. This plan must not register it.
+
+## Acceptance criteria
+
+How this plan is proven complete. Each criterion is observable and names the
+check that proves it. `/validate` runs these checks; no task in the stack
+performs final validation.
+
+- [ ] AC1: A successful `PostToolUse` for any tool name persists one `tool_result` part with message ID `cc:local:result:<tool_use_id>`. This includes `Bash`, `Read`, `Grep`, `Glob`, `Agent`, `Skill`, `WebSearch`, and the unknown name `FutureTool`.
+  - The part holds `tool_name`, `tool_use_id`, the complete `input`, and the structured `response`.
+  - It also holds `duration_ms`, `agent_id`, `agent_type`, `effort_level`, `mcp_server`, and `prompt_id` when Claude supplies them.
+  - No code path keeps an allowlist of tool names.
+  - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_transforms`
+- [ ] AC2: A successful `Write` or `Edit` persists two parts in one transaction: the existing `cc:patch:<tool_use_id>` patch part, with attribution unchanged, and a `cc:local:result:<tool_use_id>` part. The `cc:mcp:` and `cc:tool:` identities are unchanged.
+  - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml conversation_trace`
+- [ ] AC3: Each tool call is classified by `tool_use_id` into one of these outcomes. No code path infers execution or denial heuristically.
+  - Requested: a `cc:local:attempt:` `tool_call` part with status `requested`.
+  - Succeeded: a `cc:local:result:` part, or a `cc:mcp:` part with status `success`.
+  - Failed: a `cc:tool:` part, or a `cc:mcp:` part with status `error`.
+  - Denied: a `ClaudePermissionDenied` observation that Claude reported.
+  - No completion observed: an attempt part only.
+  - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml tool_call_lifecycle`
+- [ ] AC4: Tool inputs, responses, and errors larger than 16 KiB are stored locally unchanged, with JSON types and nesting preserved.
+  - Only a payload above `TOOL_CALL_LOCAL_CAPTURE_LIMIT_BYTES` (8 MiB) is replaced.
+  - A replaced payload sets the existing `input_truncated` or `truncated` flag and records the original byte count.
+  - A replaced payload also logs `sce.hooks.conversation_trace.capture_truncated`.
+  - Truncation that Claude performs never sets these flags.
+  - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml tool_call_part`
+- [ ] AC5: The export boundary fails closed:
+  - Exported `mcp_tool` and `tool_failure` text is re-serialized from the typed remote projection. It is bounded exactly as the former 16 KiB capture bounded it.
+  - Exported observation payloads are re-serialized from the typed remote projection.
+  - A row that does not deserialize, has an unknown variant or part type, carries an unknown field, or cannot be projected is withheld. Its stored bytes never appear in reader output, and later exportable rows are still returned.
+  - Rows written by pre-plan binaries export byte-identical content.
+  - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace_export`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml local_only_export`
+- [ ] AC6: No local-only data reaches remote sync from a current SCE binary:
+  - The readers never return a `cc:local:` message ID or a `local-` observation ID.
+  - Exported payloads contain no local-only field.
+  - A sync run over local-only rows, withheld rows, ID gaps, and trailing local-only rows uploads only exportable rows. Server cursors end at the last exported row.
+  - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml local_only_export`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::sync`
+- [ ] AC7: One `PostToolBatch` persists one `tool_result` part per `tool_calls` item, in one transaction.
+  - Each part has ID `cc:local:batch:<tool_use_id>`, status `delivered`, and `batch_index` in input order.
+  - Each part holds the model-visible `tool_response`.
+  - The part never overwrites the `cc:local:result:` part for the same `tool_use_id`.
+  - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml post_tool_batch`
+- [ ] AC8: Replaying an event with a stable identity writes no new rows. Stable identities: attempt, result, batch, patch, MCP, failure, and an expansion with a `prompt_id`. Events without a stable identity are not deduplicated by content.
+  - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml replay`
+- [ ] AC9: A `UserPromptExpansion` persists a `prompt_expansion` part with `expansion_type`, `command_name`, `command_args`, `command_source`, `prompt`, and `prompt_id`. An `/sce-plan` expansion is identifiable by `command_name`. The `UserPromptSubmit` text part stays separate.
+  - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml prompt_expansion`
+- [ ] AC10: Every `SubagentStop` completion persists its `last_assistant_message` under `cc_<session_id>`. The message ID is `cc:local:subagent:<agent_id>:<completion>`:
+  - `<completion>` is a Claude completion identifier when T01 proves that one exists.
+  - Otherwise `<completion>` is a fresh UUIDv7, so each completion is kept.
+  - Two completions of one resumed `agent_id` persist two messages. A replay can duplicate, and it never loses a completion.
+  - No parent relationship is stored, and subagent usage capture is unchanged.
+  - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml subagent_response`
+- [ ] AC11: Every `ClaudeSessionStart` stores `sce_version` from `PACKAGE_VERSION`, whether or not Claude Code version discovery succeeds.
+  - `claude_path_version` is stored only when one bounded `claude --version` call on `SessionStart` succeeds.
+  - Its name and documentation state that it identifies the executable resolved through `PATH`, not necessarily the running Claude Code process.
+  - No other hook runs version discovery.
+  - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml session_start_versions`
+- [ ] AC12: Existing lifecycle observations store the additional documented fields locally. This includes `effort_level`, `mcp_server`, `prompt_id`, and complete `background_tasks` and `session_crons` arrays where Claude provides them.
+  - New typed observations exist for `Stop`, `UserPromptSubmit`, and every additional lifecycle hook that T01 validates at runtime.
+  - Missing optional fields never fail a hook.
+  - Payloads stored before this plan still deserialize.
+  - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_observation`
+- [ ] AC13: Every Claude event on `conversation-trace` writes empty stdout, including `UserPromptSubmit`. Persistence outcomes go to the logger only.
+  - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml silent_claude_stdout`
+- [ ] AC14: Generated Claude settings register these handlers through the existing `sceHookCommand` helper:
+  - `conversation-trace` on `PreToolUse`, `PostToolBatch`, and `UserPromptExpansion`.
+  - `claude-observation` on each validated lifecycle event.
+  Every new handler meets these conditions:
+  - It is synchronous with an explicit `timeout`.
+  - It exits 0 and writes no stdout.
+  - It is not `async`.
+  Existing handlers, user hooks, `sce policy bash`, and `claude-mutation-scope` are unchanged. `WorktreeCreate`, `PreModelSwitch`, and deferred hooks are not registered. Setup merges the handlers, and doctor reports them current.
+  - Validate: `nix run .#pkl-check-generated`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml config_merge`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml doctor`
+- [ ] AC15: New capture paths read no Claude JSONL transcript. Capture failures exit 0 with no blocking output on every new event. Failures include invalid payloads, DB failures, DB contention timeouts, and oversized payloads.
+  - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml fail_open`; inspect that `git diff main -- cli/src` adds no call to `read_claude_transcript_usage`, `claude_transcript`, or `claude_bridge_session`.
+- [ ] AC16: Runtime validation uses real Claude Code sessions only. Documentation and synthetic fixtures are not runtime evidence.
+  - Committed fixtures come from real payloads captured on Claude Code 2.1.309 and on one newer release of at least 2.1.332. The README names both versions and records each deferred hook with its reason.
+  - The smoke script runs headless sessions on both versions and passes for these properties:
+    - Completeness: every observed `PreToolUse` has an attempt row, and every observed `PostToolUse` has a result row.
+    - Ordering: batch order holds.
+    - DB contention: parallel tool batches complete with no lost rows.
+    - Latency: p95 synchronous hook wall time is at most 250 ms.
+    - Export: the current binary's export output contains no local-only row.
+  - The interactive results come from a recorded manual session.
+  - Validate: `ls cli/src/services/hooks/fixtures/claude/`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_fixture`; `nix develop -c ./scripts/claude-hook-capture-smoke.sh --claude <2.1.309 path> --claude <newer path>`; inspect the interactive validation record in `cli/src/services/hooks/fixtures/claude/README.md`.
+
+### Full validation
+
+Repository-wide checks `/validate` runs after the last task, regardless of
+which criterion they map to.
+
+- `nix develop -c ./scripts/run-cli-cargo.sh fmt --manifest-path cli/Cargo.toml -- --check`
+- `nix develop -c ./scripts/run-cli-cargo.sh clippy --manifest-path cli/Cargo.toml --all-targets -- -D warnings`
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml`
+- `nix run .#pkl-check-generated`
+- `nix flake check`
+- `nix develop -c ./scripts/claude-hook-capture-smoke.sh` against Claude Code 2.1.309 and the newer validated release, headless.
+- Interactive session on both versions:
+  1. Run `sce setup --claude`.
+  2. Trigger Bash and Read calls, a Write, a denied tool, a `/sce-plan` expansion, a subagent resumed twice, `/compact`, a model switch, and session end.
+  3. Confirm that the expected `cc:local:` parts and `local-` observations exist.
+  4. Confirm that `sce sync --format json` from the current binary uploads no local-only row.
+
+### Context sync
+
+- `context/sce/agent-trace-hooks-command-routing.md`: document these changes:
+  - The new Claude events on `conversation-trace` and `claude-observation`.
+  - The `cc:local:` identities.
+  - Silent stdout for every Claude `conversation-trace` event.
+  - The synchronous registrations with timeouts.
+  - The new observation variants.
+  - The per-completion subagent response write.
+  - The deferred hooks.
+- `context/sce/agent-trace-db.md`: document these changes:
+  - The new `PartType` variants.
+  - `insert_conversation_events`.
+  - The extended and new `AgentObservationPayload` variants.
+  - The `local-` observation ID namespace.
+  - The unchanged schema.
+- `context/sce/agent-trace-export-readers.md`: document the SQL exclusion, the part-type allowlist, the typed fail-closed projections, and the withheld-row paging.
+- `context/cli/agent-trace-sync-command.md` and `context/cli/sync-command.md`: document these points:
+  - Local-only and withheld rows never upload from a current binary.
+  - The downgrade limitation: older binaries can upload local-only records, and downgrade after expanded capture is unsupported.
+- `context/glossary.md`: `local-only capture`, `withheld row`, the `tool_call` part, the `tool_result` part, and the `prompt_expansion` part.
+- `context/context-map.md`: annotations for the files above.
+- A decision record for the fail-closed local-only boundary and the accepted downgrade limitation. It partially supersedes `context/decisions/2026-12-07-sync-agent-observations-as-fourth-remote-stream.md`, which says the exported `payload` bytes always equal the stored column.
+
+## Task context synchronization lifecycle
+
+Persist this field in every plan; this is durable plan state, not chat state:
+
+- **Task context synchronization:** every task carries `pending | synced | blocked`.
+  A completed task must be `synced` before another task can start or the plan can
+  finish.
+- For `blocked`, record **Blocker**, **Required action**, and **Retry condition**
+  beside the status. Never infer `synced` from conversation history; write every
+  lifecycle transition to the plan file.
+
+## Constraints and non-goals
+
+- **In scope:**
+  - Hooks: `cli/src/services/hooks/claude_transforms.rs`, `tool_call_part.rs`, `conversation_trace.rs`, `claude_observation.rs`, and `claude_observation/tests.rs`.
+  - Database: `cli/src/services/agent_trace_db/mod.rs`, `repository.rs`, and their tests.
+  - `cli/src/services/db/mod.rs`, only to extend the transactional insert-pair helper.
+  - `cli/src/services/agent_trace_export/mod.rs` and the sync tests in `cli/src/services/sync/sync.rs`.
+  - Setup and doctor: `config/pkl/renderers/claude-content.pkl`, the repository `.claude/settings.json`, and the `cli/src/services/setup/config_merge.rs` and doctor tests.
+  - New fixtures under `cli/src/services/hooks/fixtures/claude/`.
+  - `scripts/claude-hook-capture-smoke.sh`.
+- **Out of scope:**
+  - `MessageDisplay` streaming and full reasoning capture.
+  - Claude Code mods and JavaScript middleware.
+  - Changes to transcript-based model attribution or usage capture.
+  - Incremental JSONL reads.
+  - New tables, columns, migrations, ledger markers, and databases.
+  - Older-binary compatibility checks, older-binary builds, and downgrade validation.
+  - Control-plane, ClickHouse, and dashboard changes.
+  - `FileChanged`, `WorktreeCreate`, and `PreModelSwitch` registration.
+  - General hook-execution refactoring.
+- **Constraints:**
+  - All writes are fail-open, exit 0, and never block Claude.
+  - New capture is independent of `sce policy bash` and `claude-mutation-scope`. It uses separate registrations.
+  - Existing remote payload shapes, sync cursors, and the stream loop must not change.
+  - The database schema must not change. Existing local databases work without rerunning `sce setup`.
+  - Rust follows the AGENTS.md conventions.
+- **Non-goal:**
+  - A generic event framework, a handler registry, a part-identity protocol, or an event ledger.
+  - A `messages.agent_id` column.
+  - A per-version capability gate for hook registration.
+  - Compatibility, recovery, or enforcement mechanisms for older SCE binaries.
+
+## Assumptions
+
+- No `messages.agent_id` column is added. The subagent identity is carried by the `cc:local:subagent:<agent_id>:<completion>` message ID, the part JSON, and the `agent_observations.agent_id` column.
+- The local-only boundary is the `cc:local:` prefix on message IDs and the `local-` prefix on observation IDs. The existing `claude-usage-` and `claude-invocation-time-` observation-ID prefixes set the precedent.
+  - Sync tolerates ID gaps.
+  - Sync stops on an empty read (`cli/src/services/agent_trace_sync/mod.rs` `sync_stream`).
+  - For that reason, the reader keeps paging past withheld or filtered rows. It returns an empty result only when no exportable row remains.
+- Exported observations are always re-serialized from `AgentObservationPayload::to_remote()`, and raw stored bytes are never passed through. Unknown fields are therefore dropped by construction. Re-serializing a row written by a pre-plan binary reproduces its stored bytes, because the serializer, the field order, and the sorted `serde_json::Map` key order are the same. Tests pin this for every existing variant.
+- The 16 KiB budget moves from capture time to export time for `mcp_tool` and `tool_failure`. Local capture uses an 8 MiB limit per payload. A payload above the limit is flagged and logged, so it is never truncated silently. The existing `input_truncated` and `truncated` flags mean only "SCE replaced this payload".
+- `ToolCallOutcome` gains two variants: `Requested { permission_mode? }`, serialized as status `requested`, and `Delivered { response }`, serialized as status `delivered`.
+- `ToolCallPart` gains these optional local-only fields: `agent_id`, `agent_type`, `duration_ms`, `effort_level`, `mcp_server` (JSON value), `prompt_id`, and `batch_index`. MCP success stays an `mcp_tool` part.
+- `PartType` gains `ToolCall` (`tool_call`), `ToolResult` (`tool_result`), and `PromptExpansion` (`prompt_expansion`). The normalized OpenCode and Pi path rejects these types.
+- New registrations are synchronous, with `timeout: 5` (seconds). Async hooks are not used, because a headless exit can kill them.
+  - `InstructionsLoaded` and `DirectoryAdded` run asynchronously by Claude's own design. Their capture is best effort, and the README documents this.
+  - The synchronous DB path must finish inside the timeout. T14 measures this.
+- `PreModelSwitch` is deferred (user decision). `PostModelSwitch` already captures completed switches, which is sufficient for now.
+- Denials are recorded only when Claude reports them through `PermissionDenied` (user decision). Any other attempt stays "no completion observed". No heuristic infers a denial from `PermissionRequest`, timing, or missing completions.
+- Downgrade after expanded local capture is unsupported (user decision). Older SCE binaries can upload local-only records. The plan documents the limitation and adds no compatibility check or enforcement.
+- Unsupported events on older Claude Code versions are handled by unconditional registration. `context/decisions/2026-09-01-claude-post-model-switch-compatibility.md` records that Claude Code tolerates unknown events. T01 rechecks this on 2.1.309 against events that exist only in the newer release.
+- `claude --version` runs at most once per `SessionStart`, with a 2-second timeout, and fails open. The field name `claude_path_version` states what it measures.
+- JSON structure is preserved as `serde_json::Value` equality. `preserve_order` is not enabled, so object key order is normalized.
+
+## Task stack
+
+- [ ] T01: `Record real Claude Code hook payload fixtures on two versions` (status:todo)
+  - Task ID: T01
+  - Scope: In —
+    - Capture real stdin payloads with a temporary local `cat > file` hook, in interactive and headless sessions, on the installed Claude Code 2.1.309 and on one newer release of at least 2.1.332. Install the newer release in an isolated scratch prefix, not globally.
+    - Capture every event that the plan names. Commit the redacted payloads as `cli/src/services/hooks/fixtures/claude/<version>/<Event>[-<variant>].json`.
+    - Write a `README.md` that records the following:
+      - Both versions.
+      - Every hook that could not be produced on either version, marked deferred with its reason.
+      - Whether `SubagentStop` carries a completion identifier, with a resumed subagent completing twice.
+      - Whether `prompt_id` is present per event.
+      - Whether Claude 2.1.309 tolerates unknown events.
+      - Whether a second synchronous `WorktreeRemove` handler changes removal behavior.
+      - An interactive validation record section that later tasks fill.
+    - Add a `claude_fixture` test helper that loads the fixtures.
+    Out — production code changes and permanent hook config.
+  - Dependencies: none
+  - Done when: Fixtures exist for both versions. The README marks each assumption confirmed or refuted from real payloads. The README marks each unproducible hook deferred. Refuted assumptions are copied into this plan's `Open questions`, and deferred hooks are removed from T13 scope, before T02 starts.
+  - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_fixture`; manual inspection of the README.
+  - Context synchronization: pending
+
+- [ ] T02: `Make the export boundary fail closed` (status:todo)
+  - Task ID: T02
+  - Scope: In — In `agent_trace_export/mod.rs`:
+    - Add the SQL exclusions `substr(message_id, 1, 9) <> 'cc:local:'` (messages and parts) and `substr(observation_id, 1, 6) <> 'local-'` (observations), with the prefix constants defined next to the writers.
+    - Add a `type IN (...)` allowlist of existing exportable part types to `read_parts_after`.
+    - Add `AgentObservationPayload::to_remote() -> Option<AgentObservationPayload>`. It returns `None` for local-only variants.
+    - Add a typed `ToolCallPart` remote projection that re-bounds to 16 KiB and drops local-only fields.
+    - Export only re-serialized projections. Withhold rows that fail to parse or project, and log `sce.sync.export_row_withheld` with the row ID only.
+    - Page internally until at least one exportable row is collected or the table end is reached.
+    - Add sync tests covering local-only rows, withheld rows, gaps, and trailing local-only rows.
+    Out — schema changes, capture changes, sync-loop changes, control-plane changes, and older-binary handling.
+  - Dependencies: none
+  - Done when: AC5 and AC6 tests pass. Byte-identity tests cover every existing observation variant and existing `mcp_tool`/`tool_failure` rows written by the current code.
+  - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace_export`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml local_only_export`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::sync`
+  - Context synchronization: pending
+
+- [ ] T03: `Persist ordered Claude conversation events in one transaction` (status:todo)
+  - Task ID: T03
+  - Scope: In —
+    - Extend `TursoDb::execute_transactional_insert_pair_if_absent` to an ordered list of pairs. Each pair is checked for existence and inserted only when absent, in one `BEGIN IMMEDIATE` transaction with the existing retry policy.
+    - Add `RepositoryAgentTraceDb::insert_conversation_events(...) -> Result<Vec<bool>>`, and keep `insert_conversation_event` as a wrapper.
+    - Change `transform_claude_event` to return `Result<Vec<ConversationEvent>>`.
+    Out — new captured events and behavior changes.
+  - Dependencies: none
+  - Done when: Existing Claude and Codex tests pass unchanged. A mid-list failure rolls back every row. A replayed list writes nothing.
+  - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml transaction_tests`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml conversation_trace`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml codex`
+  - Context synchronization: pending
+
+- [ ] T04: `Make Claude conversation-trace capture silent on stdout` (status:todo)
+  - Task ID: T04
+  - Scope: In — Make `persist_claude_conversation_event` and the Claude fail-open paths in `conversation_trace.rs` return empty stdout for every Claude event, including `UserPromptSubmit`. Move the persisted, replayed, and ignored outcome text to logger debug events. Update the tests that assert the old stdout. Out — the stdout of the OpenCode, Pi, and Codex paths.
+  - Dependencies: T03
+  - Done when: AC13 passes, and a real `UserPromptSubmit` no longer injects `conversation-trace hook persisted ...` into the model context.
+  - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml silent_claude_stdout`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml conversation_trace`
+  - Context synchronization: pending
+
+- [ ] T05: `Store complete tool payloads locally with an explicit resource limit` (status:todo)
+  - Task ID: T05
+  - Scope: In — In `tool_call_part.rs`:
+    - Capture with `TOOL_CALL_LOCAL_CAPTURE_LIMIT_BYTES` (8 MiB). Keep the 16 KiB constant only for the T02 projection.
+    - Add optional `agent_id`, `agent_type`, `duration_ms`, `effort_level`, `mcp_server`, and `prompt_id`.
+    - Log `sce.hooks.conversation_trace.capture_truncated` with no payload content.
+    Out — new part types and new events.
+  - Dependencies: T02
+  - Done when: AC4 passes, and the exported text of the same rows equals the 16 KiB-bounded remote form.
+  - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml tool_call_part`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace_export`
+  - Context synchronization: pending
+
+- [ ] T06: `Capture every successful Claude tool execution` (status:todo)
+  - Task ID: T06
+  - Scope: In —
+    - Add `PartType::ToolResult` and `claude_tool_result_event` through the shared `tool_call_event`, with namespace `cc:local:result`.
+    - Replace `("PostToolUse", _) => Ok(None)`.
+    - `Write` and `Edit` yield the unchanged patch event plus a `tool_result` event, in one transaction.
+    - Reject `tool_result` on the normalized path.
+    - Add fixture-backed tests for Bash, Read, Grep, Glob, Agent, Skill, WebSearch, and `FutureTool`.
+    Out — `PreToolUse`, `PostToolBatch`, and `diff-trace` or mutation-scope changes.
+  - Dependencies: T03, T04, T05
+  - Done when: AC1 and AC2 pass. The patch attribution, `diff-trace`, and mutation-scope tests pass unchanged.
+  - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_transforms`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml diff_trace`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_mutation_scope`
+  - Context synchronization: pending
+
+- [ ] T07: `Capture attempted Claude tool calls from PreToolUse` (status:todo)
+  - Task ID: T07
+  - Scope: In —
+    - Add `PartType::ToolCall` and `ToolCallOutcome::Requested { permission_mode }`.
+    - Add the `PreToolUse` arm, which builds `cc:local:attempt:<tool_use_id>` with the complete input and the T05 metadata.
+    - Add a separate synchronous `PreToolUse` registration in `claude-content.pkl` for `conversation-trace`, with no matcher and `timeout: 5`. Regenerate `.claude/settings.json`.
+    - Add a `tool_call_lifecycle` test. Denial comes only from a reported `ClaudePermissionDenied` observation.
+    Out — changes to the `sce policy bash` and `claude-mutation-scope` registrations, and any denial heuristic.
+  - Dependencies: T06
+  - Done when: AC3 passes. The existing `PreToolUse` entries are byte-identical next to the new entry.
+  - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml tool_call_lifecycle`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml config_merge`; `nix run .#pkl-check-generated`
+  - Context synchronization: pending
+
+- [ ] T08: `Capture model-visible tool results from PostToolBatch` (status:todo)
+  - Task ID: T08
+  - Scope: In —
+    - Add `ToolCallOutcome::Delivered { response }` and `batch_index`.
+    - Map each `tool_calls` item, in order, to a `tool_result` event with ID `cc:local:batch:<tool_use_id>`. An item without an ID is skipped with a diagnostic.
+    - Persist all items through one `insert_conversation_events` call.
+    - Add a synchronous `PostToolBatch` registration with `timeout: 5`.
+    Out — merging batch results with `PostToolUse` results.
+  - Dependencies: T06
+  - Done when: AC7 passes, including replay and the coexistence of `cc:local:result:` and `cc:local:batch:` parts for one `tool_use_id`.
+  - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml post_tool_batch`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml replay`; `nix run .#pkl-check-generated`
+  - Context synchronization: pending
+
+- [ ] T09: `Capture Claude prompt expansions` (status:todo)
+  - Task ID: T09
+  - Scope: In —
+    - Add `PartType::PromptExpansion` and a `UserPromptExpansion` arm. The arm builds a `user` message and a `prompt_expansion` part with `{ expansion_type, command_name, command_args, command_source, prompt, prompt_id }`.
+    - Use the message ID `cc:local:expansion:<prompt_id>`, or `cc:local:expansion:<uuidv7>` when `prompt_id` is absent.
+    - Add a synchronous registration with `timeout: 5`.
+    Out — reading skill files or transcripts.
+  - Dependencies: T02, T04
+  - Done when: AC9 passes.
+  - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml prompt_expansion`; `nix run .#pkl-check-generated`
+  - Context synchronization: pending
+
+- [ ] T10: `Persist every subagent final response from SubagentStop` (status:todo)
+  - Task ID: T10
+  - Scope: In — In `claude_observation.rs`, when `SubagentStop` has a non-empty `last_assistant_message` and `agent_id`:
+    - Build an `assistant` `text` `ConversationEvent` with ID `cc:local:subagent:<agent_id>:<completion>`. Use the completion identifier that T01 proves exists, or otherwise a fresh UUIDv7.
+    - Persist it through `insert_conversation_events` on the already-open DB, after the lifecycle append and before usage capture. Each write fails open independently.
+    Out — schema changes, parent inference, and usage changes.
+  - Dependencies: T01, T02, T03
+  - Done when: AC10 passes. Two completions under one `agent_id` persist two messages, and usage tests pass unchanged.
+  - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml subagent_response`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_observation`
+  - Context synchronization: pending
+
+- [ ] T11: `Extend existing Claude lifecycle observations and add versions` (status:todo)
+  - Task ID: T11
+  - Scope: In — Add optional, local-only fields to these variants:
+    - `ClaudeSessionStart`: `cwd`, `session_title`, `agent_type`, `permission_mode`, `prompt_id`, `seconds_since_last_response`, `context_tokens`, `prompt_cache_likely_expired`, `estimated_cache_write_usd`, `sce_version` (always set from `PACKAGE_VERSION`), and `claude_path_version`.
+    - `ClaudeModelSwitch`: `requested_model`, `context_tokens`, `prompt_cache_warm`, `cache_ttl`, `estimated_cache_write_usd`, and `pricing`.
+    - `ClaudePreCompact`: `custom_instructions`.
+    - `ClaudePostCompact`: `compact_summary`.
+    - `ClaudePermissionRequest`: `tool_input`, `permission_suggestions`, `mcp_server`, and `effort_level`.
+    - `ClaudePermissionDenied`: `tool_input`, `mcp_server`, and `effort_level`.
+    - `ClaudeSubagentStop`: `agent_transcript_path`, `stop_hook_active`, `effort_level`, complete `background_tasks`, and complete `session_crons`.
+    Also:
+    - `to_remote` clears these fields.
+    - `claude --version` runs once on `SessionStart`, with a 2-second timeout. Code comments and context state the `PATH` limitation.
+    Out — new variants and registrations.
+  - Dependencies: T02
+  - Done when: AC11 and AC12 pass for the existing variants. Pre-plan payloads deserialize. Exported payloads equal the pre-plan shape.
+  - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_observation`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml session_start_versions`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml local_only_export`
+  - Context synchronization: pending
+
+- [ ] T12: `Add local Stop and UserPromptSubmit lifecycle observations` (status:todo)
+  - Task ID: T12
+  - Scope: In —
+    - Add `ClaudeStop { stop_hook_active?, background_tasks?, session_crons?, permission_mode?, effort_level?, prompt_id? }`, with the complete arrays as JSON values.
+    - Add `ClaudeUserPromptSubmit { prompt_id?, session_title?, permission_mode? }`.
+    - Add `AgentObservationPayload::is_local_only()`. `insert_agent_observation` uses it to write `local-<uuidv7>` IDs.
+    - Append the new observations on the already-registered `Stop` and `UserPromptSubmit` handlers, next to the unchanged usage capture.
+    Out — duplicating the prompt or response text.
+  - Dependencies: T02
+  - Done when: Each event appends one `local-` row that the reader excludes. Usage capture is unchanged.
+  - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_observation`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml local_only_export`
+  - Context synchronization: pending
+
+- [ ] T13: `Register and capture additional validated Claude lifecycle hooks` (status:todo)
+  - Task ID: T13
+  - Scope: In —
+    - For each hook in this list that T01 validated at runtime, add a local-only typed variant and a parser branch: `InstructionsLoaded`, `ConfigChange`, `CwdChanged`, `DirectoryAdded`, `PreSkillShellCommand`, `TaskCreated`, `TaskCompleted`, `TeammateIdle`, `Elicitation`, `ElicitationResult`, `Notification`, `Setup`, and `WorktreeRemove`. Use only the fields seen in real payloads and in the contract.
+    - Register `claude-observation` for each validated hook, synchronously with `timeout: 5`.
+    - Regenerate `.claude/settings.json`, and update the `config_merge.rs` and doctor tests.
+    Out — `PreModelSwitch`, `WorktreeCreate`, `FileChanged`, `MessageDisplay`, every hook that T01 deferred, decision output, and the existing `WorktreeRemove` mutation-scope handler.
+  - Dependencies: T01, T12
+  - Done when: AC12 and AC14 pass for the validated hooks. Each real fixture persists one `local-` row. Partial payloads exit 0 with no stdout. Doctor reports regenerated settings as current.
+  - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_observation`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml fail_open`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml config_merge`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml doctor`; `nix run .#pkl-check-generated`
+  - Context synchronization: pending
+
+- [ ] T14: `Add a headless Claude hook capture smoke script` (status:todo)
+  - Task ID: T14
+  - Scope: In — Add `scripts/claude-hook-capture-smoke.sh`. For each `--claude <path>` it does the following:
+    1. Creates a scratch repository and runs `sce setup --claude`.
+    2. Runs fixed `claude -p` scenarios: parallel Read and Grep batches, Bash, Write, a failing tool, a `/sce-plan` expansion, and a twice-resumed subagent.
+    3. Queries the Agent Trace DB.
+    4. Checks completeness against a hook-invocation log that the temporary wrapper writes.
+    5. Checks batch order, the absence of lost rows under contention, and p95 hook wall time of at most 250 ms.
+    6. Checks that the current binary's `AgentTraceExportReader` output contains no local-only row.
+    7. Prints a pass/fail report.
+    Also record the interactive session results in the fixtures README.
+    Out — CI wiring, because the script needs Claude credentials, and older-binary or downgrade checks.
+  - Dependencies: T07, T08, T09, T10, T11, T13
+  - Done when: The script passes on Claude Code 2.1.309 and on the newer validated release. The README contains the interactive validation record for both versions.
+  - Verify: `nix develop -c ./scripts/claude-hook-capture-smoke.sh --claude <2.1.309 path> --claude <newer path>`
+  - Context synchronization: pending
+
+## Open questions
+
+None. The user decided the earlier questions:
+
+- `PermissionDenied` limitations are accepted without heuristics.
+- `PreModelSwitch` is deferred.
+- Downgrade after expanded capture is unsupported, and the plan documents that limitation without enforcement.
+
+The Assumptions section records all three decisions.
