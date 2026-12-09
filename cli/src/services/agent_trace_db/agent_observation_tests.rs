@@ -818,3 +818,159 @@ async fn claude_model_usage_resolved_totals_match_hand_computed_fixture() {
         }
     );
 }
+
+use super::ClaudeModelInvocationTimeInsert;
+
+fn invocation_time_insert(
+    session_id: &str,
+    agent_id: Option<&str>,
+    observed_at_ms: i64,
+    message_id: &str,
+    invocation_at_ms: i64,
+) -> ClaudeModelInvocationTimeInsert {
+    ClaudeModelInvocationTimeInsert {
+        session_id: session_id.to_string(),
+        agent_id: agent_id.map(str::to_string),
+        observed_at_ms,
+        message_id: message_id.to_string(),
+        invocation_at_ms,
+    }
+}
+
+fn expected_invocation_time_id(payload: &str) -> String {
+    expected_usage_id(payload).replacen("claude-usage-", "claude-invocation-time-", 1)
+}
+
+async fn earliest_invocation_times(db: &RepositoryAgentTraceDb) -> BTreeMap<String, i64> {
+    let payloads = db
+        .query_map("SELECT payload FROM agent_observations", (), |row| {
+            let payload: String = row.get(0)?;
+            Ok(serde_json::from_str::<AgentObservationPayload>(&payload)?)
+        })
+        .await
+        .expect("agent_observations payloads");
+    let mut earliest = BTreeMap::new();
+    for payload in payloads {
+        if let AgentObservationPayload::ClaudeModelInvocationTime {
+            message_id,
+            invocation_at_ms,
+        } = payload
+        {
+            earliest
+                .entry(message_id)
+                .and_modify(|known: &mut i64| *known = (*known).min(invocation_at_ms))
+                .or_insert(invocation_at_ms);
+        }
+    }
+    earliest
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_model_invocation_time_is_content_addressed_and_append_only() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db = usage_db(&dir).await;
+
+    let first = invocation_time_insert("cc_session-a", None, 10, "msg_a", 5_000);
+    assert_eq!(
+        db.insert_claude_model_invocation_times(vec![first.clone(), first.clone()])
+            .await
+            .expect("first insert"),
+        1
+    );
+    let rows = stored_rows(&db).await;
+    let expected_json =
+        r#"{"type":"claude_model_invocation_time","message_id":"msg_a","invocation_at_ms":5000}"#;
+    assert_eq!(
+        rows,
+        vec![(
+            expected_invocation_time_id(expected_json),
+            String::from("cc_session-a"),
+            None,
+            10,
+            String::from(expected_json),
+        )]
+    );
+
+    let copy = invocation_time_insert("cc_session-copy", Some("agent-fork"), 99, "msg_a", 5_000);
+    assert_eq!(
+        db.insert_claude_model_invocation_times(vec![first, copy])
+            .await
+            .expect("replay and copy"),
+        0
+    );
+    assert_eq!(stored_rows(&db).await, rows);
+
+    assert_eq!(
+        db.insert_claude_model_invocation_times(vec![invocation_time_insert(
+            "cc_session-a",
+            None,
+            20,
+            "msg_a",
+            4_000,
+        )])
+        .await
+        .expect("earlier time"),
+        1
+    );
+    let after = stored_rows(&db).await;
+    assert_eq!(after.len(), 2);
+    assert_eq!(&after[..1], &rows[..]);
+    assert_eq!(
+        earliest_invocation_times(&db).await,
+        BTreeMap::from([(String::from("msg_a"), 4_000)])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_model_invocation_time_rejects_negative_time_and_writes_nothing() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db = usage_db(&dir).await;
+
+    db.insert_claude_model_invocation_times(vec![
+        invocation_time_insert("cc_session-a", None, 10, "msg_a", 5_000),
+        invocation_time_insert("cc_session-a", None, 10, "msg_b", -1),
+    ])
+    .await
+    .expect_err("negative invocation time must be rejected");
+
+    assert!(stored_rows(&db).await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_model_invocation_time_leaves_usage_snapshots_and_selection_unchanged() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db = usage_db(&dir).await;
+
+    let partial = usage("msg_a", None, counters(5, 2));
+    let final_snapshot = usage("msg_a", Some("end_turn"), counters(5, 80));
+    db.insert_claude_model_usage_snapshots(vec![
+        usage_insert("cc_session-a", None, 10, &partial),
+        usage_insert("cc_session-a", None, 10, &final_snapshot),
+    ])
+    .await
+    .expect("insert usage");
+    let usage_rows = stored_rows(&db).await;
+    let resolved = resolve_authoritative_usage(&stored_usage_payloads(&db).await);
+
+    db.insert_claude_model_invocation_times(vec![
+        invocation_time_insert("cc_session-a", None, 30, "msg_a", 9_000),
+        invocation_time_insert("cc_session-a", None, 40, "msg_a", 1_000),
+    ])
+    .await
+    .expect("insert invocation times");
+
+    let rows = stored_rows(&db).await;
+    assert_eq!(&rows[..usage_rows.len()], &usage_rows[..]);
+    for (observation_id, _, _, _, payload) in &usage_rows {
+        assert_eq!(observation_id, &expected_usage_id(payload));
+    }
+    assert_eq!(stored_usage_payloads(&db).await.len(), 2);
+    assert_eq!(
+        resolve_authoritative_usage(&stored_usage_payloads(&db).await),
+        resolved
+    );
+    assert_eq!(
+        earliest_invocation_times(&db).await,
+        BTreeMap::from([(String::from("msg_a"), 1_000)])
+    );
+}

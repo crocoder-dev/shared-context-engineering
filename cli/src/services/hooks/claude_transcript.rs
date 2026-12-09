@@ -1,9 +1,10 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use chrono::DateTime;
 use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer as _};
 use serde_json::Value;
@@ -109,6 +110,19 @@ pub struct ClaudeTranscriptUsageSnapshot {
     pub snapshot: ClaudeModelUsageSnapshot,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClaudeTranscriptInvocationTime {
+    pub agent_id: Option<String>,
+    pub message_id: String,
+    pub invocation_at_ms: i64,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ClaudeTranscriptUsage {
+    pub snapshots: Vec<ClaudeTranscriptUsageSnapshot>,
+    pub invocation_times: Vec<ClaudeTranscriptInvocationTime>,
+}
+
 #[derive(Deserialize)]
 struct UsageTranscriptRecord {
     #[serde(rename = "type")]
@@ -117,6 +131,7 @@ struct UsageTranscriptRecord {
     agent_id: Option<String>,
     #[serde(rename = "requestId")]
     request_id: Option<String>,
+    timestamp: Option<Value>,
     message: Option<UsageTranscriptMessage>,
 }
 
@@ -128,25 +143,26 @@ struct UsageTranscriptMessage {
     usage: Option<serde_json::Map<String, Value>>,
 }
 
-pub fn read_claude_transcript_usage_snapshots(
+pub fn read_claude_transcript_usage(
     transcript_path: &Path,
     kind: ClaudeTranscriptKind,
-) -> Result<Vec<ClaudeTranscriptUsageSnapshot>, ClaudeTranscriptReadError> {
+) -> Result<ClaudeTranscriptUsage, ClaudeTranscriptReadError> {
     let file = File::open(transcript_path).map_err(|source| ClaudeTranscriptReadError::Open {
         path: transcript_path.to_path_buf(),
         source,
     })?;
-    read_usage_snapshots_from(file, kind)
+    read_usage_from(file, kind)
 }
 
-pub(crate) fn read_usage_snapshots_from<R: Read>(
+pub(crate) fn read_usage_from<R: Read>(
     source: R,
     kind: ClaudeTranscriptKind,
-) -> Result<Vec<ClaudeTranscriptUsageSnapshot>, ClaudeTranscriptReadError> {
+) -> Result<ClaudeTranscriptUsage, ClaudeTranscriptReadError> {
     let mut reader = BufReader::new(source);
     let mut record = Vec::new();
     let mut seen = HashSet::new();
-    let mut snapshots = Vec::new();
+    let mut usage = ClaudeTranscriptUsage::default();
+    let mut invocation_time_index = HashMap::new();
     let mut in_fork_context = kind == ClaudeTranscriptKind::Subagent;
 
     while let Some(outcome) =
@@ -169,15 +185,52 @@ pub(crate) fn read_usage_snapshots_from<R: Read>(
         if in_fork_context {
             continue;
         }
+        let invocation_at_ms = parsed.timestamp.as_ref().and_then(record_timestamp_ms);
         let Some(snapshot) = usage_snapshot(parsed, kind) else {
             continue;
         };
+        if let Some(invocation_at_ms) = invocation_at_ms {
+            retain_earliest_invocation_time(
+                &mut usage.invocation_times,
+                &mut invocation_time_index,
+                &snapshot,
+                invocation_at_ms,
+            );
+        }
         if seen.insert(snapshot.clone()) {
-            snapshots.push(snapshot);
+            usage.snapshots.push(snapshot);
         }
     }
 
-    Ok(snapshots)
+    Ok(usage)
+}
+
+fn retain_earliest_invocation_time(
+    invocation_times: &mut Vec<ClaudeTranscriptInvocationTime>,
+    index: &mut HashMap<String, usize>,
+    snapshot: &ClaudeTranscriptUsageSnapshot,
+    invocation_at_ms: i64,
+) {
+    let message_id = &snapshot.snapshot.message_id;
+    if let Some(&position) = index.get(message_id) {
+        let known = &mut invocation_times[position];
+        if invocation_at_ms < known.invocation_at_ms {
+            known.invocation_at_ms = invocation_at_ms;
+            known.agent_id.clone_from(&snapshot.agent_id);
+        }
+        return;
+    }
+    index.insert(message_id.clone(), invocation_times.len());
+    invocation_times.push(ClaudeTranscriptInvocationTime {
+        agent_id: snapshot.agent_id.clone(),
+        message_id: message_id.clone(),
+        invocation_at_ms,
+    });
+}
+
+fn record_timestamp_ms(timestamp: &Value) -> Option<i64> {
+    let timestamp = DateTime::parse_from_rfc3339(timestamp.as_str()?.trim()).ok()?;
+    Some(timestamp.timestamp_millis()).filter(|ms| *ms >= 0)
 }
 
 fn capped_record_is_user(prefix: &[u8]) -> bool {

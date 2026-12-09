@@ -10,11 +10,12 @@ use crate::{
 
 use super::{
     diff_trace_patches_before_commit_with, insert_agent_observation_with, insert_agent_trace_with,
-    insert_claude_model_usage_snapshots_with, insert_conversation_event_with,
-    insert_diff_trace_with, insert_messages_with, insert_parts_with,
-    recent_diff_trace_patches_with, upsert_claude_model_state_with, AgentObservation,
-    AgentTraceInsert, ClaudeModelStateObservation, ClaudeModelUsageInsert, CommitTimeCutoff,
-    DiffTraceInsert, InsertMessageInsert, InsertPartInsert, ParsedDiffTracePatch,
+    insert_claude_model_invocation_times_with, insert_claude_model_usage_snapshots_with,
+    insert_conversation_event_with, insert_diff_trace_with, insert_messages_with,
+    insert_parts_with, recent_diff_trace_patches_with, upsert_claude_model_state_with,
+    AgentObservation, AgentTraceInsert, ClaudeModelInvocationTimeInsert,
+    ClaudeModelStateObservation, ClaudeModelUsageInsert, CommitTimeCutoff, DiffTraceInsert,
+    InsertMessageInsert, InsertPartInsert, ParsedDiffTracePatch,
 };
 
 const REPOSITORY_AGENT_TRACE_SCHEMA_SETUP_GUIDANCE: &str = "Run 'sce setup'.";
@@ -363,6 +364,13 @@ impl RepositoryAgentTraceDb {
         inputs: Vec<ClaudeModelUsageInsert>,
     ) -> Result<u64> {
         insert_claude_model_usage_snapshots_with(self, inputs).await
+    }
+
+    pub async fn insert_claude_model_invocation_times(
+        &self,
+        inputs: Vec<ClaudeModelInvocationTimeInsert>,
+    ) -> Result<u64> {
+        insert_claude_model_invocation_times_with(self, inputs).await
     }
 
     pub async fn claude_model_state_by_session_and_agent(

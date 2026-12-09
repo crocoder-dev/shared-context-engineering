@@ -4,8 +4,8 @@ use serde_json::{json, Value};
 
 use super::{
     find_claude_transcript_tool_use_model, find_tool_use_model_in, read_claude_subagent_meta,
-    read_claude_transcript_usage_snapshots, read_subagent_meta_from, read_usage_snapshots_from,
-    ClaudeSubagentMeta, ClaudeSubagentMetaReadError, ClaudeTranscriptKind,
+    read_claude_transcript_usage, read_subagent_meta_from, read_usage_from, ClaudeSubagentMeta,
+    ClaudeSubagentMetaReadError, ClaudeTranscriptInvocationTime, ClaudeTranscriptKind,
     ClaudeTranscriptReadError, ClaudeTranscriptUsageSnapshot, CLAUDE_SUBAGENT_META_MAX_BYTES,
     CLAUDE_TRANSCRIPT_MAX_RECORD_BYTES, CLAUDE_TRANSCRIPT_TAIL_WINDOW_BYTES,
 };
@@ -204,7 +204,7 @@ fn claude_transcript_open_failure_is_a_typed_error() {
     let errors = [
         find_claude_transcript_tool_use_model(&missing, "toolu_a")
             .expect_err("missing transcript must fail to open"),
-        read_claude_transcript_usage_snapshots(&missing, ClaudeTranscriptKind::Main)
+        read_claude_transcript_usage(&missing, ClaudeTranscriptKind::Main)
             .expect_err("missing transcript must fail to open"),
     ];
 
@@ -348,7 +348,9 @@ fn usage_snapshots(
     bytes: Vec<u8>,
     kind: ClaudeTranscriptKind,
 ) -> Vec<ClaudeTranscriptUsageSnapshot> {
-    read_usage_snapshots_from(Cursor::new(bytes), kind).expect("in-memory read succeeds")
+    read_usage_from(Cursor::new(bytes), kind)
+        .expect("in-memory read succeeds")
+        .snapshots
 }
 
 fn main_snapshots(bytes: Vec<u8>) -> Vec<ClaudeModelUsageSnapshot> {
@@ -930,11 +932,236 @@ fn claude_model_usage_main_transcript_keeps_leading_invocation_without_agent_id(
 
 #[test]
 fn claude_model_usage_read_failure_is_a_typed_error() {
-    let error = read_usage_snapshots_from(FailingReader, ClaudeTranscriptKind::Main)
+    let error = read_usage_from(FailingReader, ClaudeTranscriptKind::Main)
         .expect_err("failing reader must surface an error");
 
     assert!(
         matches!(error, ClaudeTranscriptReadError::Read(_)),
         "unexpected error: {error:?}"
+    );
+}
+
+const T0_MS: i64 = 1_796_378_400_000;
+
+fn at(mut record: Value, timestamp: Value) -> Value {
+    record["timestamp"] = timestamp;
+    record
+}
+
+fn invocation_times(
+    bytes: Vec<u8>,
+    kind: ClaudeTranscriptKind,
+) -> Vec<(Option<String>, String, i64)> {
+    read_usage_from(Cursor::new(bytes), kind)
+        .expect("in-memory read succeeds")
+        .invocation_times
+        .into_iter()
+        .map(
+            |ClaudeTranscriptInvocationTime {
+                 agent_id,
+                 message_id,
+                 invocation_at_ms,
+             }| (agent_id, message_id, invocation_at_ms),
+        )
+        .collect()
+}
+
+fn main_time(message_id: &str, invocation_at_ms: i64) -> (Option<String>, String, i64) {
+    (None, message_id.to_string(), invocation_at_ms)
+}
+
+#[test]
+fn claude_invocation_time_is_the_earliest_transcript_timestamp_per_message() {
+    let records = [
+        at(
+            usage_record("msg_a", Some("req_a"), None, &full_usage(3)),
+            json!("2026-12-04T10:00:00.250Z"),
+        ),
+        at(
+            usage_record("msg_a", Some("req_a"), Some("tool_use"), &full_usage(250)),
+            json!("2026-12-04T10:00:01.000Z"),
+        ),
+        user_record(),
+        json!({"type": "system", "subtype": "compact_boundary"}),
+        at(
+            usage_record("msg_a", Some("req_a"), Some("tool_use"), &full_usage(250)),
+            json!("2026-12-04T11:00:00.000Z"),
+        ),
+        at(
+            usage_record("msg_b", Some("req_b"), Some("end_turn"), &full_usage(30)),
+            json!("2026-12-04T12:00:00+02:00"),
+        ),
+    ];
+    let copied_session = records.clone().map(|mut record| {
+        record["sessionId"] = json!("session-copy");
+        record
+    });
+    let expected = vec![main_time("msg_a", T0_MS + 250), main_time("msg_b", T0_MS)];
+
+    assert_eq!(
+        invocation_times(jsonl(&records), ClaudeTranscriptKind::Main),
+        expected
+    );
+    assert_eq!(
+        invocation_times(jsonl(&copied_session), ClaudeTranscriptKind::Main),
+        expected
+    );
+    assert_eq!(
+        main_snapshots(jsonl(&records)),
+        vec![
+            opus_snapshot("msg_a", Some("req_a"), None, 3),
+            opus_snapshot("msg_a", Some("req_a"), Some("tool_use"), 250),
+            opus_snapshot("msg_b", Some("req_b"), Some("end_turn"), 30),
+        ]
+    );
+}
+
+#[test]
+fn claude_invocation_time_earlier_record_later_in_the_file_wins() {
+    let transcript = jsonl(&[
+        at(
+            usage_record("msg_a", Some("req_a"), Some("end_turn"), &full_usage(250)),
+            json!("2026-12-04T11:00:00.000Z"),
+        ),
+        at(
+            usage_record("msg_a", Some("req_a"), Some("end_turn"), &full_usage(250)),
+            json!("2026-12-04T10:00:00.000Z"),
+        ),
+    ]);
+
+    assert_eq!(
+        invocation_times(transcript, ClaudeTranscriptKind::Main),
+        vec![main_time("msg_a", T0_MS)]
+    );
+}
+
+#[test]
+fn claude_invocation_time_missing_or_invalid_timestamps_are_skipped_without_losing_usage() {
+    let invalid = [
+        None,
+        Some(Value::Null),
+        Some(json!("")),
+        Some(json!("not a timestamp")),
+        Some(json!("2026-12-04 10:00:00")),
+        Some(json!(1_796_378_400_000_i64)),
+        Some(json!({"at": "2026-12-04T10:00:00.000Z"})),
+        Some(json!("1969-12-31T23:59:59.999Z")),
+    ];
+
+    for timestamp in invalid {
+        let mut record = usage_record("msg_a", Some("req_a"), Some("end_turn"), &full_usage(9));
+        match &timestamp {
+            Some(timestamp) => record["timestamp"] = timestamp.clone(),
+            None => {
+                record.as_object_mut().expect("object").remove("timestamp");
+            }
+        }
+        let transcript = jsonl(&[record.clone()]);
+
+        assert_eq!(
+            invocation_times(transcript.clone(), ClaudeTranscriptKind::Main),
+            vec![],
+            "{timestamp:?}"
+        );
+        assert_eq!(
+            main_snapshots(transcript),
+            vec![opus_snapshot("msg_a", Some("req_a"), Some("end_turn"), 9)],
+            "{timestamp:?}"
+        );
+
+        let with_valid_copy = jsonl(&[
+            record,
+            at(
+                usage_record("msg_a", Some("req_a"), Some("end_turn"), &full_usage(9)),
+                json!("2026-12-04T10:00:00.000Z"),
+            ),
+        ]);
+        assert_eq!(
+            invocation_times(with_valid_copy, ClaudeTranscriptKind::Main),
+            vec![main_time("msg_a", T0_MS)],
+            "{timestamp:?}"
+        );
+    }
+}
+
+#[test]
+fn claude_invocation_time_skips_records_that_are_not_model_invocations() {
+    let mut synthetic = at(
+        usage_record("msg_synthetic", None, Some("end_turn"), &full_usage(0)),
+        json!("2026-12-04T09:00:00.000Z"),
+    );
+    synthetic["message"]["model"] = json!("<synthetic>");
+    let mut without_usage = at(
+        usage_record("msg_a", None, None, &full_usage(0)),
+        json!("2026-12-04T09:00:00.000Z"),
+    );
+    without_usage["message"]
+        .as_object_mut()
+        .expect("message")
+        .remove("usage");
+    let transcript = jsonl(&[
+        at(user_record(), json!("2026-12-04T08:00:00.000Z")),
+        synthetic,
+        without_usage,
+        usage_record("msg_a", Some("req_a"), Some("end_turn"), &full_usage(9)),
+    ]);
+
+    assert_eq!(
+        invocation_times(transcript, ClaudeTranscriptKind::Main),
+        vec![main_time("msg_a", T0_MS)]
+    );
+}
+
+#[test]
+fn claude_invocation_time_forked_subagent_skips_copied_parent_and_keeps_agent() {
+    let mut copied_parent = with_agent(
+        at(
+            usage_record(
+                "msg_parent",
+                Some("req_parent"),
+                Some("tool_use"),
+                &full_usage(9),
+            ),
+            json!("2026-12-04T09:00:00.000Z"),
+        ),
+        "a730b7f5",
+    );
+    copied_parent["parentUuid"] = Value::Null;
+    let transcript = jsonl(&[
+        json!({
+            "type": "fork-context-ref",
+            "agentId": "a730b7f5",
+            "parentSessionId": "session-a",
+        }),
+        copied_parent,
+        with_agent(user_record(), "a730b7f5"),
+        with_agent(
+            at(
+                usage_record("msg_child", Some("req_child"), None, &full_usage(1)),
+                json!("2026-12-04T10:00:00.000Z"),
+            ),
+            "a730b7f5",
+        ),
+        with_agent(
+            at(
+                usage_record(
+                    "msg_child",
+                    Some("req_child"),
+                    Some("end_turn"),
+                    &full_usage(185),
+                ),
+                json!("2026-12-04T10:00:05.000Z"),
+            ),
+            "a730b7f5",
+        ),
+    ]);
+
+    assert_eq!(
+        invocation_times(transcript, ClaudeTranscriptKind::Subagent),
+        vec![(
+            Some(String::from("a730b7f5")),
+            String::from("msg_child"),
+            T0_MS
+        )]
     );
 }

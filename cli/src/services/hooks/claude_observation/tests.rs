@@ -12,7 +12,7 @@ use super::{
 use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
 use crate::services::agent_trace_db::{
     AgentObservationPayload, ClaudeModelStateObservation, ClaudeModelUsageCounters,
-    ClaudeModelUsageSnapshot, ObservationKind,
+    ClaudeModelUsageInsert, ClaudeModelUsageSnapshot, ObservationKind,
 };
 use crate::services::error::CliError;
 use crate::services::observability::traits::Logger;
@@ -510,6 +510,7 @@ async fn claude_observation_unrecognized_event_does_not_open_database() {
 const SUBAGENT_A: &str = "a1f0c2";
 
 type UsageRow = (Option<String>, ClaudeModelUsageSnapshot);
+type InvocationTimeRow = (Option<String>, String, i64);
 type PayloadFor = fn(&Fixture) -> Value;
 const SUBAGENT_B: &str = "b2e1d3";
 
@@ -560,11 +561,31 @@ impl Fixture {
             .collect()
     }
 
+    async fn invocation_time_rows(&self) -> Vec<InvocationTimeRow> {
+        self.observations()
+            .await
+            .into_iter()
+            .filter_map(|(agent_id, payload)| match payload {
+                AgentObservationPayload::ClaudeModelInvocationTime {
+                    message_id,
+                    invocation_at_ms,
+                } => Some((agent_id, message_id, invocation_at_ms)),
+                _ => None,
+            })
+            .collect()
+    }
+
     async fn lifecycle_rows(&self) -> Vec<ObservationRow> {
         self.observations()
             .await
             .into_iter()
-            .filter(|(_, payload)| !matches!(payload, AgentObservationPayload::ClaudeModelUsage(_)))
+            .filter(|(_, payload)| {
+                !matches!(
+                    payload,
+                    AgentObservationPayload::ClaudeModelUsage(_)
+                        | AgentObservationPayload::ClaudeModelInvocationTime { .. }
+                )
+            })
             .collect()
     }
 }
@@ -983,4 +1004,264 @@ async fn claude_observation_usage_capture_fails_open_and_keeps_lifecycle_observa
             "{payload}"
         );
     }
+}
+
+const HISTORICAL_MS: i64 = 1_735_689_600_000;
+
+fn at_ms(mut record: Value, unix_ms: i64) -> Value {
+    let timestamp = chrono::DateTime::from_timestamp_millis(unix_ms).expect("valid timestamp");
+    record["timestamp"] = json!(timestamp.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+    record
+}
+
+fn invocation_time(
+    agent_id: Option<&str>,
+    message_id: &str,
+    invocation_at_ms: i64,
+) -> InvocationTimeRow {
+    (
+        agent_id.map(str::to_string),
+        message_id.to_string(),
+        invocation_at_ms,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_observation_historical_transcript_records_transcript_time_not_hook_time() {
+    let fixture = Fixture::new(&[]).await;
+    let history = vec![
+        user(None),
+        at_ms(assistant("msg_1", None, 2, None), HISTORICAL_MS),
+        at_ms(
+            assistant("msg_1", Some("tool_use"), 25, None),
+            HISTORICAL_MS + 1_500,
+        ),
+        user(None),
+        at_ms(
+            assistant("msg_2", Some("end_turn"), 9, None),
+            HISTORICAL_MS + 60_000,
+        ),
+        json!({"type": "system", "subtype": "compact_boundary"}),
+        at_ms(
+            assistant("msg_1", Some("tool_use"), 25, None),
+            HISTORICAL_MS + 3_600_000,
+        ),
+    ];
+    write_transcript(&fixture.main_transcript(), &history);
+
+    for payload in [
+        fixture.hook("Stop"),
+        fixture.hook("UserPromptSubmit"),
+        fixture.session_end(),
+        fixture.hook("Stop"),
+    ] {
+        fixture.run(&payload).await;
+    }
+
+    assert_eq!(
+        fixture.usage_rows().await,
+        vec![
+            usage(None, "msg_1", None, 2),
+            usage(None, "msg_1", Some("tool_use"), 25),
+            usage(None, "msg_2", Some("end_turn"), 9),
+        ]
+    );
+    assert_eq!(
+        fixture.invocation_time_rows().await,
+        vec![
+            invocation_time(None, "msg_1", HISTORICAL_MS),
+            invocation_time(None, "msg_2", HISTORICAL_MS + 60_000),
+        ]
+    );
+    assert!(fixture.events().is_empty(), "{:?}", fixture.events());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_observation_rescan_recovers_invocation_time_without_duplicating_usage() {
+    let fixture = Fixture::new(&[]).await;
+    write_transcript(
+        &fixture.main_transcript(),
+        &[
+            user(None),
+            at_ms(
+                assistant("msg_1", Some("end_turn"), 25, None),
+                HISTORICAL_MS,
+            ),
+        ],
+    );
+    let (agent_id, snapshot) = usage(None, "msg_1", Some("end_turn"), 25);
+    fixture
+        .db()
+        .await
+        .insert_claude_model_usage_snapshots(vec![ClaudeModelUsageInsert {
+            session_id: String::from("cc_session-1"),
+            agent_id,
+            observed_at_ms: OBSERVED_AT_MS,
+            snapshot,
+        }])
+        .await
+        .expect("previously captured usage");
+    let captured_usage = fixture.raw_observations().await;
+
+    fixture.run(&fixture.hook("Stop")).await;
+    fixture.run(&fixture.hook("Stop")).await;
+
+    let rows = fixture.raw_observations().await;
+    assert_eq!(&rows[..captured_usage.len()], &captured_usage[..]);
+    assert_eq!(
+        fixture.usage_rows().await,
+        vec![usage(None, "msg_1", Some("end_turn"), 25)]
+    );
+    assert_eq!(
+        fixture.invocation_time_rows().await,
+        vec![invocation_time(None, "msg_1", HISTORICAL_MS)]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_observation_earlier_invocation_time_found_later_appends_a_row() {
+    let fixture = Fixture::new(&[]).await;
+    let later = at_ms(
+        assistant("msg_1", Some("end_turn"), 25, None),
+        HISTORICAL_MS + 5_000,
+    );
+    write_transcript(&fixture.main_transcript(), &[user(None), later.clone()]);
+    fixture.run(&fixture.hook("Stop")).await;
+
+    write_transcript(
+        &fixture.main_transcript(),
+        &[
+            user(None),
+            at_ms(
+                assistant("msg_1", Some("end_turn"), 25, None),
+                HISTORICAL_MS,
+            ),
+            later,
+        ],
+    );
+    fixture.run(&fixture.hook("Stop")).await;
+    fixture.run(&fixture.hook("Stop")).await;
+
+    assert_eq!(
+        fixture.usage_rows().await,
+        vec![usage(None, "msg_1", Some("end_turn"), 25)]
+    );
+    assert_eq!(
+        fixture.invocation_time_rows().await,
+        vec![
+            invocation_time(None, "msg_1", HISTORICAL_MS + 5_000),
+            invocation_time(None, "msg_1", HISTORICAL_MS),
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_observation_missing_or_invalid_transcript_time_is_not_replaced_by_hook_time() {
+    let fixture = Fixture::new(&[]).await;
+    let mut invalid = assistant("msg_2", Some("end_turn"), 9, None);
+    invalid["timestamp"] = json!("yesterday");
+    write_transcript(
+        &fixture.main_transcript(),
+        &[
+            user(None),
+            assistant("msg_1", Some("end_turn"), 25, None),
+            invalid,
+        ],
+    );
+
+    fixture.run(&fixture.hook("Stop")).await;
+
+    assert_eq!(
+        fixture.usage_rows().await,
+        vec![
+            usage(None, "msg_1", Some("end_turn"), 25),
+            usage(None, "msg_2", Some("end_turn"), 9),
+        ]
+    );
+    assert!(fixture.invocation_time_rows().await.is_empty());
+    assert!(fixture.events().is_empty(), "{:?}", fixture.events());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_observation_subagent_invocation_times_keep_agent_and_skip_copied_parent() {
+    let fixture = Fixture::new(&[]).await;
+    write_transcript(
+        &fixture.main_transcript(),
+        &[
+            user(None),
+            at_ms(
+                assistant("msg_parent", Some("tool_use"), 60, None),
+                HISTORICAL_MS,
+            ),
+        ],
+    );
+    let mut copied_parent = at_ms(
+        assistant("msg_parent", Some("tool_use"), 60, Some(SUBAGENT_A)),
+        HISTORICAL_MS,
+    );
+    copied_parent["parentUuid"] = Value::Null;
+    write_transcript(
+        &fixture.subagent_transcript(SUBAGENT_A),
+        &[
+            json!({
+                "type": "fork-context-ref",
+                "agentId": SUBAGENT_A,
+                "parentSessionId": "session-1",
+            }),
+            copied_parent,
+            user(Some(SUBAGENT_A)),
+            at_ms(
+                assistant("msg_child", Some("end_turn"), 8, Some(SUBAGENT_A)),
+                HISTORICAL_MS + 2_000,
+            ),
+        ],
+    );
+
+    fixture.run(&fixture.subagent_stop(SUBAGENT_A)).await;
+    fixture.run(&fixture.session_end()).await;
+
+    assert_eq!(
+        fixture.invocation_time_rows().await,
+        vec![
+            invocation_time(Some(SUBAGENT_A), "msg_child", HISTORICAL_MS + 2_000),
+            invocation_time(None, "msg_parent", HISTORICAL_MS),
+        ]
+    );
+    assert_eq!(
+        fixture.usage_rows().await,
+        vec![
+            usage(Some(SUBAGENT_A), "msg_child", Some("end_turn"), 8),
+            usage(None, "msg_parent", Some("tool_use"), 60),
+        ]
+    );
+    assert!(fixture.events().is_empty(), "{:?}", fixture.events());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_observation_copied_session_adds_no_usage_or_invocation_time_rows() {
+    let fixture = Fixture::new(&[]).await;
+    let history = vec![
+        user(None),
+        at_ms(
+            assistant("msg_1", Some("end_turn"), 25, None),
+            HISTORICAL_MS,
+        ),
+    ];
+    write_transcript(&fixture.main_transcript(), &history);
+    fixture.run(&fixture.hook("Stop")).await;
+    let before = fixture.raw_observations().await;
+
+    let copy_path = fixture.dir.path().join("project").join("session-2.jsonl");
+    write_transcript(&copy_path, &history);
+    let mut copy_stop = fixture.hook("Stop");
+    copy_stop["session_id"] = json!("session-2");
+    copy_stop["transcript_path"] = json!(copy_path.to_string_lossy());
+    fixture.run(&copy_stop).await;
+
+    assert_eq!(fixture.raw_observations().await, before);
+    assert_eq!(
+        fixture.invocation_time_rows().await,
+        vec![invocation_time(None, "msg_1", HISTORICAL_MS)]
+    );
+    assert!(fixture.events().is_empty(), "{:?}", fixture.events());
 }

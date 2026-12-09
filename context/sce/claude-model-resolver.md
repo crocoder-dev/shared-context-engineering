@@ -95,10 +95,11 @@ steps.
 
 ## Transcript usage reader
 
-`claude_transcript::read_claude_transcript_usage_snapshots(path, kind)` reads
-Claude usage snapshots. It is separate from the model-resolution reader and
-does not change that reader's 4 MiB window. Its generic core
-`read_usage_snapshots_from<R: Read>` serves fixture tests.
+`claude_transcript::read_claude_transcript_usage(path, kind)` reads Claude
+usage snapshots and invocation times in one pass and returns
+`ClaudeTranscriptUsage { snapshots, invocation_times }`. It is separate from
+the model-resolution reader and does not change that reader's 4 MiB window.
+Its generic core `read_usage_from<R: Read>` serves fixture tests.
 
 - It streams the whole transcript one record at a time through the same 1 MiB
   record cap. Memory is bounded by one capped record plus one entry per
@@ -125,8 +126,14 @@ does not change that reader's 4 MiB window. Its generic core
   key and yields no snapshot from the record. A `type` key that is nested, or
   that starts after the first 1 MiB, does not end the fork context.
 - It reports an open or read failure as `ClaudeTranscriptReadError`.
+- For every record that yields a snapshot, it parses the top-level
+  `timestamp` as RFC 3339 and keeps the earliest non-negative Unix-millisecond
+  value per `message_id`, with that record's `agent_id`, in first-seen order.
+  A missing, non-string, unparseable, or pre-1970 `timestamp` yields no time
+  and never drops the snapshot. Skipped records (fork context, `<synthetic>`,
+  no usage) yield no time.
 
-The usage snapshot payload and its storage are described in
+The usage snapshot and invocation time payloads and their storage are described in
 [agent-trace-db.md](./agent-trace-db.md).
 
 ## Patch-part attribution

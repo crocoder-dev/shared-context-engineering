@@ -5,12 +5,12 @@ use serde_json::Value;
 
 use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
 use crate::services::agent_trace_db::{
-    AgentObservation, AgentObservationPayload, ClaudeModelStateObservation, ClaudeModelUsageInsert,
-    ObservationKind,
+    AgentObservation, AgentObservationPayload, ClaudeModelInvocationTimeInsert,
+    ClaudeModelStateObservation, ClaudeModelUsageInsert, ObservationKind,
 };
 
 use super::claude_model_resolver::{claude_subagent_transcript_path, claude_subagents_dir};
-use super::claude_transcript::{read_claude_transcript_usage_snapshots, ClaudeTranscriptKind};
+use super::claude_transcript::{read_claude_transcript_usage, ClaudeTranscriptKind};
 use super::{
     current_unix_time_ms, normalize_claude_model_id, prefixed_diff_trace_session_id,
     read_hook_stdin, CLAUDE_TOOL_NAME,
@@ -292,9 +292,10 @@ async fn persist_transcript_usage(
     hook_session_id: &str,
     observed_at_ms: i64,
 ) -> Result<()> {
-    let snapshots = read_claude_transcript_usage_snapshots(transcript_path, kind)
+    let usage = read_claude_transcript_usage(transcript_path, kind)
         .context("Failed to read Claude model usage from transcript.")?;
-    let inserts = snapshots
+    let usage_inserts = usage
+        .snapshots
         .into_iter()
         .map(|entry| ClaudeModelUsageInsert {
             session_id: hook_session_id.to_string(),
@@ -303,9 +304,28 @@ async fn persist_transcript_usage(
             snapshot: entry.snapshot,
         })
         .collect();
-    db.insert_claude_model_usage_snapshots(inserts)
+    let invocation_time_inserts = usage
+        .invocation_times
+        .into_iter()
+        .map(|entry| ClaudeModelInvocationTimeInsert {
+            session_id: hook_session_id.to_string(),
+            agent_id: entry.agent_id,
+            observed_at_ms,
+            message_id: entry.message_id,
+            invocation_at_ms: entry.invocation_at_ms,
+        })
+        .collect();
+
+    let usage_result = db
+        .insert_claude_model_usage_snapshots(usage_inserts)
         .await
-        .context("Failed to append Claude model usage snapshots.")?;
+        .context("Failed to append Claude model usage snapshots.");
+    let invocation_time_result = db
+        .insert_claude_model_invocation_times(invocation_time_inserts)
+        .await
+        .context("Failed to append Claude model invocation times.");
+    usage_result?;
+    invocation_time_result?;
     Ok(())
 }
 
@@ -435,7 +455,8 @@ async fn model_state_for(
         | AgentObservationPayload::ClaudePermissionDenied { .. }
         | AgentObservationPayload::ClaudeSubagentStart { .. }
         | AgentObservationPayload::ClaudeSubagentStop { .. }
-        | AgentObservationPayload::ClaudeModelUsage(_) => return None,
+        | AgentObservationPayload::ClaudeModelUsage(_)
+        | AgentObservationPayload::ClaudeModelInvocationTime { .. } => return None,
     };
 
     Some(ClaudeModelStateObservation {

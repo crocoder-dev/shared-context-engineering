@@ -140,8 +140,9 @@ pub const INSERT_AGENT_OBSERVATION_SQL: &str = "INSERT INTO agent_observations (
 const AGENT_OBSERVATION_COLUMNS: &str =
     "observation_id, session_id, agent_id, harness, observed_at_ms, payload";
 const AGENT_OBSERVATION_PARAMS_PER_ROW: usize = 6;
-const CLAUDE_MODEL_USAGE_ROWS_PER_STATEMENT: usize = 150;
+const CONTENT_ADDRESSED_ROWS_PER_STATEMENT: usize = 150;
 const CLAUDE_MODEL_USAGE_OBSERVATION_ID_PREFIX: &str = "claude-usage-";
+const CLAUDE_MODEL_INVOCATION_TIME_OBSERVATION_ID_PREFIX: &str = "claude-invocation-time-";
 const CLAUDE_HARNESS: &str = "claude";
 
 const CONVERSATION_EVENT_OPERATION_NAME: &str = "insert conversation event";
@@ -235,6 +236,10 @@ pub enum AgentObservationPayload {
         agent_type: Option<String>,
     },
     ClaudeModelUsage(ClaudeModelUsageSnapshot),
+    ClaudeModelInvocationTime {
+        message_id: String,
+        invocation_at_ms: i64,
+    },
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
@@ -275,6 +280,15 @@ pub struct ClaudeModelUsageInsert {
     pub agent_id: Option<String>,
     pub observed_at_ms: i64,
     pub snapshot: ClaudeModelUsageSnapshot,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClaudeModelInvocationTimeInsert {
+    pub session_id: String,
+    pub agent_id: Option<String>,
+    pub observed_at_ms: i64,
+    pub message_id: String,
+    pub invocation_at_ms: i64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -462,56 +476,122 @@ async fn insert_agent_observation_with<M: DbSpec>(
     .await
 }
 
-fn claude_model_usage_observation_row(
-    snapshot: ClaudeModelUsageSnapshot,
-) -> Result<(String, String)> {
-    let payload = serde_json::to_string(&AgentObservationPayload::ClaudeModelUsage(snapshot))
-        .context("failed to serialize Claude model usage payload")?;
-    let observation_id = Sha256::digest(payload.as_bytes()).iter().fold(
-        String::from(CLAUDE_MODEL_USAGE_OBSERVATION_ID_PREFIX),
-        |mut id, byte| {
-            let _ = write!(id, "{byte:02x}");
-            id
-        },
-    );
-    Ok((observation_id, payload))
+struct ContentAddressedObservationRow {
+    observation_id: String,
+    session_id: String,
+    agent_id: Option<String>,
+    observed_at_ms: i64,
+    payload: String,
+}
+
+impl ContentAddressedObservationRow {
+    fn new(
+        observation_id_prefix: &str,
+        session_id: String,
+        agent_id: Option<String>,
+        observed_at_ms: i64,
+        payload: &AgentObservationPayload,
+    ) -> Result<Self> {
+        let payload = serde_json::to_string(payload)
+            .context("failed to serialize agent observation payload")?;
+        let observation_id = Sha256::digest(payload.as_bytes()).iter().fold(
+            String::from(observation_id_prefix),
+            |mut id, byte| {
+                let _ = write!(id, "{byte:02x}");
+                id
+            },
+        );
+        Ok(Self {
+            observation_id,
+            session_id,
+            agent_id,
+            observed_at_ms,
+            payload,
+        })
+    }
 }
 
 async fn insert_claude_model_usage_snapshots_with<M: DbSpec>(
     db: &TursoDb<M>,
     inputs: Vec<ClaudeModelUsageInsert>,
 ) -> Result<u64> {
+    let rows = inputs
+        .into_iter()
+        .map(|input| {
+            ContentAddressedObservationRow::new(
+                CLAUDE_MODEL_USAGE_OBSERVATION_ID_PREFIX,
+                input.session_id,
+                input.agent_id,
+                input.observed_at_ms,
+                &AgentObservationPayload::ClaudeModelUsage(input.snapshot),
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    insert_content_addressed_observations_with(db, rows).await
+}
+
+async fn insert_claude_model_invocation_times_with<M: DbSpec>(
+    db: &TursoDb<M>,
+    inputs: Vec<ClaudeModelInvocationTimeInsert>,
+) -> Result<u64> {
+    let rows = inputs
+        .into_iter()
+        .map(|input| {
+            if input.invocation_at_ms < 0 {
+                bail!(
+                    "Claude model invocation time must be non-negative, got {}",
+                    input.invocation_at_ms
+                );
+            }
+            ContentAddressedObservationRow::new(
+                CLAUDE_MODEL_INVOCATION_TIME_OBSERVATION_ID_PREFIX,
+                input.session_id,
+                input.agent_id,
+                input.observed_at_ms,
+                &AgentObservationPayload::ClaudeModelInvocationTime {
+                    message_id: input.message_id,
+                    invocation_at_ms: input.invocation_at_ms,
+                },
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    insert_content_addressed_observations_with(db, rows).await
+}
+
+async fn insert_content_addressed_observations_with<M: DbSpec>(
+    db: &TursoDb<M>,
+    rows: Vec<ContentAddressedObservationRow>,
+) -> Result<u64> {
     let mut inserted = 0;
-    let mut inputs = inputs.into_iter().peekable();
+    let mut rows = rows.into_iter().peekable();
 
-    while inputs.peek().is_some() {
+    while rows.peek().is_some() {
         let mut params = Vec::with_capacity(
-            CLAUDE_MODEL_USAGE_ROWS_PER_STATEMENT * AGENT_OBSERVATION_PARAMS_PER_ROW,
+            CONTENT_ADDRESSED_ROWS_PER_STATEMENT * AGENT_OBSERVATION_PARAMS_PER_ROW,
         );
-        let mut rows = Vec::with_capacity(CLAUDE_MODEL_USAGE_ROWS_PER_STATEMENT);
+        let mut placeholders = Vec::with_capacity(CONTENT_ADDRESSED_ROWS_PER_STATEMENT);
 
-        for (row_index, input) in inputs
+        for (row_index, row) in rows
             .by_ref()
-            .take(CLAUDE_MODEL_USAGE_ROWS_PER_STATEMENT)
+            .take(CONTENT_ADDRESSED_ROWS_PER_STATEMENT)
             .enumerate()
         {
-            let (observation_id, payload) = claude_model_usage_observation_row(input.snapshot)?;
             let param_start = row_index * AGENT_OBSERVATION_PARAMS_PER_ROW + 1;
-            rows.push(numbered_placeholders(
+            placeholders.push(numbered_placeholders(
                 param_start,
                 AGENT_OBSERVATION_PARAMS_PER_ROW,
             ));
-            params.push(TursoValue::Text(observation_id));
-            params.push(TursoValue::Text(input.session_id));
-            params.push(input.agent_id.map_or(TursoValue::Null, TursoValue::Text));
+            params.push(TursoValue::Text(row.observation_id));
+            params.push(TursoValue::Text(row.session_id));
+            params.push(row.agent_id.map_or(TursoValue::Null, TursoValue::Text));
             params.push(TursoValue::Text(String::from(CLAUDE_HARNESS)));
-            params.push(TursoValue::Integer(input.observed_at_ms));
-            params.push(TursoValue::Text(payload));
+            params.push(TursoValue::Integer(row.observed_at_ms));
+            params.push(TursoValue::Text(row.payload));
         }
 
         let sql = format!(
             "INSERT INTO agent_observations ({AGENT_OBSERVATION_COLUMNS})\nVALUES {}\nON CONFLICT (observation_id) DO NOTHING",
-            rows.join(", ")
+            placeholders.join(", ")
         );
         inserted += db.execute_idempotent_write(&sql, params).await?;
     }
