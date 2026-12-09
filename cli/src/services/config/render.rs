@@ -7,13 +7,8 @@ use super::resolver::{
     AuthConfigKeySpec, RuntimeConfig, CONTROL_PLANE_BASE_URL_KEY, PRECEDENCE_DESCRIPTION,
     WORKOS_CLIENT_ID_KEY,
 };
-use super::types::{
-    AgentTraceDbRetryConfig, DatabaseRetryConfig, ResolvedAccessPolicy, TelemetryDisabledReason,
-};
+use super::types::{AgentTraceDbRetryConfig, DatabaseRetryConfig, ResolvedAccessPolicy};
 use super::{ConfigPathSource, ReportFormat, ResolvedOptionalValue, ValueSource};
-
-const TELEMETRY_NOT_ENABLED_NOTE: &str =
-    "Set telemetry.enabled: true in the repository SCE config to enable SCE telemetry for this repository.";
 
 #[allow(clippy::too_many_lines)]
 pub(super) fn format_show_output(runtime: &RuntimeConfig, report_format: ReportFormat) -> String {
@@ -101,7 +96,6 @@ pub(super) fn format_show_output(runtime: &RuntimeConfig, report_format: ReportF
                             ),
                         },
                         "auth": format_auth_policy_json(&runtime.access_policy),
-                        "telemetry": format_telemetry_policy_json(&runtime.access_policy),
                         "policies": {
                             "bash": format_bash_policies_json(&runtime.bash_policies),
                             "database_retry": format_database_retry_json(&runtime.database_retry),
@@ -116,40 +110,11 @@ pub(super) fn format_show_output(runtime: &RuntimeConfig, report_format: ReportF
 }
 
 fn format_access_policy_text(policy: &ResolvedAccessPolicy) -> String {
-    let mut lines = vec![
-        format_resolved_value_text(
-            "auth.mode",
-            policy.auth_mode.value.as_str(),
-            policy.auth_mode.source,
-        ),
-        format_resolved_value_text(
-            "telemetry.enabled",
-            &policy.telemetry_enabled.value.to_string(),
-            policy.telemetry_enabled.source,
-        ),
-    ];
-    let effective = match policy.telemetry.disabled_reason() {
-        Some(reason) => format!(
-            "- {}: {} (reason: {})",
-            style::label("telemetry.effective"),
-            style::value(policy.telemetry.as_str()),
-            style::label(reason.as_str())
-        ),
-        None => format!(
-            "- {}: {}",
-            style::label("telemetry.effective"),
-            style::value(policy.telemetry.as_str())
-        ),
-    };
-    lines.push(effective);
-    if let Some(note) = telemetry_policy_note(policy) {
-        lines.push(format!(
-            "- {}: {}",
-            style::label("telemetry.note"),
-            style::value(note)
-        ));
-    }
-    lines.join("\n")
+    format_resolved_value_text(
+        "auth.mode",
+        policy.auth_mode.value.as_str(),
+        policy.auth_mode.source,
+    )
 }
 
 fn format_auth_policy_json(policy: &ResolvedAccessPolicy) -> Value {
@@ -159,25 +124,6 @@ fn format_auth_policy_json(policy: &ResolvedAccessPolicy) -> Value {
             policy.auth_mode.source,
         ),
     })
-}
-
-fn format_telemetry_policy_json(policy: &ResolvedAccessPolicy) -> Value {
-    json!({
-        "enabled": format_resolved_value_json(
-            policy.telemetry_enabled.value,
-            policy.telemetry_enabled.source,
-        ),
-        "effective": {
-            "state": policy.telemetry.as_str(),
-            "reason": policy.telemetry.disabled_reason().map(TelemetryDisabledReason::as_str),
-        },
-        "note": telemetry_policy_note(policy),
-    })
-}
-
-fn telemetry_policy_note(policy: &ResolvedAccessPolicy) -> Option<&'static str> {
-    (policy.telemetry.disabled_reason() == Some(TelemetryDisabledReason::NotEnabled))
-        .then_some(TELEMETRY_NOT_ENABLED_NOTE)
 }
 
 pub(super) fn format_validate_output(
@@ -626,49 +572,4 @@ fn format_database_retry_json(value: &ResolvedOptionalValue<DatabaseRetryConfig>
         "source": value.source.map(ValueSource::as_str),
         "config_source": value.source.and_then(ValueSource::config_source).map(ConfigPathSource::as_str),
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::services::config::types::{AuthMode, TelemetryPolicyState};
-    use crate::services::config::ResolvedValue;
-
-    fn policy_with(telemetry: TelemetryPolicyState) -> ResolvedAccessPolicy {
-        ResolvedAccessPolicy {
-            auth_mode: ResolvedValue {
-                value: AuthMode::Optional,
-                source: ValueSource::Default,
-            },
-            telemetry_enabled: ResolvedValue {
-                value: false,
-                source: ValueSource::Default,
-            },
-            telemetry,
-            background_cloud_allowed: true,
-        }
-    }
-
-    #[test]
-    fn telemetry_note_is_present_only_when_not_enabled() {
-        let not_enabled = policy_with(TelemetryPolicyState::Disabled(
-            TelemetryDisabledReason::NotEnabled,
-        ));
-        assert_eq!(
-            format_telemetry_policy_json(&not_enabled)["note"],
-            json!(TELEMETRY_NOT_ENABLED_NOTE)
-        );
-
-        let opted_out = policy_with(TelemetryPolicyState::Disabled(
-            TelemetryDisabledReason::RepositoryOptOut,
-        ));
-        assert_eq!(
-            format_telemetry_policy_json(&opted_out)["note"],
-            Value::Null
-        );
-        assert_eq!(
-            telemetry_policy_note(&policy_with(TelemetryPolicyState::Enabled)),
-            None
-        );
-    }
 }

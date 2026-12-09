@@ -1,7 +1,6 @@
 use std::path::Path;
 
 use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
-use crate::services::managed_telemetry::trace_export::{in_child_span, ManagedChildSpan};
 use crate::services::mutation_trace::protocol;
 use crate::services::mutation_trace::store::{CasResult, DurableTransition, MutationTraceStore};
 use crate::services::mutation_trace::types::{ProtocolState, ScopeId, ScopeStatus, WorktreeId};
@@ -148,10 +147,12 @@ where
         });
     }
 
-    let outcome = in_child_span(
-        ManagedChildSpan::Persistence,
-        abandon_protected(protected.worktree_id(), scope, open_db, after_load),
-    )
+    let outcome = Box::pin(abandon_protected(
+        protected.worktree_id(),
+        scope,
+        open_db,
+        after_load,
+    ))
     .await?;
 
     if matches!(outcome, AbandonScopeOutcome::RecoveryRequired { .. }) {

@@ -100,8 +100,7 @@ const AUTH_MODE_PROMPT_ROWS: [AuthMode; 3] =
 const AUTH_MODE_OPTIONAL_LABEL: &str =
     "Optional: use SCE locally and log in when you want SCE cloud features";
 const AUTH_MODE_MANDATORY_LABEL: &str = "Mandatory: require an SCE login when setting up";
-const AUTH_MODE_DISABLED_LABEL: &str =
-    "Disabled: local only; no SCE login, cloud sync, or telemetry";
+const AUTH_MODE_DISABLED_LABEL: &str = "Disabled: local only; no SCE login or cloud sync";
 
 const LOGIN_PROMPT_LABEL: &str = "Log in to SCE now?\n(Opens a device login in your browser. An existing login on this machine is\nreused. You can log in later with 'sce auth login'.)";
 

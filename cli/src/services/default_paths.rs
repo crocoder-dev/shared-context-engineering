@@ -280,10 +280,6 @@ pub fn observability_log_dir() -> anyhow::Result<PathBuf> {
     Ok(sce_state_dir()?.join("logs"))
 }
 
-pub(crate) fn enclosing_repository_root(start: &Path) -> Option<&Path> {
-    enclosing_repository_root_with(start, Path::exists)
-}
-
 pub(crate) fn enclosing_repository_root_with(
     start: &Path,
     git_entry_exists: impl Fn(&Path) -> bool,

@@ -12,12 +12,10 @@ test('unavailable login status is yellow and never asks for login', () => {
   }
 })
 
-test('telemetry readiness cannot override a saved login', () => {
-  for (const state of ['not_configured', 'disabled', 'disabled_by_config']) {
-    const doctor = JSON.stringify({ sce_login: { state: 'logged_in' }, managed_telemetry: { state } })
-    expect(statusLine(version, doctor)).toBe(`${prefix} ┃ 🟢 logged in`)
-    expect(loginRequired(doctor)).toBe(false)
-  }
+test('a saved login reports logged in', () => {
+  const doctor = JSON.stringify({ sce_login: { state: 'logged_in' } })
+  expect(statusLine(version, doctor)).toBe(`${prefix} ┃ 🟢 logged in`)
+  expect(loginRequired(doctor)).toBe(false)
 })
 
 test('a genuinely missing login still requests authentication', () => {

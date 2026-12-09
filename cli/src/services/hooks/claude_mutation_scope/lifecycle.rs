@@ -8,7 +8,6 @@ use crate::services::hooks;
 use crate::services::hooks::claude_model_resolver::{
     resolve_claude_model, resolve_claude_model_from_exact_evidence, ClaudeModelEvidence,
 };
-use crate::services::managed_telemetry::trace_export::{in_child_span, ManagedChildSpan};
 use crate::services::mutation_trace::runtime::{resolve_git_dir, resolve_worktree_root};
 use crate::services::mutation_trace::store::{MutationTraceStore, ScopeProvenanceModelFill};
 use crate::services::mutation_trace::types::ScopeId;
@@ -80,11 +79,7 @@ pub(crate) async fn run_claude_mutation_scope_subcommand<
 >(
     logger: Option<&L>,
 ) -> Result<String> {
-    crate::services::managed_telemetry::trace_export::record_claude_hook_command(
-        crate::services::managed_telemetry::trace_export::ClaudeHookCommand::ClaudeMutationScope,
-    );
     let stdin_payload = hooks::read_hook_stdin()?;
-    crate::services::managed_telemetry::trace_export::record_claude_hook_payload(&stdin_payload);
     run_claude_mutation_scope_from_payload(&stdin_payload, logger).await
 }
 
@@ -132,20 +127,13 @@ pub(super) async fn run_claude_mutation_scope_from_payload_with_resolver<
     seam: &impl std::ops::AsyncFn(&Path, &str, Option<&L>) -> Result<String>,
 ) -> Result<String> {
     let event = parse_claude_hook_event(stdin_payload)?;
-    let traced_seam = async |repository_root: &Path, payload: &str, logger: Option<&L>| {
-        in_child_span(
-            ManagedChildSpan::MutationScope,
-            seam(repository_root, payload, logger),
-        )
-        .await
-    };
     dispatch_claude_hook_event(
         event,
         logger,
         project_dir,
         resolve_git_dir,
         model_state_resolver,
-        &traced_seam,
+        seam,
     )
     .await
 }

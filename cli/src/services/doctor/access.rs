@@ -6,11 +6,9 @@ use serde_json::{json, Value};
 
 use crate::services::auth::{self, AuthError, TokenResponse};
 use crate::services::config::{
-    self, AuthMode, ConfigPathSource, ResolvedAccessPolicy, TelemetryDisabledReason,
-    TelemetryPolicyState, ValueSource,
+    self, AuthMode, ConfigPathSource, ResolvedAccessPolicy, ValueSource,
 };
 use crate::services::db::encryption_key::CredentialAccess;
-use crate::services::managed_telemetry::{run_with_deadline, CREDENTIAL_LOOKUP_DEADLINE};
 use crate::services::token_storage::{self, StoredTokens, StoredTokensLookup, TokenStorageError};
 
 use crate::services::lifecycle::HealthProblem;
@@ -25,6 +23,7 @@ const LOGIN_STATE_NOT_REQUIRED: &str = "not_required";
 const LOGIN_STATE_LOGGED_IN: &str = "logged_in";
 const LOGIN_STATE_NOT_LOGGED_IN: &str = "not_logged_in";
 const SESSION_CONFIRMATION_GRACE: Duration = Duration::from_hours(24);
+const CREDENTIAL_LOOKUP_DEADLINE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum LoginState {
@@ -120,6 +119,19 @@ impl LoginUnavailableReason {
 enum SessionRenewalError {
     Auth(AuthError),
     Storage(TokenStorageError),
+}
+
+async fn run_with_deadline<T, Fut>(deadline: Duration, work: Fut) -> Option<T>
+where
+    Fut: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    let runtime = tokio::runtime::Handle::try_current().ok()?;
+    let task = runtime.spawn(work);
+    let abort = task.abort_handle();
+    let joined = tokio::time::timeout(deadline, task).await;
+    abort.abort();
+    joined.ok()?.ok()
 }
 
 pub(super) async fn inspect_login(repository_root: &Path) -> LoginState {
@@ -268,8 +280,6 @@ fn storage_unavailable_reason(error: &TokenStorageError) -> LoginUnavailableReas
 pub(super) struct DoctorAccess {
     pub(super) auth_mode: AuthMode,
     pub(super) auth_mode_source: ValueSource,
-    pub(super) telemetry: TelemetryPolicyState,
-    pub(super) telemetry_source: Option<ValueSource>,
     pub(super) login: LoginState,
 }
 
@@ -286,8 +296,6 @@ impl DoctorAccess {
             return Self {
                 auth_mode: AuthMode::Optional,
                 auth_mode_source: ValueSource::Default,
-                telemetry: TelemetryPolicyState::Disabled(TelemetryDisabledReason::InvalidConfig),
-                telemetry_source: None,
                 login: LoginState::NotRequired,
             };
         };
@@ -296,35 +304,11 @@ impl DoctorAccess {
         } else {
             LoginState::NotRequired
         };
-        let telemetry_source = match policy.telemetry {
-            TelemetryPolicyState::Disabled(TelemetryDisabledReason::InvalidConfig) => None,
-            TelemetryPolicyState::Disabled(TelemetryDisabledReason::AuthDisabled) => {
-                Some(policy.auth_mode.source)
-            }
-            _ => Some(policy.telemetry_enabled.source),
-        };
         Self {
             auth_mode: policy.auth_mode.value,
             auth_mode_source: policy.auth_mode.source,
-            telemetry: policy.telemetry,
-            telemetry_source,
             login,
         }
-    }
-
-    pub(super) fn telemetry_label(&self) -> String {
-        match self.telemetry {
-            TelemetryPolicyState::Enabled => {
-                "Managed telemetry: enabled for this repository".to_string()
-            }
-            TelemetryPolicyState::Disabled(reason) => {
-                format!("Managed telemetry: disabled (reason: {})", reason.as_str())
-            }
-        }
-    }
-
-    pub(super) fn telemetry_source_label(&self) -> Option<&'static str> {
-        self.telemetry_source.map(source_label)
     }
 
     pub(super) fn login_problem(&self) -> Option<DoctorProblem> {
@@ -387,18 +371,6 @@ impl DoctorAccess {
             result["reason"] = json!(reason.as_str());
         }
         result
-    }
-
-    pub(super) fn telemetry_policy_json(&self) -> Value {
-        json!({
-            "state": self.telemetry.as_str(),
-            "reason": self.telemetry.disabled_reason().map(TelemetryDisabledReason::as_str),
-            "source": self.telemetry_source.map(ValueSource::as_str),
-            "config_source": self
-                .telemetry_source
-                .and_then(ValueSource::config_source)
-                .map(ConfigPathSource::as_str),
-        })
     }
 }
 

@@ -5,7 +5,7 @@ use anyhow::Context;
 
 use crate::app::{ContextWithRepoRoot, HasFs};
 use crate::services::agent_trace::sce_config_schema_url;
-use crate::services::auth_command::{self, AuthFormat, LoginReport};
+use crate::services::auth_command::{self, AuthFormat};
 use crate::services::config::schema_declaration::current_schema_version;
 use crate::services::config::{AuthMode, ResolvedAccessPolicy, ValueSource};
 use crate::services::default_paths::RepoPaths;
@@ -20,7 +20,7 @@ use crate::services::setup::access_preferences::{
 use crate::services::setup::schema_upgrade::{
     CanonicalSchemaUpgrades, SchemaUpgradeOutcome, SchemaUpgradeReport, SchemaUpgradeSkip,
 };
-use crate::services::{config, managed_telemetry, setup};
+use crate::services::{auth_db, config, setup};
 
 const SCE_ACCESS_HEADING: &str = "SCE access:";
 const CONFIG_SCHEMA_HEADING: &str = "Config schema:";
@@ -191,7 +191,7 @@ impl SetupCommand {
             });
         }
 
-        let auth_db_present = managed_telemetry::auth_db_present();
+        let auth_db_present = auth_db::auth_db_present();
 
         Ok(
             match prepare_interactive_setup(
@@ -356,7 +356,7 @@ enum SetupLoginAction {
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum SetupLoginStatus {
     Skipped(SetupLoginSkip),
-    Authenticated(LoginReport),
+    Authenticated(String),
     Failed(UserError),
 }
 
@@ -396,7 +396,7 @@ async fn run_setup_login_step<L, LF>(
 ) -> Result<SetupLoginStatus, CliError>
 where
     L: FnOnce() -> LF,
-    LF: Future<Output = Result<LoginReport, CliError>>,
+    LF: Future<Output = Result<String, CliError>>,
 {
     let required = match action {
         SetupLoginAction::Skip(skip) => return Ok(SetupLoginStatus::Skipped(skip)),
@@ -404,7 +404,7 @@ where
     };
 
     match login().await {
-        Ok(report) => Ok(SetupLoginStatus::Authenticated(report)),
+        Ok(rendered) => Ok(SetupLoginStatus::Authenticated(rendered)),
         Err(error) if required => Err(CliError::user_with_source(
             UserError::SetupLoginRequired,
             error,
@@ -427,7 +427,7 @@ fn render_setup_login_section(status: &SetupLoginStatus) -> String {
         SetupLoginStatus::Skipped(SetupLoginSkip::Declined) => {
             SETUP_LOGIN_DECLINED_LINE.to_string()
         }
-        SetupLoginStatus::Authenticated(report) => report.rendered.clone(),
+        SetupLoginStatus::Authenticated(rendered) => rendered.clone(),
         SetupLoginStatus::Failed(error) => format!(
             "{SETUP_LOGIN_FAILED_PREFIX}{}\n{SETUP_LOGIN_RETRY_LINE}",
             error.message()

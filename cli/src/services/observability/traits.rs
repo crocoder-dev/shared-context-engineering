@@ -1,5 +1,3 @@
-use std::future::Future;
-
 use crate::services::error::CliError;
 
 pub trait Logger: Send + Sync {
@@ -36,13 +34,6 @@ pub trait Logger: Send + Sync {
     );
 
     fn log_cli_error(&self, error: &CliError, session_id: Option<&str>);
-}
-
-pub trait Telemetry: Send + Sync {
-    async fn with_default_subscriber<F, Fut>(&self, action: &mut F) -> Result<String, CliError>
-    where
-        F: FnMut() -> Fut,
-        Fut: Future<Output = Result<String, CliError>>;
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -131,18 +122,5 @@ impl Logger for super::Logger {
 
     fn log_cli_error(&self, error: &CliError, session_id: Option<&str>) {
         super::Logger::log_cli_error(self, error, session_id);
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct NoopTelemetry;
-
-impl Telemetry for NoopTelemetry {
-    async fn with_default_subscriber<F, Fut>(&self, action: &mut F) -> Result<String, CliError>
-    where
-        F: FnMut() -> Fut,
-        Fut: Future<Output = Result<String, CliError>>,
-    {
-        action().await
     }
 }

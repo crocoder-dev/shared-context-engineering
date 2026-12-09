@@ -87,7 +87,6 @@ pub(crate) struct ParsedFileConfigDocument {
     pub(crate) control_plane_base_url: Option<String>,
     pub(crate) agent_trace: Option<ParsedAgentTraceConfigDocument>,
     pub(crate) auth: Option<ParsedAuthConfigDocument>,
-    pub(crate) telemetry: Option<ParsedTelemetryConfigDocument>,
     pub(crate) policies: Option<ParsedPoliciesConfigDocument>,
     pub(crate) integrations: Option<ParsedIntegrationsConfigDocument>,
 }
@@ -102,11 +101,6 @@ pub(crate) struct ParsedAgentTraceConfigDocument {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 pub(crate) struct ParsedAuthConfigDocument {
     pub(crate) mode: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
-pub(crate) struct ParsedTelemetryConfigDocument {
-    pub(crate) enabled: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -197,7 +191,6 @@ pub(crate) struct FileConfig {
     pub(crate) agent_trace_repository_remote: Option<FileConfigValue<String>>,
     pub(crate) agent_trace_auto_sync: Option<FileConfigValue<bool>>,
     pub(crate) auth_mode: Option<FileConfigValue<AuthMode>>,
-    pub(crate) telemetry_enabled: Option<FileConfigValue<bool>>,
     pub(crate) bash_policy_presets: Option<FileConfigValue<Vec<String>>>,
     pub(crate) bash_policy_custom: Option<FileConfigValue<Vec<CustomBashPolicyEntry>>>,
     pub(crate) database_retry: Option<FileConfigValue<DatabaseRetryConfig>>,
@@ -365,7 +358,6 @@ pub(crate) fn parse_file_config(
     let (agent_trace_repository_id, agent_trace_repository_remote, agent_trace_auto_sync) =
         map_agent_trace_config(typed.agent_trace.as_ref(), object, path, source)?;
     let auth_mode = map_auth_config(typed.auth.as_ref(), object, path, source)?;
-    let telemetry_enabled = map_telemetry_config(typed.telemetry.as_ref(), object, path, source)?;
     let (attribution_hooks_enabled, bash_policy_presets, bash_policy_custom, database_retry) =
         map_policies_config(typed.policies.as_ref(), object, path, source)?;
     let integrations = map_integrations_config(typed.integrations.as_ref(), object, path, source)?;
@@ -383,7 +375,6 @@ pub(crate) fn parse_file_config(
         agent_trace_repository_remote,
         agent_trace_auto_sync,
         auth_mode,
-        telemetry_enabled,
         bash_policy_presets,
         bash_policy_custom,
         database_retry,
@@ -811,36 +802,6 @@ fn map_auth_config(
             })
         })
         .transpose()
-}
-
-fn map_telemetry_config(
-    typed: Option<&ParsedTelemetryConfigDocument>,
-    object: &serde_json::Map<String, Value>,
-    path: &Path,
-    source: ConfigPathSource,
-) -> Result<Option<FileConfigValue<bool>>> {
-    let Some(telemetry_value) = object.get("telemetry") else {
-        return Ok(None);
-    };
-
-    let telemetry_object = telemetry_value.as_object().with_context(|| {
-        format!(
-            "Config key 'telemetry' in '{}' must be an object.",
-            path.display()
-        )
-    })?;
-
-    validate_object_keys(
-        telemetry_object,
-        path,
-        Some("telemetry"),
-        &["enabled"],
-        "enabled",
-    )?;
-
-    Ok(typed
-        .and_then(|config| config.enabled)
-        .map(|value| FileConfigValue { value, source }))
 }
 
 fn map_integrations_config(

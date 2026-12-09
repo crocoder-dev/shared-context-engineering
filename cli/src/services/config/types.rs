@@ -125,62 +125,13 @@ impl PolicyLayer {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum TelemetryPolicyState {
-    Enabled,
-    Disabled(TelemetryDisabledReason),
-}
-
-impl TelemetryPolicyState {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Enabled => "enabled",
-            Self::Disabled(_) => "disabled",
-        }
-    }
-
-    pub(crate) fn disabled_reason(self) -> Option<TelemetryDisabledReason> {
-        match self {
-            Self::Enabled => None,
-            Self::Disabled(reason) => Some(reason),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum TelemetryDisabledReason {
-    NotEnabled,
-    UserOptOut,
-    RepositoryOptOut,
-    AuthDisabled,
-    InvalidConfig,
-}
-
-impl TelemetryDisabledReason {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::NotEnabled => "not_enabled",
-            Self::UserOptOut => "user_opt_out",
-            Self::RepositoryOptOut => "repository_opt_out",
-            Self::AuthDisabled => "auth_disabled",
-            Self::InvalidConfig => "invalid_config",
-        }
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ResolvedAccessPolicy {
     pub(crate) auth_mode: ResolvedValue<AuthMode>,
-    pub(crate) telemetry_enabled: ResolvedValue<bool>,
-    pub(crate) telemetry: TelemetryPolicyState,
     pub(crate) background_cloud_allowed: bool,
 }
 
 impl ResolvedAccessPolicy {
-    pub(crate) fn telemetry_enabled(&self) -> bool {
-        self.telemetry == TelemetryPolicyState::Enabled
-    }
-
     pub(crate) fn auth_allowed(&self) -> bool {
         self.auth_mode.value != AuthMode::Disabled
     }

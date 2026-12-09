@@ -12,9 +12,9 @@ use super::types::{
     parse_bool_value_from, AuthMode, ConfigPathSource, ConfigRequest, DatabaseRetryConfig,
     LoadedConfigPath, LogFormat, LogLevel, PolicyLayer, ReportFormat, ResolvedAccessPolicy,
     ResolvedAgentTraceStorageRuntimeConfig, ResolvedAuthRuntimeConfig, ResolvedHookRuntimeConfig,
-    ResolvedObservabilityRuntimeConfig, ResolvedOptionalValue, ResolvedValue,
-    TelemetryDisabledReason, TelemetryPolicyState, ValueSource, DEFAULT_LOG_FILE_RETENTION_LIMIT,
-    ENV_ATTRIBUTION_HOOKS_DISABLED, ENV_LOG_DIR, ENV_LOG_FORMAT, ENV_LOG_LEVEL,
+    ResolvedObservabilityRuntimeConfig, ResolvedOptionalValue, ResolvedValue, ValueSource,
+    DEFAULT_LOG_FILE_RETENTION_LIMIT, ENV_ATTRIBUTION_HOOKS_DISABLED, ENV_LOG_DIR, ENV_LOG_FORMAT,
+    ENV_LOG_LEVEL,
 };
 
 pub(crate) const DEFAULT_AGENT_TRACE_REPOSITORY_REMOTE: &str = "origin";
@@ -31,14 +31,12 @@ pub(crate) const WORKOS_CLIENT_ID_KEY: AuthConfigKeySpec = AuthConfigKeySpec {
 const CONTROL_PLANE_BASE_URL_ENV: &str = "SCE_CONTROL_PLANE_BASE_URL";
 const CONTROL_PLANE_BASE_URL_BAKED_DEFAULT: &str = "https://sce.crocoderlab.dev";
 
-pub(crate) const WARNING_TELEMETRY_ENABLED_WITH_AUTH_DISABLED: &str =
-    "telemetry.enabled is true but auth.mode resolves to disabled; SCE telemetry is disabled.";
 pub(crate) const WARNING_AUTO_SYNC_WITH_AUTH_DISABLED: &str =
     "agent_trace.auto_sync is true but auth.mode resolves to disabled; post-commit auto-sync is skipped.";
 pub(crate) const WARNING_REPOSITORY_MANDATORY_OVERRIDDEN_BY_USER_DISABLED: &str = "auth.mode is mandatory in the repository config but disabled in the user config; auth.mode resolves to disabled.";
 pub(crate) const WARNING_EXPLICIT_AUTH_MODE_OVERRIDDEN: &str = "auth.mode in the explicitly selected config is less restrictive than the global or repository config; the most restrictive auth.mode applies.";
-pub(crate) const WARNING_EXPLICIT_TELEMETRY_OVERRIDDEN: &str = "telemetry.enabled is true in the explicitly selected config but false in the global or repository config; SCE telemetry is disabled.";
-pub(crate) const WARNING_INVALID_LAYER_DISABLES_CLOUD: &str = "A discovered config file was skipped as invalid; SCE telemetry and background cloud operations are disabled.";
+pub(crate) const WARNING_INVALID_LAYER_DISABLES_CLOUD: &str =
+    "A discovered config file was skipped as invalid; background cloud operations are disabled.";
 
 pub(crate) const CONTROL_PLANE_BASE_URL_KEY: AuthConfigKeySpec = AuthConfigKeySpec {
     config_key: "control_plane_base_url",
@@ -368,7 +366,6 @@ where
         agent_trace_repository_remote: None,
         agent_trace_auto_sync: None,
         auth_mode: None,
-        telemetry_enabled: None,
         bash_policy_presets: None,
         bash_policy_custom: None,
         database_retry: None,
@@ -397,7 +394,6 @@ where
             PolicyLayer::Explicit => &mut explicit_policy_layer,
         };
         policy_layer.auth_mode = layer.auth_mode;
-        policy_layer.telemetry_enabled = layer.telemetry_enabled;
         if explicit_config_selected && loaded_path.source.is_default_discovered() {
             continue;
         }
@@ -637,14 +633,9 @@ where
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct AccessPolicyLayer {
     pub(super) auth_mode: Option<schema::FileConfigValue<AuthMode>>,
-    pub(super) telemetry_enabled: Option<schema::FileConfigValue<bool>>,
 }
 
 impl AccessPolicyLayer {
-    fn telemetry(&self) -> Option<bool> {
-        self.telemetry_enabled.as_ref().map(|value| value.value)
-    }
-
     fn auth_mode(&self) -> Option<AuthMode> {
         self.auth_mode.as_ref().map(|value| value.value)
     }
@@ -697,52 +688,9 @@ pub(super) fn resolve_access_policy(
     let auth_mode = resolve_effective_auth_mode(user, repository, explicit);
     let auth_disabled = auth_mode.value == AuthMode::Disabled;
 
-    let telemetry_enabled = resolve_telemetry_enabled(user, repository, explicit);
-
-    let telemetry = if degraded {
-        TelemetryPolicyState::Disabled(TelemetryDisabledReason::InvalidConfig)
-    } else if auth_disabled {
-        TelemetryPolicyState::Disabled(TelemetryDisabledReason::AuthDisabled)
-    } else if user.telemetry() == Some(false) || explicit.telemetry() == Some(false) {
-        TelemetryPolicyState::Disabled(TelemetryDisabledReason::UserOptOut)
-    } else if repository.telemetry() == Some(false) {
-        TelemetryPolicyState::Disabled(TelemetryDisabledReason::RepositoryOptOut)
-    } else if telemetry_enabled.value {
-        TelemetryPolicyState::Enabled
-    } else {
-        TelemetryPolicyState::Disabled(TelemetryDisabledReason::NotEnabled)
-    };
-
     ResolvedAccessPolicy {
         auth_mode,
-        telemetry_enabled,
-        telemetry,
         background_cloud_allowed: !auth_disabled && !degraded,
-    }
-}
-
-fn resolve_telemetry_enabled(
-    user: &AccessPolicyLayer,
-    repository: &AccessPolicyLayer,
-    explicit: &AccessPolicyLayer,
-) -> ResolvedValue<bool> {
-    let opt_out = [explicit, user, repository]
-        .into_iter()
-        .filter_map(|layer| layer.telemetry_enabled.as_ref())
-        .find(|value| !value.value);
-    let consent = [explicit, repository, user]
-        .into_iter()
-        .filter_map(|layer| layer.telemetry_enabled.as_ref())
-        .find(|value| value.value);
-    match opt_out.or(consent) {
-        Some(value) => ResolvedValue {
-            value: value.value,
-            source: ValueSource::ConfigFile(value.source),
-        },
-        None => ResolvedValue {
-            value: false,
-            source: ValueSource::Default,
-        },
     }
 }
 
@@ -755,11 +703,7 @@ fn build_access_policy_warnings(
     degraded: bool,
 ) -> Vec<String> {
     let auth_disabled = policy.auth_mode.value == AuthMode::Disabled;
-    let layers = [user, repository, explicit];
     let mut warnings = Vec::new();
-    if auth_disabled && layers.iter().any(|layer| layer.telemetry() == Some(true)) {
-        warnings.push(WARNING_TELEMETRY_ENABLED_WITH_AUTH_DISABLED.to_string());
-    }
     if auth_disabled && agent_trace_auto_sync {
         warnings.push(WARNING_AUTO_SYNC_WITH_AUTH_DISABLED.to_string());
     }
@@ -773,11 +717,6 @@ fn build_access_policy_warnings(
         auth_mode_restriction_rank(mode) < auth_mode_restriction_rank(policy.auth_mode.value)
     }) {
         warnings.push(WARNING_EXPLICIT_AUTH_MODE_OVERRIDDEN.to_string());
-    }
-    if explicit.telemetry() == Some(true)
-        && (user.telemetry() == Some(false) || repository.telemetry() == Some(false))
-    {
-        warnings.push(WARNING_EXPLICIT_TELEMETRY_OVERRIDDEN.to_string());
     }
     if degraded {
         warnings.push(WARNING_INVALID_LAYER_DISABLES_CLOUD.to_string());
@@ -1302,28 +1241,10 @@ mod tests {
         );
     }
 
-    fn access_layer(
-        auth_mode: Option<AuthMode>,
-        telemetry_enabled: Option<bool>,
-        source: ConfigPathSource,
-    ) -> AccessPolicyLayer {
+    fn access_layer(auth_mode: Option<AuthMode>, source: ConfigPathSource) -> AccessPolicyLayer {
         AccessPolicyLayer {
             auth_mode: auth_mode.map(|value| schema::FileConfigValue { value, source }),
-            telemetry_enabled: telemetry_enabled
-                .map(|value| schema::FileConfigValue { value, source }),
         }
-    }
-
-    fn telemetry_layers(
-        user: Option<bool>,
-        repository: Option<bool>,
-        explicit: Option<bool>,
-    ) -> [AccessPolicyLayer; 3] {
-        [
-            access_layer(None, user, ConfigPathSource::DefaultDiscoveredGlobal),
-            access_layer(None, repository, ConfigPathSource::DefaultDiscoveredLocal),
-            access_layer(None, explicit, ConfigPathSource::Flag),
-        ]
     }
 
     fn repository_config_exists(path: &Path) -> bool {
@@ -1331,116 +1252,67 @@ mod tests {
     }
 
     #[test]
-    fn repository_telemetry_true_alone_enables_telemetry() {
-        let [user, repository, explicit] = telemetry_layers(None, Some(true), None);
-
-        let policy = resolve_access_policy(&user, &repository, &explicit, false);
-
-        assert_eq!(policy.telemetry, TelemetryPolicyState::Enabled);
-        assert_eq!(
-            policy.telemetry_enabled,
-            ResolvedValue {
-                value: true,
-                source: ValueSource::ConfigFile(ConfigPathSource::DefaultDiscoveredLocal),
-            }
-        );
-        assert!(
-            build_access_policy_warnings(&user, &repository, &explicit, &policy, false, false)
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn any_telemetry_false_disables_telemetry_with_layer_reason() {
-        let cases = [
-            (
-                telemetry_layers(Some(false), Some(true), None),
-                TelemetryDisabledReason::UserOptOut,
-                ConfigPathSource::DefaultDiscoveredGlobal,
-            ),
-            (
-                telemetry_layers(None, Some(true), Some(false)),
-                TelemetryDisabledReason::UserOptOut,
-                ConfigPathSource::Flag,
-            ),
-            (
-                telemetry_layers(Some(true), Some(false), None),
-                TelemetryDisabledReason::RepositoryOptOut,
-                ConfigPathSource::DefaultDiscoveredLocal,
-            ),
-        ];
-
-        for ([user, repository, explicit], reason, source) in cases {
-            let policy = resolve_access_policy(&user, &repository, &explicit, false);
-
-            assert_eq!(policy.telemetry, TelemetryPolicyState::Disabled(reason));
-            assert_eq!(
-                policy.telemetry_enabled,
-                ResolvedValue {
-                    value: false,
-                    source: ValueSource::ConfigFile(source),
-                }
-            );
-        }
-    }
-
-    #[test]
-    fn telemetry_without_any_value_is_not_enabled() {
-        let [user, repository, explicit] = telemetry_layers(None, None, None);
-
-        let policy = resolve_access_policy(&user, &repository, &explicit, false);
-
-        assert_eq!(
-            policy.telemetry,
-            TelemetryPolicyState::Disabled(TelemetryDisabledReason::NotEnabled)
-        );
-        assert_eq!(policy.telemetry_enabled.source, ValueSource::Default);
-    }
-
-    #[test]
-    fn auth_disabled_and_degraded_config_still_disable_repository_consent() {
+    fn auth_disabled_and_degraded_config_disable_background_cloud_operations() {
         let user = access_layer(
             Some(AuthMode::Disabled),
-            None,
             ConfigPathSource::DefaultDiscoveredGlobal,
         );
-        let repository = access_layer(None, Some(true), ConfigPathSource::DefaultDiscoveredLocal);
+        let repository = AccessPolicyLayer::default();
         let explicit = AccessPolicyLayer::default();
 
         let policy = resolve_access_policy(&user, &repository, &explicit, false);
+        assert!(!policy.background_cloud_allowed);
+        assert!(!policy.auto_sync_allowed(true));
         assert_eq!(
-            policy.telemetry,
-            TelemetryPolicyState::Disabled(TelemetryDisabledReason::AuthDisabled)
-        );
-        assert_eq!(
-            build_access_policy_warnings(&user, &repository, &explicit, &policy, false, false),
-            vec![WARNING_TELEMETRY_ENABLED_WITH_AUTH_DISABLED.to_string()]
+            build_access_policy_warnings(&user, &repository, &explicit, &policy, true, false),
+            vec![WARNING_AUTO_SYNC_WITH_AUTH_DISABLED.to_string()]
         );
 
         let policy =
             resolve_access_policy(&AccessPolicyLayer::default(), &repository, &explicit, true);
+        assert!(!policy.background_cloud_allowed);
         assert_eq!(
-            policy.telemetry,
-            TelemetryPolicyState::Disabled(TelemetryDisabledReason::InvalidConfig)
+            build_access_policy_warnings(
+                &AccessPolicyLayer::default(),
+                &repository,
+                &explicit,
+                &policy,
+                false,
+                true
+            ),
+            vec![WARNING_INVALID_LAYER_DISABLES_CLOUD.to_string()]
         );
     }
 
     #[test]
-    fn repository_config_telemetry_true_resolves_enabled_runtime_policy() {
-        let runtime = resolve_runtime_config_with(
-            &empty_request(),
-            Path::new("/tmp/repo"),
-            |_| None,
-            |_| Ok(r#"{"telemetry":{"enabled":true}}"#.to_string()),
-            repository_config_exists,
-            || Ok(PathBuf::from("/tmp/missing-global-sce-config.json")),
-        )
-        .unwrap();
+    fn legacy_telemetry_block_is_accepted_and_ignored() {
+        for raw in [
+            r#"{"telemetry":{"enabled":true}}"#,
+            r#"{"telemetry":{"enabled":false}}"#,
+            r#"{"telemetry":{"enabled":true,"endpoint":"https://collector.example.test"}}"#,
+        ] {
+            let runtime = resolve_runtime_config_with(
+                &empty_request(),
+                Path::new("/tmp/repo"),
+                |_| None,
+                |_| Ok(raw.to_string()),
+                repository_config_exists,
+                || Ok(PathBuf::from("/tmp/missing-global-sce-config.json")),
+            )
+            .unwrap();
 
-        assert_eq!(
-            runtime.access_policy.telemetry,
-            TelemetryPolicyState::Enabled
-        );
-        assert!(runtime.validation_warnings.is_empty());
+            assert_eq!(
+                runtime.access_policy,
+                resolve_access_policy(
+                    &AccessPolicyLayer::default(),
+                    &AccessPolicyLayer::default(),
+                    &AccessPolicyLayer::default(),
+                    false
+                ),
+                "{raw}"
+            );
+            assert!(runtime.validation_errors.is_empty(), "{raw}");
+            assert!(runtime.validation_warnings.is_empty(), "{raw}");
+        }
     }
 }

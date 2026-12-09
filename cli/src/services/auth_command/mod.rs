@@ -15,50 +15,12 @@ use crate::services::config::{self, AuthMode, ResolvedAccessPolicy, ResolvedAuth
 use crate::services::db::encryption_key::CredentialAccess;
 use crate::services::error::{AuthStorageFailure, CliError, UserError};
 use crate::services::output_format::OutputFormat;
-use crate::services::repository_identity::resolve::repository_id_for;
 use crate::services::style::{label, prompt_label, prompt_value, value};
-use crate::services::telemetry_credential_storage;
 use crate::services::token_storage::{self, StoredTokens, TokenStorageError};
 
 pub const NAME: &str = "auth";
 
 pub type AuthFormat = OutputFormat;
-
-const TELEMETRY_PROVISIONING_WARNING: &str =
-    "Telemetry credential provisioning was unavailable. Retry with `sce auth login`.";
-const TELEMETRY_PROVISIONING_SUCCESS: &str = "Telemetry credential provisioned.";
-const TELEMETRY_PROVISIONING_DISABLED: &str = "Telemetry credential provisioning is disabled by SCE config. Set `telemetry.enabled: true` in the global SCE config to enable it.";
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum TelemetryProvisioningResult {
-    Issued,
-    Unavailable,
-    Disabled,
-}
-
-impl TelemetryProvisioningResult {
-    fn status(self) -> &'static str {
-        match self {
-            Self::Issued => "issued",
-            Self::Unavailable => "unavailable",
-            Self::Disabled => "disabled",
-        }
-    }
-
-    fn message(self) -> &'static str {
-        match self {
-            Self::Issued => TELEMETRY_PROVISIONING_SUCCESS,
-            Self::Unavailable => TELEMETRY_PROVISIONING_WARNING,
-            Self::Disabled => TELEMETRY_PROVISIONING_DISABLED,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct LoginReport {
-    pub(crate) rendered: String,
-    pub(crate) telemetry: TelemetryProvisioningResult,
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AuthSubcommand {
@@ -109,29 +71,18 @@ fn ensure_auth_allowed(policy: &ResolvedAccessPolicy) -> Result<(), CliError> {
 
 pub async fn run_login(format: AuthFormat) -> Result<String, CliError> {
     let working_dir = current_auth_working_dir()?;
-    run_login_in(&working_dir, format)
-        .await
-        .map(|report| report.rendered)
+    run_login_in(&working_dir, format).await
 }
 
 pub(crate) async fn run_login_in(
     working_dir: &Path,
     format: AuthFormat,
-) -> Result<LoginReport, CliError> {
+) -> Result<String, CliError> {
     let client = reqwest::Client::new();
     let auth_config = resolve_auth_config_in(working_dir)?;
     let client_id = auth_config.workos_client_id.value.unwrap_or_default();
-    let control_plane = AuthenticatedControlPlaneClient::new(
-        client.clone(),
-        auth_config.control_plane_base_url.value.unwrap_or_default(),
-        auth::WORKOS_DEFAULT_BASE_URL,
-        client_id.clone(),
-        CredentialAccess::Interactive,
-    );
-    let telemetry_enabled = auth_config.access_policy.telemetry_enabled();
 
     let client = &client;
-    let control_plane = &control_plane;
     let client_id = client_id.as_str();
     run_login_with(
         format,
@@ -140,91 +91,41 @@ pub(crate) async fn run_login_in(
         |stored_tokens| async move {
             maybe_renew_stored_credentials(client, client_id, stored_tokens).await
         },
-        || async move { provision_telemetry_credential(control_plane, working_dir).await },
         |format| async move {
             match format {
-                AuthFormat::Text => {
-                    run_text_login(
-                        client,
-                        client_id,
-                        control_plane,
-                        working_dir,
-                        telemetry_enabled,
-                    )
-                    .await
-                }
-                AuthFormat::Json => {
-                    run_login_json(
-                        client,
-                        client_id,
-                        format,
-                        control_plane,
-                        working_dir,
-                        telemetry_enabled,
-                    )
-                    .await
-                }
+                AuthFormat::Text => run_text_login(client, client_id).await,
+                AuthFormat::Json => run_login_json(client, client_id, format).await,
             }
         },
     )
     .await
 }
 
-async fn run_login_with<T, TF, R, P, D, RF, PF, DF>(
+async fn run_login_with<T, TF, R, D, RF, DF>(
     format: AuthFormat,
     policy: &ResolvedAccessPolicy,
     load_tokens: T,
     renew: R,
-    provision: P,
     device_login: D,
-) -> Result<LoginReport, CliError>
+) -> Result<String, CliError>
 where
     T: FnOnce() -> TF,
     TF: Future<Output = Result<Option<StoredTokens>, TokenStorageError>>,
     R: FnOnce(StoredTokens) -> RF,
     RF: Future<Output = Result<Option<StoredTokens>, CliError>>,
-    P: FnOnce() -> PF,
-    PF: Future<Output = TelemetryProvisioningResult>,
     D: FnOnce(AuthFormat) -> DF,
-    DF: Future<Output = Result<LoginReport, CliError>>,
+    DF: Future<Output = Result<String, CliError>>,
 {
     ensure_auth_allowed(policy)?;
     let stored_tokens = load_tokens().await.map_err(login_storage_error)?;
-    let telemetry_enabled = policy.telemetry_enabled();
-    run_login_with_stored_credentials(
-        format,
-        stored_tokens,
-        renew,
-        || provision_if_enabled(telemetry_enabled, provision),
-        device_login,
-    )
-    .await
+    run_login_with_stored_credentials(format, stored_tokens, renew, device_login).await
 }
 
 pub async fn run_logout(format: AuthFormat) -> Result<String, CliError> {
-    run_logout_with(
-        format,
-        token_storage::delete_tokens(),
-        telemetry_credential_storage::delete_telemetry_credential(),
-    )
-    .await
-}
-
-async fn run_logout_with<W, T>(
-    format: AuthFormat,
-    delete_workos: W,
-    delete_telemetry: T,
-) -> Result<String, CliError>
-where
-    W: Future<Output = Result<bool, TokenStorageError>>,
-    T: Future<Output = Result<bool, TokenStorageError>>,
-{
-    let workos_result = delete_workos.await;
-    let telemetry_result = delete_telemetry.await;
-    let workos_deleted = workos_result.map_err(auth_storage_error)?;
-    let telemetry_deleted = telemetry_result.map_err(auth_storage_error)?;
-    render_logout_result(workos_deleted || telemetry_deleted, format)
-        .map_err(unexpected_auth_command_error)
+    let deleted = token_storage::delete_tokens()
+        .await
+        .map_err(auth_storage_error)?;
+    render_logout_result(deleted, format).map_err(unexpected_auth_command_error)
 }
 
 pub async fn run_whoami(format: AuthFormat) -> Result<String, CliError> {
@@ -297,31 +198,22 @@ async fn maybe_renew_stored_credentials(
     }
 }
 
-async fn run_login_with_stored_credentials<R, P, D, RF, PF, DF>(
+async fn run_login_with_stored_credentials<R, D, RF, DF>(
     format: AuthFormat,
     stored_tokens: Option<StoredTokens>,
     renew: R,
-    provision: P,
     device_login: D,
-) -> Result<LoginReport, CliError>
+) -> Result<String, CliError>
 where
     R: FnOnce(StoredTokens) -> RF,
     RF: Future<Output = Result<Option<StoredTokens>, CliError>>,
-    P: FnOnce() -> PF,
-    PF: Future<Output = TelemetryProvisioningResult>,
     D: FnOnce(AuthFormat) -> DF,
-    DF: Future<Output = Result<LoginReport, CliError>>,
+    DF: Future<Output = Result<String, CliError>>,
 {
     if let Some(stored_tokens) = stored_tokens {
         if let Some(renewed_tokens) = renew(stored_tokens).await? {
-            let telemetry = provision().await;
-            let rendered =
-                render_login_refresh_result_with_telemetry(&renewed_tokens, format, telemetry)
-                    .map_err(unexpected_auth_command_error)?;
-            return Ok(LoginReport {
-                rendered,
-                telemetry,
-            });
+            return render_login_refresh_result(&renewed_tokens, format)
+                .map_err(unexpected_auth_command_error);
         }
     }
 
@@ -329,83 +221,12 @@ where
 }
 
 async fn save_new_session_tokens(token: &auth::TokenResponse) -> Result<StoredTokens, CliError> {
-    replace_session_with(
-        telemetry_credential_storage::delete_telemetry_credential(),
-        || token_storage::save_tokens(token, CredentialAccess::Interactive),
-    )
-    .await
+    token_storage::save_tokens(token, CredentialAccess::Interactive)
+        .await
+        .map_err(login_storage_error)
 }
 
-async fn replace_session_with<D, S, SF>(
-    invalidate_telemetry: D,
-    save_session: S,
-) -> Result<StoredTokens, CliError>
-where
-    D: Future<Output = Result<bool, TokenStorageError>>,
-    S: FnOnce() -> SF,
-    SF: Future<Output = Result<StoredTokens, TokenStorageError>>,
-{
-    invalidate_telemetry.await.map_err(login_storage_error)?;
-    save_session().await.map_err(login_storage_error)
-}
-
-async fn provision_if_enabled<P, PF>(
-    telemetry_enabled: bool,
-    provision: P,
-) -> TelemetryProvisioningResult
-where
-    P: FnOnce() -> PF,
-    PF: Future<Output = TelemetryProvisioningResult>,
-{
-    if !telemetry_enabled {
-        return TelemetryProvisioningResult::Disabled;
-    }
-    provision().await
-}
-
-async fn provision_telemetry_credential(
-    client: &AuthenticatedControlPlaneClient,
-    working_dir: &Path,
-) -> TelemetryProvisioningResult {
-    if client.issue_and_save_telemetry_credential().await.is_err() {
-        return TelemetryProvisioningResult::Unavailable;
-    }
-    enroll_repository_if_unbound(working_dir).await;
-    TelemetryProvisioningResult::Issued
-}
-
-async fn enroll_repository_if_unbound(working_dir: &Path) {
-    enroll_repository_if_unbound_with(working_dir, repository_id_for, |repository_id| {
-        telemetry_credential_storage::bind_repository_telemetry(
-            repository_id,
-            telemetry_credential_storage::RepositoryBindingMode::EnrollIfUnbound,
-        )
-    })
-    .await;
-}
-
-async fn enroll_repository_if_unbound_with<I, B, BF>(
-    working_dir: &Path,
-    repository_id_for: I,
-    bind: B,
-) where
-    I: FnOnce(&Path) -> Option<String>,
-    B: FnOnce(String) -> BF,
-    BF: Future<Output = Result<bool, TokenStorageError>>,
-{
-    let Some(repository_id) = repository_id_for(working_dir) else {
-        return;
-    };
-    let _ = bind(repository_id).await;
-}
-
-async fn run_text_login(
-    client: &reqwest::Client,
-    client_id: &str,
-    control_plane: &AuthenticatedControlPlaneClient,
-    working_dir: &Path,
-    telemetry_enabled: bool,
-) -> Result<LoginReport, CliError> {
+async fn run_text_login(client: &reqwest::Client, client_id: &str) -> Result<String, CliError> {
     let authorization =
         auth::request_device_authorization(client, auth::WORKOS_DEFAULT_BASE_URL, client_id)
             .await
@@ -424,33 +245,21 @@ async fn run_text_login(
 
     let stored_tokens = save_new_session_tokens(&token).await?;
 
-    let telemetry = provision_if_enabled(telemetry_enabled, || {
-        provision_telemetry_credential(control_plane, working_dir)
-    })
-    .await;
-    let rendered = render_login_result_with_telemetry(
+    render_login_result(
         &DeviceAuthFlowResult {
             authorization,
             stored_tokens,
         },
         AuthFormat::Text,
-        telemetry,
     )
-    .map_err(unexpected_auth_command_error)?;
-    Ok(LoginReport {
-        rendered,
-        telemetry,
-    })
+    .map_err(unexpected_auth_command_error)
 }
 
 async fn run_login_json(
     client: &reqwest::Client,
     client_id: &str,
     format: AuthFormat,
-    control_plane: &AuthenticatedControlPlaneClient,
-    working_dir: &Path,
-    telemetry_enabled: bool,
-) -> Result<LoginReport, CliError> {
+) -> Result<String, CliError> {
     let authorization =
         auth::request_device_authorization(client, auth::WORKOS_DEFAULT_BASE_URL, client_id)
             .await
@@ -467,23 +276,14 @@ async fn run_login_json(
 
     let stored_tokens = save_new_session_tokens(&token).await?;
 
-    let telemetry = provision_if_enabled(telemetry_enabled, || {
-        provision_telemetry_credential(control_plane, working_dir)
-    })
-    .await;
-    let rendered = render_login_result_with_telemetry(
+    render_login_result(
         &DeviceAuthFlowResult {
             authorization,
             stored_tokens,
         },
         format,
-        telemetry,
     )
-    .map_err(unexpected_auth_command_error)?;
-    Ok(LoginReport {
-        rendered,
-        telemetry,
-    })
+    .map_err(unexpected_auth_command_error)
 }
 
 fn write_login_prompt(authorization: &auth::DeviceAuthorizationResponse) -> Result<()> {
@@ -523,18 +323,14 @@ fn map_login_error(error: AuthError) -> CliError {
     CliError::user_with_source(user_error, error)
 }
 
-pub(crate) fn render_login_result_with_telemetry(
-    result: &DeviceAuthFlowResult,
-    format: AuthFormat,
-    telemetry: TelemetryProvisioningResult,
-) -> Result<String> {
+fn render_login_result(result: &DeviceAuthFlowResult, format: AuthFormat) -> Result<String> {
     let expires_at_unix_seconds = result
         .stored_tokens
         .stored_at_unix_seconds
         .saturating_add(result.stored_tokens.expires_in);
 
     match format {
-        AuthFormat::Text => Ok(render_login_text(telemetry)),
+        AuthFormat::Text => Ok(render_login_text()),
         AuthFormat::Json => serde_json::to_string_pretty(&json!({
             "status": "ok",
             "command": NAME,
@@ -548,23 +344,18 @@ pub(crate) fn render_login_result_with_telemetry(
             "stored_at_unix_seconds": result.stored_tokens.stored_at_unix_seconds,
             "expires_in_seconds": result.stored_tokens.expires_in,
             "expires_at_unix_seconds": expires_at_unix_seconds,
-            "telemetry_provisioning": telemetry_json(telemetry),
         }))
         .context("failed to serialize auth login report to JSON. Try: rerun 'sce auth login --format json'."),
     }
 }
 
-pub(crate) fn render_login_refresh_result_with_telemetry(
-    tokens: &StoredTokens,
-    format: AuthFormat,
-    telemetry: TelemetryProvisioningResult,
-) -> Result<String> {
+fn render_login_refresh_result(tokens: &StoredTokens, format: AuthFormat) -> Result<String> {
     let expires_at_unix_seconds = tokens
         .stored_at_unix_seconds
         .saturating_add(tokens.expires_in);
 
     match format {
-        AuthFormat::Text => Ok(render_login_text(telemetry)),
+        AuthFormat::Text => Ok(render_login_text()),
         AuthFormat::Json => serde_json::to_string_pretty(&json!({
             "status": "ok",
             "command": NAME,
@@ -576,40 +367,17 @@ pub(crate) fn render_login_refresh_result_with_telemetry(
             "stored_at_unix_seconds": tokens.stored_at_unix_seconds,
             "expires_in_seconds": tokens.expires_in,
             "expires_at_unix_seconds": expires_at_unix_seconds,
-            "telemetry_provisioning": telemetry_json(telemetry),
         }))
         .context("failed to serialize auth login renewal report to JSON. Try: rerun 'sce auth login --format json'."),
     }
 }
 
-fn render_login_text(telemetry: TelemetryProvisioningResult) -> String {
-    render_login_text_with_color_policy(telemetry, crate::services::style::supports_color())
+fn render_login_text() -> String {
+    render_login_text_with_color_policy(crate::services::style::supports_color())
 }
 
-fn render_login_text_with_color_policy(
-    telemetry: TelemetryProvisioningResult,
-    color_enabled: bool,
-) -> String {
-    let headline = crate::services::style::success_with_color_policy(
-        "✓ Authentication succeeded.",
-        color_enabled,
-    );
-    match telemetry {
-        TelemetryProvisioningResult::Issued => headline,
-        TelemetryProvisioningResult::Unavailable => {
-            format!("{}\nWarning: {}", headline, telemetry.message())
-        }
-        TelemetryProvisioningResult::Disabled => {
-            format!("{}\nNote: {}", headline, telemetry.message())
-        }
-    }
-}
-
-fn telemetry_json(telemetry: TelemetryProvisioningResult) -> serde_json::Value {
-    json!({
-        "status": telemetry.status(),
-        "message": telemetry.message(),
-    })
+fn render_login_text_with_color_policy(color_enabled: bool) -> String {
+    crate::services::style::success_with_color_policy("✓ Authentication succeeded.", color_enabled)
 }
 
 fn render_logout_result(deleted: bool, format: AuthFormat) -> Result<String> {
@@ -754,48 +522,20 @@ fn unexpected_auth_command_error(error: anyhow::Error) -> CliError {
 mod tests {
     use super::*;
 
-    fn storage_failure() -> TokenStorageError {
-        TokenStorageError::Database("failed".to_string())
-    }
-
-    #[tokio::test]
-    async fn new_session_invalidates_previous_telemetry_credential_before_saving() {
-        let order = std::sync::Mutex::new(Vec::new());
-        let saved = replace_session_with(
-            async {
-                order.lock().unwrap().push("invalidate");
-                Ok(true)
-            },
-            || async {
-                order.lock().unwrap().push("save");
-                Ok(stored_tokens())
-            },
-        )
-        .await
-        .expect("replacement should succeed");
-        assert_eq!(saved, stored_tokens());
-        assert_eq!(*order.lock().unwrap(), ["invalidate", "save"]);
-
-        let save_called = std::sync::atomic::AtomicBool::new(false);
-        let failed = replace_session_with(async { Err(storage_failure()) }, || async {
-            save_called.store(true, std::sync::atomic::Ordering::SeqCst);
-            Ok(stored_tokens())
-        })
-        .await;
-        assert!(!save_called.load(std::sync::atomic::Ordering::SeqCst));
-        assert_login_storage_guidance(
-            &failed.expect_err("invalidation failure fails login"),
-            AuthStorageFailure::Database,
-        );
-
-        let failed = replace_session_with(async { Ok(true) }, || async {
-            Err(TokenStorageError::CredentialAccessUnavailable)
-        })
-        .await;
-        assert_login_storage_guidance(
-            &failed.expect_err("save failure fails login"),
-            AuthStorageFailure::CredentialAccess,
-        );
+    #[test]
+    fn login_storage_errors_carry_login_specific_guidance() {
+        for (error, failure) in [
+            (
+                TokenStorageError::Database("failed".to_string()),
+                AuthStorageFailure::Database,
+            ),
+            (
+                TokenStorageError::CredentialAccessUnavailable,
+                AuthStorageFailure::CredentialAccess,
+            ),
+        ] {
+            assert_login_storage_guidance(&login_storage_error(error), failure);
+        }
     }
 
     fn assert_login_storage_guidance(error: &CliError, failure: AuthStorageFailure) {
@@ -850,72 +590,54 @@ mod tests {
         device_auth_result().stored_tokens
     }
 
-    fn device_login_report() -> LoginReport {
-        LoginReport {
-            rendered: "device-login-complete".to_string(),
-            telemetry: TelemetryProvisioningResult::Issued,
-        }
-    }
-
     #[tokio::test]
     async fn missing_stored_credentials_use_device_login_result() {
         let output = run_login_with_stored_credentials(
             AuthFormat::Text,
             None,
             |_stored| async { unreachable!("there are no stored credentials") },
-            || async { unreachable!("device login owns provisioning") },
-            |_format| async { Ok(device_login_report()) },
+            |_format| async { Ok("device-login-complete".to_string()) },
         )
         .await
         .expect("device login should succeed");
 
-        assert_eq!(output, device_login_report());
+        assert_eq!(output, "device-login-complete");
     }
 
-    #[test]
-    fn login_text_reports_telemetry_provisioning_success() {
-        let output =
-            render_login_text_with_color_policy(TelemetryProvisioningResult::Issued, false);
-
-        assert_eq!(output, "✓ Authentication succeeded.");
-        assert!(!output.contains(TELEMETRY_PROVISIONING_WARNING));
-    }
-
-    #[test]
-    fn login_text_reports_secret_free_telemetry_warning() {
-        let output = render_login_result_with_telemetry(
-            &device_auth_result(),
-            AuthFormat::Text,
-            TelemetryProvisioningResult::Unavailable,
+    #[tokio::test]
+    async fn renewed_stored_credentials_skip_device_login() {
+        let output = run_login_with_stored_credentials(
+            AuthFormat::Json,
+            Some(stored_tokens()),
+            |stored| async move { Ok(Some(stored)) },
+            |_format| async { unreachable!("renewed credentials skip device login") },
         )
-        .expect("text login output should render");
+        .await
+        .expect("renewal should succeed");
 
-        assert!(output.contains("Authentication succeeded."));
-        assert!(output.contains(TELEMETRY_PROVISIONING_WARNING));
+        let report: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(report["renewed"], json!(true));
         assert!(!output.contains("workos-access"));
         assert!(!output.contains("workos-refresh"));
     }
 
     #[test]
-    fn login_json_reports_telemetry_provisioning_status_and_message() {
-        let issued = render_login_result_with_telemetry(
-            &device_auth_result(),
-            AuthFormat::Json,
-            TelemetryProvisioningResult::Issued,
-        )
-        .expect("issued JSON login output should render");
-        let unavailable = render_login_refresh_result_with_telemetry(
-            &stored_tokens(),
-            AuthFormat::Json,
-            TelemetryProvisioningResult::Unavailable,
-        )
-        .expect("unavailable JSON login output should render");
+    fn login_reports_workos_authentication_only() {
+        assert_eq!(
+            render_login_text_with_color_policy(false),
+            "✓ Authentication succeeded."
+        );
 
-        assert!(issued.contains("\"status\": \"issued\""));
-        assert!(issued.contains(TELEMETRY_PROVISIONING_SUCCESS));
-        assert!(unavailable.contains("\"status\": \"unavailable\""));
-        assert!(unavailable.contains(TELEMETRY_PROVISIONING_WARNING));
-        assert!(!unavailable.contains("workos-access"));
-        assert!(!unavailable.contains("workos-refresh"));
+        let device = render_login_result(&device_auth_result(), AuthFormat::Json)
+            .expect("device JSON login output should render");
+        let renewed = render_login_refresh_result(&stored_tokens(), AuthFormat::Json)
+            .expect("renewed JSON login output should render");
+        for output in [device, renewed] {
+            let report: serde_json::Value = serde_json::from_str(&output).unwrap();
+            assert_eq!(report["authenticated"], json!(true));
+            assert!(report.get("telemetry_provisioning").is_none());
+            assert!(!output.contains("workos-access"));
+            assert!(!output.contains("workos-refresh"));
+        }
     }
 }

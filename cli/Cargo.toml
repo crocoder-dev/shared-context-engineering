@@ -27,7 +27,6 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
-base64 = "=0.22.1"
 chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
 # Turso's default `fts` feature (Tantivy) is unused; `mimalloc` stays because Turso installs it as the global allocator.
@@ -49,16 +48,8 @@ sha2 = "0.11"
 tokio = { version = "1", default-features = false, features = ["rt", "io-util", "sync", "time", "macros", "rt-multi-thread", "process", "fs"] }
 toml = "0.9"
 tracing = "0.1"
-
 uuid = { version = "1", features = ["v4", "v7"] }
 murmur3 = "0.5.2"
-opentelemetry-otlp = { version = "=0.33.1", default-features = false, features = ["http-proto", "trace", "logs"] }
-opentelemetry-http = "=0.33.1"
-tracing-opentelemetry = "=0.34.0"
-tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
-opentelemetry = { version = "=0.33.1", default-features = false, features = ["trace", "logs"] }
-async-trait = "0.1"
-opentelemetry_sdk = { version = "=0.33.1", default-features = false, features = ["trace", "logs"] }
 markdown = "1"
 
 [target.'cfg(unix)'.dependencies]

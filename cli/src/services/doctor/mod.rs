@@ -6,12 +6,11 @@ use anyhow::{Context, Result};
 
 use crate::app::{ContextWithRepoRoot, HasRepoRoot};
 use crate::services::codex_hook_policy;
-use crate::services::config::{ResolvedAccessPolicy, TelemetryPolicyState};
+use crate::services::config::ResolvedAccessPolicy;
 use crate::services::default_paths::{resolve_sce_default_locations, resolve_state_data_root};
 use crate::services::lifecycle::{
     lifecycle_providers, FixOutcome, HealthProblem, LifecycleProvider,
 };
-use crate::services::managed_telemetry::ManagedTelemetryHealth;
 use crate::services::mutation_trace::runtime::{
     inspect_reconciliation_recommendation, run_explicit_reconciliation, ReconciliationCounts,
     ReconciliationFix, ReconciliationRecommendation,
@@ -22,7 +21,6 @@ use crate::services::setup;
 mod access;
 mod fixes;
 mod inspect;
-mod managed_telemetry;
 mod render;
 pub(crate) mod types;
 
@@ -61,13 +59,11 @@ struct DoctorDependencies<'a, G, S, C, P> {
     resolve_state_root: &'a S,
     resolve_global_config_path: &'a C,
     probe_codex_hook_policy: &'a P,
-    managed_telemetry: ManagedTelemetryHealth,
     access: DoctorAccess,
 }
 
 struct DoctorExecution {
     report: HookDoctorReport,
-    managed_telemetry: ManagedTelemetryHealth,
     access: DoctorAccess,
     fix_results: Vec<DoctorFixResultRecord>,
     ref_reconciliation: Option<ReconciliationRecommendation>,
@@ -130,10 +126,6 @@ async fn execute_doctor_with_context(
                 Ok(resolve_sce_default_locations()?.global_config_file())
             },
             probe_codex_hook_policy: &codex_hook_policy::probe_default,
-            managed_telemetry: crate::services::managed_telemetry::inspect_health(
-                access.telemetry == TelemetryPolicyState::Enabled,
-            )
-            .await,
             access,
         },
         mutation_scope_seam,
@@ -169,7 +161,6 @@ async fn execute_doctor_with_lifecycle_providers(
     recommendation_seam: &impl Fn(&Path) -> Option<ReconciliationRecommendation>,
 ) -> DoctorExecution {
     let policy_readiness = (dependencies.probe_codex_hook_policy)();
-    let managed_telemetry = dependencies.managed_telemetry;
     let access = dependencies.access.clone();
 
     let providers = lifecycle_providers(true);
@@ -178,7 +169,6 @@ async fn execute_doctor_with_lifecycle_providers(
         .iter()
         .map(|entry| DoctorProblem::from(entry.problem.clone()))
         .chain(access.login_problem())
-        .chain(managed_telemetry::problem(managed_telemetry))
         .collect::<Vec<_>>();
     let initial_report = build_report_with_lifecycle_problems(
         request.mode,
@@ -192,7 +182,6 @@ async fn execute_doctor_with_lifecycle_providers(
     if request.mode != DoctorMode::Fix {
         return DoctorExecution {
             report: initial_report,
-            managed_telemetry,
             access,
             fix_results: Vec::new(),
             ref_reconciliation: recommendation_seam(repository_root),
@@ -212,7 +201,6 @@ async fn execute_doctor_with_lifecycle_providers(
         .into_iter()
         .map(|entry| DoctorProblem::from(entry.problem))
         .chain(access.login_problem())
-        .chain(managed_telemetry::problem(managed_telemetry))
         .collect::<Vec<_>>();
     let final_report = build_report_with_lifecycle_problems(
         request.mode,
@@ -236,7 +224,6 @@ async fn execute_doctor_with_lifecycle_providers(
 
     DoctorExecution {
         report: final_report,
-        managed_telemetry,
         access,
         fix_results,
         ref_reconciliation: None,

@@ -178,16 +178,8 @@ local sceConfigSchema = new JsonSchema {
       }
     }
     ["telemetry"] = new JsonSchema {
-      type = "object"
-      description = "Consent for SCE CLI operational telemetry. A repository layer can opt out but cannot enable telemetry without user-layer consent."
-      additionalProperties = false
-      properties {
-        ["enabled"] = new JsonSchema {
-          type = "boolean"
-          description = "Enable export of SCE CLI operational logs and traces to the pinned managed OTLP collector. Independent of Agent Trace collection and sync."
-          default = false
-        }
-      }
+      description = "Legacy key retained for compatibility. SCE ignores its value."
+      deprecated = true
     }
     ["policies"] = new JsonSchema {
       type = "object"

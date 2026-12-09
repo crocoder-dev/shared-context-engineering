@@ -142,17 +142,6 @@ pub(crate) enum CredentialStorePlatform {
     Other,
 }
 
-impl CredentialStorePlatform {
-    pub(crate) const fn store_name(self) -> &'static str {
-        match self {
-            Self::Macos => "macOS Keychain",
-            Self::Linux => "the system keyring (Secret Service)",
-            Self::Windows => "Windows Credential Manager",
-            Self::Other => "the OS credential store",
-        }
-    }
-}
-
 pub(crate) const CURRENT_CREDENTIAL_STORE_PLATFORM: CredentialStorePlatform =
     if cfg!(target_os = "macos") {
         CredentialStorePlatform::Macos
@@ -183,7 +172,7 @@ To fix:
   2. When macOS asks for permission to access the SCE Keychain item,
      choose \"Always Allow\".
   3. Retry the original command, or run `sce doctor` to verify
-     telemetry access.
+     authentication storage access.
 
 If no prompt appears, verify that your login Keychain is unlocked
 and retry using the same installed SCE executable.";

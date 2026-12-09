@@ -6,23 +6,10 @@ use std::time::Duration;
 use crate::services;
 use services::app_support::{self, RunOutcome};
 use services::error::CliError;
-use services::managed_telemetry::trace_export::ManagedSpanKind;
-use services::managed_telemetry::RuntimeTelemetry;
-use services::observability::traits::{
-    Logger as LoggerTrait, NoopTelemetry, Telemetry as TelemetryTrait,
-};
+use services::observability::traits::Logger as LoggerTrait;
 
 const MIN_WORKER_THREADS: usize = 2;
 const RUNTIME_SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
-const REPEATED_COMMAND_DISPATCH_ERROR: &str =
-    "Command lifecycle telemetry attempted to execute command dispatch more than once";
-const CLAUDE_ONLY_HOOK_SUBCOMMANDS: [&str; 3] = [
-    "claude-mutation-scope",
-    "claude-observation",
-    "claude-model-state",
-];
-const SHARED_CLAUDE_HOOK_SUBCOMMANDS: [&str; 2] = ["diff-trace", "conversation-trace"];
-const CLAUDE_HOOK_CALLER_MARKERS: [&str; 2] = ["CLAUDECODE", "CLAUDE_PROJECT_DIR"];
 
 struct StartupContext {
     observability_config: services::config::ResolvedObservabilityRuntimeConfig,
@@ -31,8 +18,6 @@ struct StartupContext {
 
 struct AppRuntime {
     logger: services::observability::Logger,
-    telemetry: RuntimeTelemetry,
-    telemetry_enabled: bool,
     fs: services::capabilities::StdFsOps,
     git: services::capabilities::ProcessGitOps,
     startup_diagnostic: Option<String>,
@@ -41,12 +26,10 @@ struct AppRuntime {
 pub struct AppContext<
     'a,
     L: LoggerTrait = services::observability::Logger,
-    T: TelemetryTrait = NoopTelemetry,
     F: services::capabilities::FsOps = services::capabilities::StdFsOps,
     G: services::capabilities::GitOps = services::capabilities::ProcessGitOps,
 > {
     logger: &'a L,
-    telemetry: &'a T,
     fs: &'a F,
     git: &'a G,
     repo_root: Option<PathBuf>,
@@ -55,7 +38,6 @@ pub struct AppContext<
 type ProductionAppContext<'a> = AppContext<
     'a,
     services::observability::Logger,
-    RuntimeTelemetry,
     services::capabilities::StdFsOps,
     services::capabilities::ProcessGitOps,
 >;
@@ -64,12 +46,6 @@ pub(crate) trait HasLogger {
     type Logger: LoggerTrait;
 
     fn logger(&self) -> &Self::Logger;
-}
-
-pub(crate) trait HasTelemetry {
-    type Telemetry: TelemetryTrait;
-
-    fn telemetry(&self) -> &Self::Telemetry;
 }
 
 pub(crate) trait HasFs {
@@ -92,23 +68,15 @@ pub(crate) trait ContextWithRepoRoot: HasRepoRoot {
     fn with_repo_root(&self, repo_root: impl Into<PathBuf>) -> Self;
 }
 
-impl<'a, L, T, F, G> AppContext<'a, L, T, F, G>
+impl<'a, L, F, G> AppContext<'a, L, F, G>
 where
     L: LoggerTrait,
-    T: TelemetryTrait,
     F: services::capabilities::FsOps,
     G: services::capabilities::GitOps,
 {
-    pub(crate) fn new(
-        logger: &'a L,
-        telemetry: &'a T,
-        fs: &'a F,
-        git: &'a G,
-        repo_root: Option<PathBuf>,
-    ) -> Self {
+    pub(crate) fn new(logger: &'a L, fs: &'a F, git: &'a G, repo_root: Option<PathBuf>) -> Self {
         Self {
             logger,
-            telemetry,
             fs,
             git,
             repo_root,
@@ -119,14 +87,9 @@ where
         HasLogger::logger(self)
     }
 
-    fn telemetry(&self) -> &T {
-        HasTelemetry::telemetry(self)
-    }
-
     pub(crate) fn with_repo_root(&self, repo_root: impl Into<PathBuf>) -> Self {
         Self {
             logger: self.logger,
-            telemetry: self.telemetry,
             fs: self.fs,
             git: self.git,
             repo_root: Some(repo_root.into()),
@@ -134,10 +97,9 @@ where
     }
 }
 
-impl<L, T, F, G> HasLogger for AppContext<'_, L, T, F, G>
+impl<L, F, G> HasLogger for AppContext<'_, L, F, G>
 where
     L: LoggerTrait,
-    T: TelemetryTrait,
     F: services::capabilities::FsOps,
     G: services::capabilities::GitOps,
 {
@@ -148,24 +110,9 @@ where
     }
 }
 
-impl<L, T, F, G> HasTelemetry for AppContext<'_, L, T, F, G>
+impl<L, F, G> HasFs for AppContext<'_, L, F, G>
 where
     L: LoggerTrait,
-    T: TelemetryTrait,
-    F: services::capabilities::FsOps,
-    G: services::capabilities::GitOps,
-{
-    type Telemetry = T;
-
-    fn telemetry(&self) -> &Self::Telemetry {
-        self.telemetry
-    }
-}
-
-impl<L, T, F, G> HasFs for AppContext<'_, L, T, F, G>
-where
-    L: LoggerTrait,
-    T: TelemetryTrait,
     F: services::capabilities::FsOps,
     G: services::capabilities::GitOps,
 {
@@ -176,10 +123,9 @@ where
     }
 }
 
-impl<L, T, F, G> HasGit for AppContext<'_, L, T, F, G>
+impl<L, F, G> HasGit for AppContext<'_, L, F, G>
 where
     L: LoggerTrait,
-    T: TelemetryTrait,
     F: services::capabilities::FsOps,
     G: services::capabilities::GitOps,
 {
@@ -190,10 +136,9 @@ where
     }
 }
 
-impl<L, T, F, G> HasRepoRoot for AppContext<'_, L, T, F, G>
+impl<L, F, G> HasRepoRoot for AppContext<'_, L, F, G>
 where
     L: LoggerTrait,
-    T: TelemetryTrait,
     F: services::capabilities::FsOps,
     G: services::capabilities::GitOps,
 {
@@ -202,10 +147,9 @@ where
     }
 }
 
-impl<L, T, F, G> ContextWithRepoRoot for AppContext<'_, L, T, F, G>
+impl<L, F, G> ContextWithRepoRoot for AppContext<'_, L, F, G>
 where
     L: LoggerTrait,
-    T: TelemetryTrait,
     F: services::capabilities::FsOps,
     G: services::capabilities::GitOps,
 {
@@ -216,7 +160,7 @@ where
 
 impl AppRuntime {
     fn context(&self) -> ProductionAppContext<'_> {
-        AppContext::new(&self.logger, &self.telemetry, &self.fs, &self.git, None)
+        AppContext::new(&self.logger, &self.fs, &self.git, None)
     }
 }
 
@@ -288,12 +232,10 @@ where
     StdoutW: Write,
     StderrW: Write,
 {
-    let args = args.into_iter().collect::<Vec<_>>();
-    let span_kind = managed_span_kind(&args, is_claude_hook_caller());
     let startup = perform_dependency_check(dependency_check)
         .and_then(|()| build_startup_context())
         .and_then(initialize_runtime);
-    let mut runtime = match startup {
+    let runtime = match startup {
         Ok(runtime) => runtime,
         Err(error) => {
             return app_support::render_run_outcome(
@@ -307,39 +249,8 @@ where
             );
         }
     };
-    runtime.telemetry =
-        RuntimeTelemetry::resolve(span_kind, runtime.telemetry_enabled, &runtime.logger).await;
     let rendered = run_command_lifecycle(args, &runtime, stdout, stderr).await;
-    runtime.telemetry.shutdown().await;
     app_support::exit_code_for(&rendered)
-}
-
-fn managed_span_kind(args: &[String], claude_hook_caller: bool) -> Option<ManagedSpanKind> {
-    let mut words = args
-        .iter()
-        .skip(1)
-        .map(String::as_str)
-        .filter(|arg| !arg.starts_with('-'));
-    let claude_hook = match (words.next(), words.next()) {
-        (Some(first), Some(subcommand)) if first == services::hooks::NAME => {
-            CLAUDE_ONLY_HOOK_SUBCOMMANDS.contains(&subcommand)
-                || (claude_hook_caller && SHARED_CLAUDE_HOOK_SUBCOMMANDS.contains(&subcommand))
-        }
-        (Some(first), _) if first == services::hooks::NAME => false,
-        (Some(first), _) if first == services::setup::NAME => false,
-        (Some(first), Some("bash")) if first == services::bash_policy::NAME => claude_hook_caller,
-        // Retired native helper: stale harness settings may still call it on every
-        // export, so its rejection must not trigger a credential lookup or managed span.
-        (Some(first), Some("telemetry-headers")) if first == services::auth_command::NAME => false,
-        _ => return Some(ManagedSpanKind::Command),
-    };
-    claude_hook.then_some(ManagedSpanKind::ClaudeHook)
-}
-
-fn is_claude_hook_caller() -> bool {
-    CLAUDE_HOOK_CALLER_MARKERS
-        .iter()
-        .all(|marker| std::env::var_os(marker).is_some())
 }
 
 fn perform_dependency_check<F: FnOnce() -> anyhow::Result<()>>(
@@ -375,11 +286,6 @@ fn initialize_runtime(startup: StartupContext) -> Result<AppRuntime, CliError> {
     app_support::log_startup_configuration(&logger, &startup.observability_config);
     Ok(AppRuntime {
         logger,
-        telemetry: RuntimeTelemetry::Noop(NoopTelemetry),
-        telemetry_enabled: startup
-            .observability_config
-            .access_policy
-            .telemetry_enabled(),
         fs: services::capabilities::StdFsOps,
         git: services::capabilities::ProcessGitOps,
         startup_diagnostic: startup.startup_diagnostic,
@@ -391,7 +297,7 @@ async fn run_command_lifecycle<I, StdoutW, StderrW>(
     runtime: &AppRuntime,
     stdout: &mut StdoutW,
     stderr: &mut StderrW,
-) -> Result<String, CliError>
+) -> Result<(), CliError>
 where
     I: IntoIterator<Item = String>,
     StdoutW: Write,
@@ -408,66 +314,46 @@ where
     .await
 }
 
-async fn run_command_lifecycle_with_context<I, L, T, StdoutW, StderrW>(
+async fn run_command_lifecycle_with_context<I, L, StdoutW, StderrW>(
     args: I,
-    context: &AppContext<'_, L, T>,
+    context: &AppContext<'_, L>,
     startup_diagnostic: Option<&str>,
     stdout: &mut StdoutW,
+    stderr: &mut StderrW,
+) -> Result<(), CliError>
+where
+    I: IntoIterator<Item = String>,
+    L: LoggerTrait,
+    StdoutW: Write,
+    StderrW: Write,
+{
+    context.logger().info(
+        "sce.app.start",
+        "Starting command dispatch",
+        &[("component", services::observability::NAME)],
+        None,
+    );
+    let result = dispatch_command(args, context, stderr).await;
+    app_support::render_command_result(
+        result,
+        Some(context.logger()),
+        startup_diagnostic,
+        stdout,
+        stderr,
+    )
+}
+
+async fn dispatch_command<I, L, StderrW>(
+    args: I,
+    context: &AppContext<'_, L>,
     stderr: &mut StderrW,
 ) -> Result<String, CliError>
 where
     I: IntoIterator<Item = String>,
     L: LoggerTrait,
-    T: TelemetryTrait,
-    StdoutW: Write,
-    StderrW: Write,
-{
-    let mut args = Some(args.into_iter().collect::<Vec<_>>());
-    let mut streams = Some((stdout, stderr));
-    context
-        .telemetry()
-        .with_default_subscriber(&mut || {
-            let command_inputs = args.take().zip(streams.take());
-            async move {
-                context.logger().info(
-                    "sce.app.start",
-                    "Starting command dispatch",
-                    &[("component", services::observability::NAME)],
-                    None,
-                );
-                let Some((command_args, (stdout, stderr))) = command_inputs else {
-                    return Err(repeated_dispatch_error());
-                };
-                let result = dispatch_command(command_args, context, stderr).await;
-                app_support::render_command_result(
-                    result,
-                    Some(context.logger()),
-                    startup_diagnostic,
-                    stdout,
-                    stderr,
-                )
-                .map(|()| String::new())
-            }
-        })
-        .await
-}
-
-fn repeated_dispatch_error() -> CliError {
-    CliError::runtime(anyhow::Error::msg(REPEATED_COMMAND_DISPATCH_ERROR))
-}
-
-async fn dispatch_command<L, T, StderrW>(
-    args: Vec<String>,
-    context: &AppContext<'_, L, T>,
-    stderr: &mut StderrW,
-) -> Result<String, CliError>
-where
-    L: LoggerTrait,
-    T: TelemetryTrait,
     StderrW: Write,
 {
     let command = parse_command_phase(args, context)?;
-    services::managed_telemetry::trace_export::record_command_name(&command.name());
     app_support::execute_command_phase(&command, context, stderr).await
 }
 
@@ -493,30 +379,16 @@ where
 mod doctor_reconciliation_cli_tests;
 
 #[cfg(test)]
-pub(crate) mod tests {
-    use std::future::{poll_fn, Future};
+mod tests {
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     use super::*;
 
-    #[derive(Default)]
-    struct RecordingScope {
-        active: bool,
-        polls: usize,
-        events: Vec<String>,
-    }
-
-    struct RecordingLogger(Arc<Mutex<RecordingScope>>);
+    struct RecordingLogger(Arc<Mutex<Vec<String>>>);
 
     impl LoggerTrait for RecordingLogger {
         fn info(&self, event: &str, _: &str, _: &[(&str, &str)], _: Option<&str>) {
-            let mut scope = self.0.lock().unwrap();
-            assert!(
-                scope.active,
-                "dispatch logging must occur inside a telemetry poll"
-            );
-            scope.events.push(event.to_string());
+            self.0.lock().unwrap().push(event.to_string());
         }
         fn debug(
             &self,
@@ -530,94 +402,48 @@ pub(crate) mod tests {
         fn warn(&self, _: &str, _: &str, _: &[(&str, &str)], _: Option<&str>) {}
         fn error(&self, _: &str, _: &str, _: &[(&str, &str)], _: Option<&str>) {}
         fn log_cli_error(&self, error: &CliError, _: Option<&str>) {
-            let mut scope = self.0.lock().unwrap();
-            assert!(
-                scope.active,
-                "final error logging must occur inside a telemetry poll"
-            );
-            scope.events.push(format!("final_error:{}", error.code()));
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("final_error:{}", error.code()));
         }
     }
 
-    struct RecordingTelemetry {
-        scope: Arc<Mutex<RecordingScope>>,
-        repeat: bool,
+    async fn run_recorded_lifecycle<StdoutW: Write, StderrW: Write>(
+        args: &[&str],
+        stdout: &mut StdoutW,
+        stderr: &mut StderrW,
+    ) -> (Result<(), CliError>, Vec<String>) {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let logger = RecordingLogger(events.clone());
+        let fs = services::capabilities::StdFsOps;
+        let git = services::capabilities::ProcessGitOps;
+        let context = AppContext::new(&logger, &fs, &git, None);
+        let result = Box::pin(run_command_lifecycle_with_context(
+            args.iter().map(|arg| (*arg).to_string()),
+            &context,
+            None,
+            stdout,
+            stderr,
+        ))
+        .await;
+        let events = events.lock().unwrap().clone();
+        (result, events)
     }
 
-    impl RecordingTelemetry {
-        async fn poll_scoped<F: Future>(&self, future: F) -> F::Output {
-            let mut future = std::pin::pin!(future);
-            poll_fn(|cx| {
-                {
-                    let mut scope = self.scope.lock().unwrap();
-                    assert!(!scope.active);
-                    scope.active = true;
-                    scope.polls += 1;
-                    scope.events.push("telemetry.poll.start".into());
-                }
-                let result = future.as_mut().poll(cx);
-                let mut scope = self.scope.lock().unwrap();
-                scope.events.push("telemetry.poll.end".into());
-                scope.active = false;
-                result
-            })
-            .await
-        }
-    }
-
-    impl TelemetryTrait for RecordingTelemetry {
-        async fn with_default_subscriber<F, Fut>(&self, action: &mut F) -> Result<String, CliError>
-        where
-            F: FnMut() -> Fut,
-            Fut: Future<Output = Result<String, CliError>>,
-        {
-            let result = self.poll_scoped(action()).await;
-            if self.repeat {
-                assert!(result.is_ok());
-                self.poll_scoped(action()).await
-            } else {
-                result
-            }
-        }
+    fn final_errors(events: &[String]) -> Vec<&str> {
+        events
+            .iter()
+            .filter(|event| event.starts_with("final_error:"))
+            .map(String::as_str)
+            .collect()
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn telemetry_scopes_every_poll_of_yielding_work() {
-        let scope = Arc::new(Mutex::new(RecordingScope::default()));
-        let telemetry = RecordingTelemetry {
-            scope: scope.clone(),
-            repeat: false,
-        };
-        let result = telemetry
-            .with_default_subscriber(&mut || async {
-                NoopTelemetry
-                    .with_default_subscriber(&mut || async {
-                        assert!(scope.lock().unwrap().active);
-                        tokio::task::yield_now().await;
-                        assert!(scope.lock().unwrap().active);
-                        assert_eq!(
-                            tokio::runtime::Handle::current().runtime_flavor(),
-                            tokio::runtime::RuntimeFlavor::MultiThread
-                        );
-                        Ok("finished".into())
-                    })
-                    .await
-            })
-            .await
-            .unwrap();
-        assert_eq!(result, "finished");
-        let scope = scope.lock().unwrap();
-        assert!(scope.polls >= 2);
-        assert!(!scope.active);
-        assert_eq!(scope.events.len(), scope.polls * 2);
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn lifecycle_telemetry_preserves_events_errors_and_repeat_guard() {
-        for (args, repeat, expected_events, expected_error) in [
+    async fn command_lifecycle_logs_dispatch_events_in_order() {
+        for (args, expected_events, expected_error) in [
             (
                 vec!["sce", "help"],
-                false,
                 vec![
                     "sce.app.start",
                     "sce.command.raw_args",
@@ -630,7 +456,6 @@ pub(crate) mod tests {
             ),
             (
                 vec!["sce", "--invalid-boundary-option"],
-                false,
                 vec!["sce.app.start", "sce.command.raw_args"],
                 Some(services::error::FailureClass::Parse),
             ),
@@ -642,54 +467,20 @@ pub(crate) mod tests {
                     "--config",
                     "/nonexistent-sce-boundary-config.json",
                 ],
-                false,
                 vec![
                     "sce.app.start",
                     "sce.command.raw_args",
                     "sce.command.parsed",
                     "sce.command.dispatch_start",
-                ],
-                Some(services::error::FailureClass::Runtime),
-            ),
-            (
-                vec!["sce", "help"],
-                true,
-                vec![
-                    "sce.app.start",
-                    "sce.command.raw_args",
-                    "sce.command.parsed",
-                    "sce.command.dispatch_start",
-                    "sce.command.dispatch_end",
-                    "sce.command.completed",
-                    "sce.app.start",
                 ],
                 Some(services::error::FailureClass::Runtime),
             ),
         ] {
-            let scope = Arc::new(Mutex::new(RecordingScope::default()));
-            let logger = RecordingLogger(scope.clone());
-            let telemetry = RecordingTelemetry {
-                scope: scope.clone(),
-                repeat,
-            };
-            let fs = services::capabilities::StdFsOps;
-            let git = services::capabilities::ProcessGitOps;
-            let context = AppContext::new(&logger, &telemetry, &fs, &git, None);
             let mut stdout = Vec::new();
-            let result = Box::pin(run_command_lifecycle_with_context(
-                args.into_iter().map(String::from),
-                &context,
-                None,
-                &mut stdout,
-                &mut Vec::new(),
-            ))
-            .await;
+            let (result, events) =
+                run_recorded_lifecycle(&args, &mut stdout, &mut Vec::new()).await;
             if let Some(class) = expected_error {
-                let error = result.unwrap_err();
-                assert_eq!(error.class(), class);
-                if repeat {
-                    assert_eq!(error.to_string(), REPEATED_COMMAND_DISPATCH_ERROR);
-                }
+                assert_eq!(result.unwrap_err().class(), class);
             } else {
                 result.unwrap();
                 assert_eq!(
@@ -697,10 +488,7 @@ pub(crate) mod tests {
                     format!("{}\n", services::help::help_text()).as_bytes()
                 );
             }
-            let scope = scope.lock().unwrap();
-            assert!(!scope.active);
-            let events = scope
-                .events
+            let events = events
                 .iter()
                 .filter(|event| event.starts_with("sce."))
                 .map(String::as_str)
@@ -721,41 +509,8 @@ pub(crate) mod tests {
         }
     }
 
-    async fn run_recorded_lifecycle<StdoutW: Write, StderrW: Write>(
-        args: &[&str],
-        stdout: &mut StdoutW,
-        stderr: &mut StderrW,
-    ) -> (Result<String, CliError>, Vec<String>) {
-        let scope = Arc::new(Mutex::new(RecordingScope::default()));
-        let logger = RecordingLogger(scope.clone());
-        let telemetry = RecordingTelemetry {
-            scope: scope.clone(),
-            repeat: false,
-        };
-        let fs = services::capabilities::StdFsOps;
-        let git = services::capabilities::ProcessGitOps;
-        let context = AppContext::new(&logger, &telemetry, &fs, &git, None);
-        let result = Box::pin(run_command_lifecycle_with_context(
-            args.iter().map(|arg| (*arg).to_string()),
-            &context,
-            None,
-            stdout,
-            stderr,
-        ))
-        .await;
-        let events = scope
-            .lock()
-            .unwrap()
-            .events
-            .iter()
-            .filter(|event| event.starts_with("final_error:"))
-            .cloned()
-            .collect();
-        (result, events)
-    }
-
     #[tokio::test(flavor = "multi_thread")]
-    async fn final_command_outcome_and_error_log_are_produced_inside_telemetry_scope() {
+    async fn final_command_outcome_and_error_log_are_produced_once() {
         let missing_config = [
             "sce",
             "config",
@@ -769,7 +524,7 @@ pub(crate) mod tests {
         let (result, events) =
             run_recorded_lifecycle(&["sce", "help"], &mut stdout, &mut stderr).await;
         assert!(result.is_ok());
-        assert!(events.is_empty());
+        assert!(final_errors(&events).is_empty());
         assert_eq!(app_support::exit_code_for(&result), ExitCode::SUCCESS);
         assert_eq!(
             stdout,
@@ -787,7 +542,10 @@ pub(crate) mod tests {
         .await;
         let error = result.unwrap_err();
         assert_eq!(error.class(), services::error::FailureClass::Parse);
-        assert_eq!(events, [format!("final_error:{}", error.code())]);
+        assert_eq!(
+            final_errors(&events),
+            [format!("final_error:{}", error.code())]
+        );
         assert!(stdout.is_empty());
         assert!(!stderr.is_empty());
 
@@ -797,7 +555,10 @@ pub(crate) mod tests {
             run_recorded_lifecycle(&missing_config, &mut stdout, &mut stderr).await;
         let error = result.unwrap_err();
         assert_eq!(error.class(), services::error::FailureClass::Runtime);
-        assert_eq!(events, [format!("final_error:{}", error.code())]);
+        assert_eq!(
+            final_errors(&events),
+            [format!("final_error:{}", error.code())]
+        );
         assert_eq!(
             app_support::exit_code_for(&Err::<(), _>(error)),
             ExitCode::from(4)
@@ -810,7 +571,10 @@ pub(crate) mod tests {
             run_recorded_lifecycle(&["sce", "help"], &mut FailingWriter, &mut stderr).await;
         let error = result.unwrap_err();
         assert_eq!(error.class(), services::error::FailureClass::Runtime);
-        assert_eq!(events, [format!("final_error:{}", error.code())]);
+        assert_eq!(
+            final_errors(&events),
+            [format!("final_error:{}", error.code())]
+        );
         assert!(
             String::from_utf8_lossy(&stderr).contains("Failed to write command output to stdout")
         );
@@ -820,165 +584,15 @@ pub(crate) mod tests {
             run_recorded_lifecycle(&missing_config, &mut stdout, &mut FailingWriter).await;
         let error = result.unwrap_err();
         assert_eq!(error.class(), services::error::FailureClass::Runtime);
-        assert_eq!(events, [format!("final_error:{}", error.code())]);
+        assert_eq!(
+            final_errors(&events),
+            [format!("final_error:{}", error.code())]
+        );
         assert_eq!(
             app_support::exit_code_for(&Err::<(), _>(error)),
             ExitCode::from(4)
         );
         assert!(stdout.is_empty());
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn managed_export_marks_failed_output_and_exports_final_error_log() {
-        use services::managed_telemetry::trace_export::tests::{
-            capture_requests, loopback_telemetry,
-        };
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let receiver = tokio::spawn(capture_requests(listener, "HTTP/1.1 200 OK", 2));
-        let telemetry = loopback_telemetry(address, "bao-token-value");
-        let logger = services::observability::Logger::without_log_file();
-        let fs = services::capabilities::StdFsOps;
-        let git = services::capabilities::ProcessGitOps;
-        let context = AppContext::new(&logger, &telemetry, &fs, &git, None);
-        let mut stderr = Vec::new();
-
-        let result = Box::pin(run_command_lifecycle_with_context(
-            ["sce", "help"].map(String::from),
-            &context,
-            None,
-            &mut FailingWriter,
-            &mut stderr,
-        ))
-        .await;
-        let error = result.unwrap_err();
-        assert_eq!(error.class(), services::error::FailureClass::Runtime);
-        telemetry.shutdown().await;
-
-        let requests = receiver.await.unwrap();
-        let body_for = |path: &str| {
-            requests
-                .iter()
-                .find(|request| request.head.to_ascii_lowercase().starts_with(path))
-                .map(|request| String::from_utf8_lossy(&request.body).to_string())
-                .unwrap_or_default()
-        };
-        let trace = body_for("post /v1/traces ");
-        let log = body_for("post /v1/logs ");
-        assert!(trace.contains("failure"), "trace outcome must be failure");
-        assert!(!trace.contains("success"));
-        assert!(
-            log.contains(&format!("sce.error.{}", error.code())),
-            "{:?} {log:?}",
-            requests
-                .iter()
-                .map(|r| r.head.lines().next().unwrap_or_default().to_string())
-                .collect::<Vec<_>>()
-        );
-        assert!(!log.contains("bao-token-value"));
-    }
-
-    const FAULT_CHILD_ENV: &str = "SCE_TELEMETRY_FAULT_CHILD";
-    const CHILD_KILL_AFTER: Duration = Duration::from_secs(30);
-    const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(50);
-
-    // Only bounds the child's lifetime by `CHILD_KILL_AFTER`; tight timing assertions belong
-    // inside the child via `assert_finishes_within`, because process spawn and test-harness
-    // startup are not bounded on a loaded machine.
-    pub(crate) fn run_fault_child(test_name: &str) {
-        let started = std::time::Instant::now();
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
-            .env(FAULT_CHILD_ENV, "1")
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        while child.try_wait().unwrap().is_none() {
-            if started.elapsed() > CHILD_KILL_AFTER {
-                let _ = child.kill();
-                panic!("{test_name} child process did not exit within {CHILD_KILL_AFTER:?}");
-            }
-            std::thread::sleep(CHILD_POLL_INTERVAL);
-        }
-        let output = child.wait_with_output().unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && stdout.contains("1 passed"),
-            "{stdout}\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    pub(crate) fn is_fault_child() -> bool {
-        std::env::var_os(FAULT_CHILD_ENV).is_some()
-    }
-
-    pub(crate) fn assert_finishes_within<T>(bound: Duration, work: impl FnOnce() -> T) -> T {
-        let started = std::time::Instant::now();
-        let value = work();
-        let elapsed = started.elapsed();
-        assert!(elapsed < bound, "work finished after {elapsed:?}");
-        value
-    }
-
-    async fn stalled_keychain_lookup() -> Result<
-        services::telemetry_credential_storage::TelemetryCredentialLookup,
-        services::token_storage::TokenStorageError,
-    > {
-        let _ = tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_hours(1))).await;
-        Ok(services::telemetry_credential_storage::TelemetryCredentialLookup::Missing)
-    }
-
-    async fn stalled_blocking_database_lookup() -> Result<
-        services::telemetry_credential_storage::TelemetryCredentialLookup,
-        services::token_storage::TokenStorageError,
-    > {
-        tokio::task::yield_now().await;
-        std::thread::sleep(Duration::from_hours(1));
-        Ok(services::telemetry_credential_storage::TelemetryCredentialLookup::Missing)
-    }
-
-    #[test]
-    fn stalled_startup_credential_lookup_cannot_extend_process_lifetime() {
-        run_fault_child("app::tests::isolated_stalled_startup_credential_lookup");
-    }
-
-    #[test]
-    fn isolated_stalled_startup_credential_lookup() {
-        if !is_fault_child() {
-            return;
-        }
-        let bound = services::managed_telemetry::CREDENTIAL_LOOKUP_DEADLINE * 2
-            + RUNTIME_SHUTDOWN_GRACE
-            + Duration::from_secs(3);
-        assert_finishes_within(bound, || {
-            let runtime = build_runtime().unwrap();
-            runtime.block_on(async {
-                let (keychain, fallback) = RuntimeTelemetry::resolve_with(
-                    stalled_keychain_lookup(),
-                    ManagedSpanKind::Command,
-                )
-                .await;
-                assert!(matches!(keychain, RuntimeTelemetry::Noop(_)));
-                assert_eq!(
-                    fallback.map(|fallback| fallback.reason),
-                    Some(services::managed_telemetry::TelemetryFallbackReason::LookupTimeout)
-                );
-                let (database, fallback) = RuntimeTelemetry::resolve_with(
-                    stalled_blocking_database_lookup(),
-                    ManagedSpanKind::ClaudeHook,
-                )
-                .await;
-                assert!(matches!(database, RuntimeTelemetry::Noop(_)));
-                assert_eq!(
-                    fallback.map(|fallback| fallback.reason),
-                    Some(services::managed_telemetry::TelemetryFallbackReason::LookupTimeout)
-                );
-            });
-            finish_runtime(runtime);
-        });
     }
 
     #[test]
@@ -1078,13 +692,5 @@ pub(crate) mod tests {
             stderr,
             b"An unexpected error occurred. Check the log files for more details.\n"
         );
-    }
-
-    #[tokio::test]
-    async fn disallowed_managed_telemetry_resolves_to_noop_without_credential_lookup() {
-        let telemetry =
-            RuntimeTelemetry::resolve(None, true, &services::observability::traits::NoopLogger)
-                .await;
-        assert!(matches!(telemetry, RuntimeTelemetry::Noop(_)));
     }
 }

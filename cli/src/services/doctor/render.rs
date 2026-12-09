@@ -13,9 +13,7 @@ use super::types::{
     IntegrationContentState, IntegrationGroupHealth, IntegrationGroupKey, IntegrationTarget,
     MutationScopeHealthRow, PostCommitAutoSyncState, ProblemKind, ProblemSeverity, Readiness,
 };
-use super::{managed_telemetry, DoctorExecution, DoctorFormat, DoctorMode, DoctorRequest, NAME};
-use crate::services::config::{TelemetryDisabledReason, TelemetryPolicyState};
-use crate::services::managed_telemetry::ManagedTelemetryHealth;
+use super::{DoctorExecution, DoctorFormat, DoctorMode, DoctorRequest, NAME};
 use crate::services::mutation_trace::runtime::{
     ReconciliationCounts, ReconciliationFix, ReconciliationRecommendation, StateWarning,
 };
@@ -31,7 +29,7 @@ pub(super) fn render_report(request: DoctorRequest, execution: &DoctorExecution)
 
 fn format_execution(execution: &DoctorExecution) -> String {
     let report = &execution.report;
-    let base_report = format_report(report, execution.managed_telemetry, &execution.access);
+    let base_report = format_report(report, &execution.access);
     let mut lines = base_report
         .lines()
         .map(ToOwned::to_owned)
@@ -104,17 +102,12 @@ fn format_age(age_ms: i64) -> String {
     }
 }
 
-fn format_report(
-    report: &HookDoctorReport,
-    managed_telemetry: ManagedTelemetryHealth,
-    access: &DoctorAccess,
-) -> String {
-    format_report_with_color_policy(report, managed_telemetry, access, supports_color())
+fn format_report(report: &HookDoctorReport, access: &DoctorAccess) -> String {
+    format_report_with_color_policy(report, access, supports_color())
 }
 
 fn format_report_with_color_policy(
     report: &HookDoctorReport,
-    managed_telemetry: ManagedTelemetryHealth,
     access: &DoctorAccess,
     color_enabled: bool,
 ) -> String {
@@ -135,7 +128,7 @@ fn format_report_with_color_policy(
     });
 
     lines.push(format!("\n{}", heading("Environment")));
-    for node in environment_nodes(report, managed_telemetry, access) {
+    for node in environment_nodes(report, access) {
         render_display_node(&mut lines, &node, color_enabled, 2, true);
     }
 
@@ -258,11 +251,7 @@ fn format_human_text_row(
     )
 }
 
-fn environment_nodes(
-    report: &HookDoctorReport,
-    managed_telemetry: ManagedTelemetryHealth,
-    access: &DoctorAccess,
-) -> Vec<DoctorDisplayNode> {
+fn environment_nodes(report: &HookDoctorReport, access: &DoctorAccess) -> Vec<DoctorDisplayNode> {
     vec![
         top_level_node(
             "State",
@@ -298,7 +287,6 @@ fn environment_nodes(
             }),
         ),
         sce_login_node(report, access),
-        managed_telemetry_node(managed_telemetry, access),
     ]
 }
 
@@ -323,43 +311,6 @@ fn sce_login_node(report: &HookDoctorReport, access: &DoctorAccess) -> DoctorDis
             }),
         ),
     }
-}
-
-fn managed_telemetry_node(
-    health: ManagedTelemetryHealth,
-    access: &DoctorAccess,
-) -> DoctorDisplayNode {
-    let label = access.telemetry_label();
-    let mut details = access
-        .telemetry_source_label()
-        .map(DoctorDisplayDetail::Source)
-        .into_iter()
-        .collect::<Vec<_>>();
-    let (label, status) = match (health, managed_telemetry::diagnostic(health)) {
-        (_, Some(diagnostic)) => {
-            details.push(DoctorDisplayDetail::ManagedTelemetry {
-                reason: diagnostic.reason,
-                summary: diagnostic.summary,
-                remediation: diagnostic.remediation,
-            });
-            (label, DoctorDisplayStatus::Warn)
-        }
-        (ManagedTelemetryHealth::Disabled(_), None) => (
-            format!("{label} (not configured)"),
-            DoctorDisplayStatus::Pass,
-        ),
-        (ManagedTelemetryHealth::DisabledByConfig { auth_db_present }, None) => {
-            if auth_db_present
-                && access.telemetry
-                    == TelemetryPolicyState::Disabled(TelemetryDisabledReason::NotEnabled)
-            {
-                details.push(DoctorDisplayDetail::Note(managed_telemetry::OPT_IN_NOTE));
-            }
-            (label, DoctorDisplayStatus::Pass)
-        }
-        (ManagedTelemetryHealth::Healthy, None) => (label, DoctorDisplayStatus::Pass),
-    };
-    top_level_node(&label, status, details)
 }
 
 fn top_level_node(
@@ -697,14 +648,6 @@ fn render_display_node(
         &node.label,
     ));
     if !expand_unhealthy || node.status == DoctorDisplayStatus::Pass {
-        for detail in &node.details {
-            if matches!(
-                detail,
-                DoctorDisplayDetail::Note(_) | DoctorDisplayDetail::Source(_)
-            ) {
-                render_display_detail(lines, detail, indent + 2);
-            }
-        }
         return;
     }
 
@@ -776,18 +719,6 @@ fn render_display_detail(lines: &mut Vec<String>, detail: &DoctorDisplayDetail, 
                 lines.push(format!("{prefix}Remediation: {remediation}"));
             }
         }
-        DoctorDisplayDetail::ManagedTelemetry {
-            reason,
-            summary,
-            remediation,
-        } => {
-            lines.push(format!("{prefix}Reason: {reason}"));
-            lines.push(format!("{prefix}{summary}"));
-            lines.push(format!("{prefix}{}", managed_telemetry::HOOK_IMPACT));
-            lines.extend(remediation.lines().map(|line| format!("{prefix}{line}")));
-        }
-        DoctorDisplayDetail::Note(note) => lines.push(format!("{prefix}{note}")),
-        DoctorDisplayDetail::Source(source) => lines.push(format!("{prefix}Source: {source}")),
     }
 }
 
@@ -1004,7 +935,6 @@ fn render_report_json(execution: &DoctorExecution) -> Result<String> {
         "hooks": hooks,
         "mutation_scope_health": mutation_scope_health_json(&report.mutation_scope_health),
         "sce_login": execution.access.login_json(),
-        "managed_telemetry": managed_telemetry::json(execution.managed_telemetry, &execution.access),
         "problems": report.problems.iter().map(|problem| json!({
             "kind": problem_kind(problem.health.kind),
             "target": problem_target(problem),
@@ -1333,50 +1263,29 @@ mod access_render_tests {
 
     use serde_json::json;
 
-    use super::{managed_telemetry_node, render_display_node, sce_login_node};
+    use super::{render_display_node, sce_login_node};
     use crate::services::config::{
-        AuthMode, ConfigPathSource, ResolvedAccessPolicy, ResolvedValue, TelemetryDisabledReason,
-        TelemetryPolicyState, ValueSource,
+        AuthMode, ConfigPathSource, ResolvedAccessPolicy, ResolvedValue, ValueSource,
     };
     use crate::services::doctor::access::{DoctorAccess, LoginState};
-    use crate::services::doctor::managed_telemetry;
     use crate::services::doctor::types::{
         DoctorDisplayNode, HookDoctorReport, HookPathSource, PostCommitAutoSyncHealth,
         PostCommitAutoSyncState, ProblemKind, ProblemSeverity, Readiness,
     };
     use crate::services::doctor::DoctorMode;
-    use crate::services::managed_telemetry::ManagedTelemetryHealth;
 
     const REPOSITORY: ValueSource =
         ValueSource::ConfigFile(ConfigPathSource::DefaultDiscoveredLocal);
     const GLOBAL: ValueSource = ValueSource::ConfigFile(ConfigPathSource::DefaultDiscoveredGlobal);
 
-    fn policy(
-        auth_mode: AuthMode,
-        auth_source: ValueSource,
-        telemetry_enabled: ResolvedValue<bool>,
-        telemetry: TelemetryPolicyState,
-    ) -> ResolvedAccessPolicy {
+    fn policy(auth_mode: AuthMode, auth_source: ValueSource) -> ResolvedAccessPolicy {
         ResolvedAccessPolicy {
             auth_mode: ResolvedValue {
                 value: auth_mode,
                 source: auth_source,
             },
-            telemetry_enabled,
-            telemetry,
             background_cloud_allowed: auth_mode != AuthMode::Disabled,
         }
-    }
-
-    fn telemetry_default() -> ResolvedValue<bool> {
-        ResolvedValue {
-            value: false,
-            source: ValueSource::Default,
-        }
-    }
-
-    fn not_enabled() -> TelemetryPolicyState {
-        TelemetryPolicyState::Disabled(TelemetryDisabledReason::NotEnabled)
     }
 
     fn inspect<Fut>(policy: &ResolvedAccessPolicy, authorized: impl FnOnce() -> Fut) -> DoctorAccess
@@ -1421,15 +1330,9 @@ mod access_render_tests {
 
     #[test]
     fn mandatory_without_login_reports_blocking_sce_login_failure() {
-        let access = inspect(
-            &policy(
-                AuthMode::Mandatory,
-                REPOSITORY,
-                telemetry_default(),
-                not_enabled(),
-            ),
-            || async { LoginState::NotLoggedIn },
-        );
+        let access = inspect(&policy(AuthMode::Mandatory, REPOSITORY), || async {
+            LoginState::NotLoggedIn
+        });
         let report = report(&access);
 
         assert_eq!(access.login, LoginState::NotLoggedIn);
@@ -1456,20 +1359,12 @@ mod access_render_tests {
 
     #[test]
     fn rejected_session_reports_blocking_failure_with_workos_reason() {
-        let access = inspect(
-            &policy(
-                AuthMode::Mandatory,
-                REPOSITORY,
-                telemetry_default(),
-                not_enabled(),
-            ),
-            || async {
-                LoginState::SessionRejected(
-                    "Stored WorkOS refresh token is no longer valid (Session ended due to inactivity.)"
-                        .to_string(),
-                )
-            },
-        );
+        let access = inspect(&policy(AuthMode::Mandatory, REPOSITORY), || async {
+            LoginState::SessionRejected(
+                "Stored WorkOS refresh token is no longer valid (Session ended due to inactivity.)"
+                    .to_string(),
+            )
+        });
         let report = report(&access);
 
         assert_eq!(report.problems.len(), 1);
@@ -1500,15 +1395,9 @@ mod access_render_tests {
 
     #[test]
     fn mandatory_with_login_passes_without_problem() {
-        let access = inspect(
-            &policy(
-                AuthMode::Mandatory,
-                GLOBAL,
-                telemetry_default(),
-                not_enabled(),
-            ),
-            || async { LoginState::LoggedIn },
-        );
+        let access = inspect(&policy(AuthMode::Mandatory, GLOBAL), || async {
+            LoginState::LoggedIn
+        });
         let report = report(&access);
 
         assert!(report.problems.is_empty());
@@ -1523,15 +1412,9 @@ mod access_render_tests {
     fn unavailable_login_renders_warning_and_reason_without_logout_guidance() {
         use crate::services::doctor::access::LoginUnavailableReason;
 
-        let access = inspect(
-            &policy(
-                AuthMode::Mandatory,
-                REPOSITORY,
-                telemetry_default(),
-                not_enabled(),
-            ),
-            || async { LoginState::Unavailable(LoginUnavailableReason::DatabaseLocked) },
-        );
+        let access = inspect(&policy(AuthMode::Mandatory, REPOSITORY), || async {
+            LoginState::Unavailable(LoginUnavailableReason::DatabaseLocked)
+        });
         let report = report(&access);
         assert_eq!(
             report.problems[0].health.kind,
@@ -1555,15 +1438,9 @@ mod access_render_tests {
     fn unreachable_stale_session_renders_unavailable_warning() {
         use crate::services::doctor::access::LoginUnavailableReason;
 
-        let access = inspect(
-            &policy(
-                AuthMode::Mandatory,
-                REPOSITORY,
-                telemetry_default(),
-                not_enabled(),
-            ),
-            || async { LoginState::Unavailable(LoginUnavailableReason::SessionUnreachable) },
-        );
+        let access = inspect(&policy(AuthMode::Mandatory, REPOSITORY), || async {
+            LoginState::Unavailable(LoginUnavailableReason::SessionUnreachable)
+        });
         let report = report(&access);
         assert_eq!(report.problems.len(), 1);
         assert_eq!(
@@ -1587,12 +1464,7 @@ mod access_render_tests {
     #[test]
     fn non_mandatory_mode_skips_credential_lookup() {
         let access = inspect(
-            &policy(
-                AuthMode::Optional,
-                ValueSource::Default,
-                telemetry_default(),
-                not_enabled(),
-            ),
+            &policy(AuthMode::Optional, ValueSource::Default),
             || async { panic!("credential lookup must not run outside mandatory mode") },
         );
         let report = report(&access);
@@ -1609,126 +1481,6 @@ mod access_render_tests {
                 "auth_mode": "optional",
                 "source": "default",
                 "config_source": null,
-            })
-        );
-    }
-
-    #[test]
-    fn repository_telemetry_consent_reports_enabled_state_and_source() {
-        let access = inspect(
-            &policy(
-                AuthMode::Optional,
-                ValueSource::Default,
-                ResolvedValue {
-                    value: true,
-                    source: REPOSITORY,
-                },
-                TelemetryPolicyState::Enabled,
-            ),
-            || async { LoginState::NotLoggedIn },
-        );
-
-        assert_eq!(
-            render(&managed_telemetry_node(
-                ManagedTelemetryHealth::Healthy,
-                &access
-            )),
-            vec![
-                "  [PASS] Managed telemetry: enabled for this repository",
-                "    Source: repository SCE config (`.sce/config.json`)",
-            ]
-        );
-        assert_eq!(
-            managed_telemetry::json(ManagedTelemetryHealth::Healthy, &access),
-            json!({
-                "state": "healthy",
-                "reason": null,
-                "kind": null,
-                "severity": null,
-                "next_action": null,
-                "policy": {
-                    "state": "enabled",
-                    "reason": null,
-                    "source": "config_file",
-                    "config_source": "default_discovered_local",
-                },
-            })
-        );
-    }
-
-    #[test]
-    fn unconfigured_telemetry_reports_reason_and_repository_opt_in_note() {
-        let access = inspect(
-            &policy(
-                AuthMode::Optional,
-                ValueSource::Default,
-                telemetry_default(),
-                not_enabled(),
-            ),
-            || async { LoginState::NotLoggedIn },
-        );
-        let health = ManagedTelemetryHealth::DisabledByConfig {
-            auth_db_present: true,
-        };
-
-        assert_eq!(
-            render(&managed_telemetry_node(health, &access)),
-            vec![
-                "  [PASS] Managed telemetry: disabled (reason: not_enabled)",
-                "    Source: default",
-                "    Managed telemetry export is off because telemetry.enabled is not true; set telemetry.enabled: true in the repository SCE config to enable it for this repository.",
-            ]
-        );
-        assert_eq!(
-            managed_telemetry::json(health, &access),
-            json!({
-                "state": "disabled_by_config",
-                "reason": "disabled_by_config",
-                "kind": null,
-                "severity": null,
-                "next_action": null,
-                "policy": {
-                    "state": "disabled",
-                    "reason": "not_enabled",
-                    "source": "default",
-                    "config_source": null,
-                },
-            })
-        );
-    }
-
-    #[test]
-    fn user_opt_out_reports_deciding_layer_without_opt_in_note() {
-        let access = inspect(
-            &policy(
-                AuthMode::Optional,
-                ValueSource::Default,
-                ResolvedValue {
-                    value: false,
-                    source: GLOBAL,
-                },
-                TelemetryPolicyState::Disabled(TelemetryDisabledReason::UserOptOut),
-            ),
-            || async { LoginState::NotLoggedIn },
-        );
-        let health = ManagedTelemetryHealth::DisabledByConfig {
-            auth_db_present: true,
-        };
-
-        assert_eq!(
-            render(&managed_telemetry_node(health, &access)),
-            vec![
-                "  [PASS] Managed telemetry: disabled (reason: user_opt_out)",
-                "    Source: global SCE config",
-            ]
-        );
-        assert_eq!(
-            managed_telemetry::json(health, &access)["policy"],
-            json!({
-                "state": "disabled",
-                "reason": "user_opt_out",
-                "source": "config_file",
-                "config_source": "default_discovered_global",
             })
         );
     }

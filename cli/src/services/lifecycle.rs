@@ -67,7 +67,6 @@ pub enum HealthProblemKind {
     MutationScopeHealthRecovering,
     MutationScopeHealthBlocked,
     MutationScopeHealthInvalid,
-    ManagedTelemetryUnavailable,
     SceLoginRequired,
     SceLoginUnavailable,
 }

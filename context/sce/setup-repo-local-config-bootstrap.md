@@ -27,7 +27,7 @@ Task `setup-repo-gate-and-local-config-bootstrap` T02, `turso-local-db-sync` T04
   - The answers are carried on the dispatch result (`auth_mode` and a `SetupLoginIntent` of `NotOffered | Declined | Requested`). Only answers given in this run are carried; a prompt suppressed by a persisted value carries `None`. The login intent feeds the [setup login step](#setup-login).
   - The answers are saved to the repository `.sce/config.json` before any other setup write (see [Repository access preferences](#repository-access-preferences)).
   - Non-interactive, hooks-only, and context-only setup never read these inputs or prompt.
-- Setup never asks about SCE diagnostic (operational) telemetry, including under `--reconfigure`. `telemetry.enabled` is an explicit config setting (default `false`) that setup neither reads for prompting nor writes; a value already present in any config layer is preserved and stays effective (see [access-policy.md](../cli/access-policy.md)).
+- Setup never asks about telemetry, including under `--reconfigure`, and never reads or writes the legacy `telemetry` config key. Setup writes preserve a `telemetry` section already present in a config file; SCE ignores its value (see [config precedence contract](../cli/config-precedence-contract.md)).
 
 ### Reconfigure
 
@@ -48,27 +48,27 @@ Task `setup-repo-gate-and-local-config-bootstrap` T02, `turso-local-db-sync` T04
 
 ## Repository access preferences
 
-Setup saves `auth.mode` only to the repository's committed `<repository root>/.sce/config.json`, so the answer applies only to that repository ([ADR](../decisions/2026-10-22-setup-writes-access-answers-to-repository-config.md)). It never writes it to the global user config or an explicit config file, never writes `telemetry.enabled` to any layer, and it does not migrate access values that earlier setup runs left in the global config; those stay in effect. This applies to interactive runs only; non-interactive, hooks-only, and context-only runs never write access keys and print no `SCE access` section.
+Setup saves `auth.mode` only to the repository's committed `<repository root>/.sce/config.json`, so the answer applies only to that repository ([ADR](../decisions/2026-10-22-setup-writes-access-answers-to-repository-config.md)). It never writes it to the global user config or an explicit config file, never writes the legacy `telemetry` key to any layer, and it does not migrate access values that earlier setup runs left in the global config; those stay in effect. This applies to interactive runs only; non-interactive, hooks-only, and context-only runs never write access keys and print no `SCE access` section.
 
 - **Order:** the write runs right after dispatch and before `bootstrap_context_baseline`, so it is setup's first write after any `$schema` upgrade. Cancelling a prompt writes nothing beyond the `$schema` upgrades already committed after the preflights.
 - **Writer:** `persist_repository_access_preferences` (`cli/src/services/setup/access_preferences.rs`). It writes the explicit `auth.mode` answer only, preserves unrelated keys (including any `telemetry` section), validates the result with `parse_file_config`, and skips the write when the value is already current or no account mode was answered. A missing file starts from the repo-local bootstrap payload. The write is a sibling temp file plus a rename, keeping the existing mode. It is refused when the file's bytes changed after the first read. When a write is needed and the path is a symlink (valid or dangling, detected with `fs::symlink_metadata`), the writer refuses with `SymlinkManaged` and leaves the link and its target unchanged, because a rename would replace the link. A symlinked file whose values are already current is still a no-op. Setup's only global write is the `$schema` upgrade in [Behavior](#behavior).
 - **Invalid repository config:** when the file is already invalid at read time, the access prompts are skipped and nothing is written; the file stays byte-identical.
 - **Write failure** (unwritable, became invalid, or concurrently modified): setup exits with a runtime error (`SCE-ERR-RUNTIME`) before the target install, with no other repository file changed. The error is three fixed lines: `Failed to save SCE access preferences to the repository SCE config '<path>'.`, then the writer's `Repository SCE config '<path>' ...` error, then `No repository files were changed. Run 'sce config validate' to check the file, then rerun 'sce setup'.` For a symlink-managed file, the writer's error says SCE cannot modify it and to update its source directly, and the last line is `No repository files were changed. Rerun 'sce setup' after updating the config source.`
-- **Report:** after the target install, setup re-resolves the policy for the repository root and prints an `SCE access:` section after the install section and the [native Claude telemetry reconciliation](telemetry-credential.md#native-claude-telemetry-retirement) line, when one is printed:
+- **Report:** after the target install, setup re-resolves the policy for the repository root and prints an `SCE access:` section after the install section and the [retired native Claude telemetry](#retired-native-claude-telemetry) reconciliation line, when one is printed:
   ```
   SCE access:
   - auth.mode: <mode> (saved to repository SCE config '<path>'; applies only to this repository)
   - effective auth.mode: <mode> (source: <source>[, config_source: <config_source>])
   ```
   - When nothing was written, the saved line is replaced by `- saved access preferences: unchanged (repository SCE config '<path>')`.
-  - The source wording matches `sce config show`, and the effective line comes from re-resolution. The section reports no telemetry state; `sce config show` and `sce doctor` report effective operational telemetry.
+  - The source wording matches `sce config show`, and the effective line comes from re-resolution.
   - When a global or explicit file locks auth to `disabled`, the section adds the first line of the matching `auth.disabled_by_config` message, which names that file.
   - When the effective mode is `disabled` and an `auth.db` file exists, it adds `- SCE login: stored SCE credentials remain on this machine; run 'sce auth logout' to remove them.`
   - When a saved answer suppressed a prompt in this run, it ends with the [`--reconfigure`](#reconfigure) hint line.
 
 ## Setup login
 
-Interactive setup runs login after the `SCE access` section. Every accepted setup run reconciles [retired native Claude telemetry settings](telemetry-credential.md#native-claude-telemetry-retirement) before the `SCE access` section and login, whatever the target or telemetry setting, so a failed mandatory login cannot skip it. Login never runs for non-interactive, hooks-only, or context-only setup; non-interactive and target-flag runs print a [login reminder](#non-interactive-login-reminder) instead. The login action is decided by `setup_login_action` (`cli/src/services/setup/command.rs`) from the same re-resolved effective policy the `SCE access` section reports, plus the dispatch's `SetupLoginIntent`, not from the prompt answer alone:
+Interactive setup runs login after the `SCE access` section. Every accepted setup run reconciles [retired native Claude telemetry settings](#retired-native-claude-telemetry) before the `SCE access` section and login, whatever the target, so a failed mandatory login cannot skip it. Login never runs for non-interactive, hooks-only, or context-only setup; non-interactive and target-flag runs print a [login reminder](#non-interactive-login-reminder) instead. The login action is decided by `setup_login_action` (`cli/src/services/setup/command.rs`) from the same re-resolved effective policy the `SCE access` section reports, plus the dispatch's `SetupLoginIntent`, not from the prompt answer alone:
 
 | Effective `auth.mode` | Login intent | Action |
 |---|---|---|
@@ -77,7 +77,7 @@ Interactive setup runs login after the `SCE access` section. Every accepted setu
 | `optional` | `Requested` | Login runs. |
 | `optional` | `Declined` / `NotOffered` | Skipped. |
 
-- **Login path:** the step calls `auth_command::run_login_in(<repository root>, text)`, the same flow as `sce auth login` from that directory. Stored credentials are renewed when possible, with the device flow as the fallback. Because the account-mode answer was saved first, telemetry provisioning and repository enrollment inside login see the new mode together with whatever `telemetry.enabled` is already configured.
+- **Login path:** the step calls `auth_command::run_login_in(<repository root>, text)`, the same flow as `sce auth login` from that directory. Stored credentials are renewed when possible, with the device flow as the fallback. Login manages WorkOS credentials only.
 - **Output:** a section after `SCE access:` with one fixed outcome. No token or credential value is printed.
   - effective `disabled`: `SCE login: skipped; SCE authentication is disabled by config.`
   - declined: `SCE login: skipped; run 'sce auth login' to log in.`
@@ -89,6 +89,17 @@ Interactive setup runs login after the `SCE access` section. Every accepted setu
 ### Non-interactive login reminder
 
 Non-interactive and target-flag setup (`sce setup --opencode|--claude|--pi|--codex|--all`, with or without `--non-interactive`) resolves the effective access policy for the setup repository root after the target install. When the effective `auth.mode` is `mandatory`, from any layer, it adds the fixed section `SCE login: required by auth.mode: mandatory for this repository; run 'sce auth login' if you are not logged in.` after the target install and native Claude telemetry reconciliation. The reminder only reads config. It never opens `auth.db` or the OS credential store and never checks for a stored login, so it prints whenever the mode is `mandatory`. It never changes the exit code, and a failed policy resolution prints nothing. Other modes, interactive runs (which use the login step above), and hooks-only and context-only runs print no reminder.
+
+## Retired native Claude telemetry
+
+SCE does not configure Claude Code's native OpenTelemetry export. `sce setup` never installs native telemetry settings ([ADR](../decisions/2026-12-02-retire-native-claude-telemetry-setup.md)). Earlier SCE versions wrote `otelHeadersHelper` set to `sce auth telemetry-headers` and an `env` block of `OTEL_*` / `CLAUDE_CODE_*` entries into Claude's user-level `settings.json` (`$CLAUDE_CONFIG_DIR/settings.json`, else `~/.claude/settings.json`). Setup keeps a cleanup step for those settings so that upgraded machines lose them.
+
+- **Reconciliation:** every accepted setup invocation runs `reconcile_retired_claude_telemetry` (`cli/src/services/setup/claude_telemetry.rs`). An accepted invocation is a non-cancelled, target-configuring run (`SetupDispatch::Proceed`), interactive or non-interactive, for any target. It runs after the target install and before the `SCE access` section and the setup login step, so a failed login cannot skip it. `--hooks`-only, `--bootstrap-context`, and cancelled runs do not reconcile.
+- **Ownership:** exact-value matching anchored on `otelHeadersHelper == "sce auth telemetry-headers"`. Setup removes entries only when every native telemetry key present equals the value SCE wrote. The endpoint and protocol it compares against are frozen historical constants in `cli/src/services/setup/config_merge.rs` (`LEGACY_CLAUDE_OTLP_ENDPOINT`, `LEGACY_CLAUDE_OTLP_PROTOCOL`). Setup then removes the helper and the matching `env` entries, and drops `env` only when this removal emptied it. Unrelated keys and the file mode are kept.
+- **Preservation:** a modified SCE value, an added endpoint, header, or per-signal key beside the anchor, the SCE endpoint without the helper, malformed JSON, a symlink, a read-only file, or a concurrent change leaves the file byte-identical. Setup prints a `Claude telemetry:` line that names the path, asks for manual removal, and states that SCE no longer configures native Claude telemetry. Cleanup failure does not fail setup.
+- **No-op cases:** a missing file is never created. Files with no SCE-owned entries, user-owned helpers, and already-clean files are not rewritten, and setup prints no Claude telemetry line for them. Repeated setup is byte-idempotent.
+- **Isolation:** reconciliation never opens `auth.db` or the credential store, never runs login, and makes no network request. Managed Claude settings are never written; when they also configure telemetry, a note line says so. Setup never changes native telemetry settings that SCE did not write.
+- **Stale helper calls:** settings that still call `sce auth telemetry-headers` receive a parse failure. The call exits `2` with an `SCE-ERR-PARSE` stderr diagnostic that asks the user to remove the `otelHeadersHelper` setting, and stdout stays empty. Unlike other unknown `auth` subcommands, it does not fall back to help text with exit `0`. The rejection lives in `cli/src/services/parse/command_runtime.rs`. The call never opens `auth.db` or touches the credential store.
 
 ## Context baseline bootstrap
 

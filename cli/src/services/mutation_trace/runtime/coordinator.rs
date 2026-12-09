@@ -5,7 +5,6 @@ use anyhow::Result;
 use uuid::Uuid;
 
 use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
-use crate::services::managed_telemetry::trace_export::{in_child_span, ManagedChildSpan};
 use crate::services::mutation_trace::protocol;
 use crate::services::mutation_trace::store::{
     ensure_same_provenance_session, ensure_scope_identity, CasResult, DurableTransition,
@@ -350,28 +349,20 @@ where
 {
     let mut store = MutationTraceStore::new(db);
 
-    let observed_tree = match in_child_span(
-        ManagedChildSpan::GitSnapshot,
-        capture_and_pin(capture, pin_lease, worktree_id),
-    )
-    .await
-    {
+    let observed_tree = match capture_and_pin(capture, pin_lease, worktree_id).await {
         Ok(tree) => tree,
         Err(source) => return Err(handle_snapshot_failure(&mut store, worktree_id, source).await),
     };
 
-    in_child_span(
-        ManagedChildSpan::Persistence,
-        persist_boundary(
-            &mut store,
-            worktree_id,
-            boundary,
-            observed_tree,
-            inherited_external_taint,
-            after_load,
-            after_recovery,
-        ),
-    )
+    Box::pin(persist_boundary(
+        &mut store,
+        worktree_id,
+        boundary,
+        observed_tree,
+        inherited_external_taint,
+        after_load,
+        after_recovery,
+    ))
     .await
 }
 

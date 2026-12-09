@@ -257,13 +257,6 @@ pub(super) enum DoctorDisplayDetail {
         detail: Option<String>,
         remediation: Option<String>,
     },
-    ManagedTelemetry {
-        reason: &'static str,
-        summary: String,
-        remediation: String,
-    },
-    Note(&'static str),
-    Source(&'static str),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -493,7 +486,6 @@ pub(super) fn problem_kind(kind: ProblemKind) -> &'static str {
         ProblemKind::MutationScopeHealthRecovering => "mutation_scope_health_recovering",
         ProblemKind::MutationScopeHealthBlocked => "mutation_scope_health_blocked",
         ProblemKind::MutationScopeHealthInvalid => "mutation_scope_health_invalid",
-        ProblemKind::ManagedTelemetryUnavailable => "managed_telemetry_unavailable",
         ProblemKind::SceLoginRequired => "sce_login_required",
         ProblemKind::SceLoginUnavailable => "sce_login_unavailable",
     }

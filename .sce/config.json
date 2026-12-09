@@ -239,8 +239,5 @@
       ],
       "presets": []
     }
-  },
-  "telemetry": {
-    "enabled": true
   }
 }

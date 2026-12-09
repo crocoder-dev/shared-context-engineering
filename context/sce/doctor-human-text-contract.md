@@ -13,10 +13,8 @@ Human text output renders these sections in this exact order:
 3. `Integrations`
 
 The `Environment` domain contains `State`, `Configuration`, `Repository
-identity`, `SCE login` (see [SCE login row](#sce-login-row)), and `Managed
-telemetry` (read-only credential health plus the repository's effective
-telemetry state; rows, JSON, and remediation in
-[telemetry-credential.md](telemetry-credential.md#doctor-health-check)).
+identity`, and `SCE login` (see [SCE login row](#sce-login-row)). Doctor reports no
+telemetry state.
 A warning row expands into `Reason: <reason>`, the summary, the hook-impact line,
 and a `To fix:` step list. The `Repository` domain contains `Git repository`, `Post-commit Agent
 Trace auto-sync`, and `Git hooks`.
@@ -65,11 +63,10 @@ blocking local SCE features.
   `global_state`, severity `error` (blocking), `manual_only`, next action
   `auth_login`, so `--fix` reports it as a `manual` fix result and never logs in.
 - Login uses only the WorkOS `auth_credentials` row, read non-interactively
-  under `CREDENTIAL_LOOKUP_DEADLINE`. The WorkOS client ID comes from the auth
-  runtime config of the inspected repository. Telemetry credential expiry,
-  provisioning, and repository enrollment do not determine login status. Setup
-  and telemetry header authorization keep their repository-bound credential
-  checks. Doctor contacts WorkOS only under effective `mandatory`.
+  under `CREDENTIAL_LOOKUP_DEADLINE` (2s, private to
+  `cli/src/services/doctor/access.rs`). The WorkOS client ID comes from the auth
+  runtime config of the inspected repository. Doctor contacts WorkOS only under
+  effective `mandatory`.
 - Unreadable credential storage, database contention, outdated schema, timeout,
   an invalid system clock, a failed save of refreshed tokens, a missing WorkOS
   client ID, or WorkOS unreachable past the 24h grace produce `[WARN] SCE login

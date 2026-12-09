@@ -48,9 +48,6 @@ pub(super) async fn run_claude_observation_subcommand<
     repository_root: &Path,
     logger: Option<&L>,
 ) -> String {
-    crate::services::managed_telemetry::trace_export::record_claude_hook_command(
-        crate::services::managed_telemetry::trace_export::ClaudeHookCommand::ClaudeObservation,
-    );
     let stdin_payload = match read_hook_stdin() {
         Ok(payload) => payload,
         Err(error) => {
@@ -58,7 +55,6 @@ pub(super) async fn run_claude_observation_subcommand<
             return String::new();
         }
     };
-    crate::services::managed_telemetry::trace_export::record_claude_hook_payload(&stdin_payload);
 
     run_claude_observation_from_payload(
         repository_root,

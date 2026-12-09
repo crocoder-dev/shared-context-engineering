@@ -30,4 +30,8 @@ impl DbSpec for AuthDbSpec {
 
 pub type AuthDb = EncryptedTursoDb<AuthDbSpec>;
 
+pub(crate) fn auth_db_present() -> bool {
+    auth_db_path().is_ok_and(|path| path.is_file())
+}
+
 pub mod lifecycle;

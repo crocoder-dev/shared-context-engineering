@@ -6,13 +6,11 @@ use crate::services::db::encryption_key::AUTH_DB_ENCRYPTION_KEY_ENV;
 const PROBE_CASE: &str = "SCE_TEST_SESSION_PROBE_CASE";
 
 #[test]
-fn saved_session_inspection_is_independent_of_telemetry_and_does_not_migrate() {
+fn saved_session_inspection_does_not_migrate() {
     for case in [
         "missing_db",
         "missing_session",
-        "missing_telemetry",
-        "expired_telemetry",
-        "unbound_repository",
+        "saved_session",
         "outdated_schema",
     ] {
         let directory = tempfile::tempdir().unwrap();
@@ -75,21 +73,6 @@ async fn session_probe_child() {
         .await
         .unwrap();
     }
-    if matches!(case.as_str(), "expired_telemetry" | "unbound_repository") {
-        let expires_at = if case == "expired_telemetry" {
-            1
-        } else {
-            4_102_444_800_i64
-        };
-        db.execute(
-            "INSERT INTO telemetry_credentials \
-             (id, token, accessor, expires_at_unix_seconds, stored_at_unix_seconds, user_id, workspace_id) \
-             VALUES (1, 'telemetry-token', 'accessor', ?1, 0, 'user', 'workspace')",
-            (expires_at,),
-        )
-        .await
-        .unwrap();
-    }
     if case == "outdated_schema" {
         db.execute(
             "DELETE FROM __sce_migrations WHERE id = ?1",
@@ -112,7 +95,7 @@ async fn session_probe_child() {
         "missing_session" => assert!(matches!(lookup, StoredTokensLookup::Missing)),
         _ => {
             let StoredTokensLookup::Found(tokens) = lookup else {
-                panic!("saved WorkOS session must be found regardless of telemetry readiness");
+                panic!("saved WorkOS session must be found");
             };
             assert_eq!(tokens.refresh_token, "saved-refresh");
             assert_eq!(tokens.expires_in, 0);
