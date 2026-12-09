@@ -1,0 +1,25 @@
+{
+  "session_id": "b57f4998-25bf-4c82-bf46-2a6b35542da7",
+  "transcript_path": "/home/user/.claude/projects/-workspace-repo/b57f4998-25bf-4c82-bf46-2a6b35542da7.jsonl",
+  "cwd": "/workspace/repo/sub",
+  "prompt_id": "6b1c95d0-e1c5-418c-8411-2d3b44f26000",
+  "permission_mode": "default",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PostToolUse",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "cd sub && pwd",
+    "description": "Change into sub and print directory"
+  },
+  "tool_response": {
+    "stdout": "/workspace/repo/sub",
+    "stderr": "",
+    "interrupted": false,
+    "isImage": false,
+    "noOutputExpected": false
+  },
+  "tool_use_id": "toolu_01LcKCMPNAwnhKGfw5V4XSe7",
+  "duration_ms": 24
+}

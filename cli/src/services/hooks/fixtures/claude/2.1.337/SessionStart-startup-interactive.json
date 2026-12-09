@@ -1,0 +1,9 @@
+{
+  "session_id": "c222abdc-0590-4407-86e1-55ddcc3c4bd5",
+  "transcript_path": "/home/user/.claude/projects/-workspace-repo/c222abdc-0590-4407-86e1-55ddcc3c4bd5.jsonl",
+  "cwd": "/workspace/repo",
+  "scratchpad_dir": "/tmp/claude/scratchpad",
+  "hook_event_name": "SessionStart",
+  "source": "startup",
+  "model": "claude-sonnet-5-5"
+}

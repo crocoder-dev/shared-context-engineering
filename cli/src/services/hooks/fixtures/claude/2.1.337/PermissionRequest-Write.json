@@ -1,0 +1,23 @@
+{
+  "session_id": "b97a0cb5-8402-4fa3-b5a1-91288450c403",
+  "transcript_path": "/home/user/.claude/projects/-workspace-repo/b97a0cb5-8402-4fa3-b5a1-91288450c403.jsonl",
+  "cwd": "/workspace/repo",
+  "prompt_id": "65ba0c26-6adf-4643-8a86-48c788af59a0",
+  "permission_mode": "default",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PermissionRequest",
+  "tool_name": "Write",
+  "tool_input": {
+    "file_path": "/workspace/repo/perm.txt",
+    "content": "x"
+  },
+  "permission_suggestions": [
+    {
+      "type": "setMode",
+      "mode": "acceptEdits",
+      "destination": "session"
+    }
+  ]
+}

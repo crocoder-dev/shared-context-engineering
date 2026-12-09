@@ -1,0 +1,16 @@
+{
+  "session_id": "b9e4ea56-3727-4c9e-9483-10876d713b13",
+  "transcript_path": "/home/user/.claude/projects/-workspace-repo/b9e4ea56-3727-4c9e-9483-10876d713b13.jsonl",
+  "cwd": "/workspace/repo",
+  "prompt_id": "ea20d5cb-b967-4e58-8287-3d85676b193c",
+  "hook_event_name": "PreModelSwitch",
+  "from_model": "claude-opus-5-5",
+  "to_model": "claude-sonnet-5-5",
+  "requested_model": "sonnet",
+  "source": "command",
+  "context_tokens": 0,
+  "prompt_cache_warm": false,
+  "cache_ttl": "1h",
+  "estimated_cache_write_usd": 0,
+  "pricing": "catalog"
+}

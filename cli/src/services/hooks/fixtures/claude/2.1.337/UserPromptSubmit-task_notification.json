@@ -1,0 +1,9 @@
+{
+  "session_id": "6c8fffed-6d66-45c5-803a-f7fab160d57b",
+  "transcript_path": "/home/user/.claude/projects/-workspace-repo/6c8fffed-6d66-45c5-803a-f7fab160d57b.jsonl",
+  "cwd": "/workspace/repo",
+  "prompt_id": "2cbedd3b-7621-485a-ae8f-d90f4c66e26e",
+  "permission_mode": "default",
+  "hook_event_name": "UserPromptSubmit",
+  "prompt": "<task-notification>\n<task-id>afcffb688b1e171ac</task-id>\n<tool-use-id>toolu_013tEd8AZUCbsb16mUYLx1Jp</tool-use-id>\n<output-file>/tmp/claude/-workspace-repo/6c8fffed-6d66-45c5-803a-f7fab160d57b/tasks/afcffb688b1e171ac.output</output-file>\n<status>completed</status>\n<summary>Agent \"Reply ONE\" finished</summary>\n<note>A task-notification fires each time this agent stops with no live background children of its own. The user can send it another message and resume it, so the same task-id may notify more than once.</note>\n<result>TWO</result>\n<usage><subagent_tokens>15904</subagent_tokens><tool_uses>0</tool_uses><duration_ms>1560</duration_ms></usage>\n</task-notification>"
+}

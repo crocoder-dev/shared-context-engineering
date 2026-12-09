@@ -1,0 +1,21 @@
+{
+  "session_id": "3d15a92d-ede6-4718-8523-9e382ebcb7fa",
+  "transcript_path": "/home/user/.claude/projects/-workspace-repo/3d15a92d-ede6-4718-8523-9e382ebcb7fa.jsonl",
+  "cwd": "/workspace/repo",
+  "prompt_id": "78381a2e-78ad-425c-9022-6cf2e42a0866",
+  "permission_mode": "default",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PostToolUse",
+  "tool_name": "Skill",
+  "tool_input": {
+    "skill": "shelly"
+  },
+  "tool_response": {
+    "success": true,
+    "commandName": "shelly"
+  },
+  "tool_use_id": "toolu_01KxGq52RMiNJXKgTJ7iFKd1",
+  "duration_ms": 48
+}

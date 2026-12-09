@@ -1,0 +1,25 @@
+{
+  "session_id": "a7d64738-4a75-48d5-8916-0140eb90c0b4",
+  "transcript_path": "/home/user/.claude/projects/-workspace-repo/a7d64738-4a75-48d5-8916-0140eb90c0b4.jsonl",
+  "cwd": "/workspace/repo",
+  "scratchpad_dir": "/tmp/claude/scratchpad",
+  "prompt_id": "20184e66-bedd-4866-96b2-3bc5e440b174",
+  "permission_mode": "default",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PermissionRequest",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "printf '{}' > .claude/settings.local.json"
+  },
+  "permission_suggestions": [
+    {
+      "type": "addDirectories",
+      "directories": [
+        "/workspace/repo/.claude"
+      ],
+      "destination": "session"
+    }
+  ]
+}

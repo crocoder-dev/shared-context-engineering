@@ -170,6 +170,7 @@ direct evidence holds only the fresh session.
 
 ## Related context
 
+- [Claude hook payload fixtures](claude-hook-payload-fixtures.md)
 - [Automatic Agent Trace synchronization](../cli/agent-trace-auto-sync.md)
 - [CLI config precedence contract](../cli/config-precedence-contract.md)
 - [SCE sync command](../cli/sync-command.md)

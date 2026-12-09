@@ -1,0 +1,25 @@
+{
+  "session_id": "b57f4998-25bf-4c82-bf46-2a6b35542da7",
+  "transcript_path": "/home/user/.claude/projects/-workspace-repo/b57f4998-25bf-4c82-bf46-2a6b35542da7.jsonl",
+  "cwd": "/workspace/repo/sub",
+  "prompt_id": "6b1c95d0-e1c5-418c-8411-2d3b44f26000",
+  "permission_mode": "default",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PostToolUse",
+  "tool_name": "TaskCreate",
+  "tool_input": {
+    "subject": "demo task",
+    "description": "demo task"
+  },
+  "tool_response": {
+    "task": {
+      "id": "1",
+      "subject": "demo task",
+      "description": "demo task"
+    }
+  },
+  "tool_use_id": "toolu_014hiYZutRqjUHyw6TzPJ4PS",
+  "duration_ms": 12
+}

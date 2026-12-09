@@ -1,0 +1,30 @@
+{
+  "session_id": "1336185c-bd4c-4163-b31a-c5603771a318",
+  "transcript_path": "/home/user/.claude/projects/-workspace-repo/1336185c-bd4c-4163-b31a-c5603771a318.jsonl",
+  "cwd": "/workspace/repo",
+  "prompt_id": "6ec9be50-12fd-43eb-8416-9d0eae1c9372",
+  "permission_mode": "default",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PostToolBatch",
+  "tool_calls": [
+    {
+      "tool_name": "Read",
+      "tool_input": {
+        "file_path": "/workspace/repo/a.txt"
+      },
+      "tool_use_id": "toolu_011ZgxmdfG2yfiMQKQKwGR5H",
+      "tool_response": "1\talpha\n2\tbeta\n3\tgamma\n4\t"
+    },
+    {
+      "tool_name": "Grep",
+      "tool_input": {
+        "pattern": "beta",
+        "output_mode": "content"
+      },
+      "tool_use_id": "toolu_011TK7AvyeaqWvAfNYu4sV96",
+      "tool_response": "a.txt:2:beta\nb.txt:1:delta beta"
+    }
+  ]
+}

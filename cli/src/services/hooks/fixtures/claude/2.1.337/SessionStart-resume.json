@@ -1,0 +1,11 @@
+{
+  "session_id": "5bf121f0-e5fd-49a1-b3d7-30f6c36afc9c",
+  "transcript_path": "/home/user/.claude/projects/-workspace-repo/5bf121f0-e5fd-49a1-b3d7-30f6c36afc9c.jsonl",
+  "cwd": "/workspace/repo",
+  "hook_event_name": "SessionStart",
+  "source": "resume",
+  "seconds_since_last_response": 1,
+  "context_tokens": 21539,
+  "prompt_cache_likely_expired": false,
+  "estimated_cache_write_usd": 0.1723
+}

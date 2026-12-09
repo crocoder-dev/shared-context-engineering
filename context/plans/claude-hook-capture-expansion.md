@@ -163,15 +163,15 @@ performs final validation.
 - [ ] AC15: New capture paths read no Claude JSONL transcript. Capture failures exit 0 with no blocking output on every new event. Failures include invalid payloads, DB failures, DB contention timeouts, and oversized payloads.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml fail_open`; inspect that `git diff main -- cli/src` adds no call to `read_claude_transcript_usage`, `claude_transcript`, or `claude_bridge_session`.
 - [ ] AC16: Runtime validation uses real Claude Code sessions only. Documentation and synthetic fixtures are not runtime evidence.
-  - Committed fixtures come from real payloads captured on Claude Code 2.1.309 and on one newer release of at least 2.1.332. The README names both versions and records each deferred hook with its reason.
-  - The smoke script runs headless sessions on both versions and passes for these properties:
+  - Committed fixtures come from real payloads captured on Claude Code 2.1.337 (user decision, 2026-12-10: 2.1.337 only, no 2.1.309 capture). The README names the version and records each deferred hook with its reason.
+  - The smoke script runs headless sessions on 2.1.337 and passes for these properties:
     - Completeness: every observed `PreToolUse` has an attempt row, and every observed `PostToolUse` has a result row.
     - Ordering: batch order holds.
     - DB contention: parallel tool batches complete with no lost rows.
     - Latency: p95 synchronous hook wall time is at most 250 ms.
     - Export: the current binary's export output contains no local-only row.
   - The interactive results come from a recorded manual session.
-  - Validate: `ls cli/src/services/hooks/fixtures/claude/`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_fixture`; `nix develop -c ./scripts/claude-hook-capture-smoke.sh --claude <2.1.309 path> --claude <newer path>`; inspect the interactive validation record in `cli/src/services/hooks/fixtures/claude/README.md`.
+  - Validate: `ls cli/src/services/hooks/fixtures/claude/`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_fixture`; `nix develop -c ./scripts/claude-hook-capture-smoke.sh --claude <2.1.337 path>`; inspect the interactive validation record in `cli/src/services/hooks/fixtures/claude/README.md`.
 
 ### Full validation
 
@@ -183,8 +183,8 @@ which criterion they map to.
 - `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml`
 - `nix run .#pkl-check-generated`
 - `nix flake check`
-- `nix develop -c ./scripts/claude-hook-capture-smoke.sh` against Claude Code 2.1.309 and the newer validated release, headless.
-- Interactive session on both versions:
+- `nix develop -c ./scripts/claude-hook-capture-smoke.sh` against Claude Code 2.1.337, headless.
+- Interactive session on Claude Code 2.1.337:
   1. Run `sce setup --claude`.
   2. Trigger Bash and Read calls, a Write, a denied tool, a `/sce-plan` expansion, a subagent resumed twice, `/compact`, a model switch, and session end.
   3. Confirm that the expected `cc:local:` parts and `local-` observations exist.
@@ -281,7 +281,7 @@ Persist this field in every plan; this is durable plan state, not chat state:
 
 ## Task stack
 
-- [ ] T01: `Record real Claude Code hook payload fixtures on two versions` (status:todo)
+- [x] T01: `Record real Claude Code hook payload fixtures on two versions` (status:done)
   - Task ID: T01
   - Scope: In —
     - Capture real stdin payloads with a temporary local `cat > file` hook, in interactive and headless sessions, on the installed Claude Code 2.1.309 and on one newer release of at least 2.1.332. Install the newer release in an isolated scratch prefix, not globally.
@@ -299,7 +299,30 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Dependencies: none
   - Done when: Fixtures exist for both versions. The README marks each assumption confirmed or refuted from real payloads. The README marks each unproducible hook deferred. Refuted assumptions are copied into this plan's `Open questions`, and deferred hooks are removed from T13 scope, before T02 starts.
   - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_fixture`; manual inspection of the README.
-  - Context synchronization: pending
+  - Completed: 2026-12-10
+  - Deviation (user decision, 2026-12-10): The user upgraded the installed Claude Code to 2.1.337 and decided that only 2.1.337 is captured. No 2.1.309 fixtures are committed, and "both versions" in this task reads as "2.1.337". AC16, T14, and Full validation were narrowed to 2.1.337.
+  - Files changed:
+    - `cli/src/services/hooks/fixtures/claude/2.1.337/*.json` (56 redacted real payloads)
+    - `cli/src/services/hooks/fixtures/claude/README.md`
+    - `cli/src/services/hooks/claude_fixture.rs`
+    - `cli/src/services/hooks/mod.rs` (test-only `mod claude_fixture`)
+    - `flake.nix` (adds `cli/src/services/hooks/fixtures` to `workspaceSrc` so Nix test builds can load the fixtures)
+    - `context/plans/claude-hook-capture-expansion.md`
+  - Result:
+    - Captured headless (`claude -p`) and interactive (pty-driven TUI) sessions on 2.1.337 with a temporary `cat > file` hook in a scratch repository. 23 events were produced and are committed as fixtures.
+    - The README records each contract claim as confirmed or refuted, `prompt_id` presence per event, the absence of a `SubagentStop` completion identifier, unknown-event tolerance, the `WorktreeRemove` result, and the deferred hooks.
+    - Deferred hooks: `WorktreeRemove`, `InstructionsLoaded`, `DirectoryAdded`, `PermissionDenied` (fixture only), `Elicitation`, `ElicitationResult`, and `TeammateIdle`. They were removed from T13 scope.
+    - The `claude_fixture` helper exposes `claude_fixture(name)` and `claude_fixture_names()`. Its tests check:
+      - Each event name matches its file name.
+      - Every validated event is covered.
+      - Paths are redacted.
+      - The three resumed-subagent completions share an `agent_id` and have no completion-identifier field.
+  - Verify results:
+    - `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_fixture`: passed (4 passed, 0 failed).
+    - `nix develop -c ./scripts/run-cli-cargo.sh clippy --manifest-path cli/Cargo.toml --all-targets -- -D warnings`: passed.
+    - Manual README inspection: done.
+  - Context impact: localized. The change adds test-only fixtures and a helper, with no production behavior change. The plan's Open questions and the T13, T14, and AC16 scope changed.
+  - Context synchronization: synced
 
 - [ ] T02: `Make the export boundary fail closed` (status:todo)
   - Task ID: T02
@@ -447,7 +470,7 @@ Persist this field in every plan; this is durable plan state, not chat state:
 - [ ] T13: `Register and capture additional validated Claude lifecycle hooks` (status:todo)
   - Task ID: T13
   - Scope: In —
-    - For each hook in this list that T01 validated at runtime, add a local-only typed variant and a parser branch: `InstructionsLoaded`, `ConfigChange`, `CwdChanged`, `DirectoryAdded`, `PreSkillShellCommand`, `TaskCreated`, `TaskCompleted`, `TeammateIdle`, `Elicitation`, `ElicitationResult`, `Notification`, `Setup`, and `WorktreeRemove`. Use only the fields seen in real payloads and in the contract.
+    - For each hook that T01 validated at runtime, add a local-only typed variant and a parser branch: `ConfigChange`, `CwdChanged`, `PreSkillShellCommand`, `TaskCreated`, `TaskCompleted`, `Notification`, and `Setup`. Use only the fields seen in real payloads and in the contract. T01 deferred `InstructionsLoaded`, `DirectoryAdded`, `TeammateIdle`, `Elicitation`, `ElicitationResult`, and `WorktreeRemove` (see the fixtures README).
     - Register `claude-observation` for each validated hook, synchronously with `timeout: 5`.
     - Regenerate `.claude/settings.json`, and update the `config_merge.rs` and doctor tests.
     Out — `PreModelSwitch`, `WorktreeCreate`, `FileChanged`, `MessageDisplay`, every hook that T01 deferred, decision output, and the existing `WorktreeRemove` mutation-scope handler.
@@ -469,16 +492,31 @@ Persist this field in every plan; this is durable plan state, not chat state:
     Also record the interactive session results in the fixtures README.
     Out — CI wiring, because the script needs Claude credentials, and older-binary or downgrade checks.
   - Dependencies: T07, T08, T09, T10, T11, T13
-  - Done when: The script passes on Claude Code 2.1.309 and on the newer validated release. The README contains the interactive validation record for both versions.
-  - Verify: `nix develop -c ./scripts/claude-hook-capture-smoke.sh --claude <2.1.309 path> --claude <newer path>`
+  - Done when: The script passes on Claude Code 2.1.337 (user decision, 2026-12-10: 2.1.337 only). The README contains the interactive validation record for 2.1.337.
+  - Verify: `nix develop -c ./scripts/claude-hook-capture-smoke.sh --claude <2.1.337 path>`
   - Context synchronization: pending
 
 ## Open questions
 
-None. The user decided the earlier questions:
+The user decided these earlier questions:
 
 - `PermissionDenied` limitations are accepted without heuristics.
 - `PreModelSwitch` is deferred.
 - Downgrade after expanded capture is unsupported, and the plan documents that limitation without enforcement.
+- Runtime validation and fixtures use Claude Code 2.1.337 only (2026-12-10).
 
-The Assumptions section records all three decisions.
+The Assumptions section records the first three decisions.
+
+T01 refuted or refined these assumptions from real 2.1.337 payloads (`cli/src/services/hooks/fixtures/claude/README.md`). Each needs a decision in the task that owns it:
+
+- **T10:** `SubagentStop` also fires for internal agents. These have `agent_type: ""` and no `SubagentStart`:
+  - After `/compact`, `last_assistant_message` is the compaction summary.
+  - After an interactive turn, it repeats the main thread's closing text.
+  - As written, T10 would persist these as subagent responses. Decide whether T10 skips an empty `agent_type`.
+- **T10:** No completion identifier exists, so `<completion>` is a fresh UUIDv7. This confirms the plan's fallback.
+- **T08 and AC3:** `PostToolBatch` items also cover failed calls and calls whose permission was not granted, where `tool_response` is the error or refusal text. A `cc:local:batch:` part with status `delivered` therefore does not mean success. AC3 classification must keep using only `cc:local:result:`, `cc:mcp:`, and `cc:tool:` parts for outcomes.
+- **T11:** `SessionStart.model` is absent on headless `startup` and on `resume`. `SessionStart` has no `permission_mode`, and it has `prompt_id` only on `compact`. Those fields stay optional.
+- **T11, T12, and T13:** Interactive sessions add an undocumented `scratchpad_dir` field to every event. It is not captured unless a task decides otherwise.
+- **T13:** `Setup` has no `prompt_id` or `permission_mode`. `Notification` has no `title`.
+- **T13 and AC14:** Interactive 2.1.337 shows a visible startup warning for an unknown hook event name, and it ignores that event. Registering only events that 2.1.337 knows avoids the warning.
+- **T12:** Background subagent results reach the main thread as `UserPromptSubmit` with a `<task-notification>` prompt. The `ClaudeUserPromptSubmit` observation will record these too.

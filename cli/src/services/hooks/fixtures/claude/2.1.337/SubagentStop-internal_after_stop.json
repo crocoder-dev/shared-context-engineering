@@ -1,0 +1,19 @@
+{
+  "session_id": "c222abdc-0590-4407-86e1-55ddcc3c4bd5",
+  "transcript_path": "/home/user/.claude/projects/-workspace-repo/c222abdc-0590-4407-86e1-55ddcc3c4bd5.jsonl",
+  "cwd": "/workspace/repo",
+  "scratchpad_dir": "/tmp/claude/scratchpad",
+  "prompt_id": "3c0748eb-4bcb-45c4-82d0-1fd754c390de",
+  "permission_mode": "default",
+  "agent_id": "ae679e8e2eefd3134",
+  "agent_type": "",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "SubagentStop",
+  "stop_hook_active": false,
+  "agent_transcript_path": "/home/user/.claude/projects/-workspace-repo/c222abdc-0590-4407-86e1-55ddcc3c4bd5/subagents/agent-ae679e8e2eefd3134.jsonl",
+  "last_assistant_message": "Created `perm2.txt` containing `x` in the working directory.",
+  "background_tasks": [],
+  "session_crons": []
+}

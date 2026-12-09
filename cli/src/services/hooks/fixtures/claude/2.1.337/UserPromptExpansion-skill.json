@@ -1,0 +1,13 @@
+{
+  "session_id": "b0659602-f904-4a07-a103-61c0b5bba486",
+  "transcript_path": "/home/user/.claude/projects/-workspace-repo/b0659602-f904-4a07-a103-61c0b5bba486.jsonl",
+  "cwd": "/workspace/repo",
+  "prompt_id": "4fdb436f-7bfb-491d-a39c-f9ca9840baad",
+  "permission_mode": "default",
+  "hook_event_name": "UserPromptExpansion",
+  "expansion_type": "slash_command",
+  "command_name": "shelly",
+  "command_args": "",
+  "command_source": "projectSettings",
+  "prompt": "/shelly"
+}

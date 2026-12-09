@@ -1,0 +1,9 @@
+{
+  "session_id": "c222abdc-0590-4407-86e1-55ddcc3c4bd5",
+  "transcript_path": "/home/user/.claude/projects/-workspace-repo/c222abdc-0590-4407-86e1-55ddcc3c4bd5.jsonl",
+  "cwd": "/workspace/repo",
+  "scratchpad_dir": "/tmp/claude/scratchpad",
+  "prompt_id": "fdc8ea4c-a9ef-40ab-831e-e0e22c66b9ac",
+  "hook_event_name": "SessionEnd",
+  "reason": "prompt_input_exit"
+}

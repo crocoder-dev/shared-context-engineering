@@ -1,0 +1,7 @@
+{
+  "session_id": "c49e4e8e-8777-45cc-b1c6-6a350d3138c8",
+  "transcript_path": "/home/user/.claude/projects/-workspace-repo/c49e4e8e-8777-45cc-b1c6-6a350d3138c8.jsonl",
+  "cwd": "/workspace/repo",
+  "hook_event_name": "Setup",
+  "trigger": "init"
+}

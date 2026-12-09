@@ -1,0 +1,10 @@
+{
+  "session_id": "c222abdc-0590-4407-86e1-55ddcc3c4bd5",
+  "transcript_path": "/home/user/.claude/projects/-workspace-repo/c222abdc-0590-4407-86e1-55ddcc3c4bd5.jsonl",
+  "cwd": "/workspace/repo",
+  "scratchpad_dir": "/tmp/claude/scratchpad",
+  "prompt_id": "90cca64a-777f-48ec-aac0-24c29f1fd900",
+  "hook_event_name": "PreCompact",
+  "trigger": "manual",
+  "custom_instructions": null
+}
