@@ -1,0 +1,111 @@
+{
+  "session_id": "3d15a92d-ede6-4718-8523-9e382ebcb7fa",
+  "transcript_path": "/home/user/.claude/projects/-workspace-repo/3d15a92d-ede6-4718-8523-9e382ebcb7fa.jsonl",
+  "cwd": "/workspace/repo",
+  "prompt_id": "78381a2e-78ad-425c-9022-6cf2e42a0866",
+  "permission_mode": "default",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PostToolUse",
+  "tool_name": "WebSearch",
+  "tool_input": {
+    "query": "Claude Code hooks reference",
+    "mode": "standard"
+  },
+  "tool_response": {
+    "query": "Claude Code hooks reference",
+    "results": [
+      {
+        "tool_use_id": "srvtoolu_01HWtkpE1qybrcjE7PChMJrv",
+        "content": [
+          {
+            "title": "hooks guide",
+            "url": "https://code.claude.com/docs/en/hooks-guide?cam=claude"
+          },
+          {
+            "title": "code.claude.com",
+            "url": "https://code.claude.com/docs/en/hooks"
+          },
+          {
+            "title": "> ## Documentation Index",
+            "url": "https://code.claude.com/docs/en/hooks.md"
+          },
+          {
+            "title": "code.claude.com",
+            "url": "https://code.claude.com/docs/en/Hooks"
+          },
+          {
+            "title": "code.claude.com",
+            "url": "https://code.claude.com/docs/en/hooks?c=setec"
+          },
+          {
+            "title": "code.claude.com",
+            "url": "https://code.claude.com/docs/en/hooks?frame=0"
+          },
+          {
+            "title": "hooks guide",
+            "url": "https://code.claude.com/docs/en/hooks-guide?shem=rimspwouoe%2C"
+          },
+          {
+            "title": "hooks guide",
+            "url": "https://code.claude.com/docs/en/hooks-guide?m=1"
+          },
+          {
+            "title": "hooks guide",
+            "url": "https://code.claude.com/docs/en/hooks-guide?via=free"
+          },
+          {
+            "title": "hooks guide",
+            "url": "https://code.claude.com/docs/en/hooks-guide"
+          },
+          {
+            "title": "hooks guide",
+            "url": "https://code.claude.com/docs/en/hooks-guide?r=0"
+          },
+          {
+            "title": "> ## Documentation Index",
+            "url": "https://code.claude.com/docs/en/hooks-guide.md"
+          },
+          {
+            "title": "docs.claude.com",
+            "url": "https://docs.claude.com/en/docs/claude-code/hooks"
+          },
+          {
+            "title": "docs.anthropic.com",
+            "url": "https://docs.anthropic.com/en/docs/claude-code/hooks"
+          },
+          {
+            "title": "Langsung ke konten utama",
+            "url": "https://code.claude.com/docs/id/hooks"
+          },
+          {
+            "title": "raw.githubusercontent.com",
+            "url": "https://raw.githubusercontent.com/TheBeardedBearSAS/claude-craft/HEAD/docs/HOOKS.md"
+          },
+          {
+            "title": "Claude Code power user customization: How to configure hooks",
+            "url": "https://claude.com/blog/how-to-configure-hooks"
+          },
+          {
+            "title": "thebeardedbearsas.github.io",
+            "url": "https://thebeardedbearsas.github.io/claude-craft/en/reference/hooks"
+          },
+          {
+            "title": "mintlify.com",
+            "url": "https://mintlify.com/shanraisshan/claude-code-best-practice/concepts/hooks"
+          },
+          {
+            "title": "Complete Claude Code hooks reference - input/output schemas, registration, testing patterns",
+            "url": "https://smithery.ai/skills/parcadei/hook-developer"
+          }
+        ]
+      },
+      "The official Claude Code hooks reference is at code.claude.com/docs/en/hooks. It covers event schemas, configuration options, JSON input and output formats, exit codes, and advanced features such as async hooks, HTTP hooks, and MCP tool hooks. A separate hooks guide at code.claude.com/docs/en/hooks-guide offers quickstart examples and points back to the reference for full schemas.\n\nOther results:\n- **What hooks are:** The reference describes them as user-defined shell commands, HTTP endpoints, or LLM prompts that run automatically at set points in the session lifecycle.\n- **Where they're configured:** Hook settings go in a user-level settings file or a project-level settings file, and the docs note that multiple hooks can respond to the same event.\n- **Exit codes:** Exit code 2 blocks a tool call when it comes from PreToolUse. For PostToolUse, the tool has already run, so stderr is only shown to Claude.\n- **Third-party mirrors:** Some results are community-maintained references on GitHub and Smithery, plus older docs.claude.com and docs.anthropic.com URLs. Treat them as secondary, and check the official page for current details."
+    ],
+    "durationSeconds": 4.799607519,
+    "searchCount": 1
+  },
+  "tool_use_id": "toolu_01Knu3jWWtspUTivVo38vbq8",
+  "duration_ms": 4800
+}

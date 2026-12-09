@@ -1,0 +1,15 @@
+{
+  "session_id": "5bf121f0-e5fd-49a1-b3d7-30f6c36afc9c",
+  "transcript_path": "/home/user/.claude/projects/-workspace-repo/5bf121f0-e5fd-49a1-b3d7-30f6c36afc9c.jsonl",
+  "cwd": "/workspace/repo",
+  "prompt_id": "11ed5ab6-4ee2-46ee-af90-361b4d7f5bbf",
+  "permission_mode": "default",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "Stop",
+  "stop_hook_active": false,
+  "last_assistant_message": "PONG hello world",
+  "background_tasks": [],
+  "session_crons": []
+}

@@ -1,0 +1,10 @@
+{
+  "session_id": "c222abdc-0590-4407-86e1-55ddcc3c4bd5",
+  "transcript_path": "/home/user/.claude/projects/-workspace-repo/c222abdc-0590-4407-86e1-55ddcc3c4bd5.jsonl",
+  "cwd": "/workspace/repo",
+  "scratchpad_dir": "/tmp/claude/scratchpad",
+  "prompt_id": "3c0748eb-4bcb-45c4-82d0-1fd754c390de",
+  "hook_event_name": "Notification",
+  "message": "Claude needs your permission",
+  "notification_type": "permission_prompt"
+}

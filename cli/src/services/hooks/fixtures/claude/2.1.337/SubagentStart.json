@@ -1,0 +1,9 @@
+{
+  "session_id": "1336185c-bd4c-4163-b31a-c5603771a318",
+  "transcript_path": "/home/user/.claude/projects/-workspace-repo/1336185c-bd4c-4163-b31a-c5603771a318.jsonl",
+  "cwd": "/workspace/repo",
+  "prompt_id": "6ec9be50-12fd-43eb-8416-9d0eae1c9372",
+  "agent_id": "a9dfd61289de06ea9",
+  "agent_type": "general-purpose",
+  "hook_event_name": "SubagentStart"
+}

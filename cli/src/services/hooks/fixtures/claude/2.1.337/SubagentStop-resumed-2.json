@@ -1,0 +1,26 @@
+{
+  "session_id": "6c8fffed-6d66-45c5-803a-f7fab160d57b",
+  "transcript_path": "/home/user/.claude/projects/-workspace-repo/6c8fffed-6d66-45c5-803a-f7fab160d57b.jsonl",
+  "cwd": "/workspace/repo",
+  "prompt_id": "6e919a5e-a0da-41aa-a076-2bdc9da48464",
+  "permission_mode": "default",
+  "agent_id": "afcffb688b1e171ac",
+  "agent_type": "general-purpose",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "SubagentStop",
+  "stop_hook_active": false,
+  "agent_transcript_path": "/home/user/.claude/projects/-workspace-repo/6c8fffed-6d66-45c5-803a-f7fab160d57b/subagents/agent-afcffb688b1e171ac.jsonl",
+  "last_assistant_message": "TWO",
+  "background_tasks": [
+    {
+      "id": "afcffb688b1e171ac",
+      "type": "subagent",
+      "status": "running",
+      "description": "Reply ONE",
+      "agent_type": "general-purpose"
+    }
+  ],
+  "session_crons": []
+}

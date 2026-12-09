@@ -1,5 +1,7 @@
 use anyhow::Context;
 
+#[cfg(test)]
+pub(crate) mod claude_fixture;
 mod claude_model_resolver;
 mod claude_transforms;
 mod commit_hooks;

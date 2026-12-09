@@ -1,0 +1,30 @@
+{
+  "session_id": "6c8fffed-6d66-45c5-803a-f7fab160d57b",
+  "transcript_path": "/home/user/.claude/projects/-workspace-repo/6c8fffed-6d66-45c5-803a-f7fab160d57b.jsonl",
+  "cwd": "/workspace/repo",
+  "prompt_id": "6e919a5e-a0da-41aa-a076-2bdc9da48464",
+  "permission_mode": "default",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PostToolUse",
+  "tool_name": "SendMessage",
+  "tool_input": {
+    "to": "afcffb688b1e171ac",
+    "summary": "Ask subagent to reply TWO",
+    "message": "Reply with exactly the word TWO and nothing else. Do not use any tools."
+  },
+  "tool_response": {
+    "success": true,
+    "message": "Resuming agent afcffb6",
+    "resumedAgentId": "afcffb688b1e171ac",
+    "revivedAgentId": "afcffb688b1e171ac",
+    "pin": {
+      "id": "afcffb688b1e171ac",
+      "name": "afcffb688b1e171ac",
+      "ref": "a35df6"
+    }
+  },
+  "tool_use_id": "toolu_013tEd8AZUCbsb16mUYLx1Jp",
+  "duration_ms": 11
+}

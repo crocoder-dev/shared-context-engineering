@@ -1,0 +1,19 @@
+{
+  "session_id": "b0659602-f904-4a07-a103-61c0b5bba486",
+  "transcript_path": "/home/user/.claude/projects/-workspace-repo/b0659602-f904-4a07-a103-61c0b5bba486.jsonl",
+  "cwd": "/workspace/repo",
+  "prompt_id": "4fdb436f-7bfb-491d-a39c-f9ca9840baad",
+  "permission_mode": "default",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PreSkillShellCommand",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "echo SHELL_OK"
+  },
+  "tool_use_id": "9e5a9dd3-adbf-436c-9e48-b52087da5494:inner:preamble-0",
+  "command_name": "shelly",
+  "command_source": "projectSettings",
+  "invoked_by": "user"
+}

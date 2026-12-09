@@ -1,0 +1,23 @@
+{
+  "session_id": "6c8fffed-6d66-45c5-803a-f7fab160d57b",
+  "transcript_path": "/home/user/.claude/projects/-workspace-repo/6c8fffed-6d66-45c5-803a-f7fab160d57b.jsonl",
+  "cwd": "/workspace/repo",
+  "prompt_id": "2cbedd3b-7621-485a-ae8f-d90f4c66e26e",
+  "permission_mode": "default",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "Stop",
+  "stop_hook_active": false,
+  "last_assistant_message": "Sent; waiting for the THREE reply.",
+  "background_tasks": [
+    {
+      "id": "afcffb688b1e171ac",
+      "type": "subagent",
+      "status": "running",
+      "description": "Reply ONE",
+      "agent_type": "general-purpose"
+    }
+  ],
+  "session_crons": []
+}

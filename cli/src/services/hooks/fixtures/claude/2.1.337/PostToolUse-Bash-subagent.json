@@ -1,0 +1,27 @@
+{
+  "session_id": "1336185c-bd4c-4163-b31a-c5603771a318",
+  "transcript_path": "/home/user/.claude/projects/-workspace-repo/1336185c-bd4c-4163-b31a-c5603771a318.jsonl",
+  "cwd": "/workspace/repo",
+  "prompt_id": "6ec9be50-12fd-43eb-8416-9d0eae1c9372",
+  "permission_mode": "default",
+  "agent_id": "a9dfd61289de06ea9",
+  "agent_type": "general-purpose",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "PostToolUse",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "od -c /workspace/repo/a.txt | tail -3",
+    "description": "Check file ending bytes"
+  },
+  "tool_response": {
+    "stdout": "0000000   a   l   p   h   a  \\n   b   e   t   a  \\n   g   a   m   m   a\n0000020  \\n\n0000021",
+    "stderr": "",
+    "interrupted": false,
+    "isImage": false,
+    "noOutputExpected": false
+  },
+  "tool_use_id": "toolu_01D92AiDiqPGtzya6pCQFU2z",
+  "duration_ms": 8
+}
