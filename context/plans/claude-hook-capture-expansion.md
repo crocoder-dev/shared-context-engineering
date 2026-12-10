@@ -133,9 +133,9 @@ performs final validation.
   - Each part holds the model-visible `tool_response`.
   - The part never overwrites the `cc:local:result:` part for the same `tool_use_id`.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml post_tool_batch`
-- [ ] AC8: Replaying an event with a stable identity writes no new rows. Stable identities: attempt, result, batch, patch, MCP, failure, and an expansion with a `prompt_id`. Events without a stable identity are not deduplicated by content.
+- [ ] AC8: Replaying an event with a stable identity writes no new rows. Stable identities: attempt, result, batch, patch, MCP, and failure. Events without a stable identity, including prompt expansions, are not deduplicated by content.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml replay`
-- [ ] AC9: A `UserPromptExpansion` persists a `prompt_expansion` part with `expansion_type`, `command_name`, `command_args`, `command_source`, `prompt`, and `prompt_id`. An `/sce-plan` expansion is identifiable by `command_name`. The `UserPromptSubmit` text part stays separate.
+- [ ] AC9: A `UserPromptExpansion` persists a `prompt_expansion` part with `expansion_type`, `command_name`, `command_args`, `command_source`, `prompt`, and `prompt_id`. `prompt` is stored exactly as received. Each event gets a fresh `cc:local:expansion:<uuidv7>` message ID, so two expansions with one `prompt_id` both persist. An `/sce-plan` expansion is identifiable by `command_name`. The `UserPromptSubmit` text part stays separate.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml prompt_expansion`
 - [ ] AC10: Every `SubagentStop` completion persists its `last_assistant_message` under `cc_<session_id>`. The message ID is `cc:local:subagent:<agent_id>:<completion>`:
   - `<completion>` is a Claude completion identifier when T01 proves that one exists.
@@ -553,7 +553,7 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Context impact: localized. Attempted Claude tool calls are now captured locally. Exported data and schema are unchanged.
   - Context synchronization: synced
 
-- [ ] T08: `Capture model-visible tool results from PostToolBatch` (status:todo)
+- [x] T08: `Capture model-visible tool results from PostToolBatch` (status:done)
   - Task ID: T08
   - Scope: In —
     - Add `ToolCallOutcome::Delivered { response }` and `batch_index`.
@@ -564,17 +564,39 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Dependencies: T06
   - Done when: AC7 passes, including replay and the coexistence of `cc:local:result:` and `cc:local:batch:` parts for one `tool_use_id`.
   - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml post_tool_batch`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml replay`; `nix run .#pkl-check-generated`
-  - Context synchronization: pending
+  - Completed: 2026-12-10
+  - Files changed:
+    - `.claude/settings.json`
+    - `cli/src/services/hooks/claude_transforms.rs`
+    - `cli/src/services/hooks/conversation_trace.rs`
+    - `cli/src/services/hooks/tool_call_part.rs`
+    - `config/pkl/renderers/claude-content.pkl`
+    - `context/plans/claude-hook-capture-expansion.md`
+  - Result:
+    - One `PostToolBatch` persists one `tool_result` part per identified item, in one transaction, with message ID `cc:local:batch:<tool_use_id>`, status `delivered`, the model-visible `response`, and the item's input position as `batch_index`.
+    - Session, agent, effort, and prompt metadata come from the batch payload. `delivered` does not imply success.
+    - A synchronous `conversation-trace` registration on `PostToolBatch` (`timeout: 5`) was added.
+  - Deviations:
+    - An item without `tool_name`, or one that is not an object, is skipped like an item without `tool_use_id`. Skips log `sce.hooks.conversation_trace.batch_item_skipped` with a count.
+    - A skipped item leaves a gap in `batch_index`.
+  - Verify results:
+    - `... test ... post_tool_batch`: passed (4 passed).
+    - `... test ... replay`: passed (14 passed).
+    - `nix run .#pkl-check-generated`: passed, and the generated hooks equal the repository `.claude/settings.json` hooks.
+    - Full `test` (978 passed in the main binary), `clippy --all-targets -- -D warnings`, and `fmt --check`: passed. No live Claude Code session was run.
+  - Context impact: localized. Model-visible tool results are now captured locally. Exported data and schema are unchanged.
+  - Context synchronization: synced
 
 - [ ] T09: `Capture Claude prompt expansions` (status:todo)
   - Task ID: T09
   - Scope: In —
     - Add `PartType::PromptExpansion` and a `UserPromptExpansion` arm. The arm builds a `user` message and a `prompt_expansion` part with `{ expansion_type, command_name, command_args, command_source, prompt, prompt_id }`.
-    - Use the message ID `cc:local:expansion:<prompt_id>`, or `cc:local:expansion:<uuidv7>` when `prompt_id` is absent.
+    - Always use the message ID `cc:local:expansion:<uuidv7>` with a fresh UUIDv7. `prompt_id` is correlation metadata only, because multiple expansions can share one `prompt_id`.
+    - Store `prompt` exactly as received. In the real fixtures it is the original slash-command invocation (for example `/ping hello world`), not the expanded instructions.
     - Add a synchronous registration with `timeout: 5`.
-    Out — reading skill files or transcripts.
+    Out — reconstructing the expanded instructions, and reading skill files or transcripts.
   - Dependencies: T02, T04
-  - Done when: AC9 passes.
+  - Done when: AC9 passes. A test proves that two expansions with the same `prompt_id` both persist.
   - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml prompt_expansion`; `nix run .#pkl-check-generated`
   - Context synchronization: pending
 
