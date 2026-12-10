@@ -193,9 +193,9 @@ performs final validation.
     - Export: the current binary's export output contains no local-only row.
   - The interactive results come from a recorded manual session.
   - Validate: `ls cli/src/services/hooks/fixtures/claude/`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_fixture`; `nix develop -c ./scripts/claude-hook-capture-smoke.sh --claude <2.1.337 path>`; inspect the interactive validation record in `cli/src/services/hooks/fixtures/claude/README.md`.
-- [ ] AC18: SCE carries a vendored copy of the Control Plane PR #224 contract, as amended by commit `56b057f`: the Control Plane fixture rows, and a machine-readable allowlist with field names, value kinds, requiredness, data classes, and byte bounds for every part and observation shape. A README records Control Plane commit `56b057f`, the source documents, and the decision `2026-12-10-sce-uploads-approved-metadata-and-content-automatically.md`. The test-only contract checker accepts every vendored Control Plane fixture row and rejects an unlisted field, a wrong value kind, and a value one byte over its bound.
+- [x] AC18: SCE carries a vendored copy of the Control Plane PR #224 contract, as amended by commit `56b057f`: the Control Plane fixture rows, and a machine-readable allowlist with field names, value kinds, requiredness, data classes, and byte bounds for every part and observation shape. A README records Control Plane commit `56b057f`, the source documents, and the decision `2026-12-10-sce-uploads-approved-metadata-and-content-automatically.md`. The test-only contract checker accepts every vendored Control Plane fixture row and rejects an unlisted field, a wrong value kind, and a value one byte over its bound.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml control_plane_contract`
-- [ ] AC19: Exported `tool_call`, `tool_result`, `mcp_tool`, and `tool_failure` part text conforms to the part contract:
+- [x] AC19: Exported `tool_call`, `tool_result`, `mcp_tool`, and `tool_failure` part text conforms to the part contract:
   - It holds the approved metadata (`agent_id`, `agent_type`, `duration_ms`, `effort_level`, `mcp_server`, `prompt_id`, `batch_index`, `permission_mode`) and the content (`input`, `response`, `error`).
   - `mcp_server` holds only `name` and `source`.
   - `input`, `response`, and `error` are each at most 16,384 JSON-encoded bytes. The whole `text` is at most 40,960 UTF-8 bytes. SCE truncates content at a character boundary and sets `input_truncated` or `truncated`, and the original byte counts stay the stored counts.
@@ -203,27 +203,27 @@ performs final validation.
   - `content_omitted` is never present.
   - `mcp_tool` and `tool_failure` rows that a pre-plan binary wrote, and that fit the bounds, still export byte-identical text.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml remote_tool_part`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace_export`
-- [ ] AC20: Exported `prompt_expansion` text conforms to the prompt expansion contract. `prompt` and `command_args` are each at most 16,384 JSON-encoded bytes, the whole `text` is at most 24,576 UTF-8 bytes, and an over-bound `command_name` withholds the part. An exported subagent response `text` part (message ID `cc:subagent:`) is at most 16,384 bytes as a JSON-encoded string. Other `text` parts export unchanged.
+- [x] AC20: Exported `prompt_expansion` text conforms to the prompt expansion contract. `prompt` and `command_args` are each at most 16,384 JSON-encoded bytes, the whole `text` is at most 24,576 UTF-8 bytes, and an over-bound `command_name` withholds the part. An exported subagent response `text` part (message ID `cc:subagent:`) is at most 16,384 bytes as a JSON-encoded string. Other `text` parts export unchanged.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml remote_prompt_expansion`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml remote_subagent_response`
-- [ ] AC21: Exported payloads of the existing observation variants carry every approved new field of the observation contract, and nothing else:
+- [x] AC21: Exported payloads of the existing observation variants carry every approved new field of the observation contract, and nothing else:
   - Nested values (`background_tasks`, `session_crons`, `permission_suggestions`, `mcp_server`) keep only the allowlisted element fields.
   - Value kinds hold: an integer field is a non-negative safe integer, and a number field is finite and non-negative. An invalid optional value is omitted.
   - Bounds hold: ID 3,074 bytes, Long 16,384 bytes, Nested 16,384 bytes, 64 elements. A nested value over its bound is omitted whole. A `tool_input` over the Long bound is sent as a truncated JSON string.
   - A payload over 65,536 bytes drops new S fields, largest first and then by name, until it fits. Existing fields are never dropped or truncated.
   - A payload with no new field exports byte-identical to its pre-plan form.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml remote_observation`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml local_only_export`
-- [ ] AC22: The nine new observation types have a remote form that conforms to the observation contract, with the same rules as AC21. A required field over its bound withholds the row.
+- [x] AC22: The nine new observation types have a remote form that conforms to the observation contract, with the same rules as AC21. A required field over its bound withholds the row.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml remote_observation`
-- [ ] AC23: A current binary writes every new capture with its remote identity, and identities are stable:
+- [x] AC23: A current binary writes every new capture with its remote identity, and identities are stable:
   - Message IDs: `cc:result:<tool_use_id>`, `cc:attempt:<tool_use_id>`, `cc:batch:<tool_use_id>`, `cc:expansion:<uuidv7>`, and `cc:subagent:<agent_id>:<uuidv7>`. `cc:patch:`, `cc:mcp:`, and `cc:tool:` are unchanged.
   - The nine new observation types get a plain UUIDv7 `observation_id`. Content-addressed `claude-usage-` and `claude-invocation-time-` IDs are unchanged.
   - A replay of an event with a stable identity writes no new row. Two expansions or two subagent completions get two distinct IDs.
   - Each exported part has exactly one exported message with the same `sessionId`, `messageId`, and `generatedAtUnixMs`, and the contract `role`.
   - No current writer produces a `cc:local:` message ID or a `local-` observation ID.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml remote_identity`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml replay`
-- [ ] AC24: Historical local-only rows stay excluded. In a database that holds `cc:local:` messages and parts and `local-` observations next to new remote-identity rows, the readers return only the remote-identity rows and exportable older rows. No backfill, copy, promotion, cursor reset, or migration exists.
+- [x] AC24: Historical local-only rows stay excluded. In a database that holds `cc:local:` messages and parts and `local-` observations next to new remote-identity rows, the readers return only the remote-identity rows and exportable older rows. No backfill, copy, promotion, cursor reset, or migration exists.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml local_only_export`; inspect that `git diff main -- cli/src` adds no migration file and no promotion or ledger code.
-- [ ] AC25: The actual outbound `POST /agent-trace/ingestion/batch` bodies that `sce sync` sends to a scripted control plane conform to the vendored contract. They hold every new capture kind with its remote identity, hold no historical local-only row, respect every byte bound, and keep the existing stream names, batch size, row keys, and cursor semantics. The headless smoke script checks the same properties against real Claude Code 2.1.337 captures.
+- [x] AC25: The actual outbound `POST /agent-trace/ingestion/batch` bodies that `sce sync` sends to a scripted control plane conform to the vendored contract. They hold every new capture kind with its remote identity, hold no historical local-only row, respect every byte bound, and keep the existing stream names, batch size, row keys, and cursor semantics. The headless smoke script checks the same properties against real Claude Code 2.1.337 captures.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml outbound_contract`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::sync`; `nix develop -c ./scripts/claude-hook-capture-smoke.sh --claude <2.1.337 path>`
 
 ### Full validation
@@ -1252,7 +1252,7 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Context impact: cross-domain. New capture now has remote identities and uploads through `sce sync`. The `cc:local:` and `local-` prefixes mark only historical rows. Affected areas: `context/sce/agent-trace-hooks-command-routing.md`, `context/sce/agent-trace-db.md`, `context/sce/agent-trace-export-readers.md`, `context/cli/agent-trace-sync-command.md`, `context/cli/sync-command.md`, `context/glossary.md`, `context/context-map.md`, and the extension decision record listed under Context sync.
   - Context synchronization: synced
 
-- [ ] T23: `Add outbound sync contract tests and smoke export checks` (status:todo)
+- [x] T23: `Add outbound sync contract tests and smoke export checks` (status:done)
   - Task ID: T23
   - Scope: In —
     - Add `outbound_contract` tests in `services::sync`. Seed a database through the real hook capture paths from the 2.1.337 fixtures, plus historical `cc:local:` and `local-` rows and over-bound payloads. Run sync against the scripted control plane, and check every captured `/batch` body with the T17 checker: identities, pairing, bounds, row keys, stream names, batch size, and cursors.
@@ -1261,7 +1261,34 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Dependencies: T22
   - Done when: AC25 passes.
   - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml outbound_contract`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::sync`; `nix develop -c ./scripts/claude-hook-capture-smoke.sh --claude <2.1.337 path>`
-  - Context synchronization: pending
+  - Completed: 2026-12-10
+  - Files changed:
+    - `cli/src/services/sync/sync.rs`
+    - `cli/src/services/hooks/claude_observation.rs`
+    - `cli/src/services/agent_trace_export/mod.rs`
+    - `scripts/claude-hook-capture-smoke.sh`
+    - `context/plans/claude-hook-capture-expansion.md`
+  - Result:
+    - `contract_tests` in `sync.rs` gains a shared `inspect_outbound` checker over the captured requests. It checks:
+      - only `/state` and `/batch` paths
+      - batch keys `expectedCursor`, `repositoryId`, `rows`, `sourceInstanceId`, and `stream`
+      - stream names among the existing four
+      - between 1 and `AGENT_TRACE_EXPORT_BATCH_SIZE` rows per batch
+      - `expectedCursor` chaining from 0 through each batch's last `sourceRowId`, with strictly increasing row IDs
+      - `check_part_row`, `check_observation_row`, and `check_message_row` on every row, with each part paired to exactly one message
+      - no `cc:local:` or `local-` row
+    - New `contract_tests::outbound_contract` (2 tests). The tests seed a database through the production capture paths: `parse_conversation_trace_request` and `persist_conversation_trace_request`, and a new `#[cfg(test)]` `capture_claude_observation_at` wrapper over `run_claude_observation_from_payload_with`. The seed uses 2.1.337 fixtures: tool attempt, result, Write patch, failure, parallel batch, expansion, prompt submit, an MCP result renamed from `PostToolUse-Read`, SessionStart, the nine new types, SubagentStart, and two subagent completions. It also adds 110 paged results, historical `cc:local:` and `local-` rows at the start, middle, and end, a 20,000-byte response, a 3,106-byte `tool_use_id`, and a 4,000-byte `task_id`. Sync runs against the capturing control plane.
+      - `captured_batch_bodies_conform_and_carry_every_new_capture_kind`: no violation; every identity kind (`<uuidv7>`, `cc:attempt:`, `cc:batch:`, `cc:expansion:`, `cc:mcp:`, `cc:patch:`, `cc:result:`, `cc:subagent:`, `cc:tool:`) and every new observation type is uploaded; the large response is uploaded with `truncated: true` within 40,960 bytes; no body holds historical text or the over-bound `task_id`.
+      - `batches_page_past_withheld_and_historical_rows_and_cursors_end_on_the_last_upload`: uploaded part and observation row IDs equal the stored rows minus the local prefixes and the two over-bound rows. The first parts batch holds exactly 100 rows. Final cursors and `uploaded` counts match the last uploaded row. A second sync from the acknowledged cursors sends only `/state`.
+    - The ignored smoke test moved from `agent_trace_export/mod.rs` to `contract_tests::claude_smoke_database_outbound_bodies_conform_to_the_contract`. It runs a real `run_sync_async` of the smoke database against the capturing control plane and dumps the outbound rows, batches, unpaired messages, and violations. The smoke script adds five checks: capture writes only remote identities, outbound bodies conform to the contract, the remote identities `cc:attempt:`, `cc:result:`, `cc:batch:`, `cc:expansion:`, and `cc:subagent:` are uploaded, every stored part is uploaded with its message, and every stored observation is uploaded, including `claude_stop` and `claude_user_prompt_submit`.
+    - Deviation: when the parts reader withholds a part, the messages reader still uploads that part's message row, which then has no part. This reader behavior predates T23. The contract requires pairing only from part to message. The checker records such rows as `unpaired_messages` rather than as violations. The fixture test asserts that the only unpaired message is the withheld over-bound part's message, and the smoke check requires none.
+  - Verify results:
+    - `outbound_contract`: 2 passed.
+    - `services::sync`: 19 passed, 1 ignored (smoke).
+    - `claude-hook-capture-smoke.sh --claude <2.1.337>`: RESULT PASS. 110 hook calls; 50 messages, 50 parts, and 54 observations uploaded in 3 batches with 0 violations; 0 withheld; 0 unpaired; p95 50 ms.
+    - Also run: full suite 1073 passed, 1 ignored; `fmt` applied; `clippy --all-targets -- -D warnings` passed; `bash -n` on the smoke script passed.
+  - Context impact: localized. The change adds test-only verification and smoke checks, and production export and capture behavior is unchanged. Affected areas: the smoke script description and the outbound contract test coverage, referenced by `context/cli/agent-trace-sync-command.md` and `context/sce/agent-trace-export-readers.md` if they describe the smoke checks; and the pre-existing unpaired-message behavior for withheld parts.
+  - Context synchronization: synced
 
 ## Open questions
 
@@ -1300,18 +1327,18 @@ Extension (T17 to T23), non-blocking:
 
 - `nix develop -c ./scripts/run-cli-cargo.sh fmt --manifest-path cli/Cargo.toml -- --check` -> exit 0 (formatted)
 - `nix develop -c ./scripts/run-cli-cargo.sh clippy --manifest-path cli/Cargo.toml --all-targets -- -D warnings` -> exit 0 (no warnings)
-- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml` -> exit 0 (999 passed, 1 ignored in the main binary)
-- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_transforms` -> exit 0 (6 passed)
-- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml conversation_trace` -> exit 0 (23 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml` -> exit 0 (1073 passed, 1 ignored in the main binary; 2 and 1 passed in the other targets)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_transforms` -> exit 0 (12 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml conversation_trace` -> exit 0 (26 passed)
 - `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml tool_call_lifecycle` -> exit 0 (2 passed)
-- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml tool_call_part` -> exit 0 (3 passed)
-- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace_export` -> exit 0 (12 passed)
-- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml local_only_export` -> exit 0 (10 passed)
-- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::sync` -> exit 0 (17 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml tool_call_part` -> exit 0 (9 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace_export` -> exit 0 (45 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml local_only_export` -> exit 0 (12 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::sync` -> exit 0 (19 passed)
 - `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml post_tool_batch` -> exit 0 (4 passed)
-- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml replay` -> exit 0 (14 passed)
-- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml prompt_expansion` -> exit 0 (3 passed)
-- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml subagent_response` -> exit 0 (4 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml replay` -> exit 0 (15 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml prompt_expansion` -> exit 0 (11 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml subagent_response` -> exit 0 (7 passed)
 - `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml session_start_versions` -> exit 0 (3 passed)
 - `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_observation` -> exit 0 (25 passed)
 - `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml silent_claude_stdout` -> exit 0 (3 passed)
@@ -1319,15 +1346,21 @@ Extension (T17 to T23), non-blocking:
 - `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml doctor` -> exit 0 (44 passed)
 - `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml fail_open` -> exit 0 (2 passed)
 - `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_fixture` -> exit 0 (4 passed)
-- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml diff_trace` -> exit 0 (6 passed)
-- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_mutation_scope` -> exit 0 (49 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml control_plane_contract` -> exit 0 (26 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml remote_tool_part` -> exit 0 (7 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml remote_prompt_expansion` -> exit 0 (6 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml remote_subagent_response` -> exit 0 (2 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml remote_observation` -> exit 0 (22 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml remote_identity` -> exit 0 (5 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml outbound_contract` -> exit 0 (2 passed)
 - `nix run .#pkl-check-generated` -> exit 0 (181 files)
 - `nix flake check` -> exit 0 (all checks passed, x86_64-linux only)
-- `nix develop -c ./scripts/claude-hook-capture-smoke.sh --claude /home/davidabram/.bun/bin/claude` -> exit 0 (Claude Code 2.1.337, all checks PASS; 112 hook calls, p95 57 ms, max 78 ms)
-- `git diff main -- cli/src` searched for added transcript-read calls -> no matches
+- `nix develop -c ./scripts/claude-hook-capture-smoke.sh --claude /home/davidabram/.bun/bin/claude` -> exit 0 (Claude Code 2.1.337, all checks PASS: 110 hook calls, p95 58 ms, max 586 ms; 3 outbound batches, 0 contract violations; 50 parts and 54 observations stored with remote identities, 0 withheld)
+- `git diff main -- cli/src` added lines searched for `read_claude_transcript_usage`, `claude_transcript`, `claude_bridge_session` -> no matches
+- `git diff main --name-status -- cli/src` and added lines searched for migration files, backfill, promotion, ledger, and cursor reset -> no matches
 - `ls cli/src/services/hooks/fixtures/claude/` -> exit 0 (`2.1.337/` and `README.md`)
-- Interactive 2.1.337 session, step 4 (`sce sync --format json`, run by the user) -> status ok; 16 `cc:local:` messages, 16 `cc:local:` parts, and 3 `local-` observations skipped, all other rows in range uploaded
-- `git status --short --untracked-files=all` -> exit 0 (no temporary or untracked files)
+- `cli/src/services/agent_trace_export/fixtures/control_plane/README.md` inspected -> records commit `56b057f` and decision `2026-12-10-sce-uploads-approved-metadata-and-content-automatically.md`
+- Interactive 2.1.337 session -> not rerun; the earlier record from 2026-12-10 (user-run `sce sync --format json` uploaded no local-only row) stands
 
 ### Success-criteria verification
 
@@ -1344,10 +1377,18 @@ Extension (T17 to T23), non-blocking:
 - [x] AC10: Subagent final responses persist -> `subagent_response` passed; smoke stored 3 completions
 - [x] AC11: SCE and `PATH` Claude versions stored -> `session_start_versions` passed
 - [x] AC12: Lifecycle observations extended -> `agent_observation` passed
-- [x] AC13: Claude `conversation-trace` stdout is empty -> `silent_claude_stdout` passed; smoke check passed
+- [x] AC13: Claude `conversation-trace` stdout is empty -> `silent_claude_stdout` passed; smoke check passed (40 calls)
 - [x] AC14: Handlers registered, merged, and current -> `pkl-check-generated`, `config_merge`, `doctor` passed
 - [x] AC15: Fail-open, no new transcript reads -> `fail_open` passed; diff search had no matches
 - [x] AC16: Runtime validation on real sessions -> fixtures listed, `claude_fixture` and smoke passed, interactive record inspected in the fixtures README
+- [x] AC18: Vendored Control Plane contract and checker -> `control_plane_contract` passed; fixtures README records `56b057f` and the decision
+- [x] AC19: Tool parts conform to the part contract -> `remote_tool_part` and `agent_trace_export` passed
+- [x] AC20: Prompt expansion and subagent response parts bounded -> `remote_prompt_expansion` and `remote_subagent_response` passed
+- [x] AC21: Existing observation variants export approved fields only -> `remote_observation` and `local_only_export` passed
+- [x] AC22: Nine new observation types have a conforming remote form -> `remote_observation` passed
+- [x] AC23: New captures use stable remote identities -> `remote_identity` and `replay` passed; smoke "capture writes only remote identities" passed
+- [x] AC24: Historical local-only rows stay excluded -> `local_only_export` passed; diff has no migration, backfill, promotion, or ledger code
+- [x] AC25: Outbound sync bodies conform to the contract -> `outbound_contract` and `services::sync` passed; smoke outbound checks passed (3 batches, 0 violations)
 
 ### Failed checks and follow-ups
 
@@ -1355,5 +1396,7 @@ Extension (T17 to T23), non-blocking:
 
 ### Residual risks
 
-- The installed `sce` reports its commit as `(unknown)`, so the manual sync run cannot be tied to this exact checkout.
+- The validated checkout has uncommitted changes in `cli/src/services/agent_trace_export/mod.rs`, `cli/src/services/hooks/claude_observation.rs`, `cli/src/services/sync/sync.rs`, `scripts/claude-hook-capture-smoke.sh`, and context files. The evidence applies to the working tree, not to a commit.
+- The interactive session was not rerun after T17 to T23. Its step 3 expectation (`cc:local:` parts and `local-` observations) is superseded by AC23. The headless smoke run covers remote identities and the outbound export.
 - `nix flake check` covered x86_64-linux only.
+- The release depends on the Control Plane deploying migration `014` and the approving transformer. No code check enforces that order.

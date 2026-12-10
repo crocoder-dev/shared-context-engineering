@@ -15,8 +15,10 @@ Usage:
 
 Runs real headless `claude -p` sessions in a scratch repository and checks what
 SCE captured: completeness against a hook-invocation log, batch order, lost
-rows, p95 hook wall time, and that the export reader returns no local-only row.
-It needs Claude credentials and spends model usage.
+rows, and p95 hook wall time. It then runs `sce sync` against an in-process
+scripted control plane and checks the outbound batch bodies: Control Plane
+contract conformance, remote identities, batch size, cursor chaining, and no
+local-only row. It needs Claude credentials and spends model usage.
 
 Flags:
       --claude <path>   Claude Code executable to validate. Repeatable.
@@ -262,6 +264,30 @@ $calls[0] as $calls
         and all($dump.exported.observations[]; .observationId | startswith("local-") | not);
       "export has no local-only row";
       "\($dump.exported.messages | length) messages, \($dump.exported.parts | length) parts, \($dump.exported.observations | length) observations exported"),
+    check(
+      all($dump.parts[]; .message_id | startswith("cc:local:") | not)
+        and all($dump.observations[]; .observation_id | startswith("local-") | not);
+      "capture writes only remote identities";
+      "\($dump.parts | length) parts, \($dump.observations | length) observations stored"),
+    check(($dump.violations | length) == 0; "outbound bodies conform to the contract";
+      "\($dump.batches | length) batches, \($dump.violations | length) violations \($dump.violations[:3])"),
+    ["cc:attempt:", "cc:result:", "cc:batch:", "cc:expansion:", "cc:subagent:"] as $prefixes
+    | [$prefixes[] | . as $prefix
+        | select(any($dump.exported.parts[]; .messageId | startswith($prefix)) | not)] as $absent
+    | check($absent == []; "remote identities exported"; "absent: \($absent)"),
+    ([$dump.parts[].message_id] | unique) as $want
+    | ($want - [$dump.exported.parts[].messageId]) as $missing
+    | check(($missing | length) == 0 and ($dump.unpaired_messages | length) == 0;
+        "every stored part exported with its message";
+        "\($want | length) stored, \($missing | length) withheld, \($dump.unpaired_messages | length) unpaired messages"),
+    ([$dump.observations[].observation_id]) as $want
+    | ($want - [$dump.exported.observations[].observationId]) as $missing
+    | ([$dump.exported.observations[] | .payload | fromjson | .type] | unique) as $types
+    | check(($missing | length) == 0
+        and ($types | index("claude_stop")) != null
+        and ($types | index("claude_user_prompt_submit")) != null;
+        "every stored observation exported";
+        "\($want | length) stored, \($missing | length) withheld, types \($types)"),
     check(($times | percentile95) != null and ($times | percentile95) <= $limit;
       "p95 hook wall time <= \($limit) ms";
       "p95 \($times | percentile95 // 0 | round) ms, max \($times | max // 0 | round) ms")
@@ -279,11 +305,11 @@ check_database() {
   SCE_SMOKE_AGENT_TRACE_DB="${databases[0]}" SCE_SMOKE_DUMP="${work}/dump.json" \
     cargo_cli test --manifest-path "${repo_root}/cli/Cargo.toml" \
     claude_smoke_database -- --ignored >"${work}/export-test.log" 2>&1 || {
-    printf 'FAIL export reader: see %s\n' "${work}/export-test.log"
+    printf 'FAIL outbound export: see %s\n' "${work}/export-test.log"
     [[ -f "${work}/dump.json" ]] || return 1
   }
   [[ -f "${work}/dump.json" ]] || {
-    printf 'FAIL export reader: the dump test did not run, see %s\n' "${work}/export-test.log"
+    printf 'FAIL outbound export: the dump test did not run, see %s\n' "${work}/export-test.log"
     return 1
   }
 

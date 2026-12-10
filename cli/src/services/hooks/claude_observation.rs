@@ -985,5 +985,25 @@ fn log_fail_open<L: crate::services::observability::traits::Logger>(
 }
 
 #[cfg(test)]
+pub(crate) async fn capture_claude_observation_at(
+    db_path: &Path,
+    payload: &Value,
+    observed_at_ms: i64,
+) -> String {
+    let repository_root = db_path.parent().unwrap_or(db_path);
+    run_claude_observation_from_payload_with(
+        repository_root,
+        &payload.to_string(),
+        None::<&crate::services::observability::traits::NoopLogger>,
+        || Ok(observed_at_ms),
+        async |_: &Path, _: &'static str| -> Result<RepositoryAgentTraceDb> {
+            RepositoryAgentTraceDb::open_for_hooks_without_migrations_at(db_path).await
+        },
+        async || None,
+    )
+    .await
+}
+
+#[cfg(test)]
 #[path = "claude_observation/tests.rs"]
 mod tests;
