@@ -398,13 +398,29 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Context impact: localized. Internal persistence and transform signatures changed, with no change to captured events, behavior, or schema.
   - Context synchronization: synced
 
-- [ ] T04: `Make Claude conversation-trace capture silent on stdout` (status:todo)
+- [x] T04: `Make Claude conversation-trace capture silent on stdout` (status:done)
   - Task ID: T04
   - Scope: In — Make `persist_claude_conversation_event` and the Claude fail-open paths in `conversation_trace.rs` return empty stdout for every Claude event, including `UserPromptSubmit`. Move the persisted, replayed, and ignored outcome text to logger debug events. Update the tests that assert the old stdout. Out — the stdout of the OpenCode, Pi, and Codex paths.
   - Dependencies: T03
   - Done when: AC13 passes, and a real `UserPromptSubmit` no longer injects `conversation-trace hook persisted ...` into the model context.
   - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml silent_claude_stdout`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml conversation_trace`
-  - Context synchronization: pending
+  - Completed: 2026-12-10
+  - Files changed:
+    - `cli/src/services/hooks/conversation_trace.rs`
+    - `context/plans/claude-hook-capture-expansion.md`
+  - Result:
+    - Claude events on `conversation-trace` return empty stdout for persisted, replayed, ignored, DB-open failure, and error outcomes.
+    - Outcomes are debug events: `sce.hooks.conversation_trace.claude_event_persisted`, `claude_event_replayed` (both with `part_type`), and `claude_event_ignored`.
+    - Normalized (OpenCode and Pi) output is unchanged.
+  - Deviations:
+    - When stdin cannot be read or is not a JSON object, the producer is unknown, so the existing fail-open text is kept.
+  - Verify results:
+    - `... test ... silent_claude_stdout`: passed (3 passed).
+    - `... test ... conversation_trace`: passed (14 passed).
+    - Full `test` (964 passed), `clippy --all-targets -- -D warnings`, and `fmt --check`: passed.
+    - Built binary with the 2.1.337 `UserPromptSubmit` fixture in a scratch repository: exit 0, 0 stdout bytes, event persisted. No live Claude Code session was run.
+  - Context impact: localized. Claude `conversation-trace` stdout changed; captured rows and schema are unchanged.
+  - Context synchronization: synced
 
 - [ ] T05: `Store complete tool payloads locally with an explicit resource limit` (status:todo)
   - Task ID: T05
