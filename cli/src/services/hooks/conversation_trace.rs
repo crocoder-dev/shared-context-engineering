@@ -22,6 +22,8 @@ use super::runtime::{
 
 const CONVERSATION_TRACE_MESSAGE_UPDATED: &str = "message";
 const CONVERSATION_TRACE_MESSAGE_PART_UPDATED: &str = "message.part";
+const CONVERSATION_TRACE_FAIL_OPEN_OUTPUT: &str =
+    "conversation-trace hook intake failed open; error logged.";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConversationTracePayload {
@@ -74,22 +76,31 @@ pub(crate) async fn run_conversation_trace_subcommand<
     repository_root: &Path,
     logger: Option<&L>,
 ) -> String {
-    let stdin_payload = match read_hook_stdin() {
-        Ok(payload) => payload,
-        Err(error) => return log_conversation_trace_fail_open(&error, logger, None),
-    };
-    let session_id = conversation_trace_fail_open_session_id(&stdin_payload);
+    match read_hook_stdin() {
+        Ok(stdin_payload) => {
+            run_conversation_trace_payload(repository_root, &stdin_payload, logger).await
+        }
+        Err(error) => log_conversation_trace_fail_open(&error, logger, None),
+    }
+}
+
+async fn run_conversation_trace_payload<L: crate::services::observability::traits::Logger>(
+    repository_root: &Path,
+    stdin_payload: &str,
+    logger: Option<&L>,
+) -> String {
+    let session_id = conversation_trace_fail_open_session_id(stdin_payload);
 
     match run_conversation_trace_subcommand_from_payload(
         repository_root,
-        &stdin_payload,
+        stdin_payload,
         logger,
         session_id.as_deref(),
     )
     .await
     {
         Ok(output) => output,
-        Err(error) => log_conversation_trace_fail_open(&error, logger, session_id.as_deref()),
+        Err(error) => log_conversation_trace_fail_open(&error, logger, Some(stdin_payload)),
     }
 }
 
@@ -119,9 +130,9 @@ pub(crate) async fn run_conversation_trace_subcommand_from_payload<
                 );
             }
 
-            return Ok(String::from(
-                "conversation-trace hook intake failed open; error logged.",
-            ));
+            return Ok(conversation_trace_fail_open_output(is_claude_hook_event(
+                &request,
+            )));
         }
     };
 
@@ -135,8 +146,9 @@ pub(crate) async fn persist_conversation_trace_request<
     request: &serde_json::Map<String, Value>,
     logger: Option<&L>,
 ) -> Result<String> {
-    if request.contains_key("hook_event_name") {
-        return persist_claude_conversation_event(db, request, logger).await;
+    if is_claude_hook_event(request) {
+        persist_claude_conversation_event(db, request, logger).await?;
+        return Ok(String::new());
     }
 
     let payload = normalized_conversation_trace_payload(request)?;
@@ -155,7 +167,8 @@ async fn persist_claude_conversation_event<L: crate::services::observability::tr
     db: &mut RepositoryAgentTraceDb,
     request: &serde_json::Map<String, Value>,
     logger: Option<&L>,
-) -> Result<String> {
+) -> Result<()> {
+    let session_id = non_empty_string(request.get("session_id"));
     let enrichment = match claude_patch_evidence(request) {
         Some(evidence) => resolve_claude_patch_enrichment(db, &evidence, logger).await,
         None => ClaudePatchEnrichment::default(),
@@ -165,9 +178,15 @@ async fn persist_claude_conversation_event<L: crate::services::observability::tr
         .map(ConversationEvent::into_inserts)
         .collect::<Vec<_>>();
     let Some(part_type) = events.first().map(|(_, part)| part.part_type) else {
-        return Ok(String::from(
-            "conversation-trace hook ignored Claude event; nothing written.",
-        ));
+        if let Some(log) = logger {
+            log.debug(
+                "sce.hooks.conversation_trace.claude_event_ignored",
+                "Ignored Claude event; nothing written.",
+                &[],
+                session_id,
+            );
+        }
+        return Ok(());
     };
 
     let inserted = db
@@ -176,13 +195,27 @@ async fn persist_claude_conversation_event<L: crate::services::observability::tr
         .with_context(|| format!("Failed to persist Claude {part_type} event to AgentTraceDb."))?
         .contains(&true);
 
-    Ok(if inserted {
-        format!("conversation-trace hook persisted Claude {part_type} event to AgentTraceDb.")
-    } else {
-        format!(
-            "conversation-trace hook found Claude {part_type} event already persisted; nothing written."
-        )
-    })
+    if let Some(log) = logger {
+        let (event_id, message) = if inserted {
+            (
+                "sce.hooks.conversation_trace.claude_event_persisted",
+                "Persisted Claude event to AgentTraceDb.",
+            )
+        } else {
+            (
+                "sce.hooks.conversation_trace.claude_event_replayed",
+                "Claude event already persisted; nothing written.",
+            )
+        };
+        log.debug(
+            event_id,
+            message,
+            &[("part_type", part_type.to_string().as_str())],
+            session_id,
+        );
+    }
+
+    Ok(())
 }
 
 async fn resolve_claude_patch_enrichment<L: crate::services::observability::traits::Logger>(
@@ -214,23 +247,40 @@ async fn resolve_claude_patch_enrichment<L: crate::services::observability::trai
     }
 }
 
-pub(crate) fn log_conversation_trace_fail_open<
-    L: crate::services::observability::traits::Logger,
->(
+fn log_conversation_trace_fail_open<L: crate::services::observability::traits::Logger>(
     error: &anyhow::Error,
     logger: Option<&L>,
-    session_id: Option<&str>,
+    stdin_payload: Option<&str>,
 ) -> String {
     if let Some(log) = logger {
         log.error(
             "sce.hooks.conversation_trace.error",
             &error.to_string(),
             &[],
-            session_id,
+            stdin_payload
+                .and_then(conversation_trace_fail_open_session_id)
+                .as_deref(),
         );
     }
 
-    String::from("conversation-trace hook intake failed open; error logged.")
+    conversation_trace_fail_open_output(
+        stdin_payload
+            .and_then(|payload| parse_conversation_trace_request(payload).ok())
+            .is_some_and(|request| is_claude_hook_event(&request)),
+    )
+}
+
+/// Claude adds hook stdout to the model context, so Claude events stay silent.
+fn conversation_trace_fail_open_output(is_claude_event: bool) -> String {
+    if is_claude_event {
+        String::new()
+    } else {
+        String::from(CONVERSATION_TRACE_FAIL_OPEN_OUTPUT)
+    }
+}
+
+fn is_claude_hook_event(request: &serde_json::Map<String, Value>) -> bool {
+    request.contains_key("hook_event_name")
 }
 
 pub(crate) async fn persist_conversation_trace_payload_to_agent_trace_db_with<
@@ -806,14 +856,53 @@ pub(crate) fn required_field<'a>(
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
 
     use serde_json::{json, Value};
 
     use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
     use crate::services::agent_trace_db::{ClaudeModelStateObservation, ObservationKind};
-    use crate::services::observability::traits::NoopLogger;
+    use crate::services::error::CliError;
+    use crate::services::observability::traits::{Logger, NoopLogger};
 
     use super::{parse_conversation_trace_request, persist_conversation_trace_request};
+
+    #[derive(Default)]
+    struct RecordingLogger(Mutex<Vec<String>>);
+
+    impl RecordingLogger {
+        fn record(&self, level: &str, event_id: &str, fields: &[(&str, &str)]) {
+            let mut entry = format!(
+                "{level} {}",
+                event_id.trim_start_matches("sce.hooks.conversation_trace.")
+            );
+            for (_, value) in fields {
+                entry.push(' ');
+                entry.push_str(value);
+            }
+            self.0.lock().expect("log lock").push(entry);
+        }
+
+        fn entries(&self) -> Vec<String> {
+            self.0.lock().expect("log lock").clone()
+        }
+    }
+
+    impl Logger for RecordingLogger {
+        fn info(&self, event_id: &str, _: &str, fields: &[(&str, &str)], _: Option<&str>) {
+            self.record("info", event_id, fields);
+        }
+        fn debug(&self, event_id: &str, _: &str, fields: &[(&str, &str)], _: Option<&str>) {
+            self.record("debug", event_id, fields);
+        }
+        fn warn(&self, event_id: &str, _: &str, fields: &[(&str, &str)], _: Option<&str>) {
+            self.record("warn", event_id, fields);
+        }
+        fn error(&self, event_id: &str, _: &str, fields: &[(&str, &str)], _: Option<&str>) {
+            self.record("error", event_id, fields);
+        }
+        fn log_cli_error(&self, _: &CliError, _: Option<&str>) {}
+    }
 
     const SESSION: &str = "3c9d7e1f-1111-4222-8333-944445555666";
     const CANONICAL_SESSION: &str = "cc_3c9d7e1f-1111-4222-8333-944445555666";
@@ -883,8 +972,11 @@ mod tests {
 
         async fn patch_part(&mut self, overrides: &[(&str, &str)]) -> Value {
             let event = self.write_event(overrides);
-            let output = hook(&mut self.db, &event).await.expect("Write persists");
-            assert!(output.contains("persisted Claude patch event"), "{output}");
+            let log = hook(&mut self.db, &event).await.expect("Write persists");
+            assert!(
+                log.contains(&String::from("debug claude_event_persisted patch")),
+                "{log:?}"
+            );
 
             let parts = rows(
                 &self.db,
@@ -933,9 +1025,12 @@ mod tests {
         })
     }
 
-    async fn hook(db: &mut RepositoryAgentTraceDb, event: &Value) -> anyhow::Result<String> {
+    async fn hook(db: &mut RepositoryAgentTraceDb, event: &Value) -> anyhow::Result<Vec<String>> {
         let request = parse_conversation_trace_request(&event.to_string())?;
-        persist_conversation_trace_request(db, &request, None::<&NoopLogger>).await
+        let logger = RecordingLogger::default();
+        let stdout = persist_conversation_trace_request(db, &request, Some(&logger)).await?;
+        assert_eq!(stdout, "", "Claude events write no stdout");
+        Ok(logger.entries())
     }
 
     async fn rows(db: &RepositoryAgentTraceDb, sql: &str) -> Vec<Vec<String>> {
@@ -1017,8 +1112,8 @@ mod tests {
             json!({"hook_event_name": "Stop", "session_id": SESSION, "last_assistant_message": "done"}),
         ];
         for event in &events {
-            let output = hook(&mut fixture.db, event).await.expect("text event");
-            assert!(output.contains("persisted Claude text event"), "{output}");
+            let log = hook(&mut fixture.db, event).await.expect("text event");
+            assert_eq!(log, ["debug claude_event_persisted text"]);
         }
 
         let joined = rows(
@@ -1166,11 +1261,8 @@ mod tests {
             let mut fixture = Fixture::new().await;
             let event = mcp_completion(event_name, SESSION, "toolu_mcp_1");
 
-            let output = hook(&mut fixture.db, &event).await.expect(event_name);
-            assert!(
-                output.contains("persisted Claude mcp_tool event"),
-                "{output}"
-            );
+            let log = hook(&mut fixture.db, &event).await.expect(event_name);
+            assert_eq!(log, ["debug claude_event_persisted mcp_tool"]);
 
             assert_eq!(
                 rows(
@@ -1245,8 +1337,12 @@ mod tests {
             let stored = rows(&fixture.db, "SELECT text FROM parts").await;
 
             for replay in &replays {
-                let output = hook(&mut fixture.db, replay).await.expect(case);
-                assert!(output.contains("already persisted"), "{case}: {output}");
+                let log = hook(&mut fixture.db, replay).await.expect(case);
+                assert!(
+                    log.iter()
+                        .any(|entry| entry.starts_with("debug claude_event_replayed ")),
+                    "{case}: {log:?}"
+                );
             }
             assert_eq!(row_counts(&fixture.db).await, (1, 1), "{case}");
             assert_eq!(
@@ -1308,10 +1404,10 @@ mod tests {
 
         let mut bash_success = bash_failure(SESSION, "toolu_bash_1");
         bash_success["hook_event_name"] = "PostToolUse".into();
-        let output = hook(&mut fixture.db, &bash_success)
+        let log = hook(&mut fixture.db, &bash_success)
             .await
             .expect("successful non-captured tool is ignored");
-        assert!(output.contains("ignored Claude event"), "{output}");
+        assert_eq!(log, ["debug claude_event_ignored"]);
 
         assert_eq!(row_counts(&fixture.db).await, (0, 0));
     }
@@ -1328,11 +1424,8 @@ mod tests {
             (bash_failure(SESSION, "toolu_bash_1"), "tool_failure"),
             (turn_failure, "turn_failure"),
         ] {
-            let output = hook(&mut fixture.db, &event).await.expect(part_type);
-            assert!(
-                output.contains(&format!("persisted Claude {part_type} event")),
-                "{output}"
-            );
+            let log = hook(&mut fixture.db, &event).await.expect(part_type);
+            assert_eq!(log, [format!("debug claude_event_persisted {part_type}")]);
         }
 
         let parts = rows(
@@ -1374,7 +1467,11 @@ mod tests {
             "payloads": [item("message", ""), item("message.part", "text"), item("message.part", "mcp_tool")],
         });
 
-        let output = hook(&mut fixture.db, &batch).await.expect("batch");
+        let request = parse_conversation_trace_request(&batch.to_string()).expect("request");
+        let output =
+            persist_conversation_trace_request(&mut fixture.db, &request, None::<&NoopLogger>)
+                .await
+                .expect("batch");
 
         assert!(
             output.contains("attempted=3, persisted_messages=1, persisted_parts=1, skipped=1"),
@@ -1384,5 +1481,79 @@ mod tests {
             rows(&fixture.db, "SELECT session_id, type FROM parts").await,
             [["oc_s1", "text"]]
         );
+    }
+
+    mod silent_claude_stdout {
+        use super::*;
+        use crate::services::hooks::conversation_trace::{
+            log_conversation_trace_fail_open, run_conversation_trace_payload,
+        };
+
+        const FAILED_OPEN: &str = "conversation-trace hook intake failed open; error logged.";
+
+        #[tokio::test]
+        async fn db_open_failure_is_silent_for_claude_only() {
+            let not_a_repository = tempfile::tempdir().expect("temp dir");
+            let claude = json!({"hook_event_name": "UserPromptSubmit", "session_id": SESSION, "prompt": "hi"});
+            let normalized = json!({"tool_name": "opencode", "payloads": []});
+
+            for (payload, expected) in [(claude, ""), (normalized, FAILED_OPEN)] {
+                let logger = RecordingLogger::default();
+                let stdout = run_conversation_trace_payload(
+                    not_a_repository.path(),
+                    &payload.to_string(),
+                    Some(&logger),
+                )
+                .await;
+
+                assert_eq!(stdout, expected, "{payload}");
+                assert!(
+                    logger
+                        .entries()
+                        .contains(&String::from("error agent_trace_db_open_failed")),
+                    "{payload}"
+                );
+            }
+        }
+
+        #[test]
+        fn errors_are_silent_only_when_the_payload_is_a_claude_event() {
+            let cases = [
+                (Some(r#"{"hook_event_name":"SessionStart"}"#), ""),
+                (Some(r#"{"hook_event_name":"UserPromptSubmit"}"#), ""),
+                (Some(r#"{"tool_name":"pi"}"#), FAILED_OPEN),
+                (Some("not json"), FAILED_OPEN),
+                (None, FAILED_OPEN),
+            ];
+            for (payload, expected) in cases {
+                let logger = RecordingLogger::default();
+                let stdout = log_conversation_trace_fail_open(
+                    &anyhow::anyhow!("boom"),
+                    Some(&logger),
+                    payload,
+                );
+
+                assert_eq!(stdout, expected, "{payload:?}");
+                assert_eq!(logger.entries(), ["error error"], "{payload:?}");
+            }
+        }
+
+        #[tokio::test]
+        async fn persisted_replayed_and_ignored_outcomes_are_logged_not_printed() {
+            let mut fixture = Fixture::new().await;
+            let failure = bash_failure(SESSION, "toolu_bash_1");
+            let mut ignored = failure.clone();
+            ignored["hook_event_name"] = "PostToolUse".into();
+
+            for (event, expected) in [
+                (&failure, "debug claude_event_persisted tool_failure"),
+                (&failure, "debug claude_event_replayed tool_failure"),
+                (&ignored, "debug claude_event_ignored"),
+            ] {
+                // `hook` asserts that stdout is empty.
+                let log = hook(&mut fixture.db, event).await.expect(expected);
+                assert_eq!(log, [expected]);
+            }
+        }
     }
 }
