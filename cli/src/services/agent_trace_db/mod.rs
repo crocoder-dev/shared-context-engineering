@@ -400,6 +400,7 @@ pub enum PartType {
     McpTool,
     ToolFailure,
     TurnFailure,
+    ToolResult,
 }
 
 impl std::fmt::Display for PartType {
@@ -412,6 +413,7 @@ impl std::fmt::Display for PartType {
             Self::McpTool => write!(f, "mcp_tool"),
             Self::ToolFailure => write!(f, "tool_failure"),
             Self::TurnFailure => write!(f, "turn_failure"),
+            Self::ToolResult => write!(f, "tool_result"),
         }
     }
 }

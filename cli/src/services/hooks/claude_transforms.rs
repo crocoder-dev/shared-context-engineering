@@ -16,7 +16,9 @@ use super::conversation_trace::{
 };
 use super::diff_trace::extract_direct_claude_model_id;
 use super::runtime::{prefixed_conversation_trace_session_id, CLAUDE_TOOL_NAME};
-use super::tool_call_part::{claude_mcp_tool_event, claude_tool_failure_event};
+use super::tool_call_part::{
+    claude_mcp_tool_event, claude_tool_failure_event, claude_tool_result_event,
+};
 
 /// One Claude conversation event: a message and its single part, sharing the
 /// canonical session ID, message ID, and generation timestamp.
@@ -77,7 +79,7 @@ impl ConversationEvent {
 /// persistence order.
 ///
 /// An empty list means the event is supported but produces no conversation
-/// records (a successful non-captured tool, or a skipped patch).
+/// records (a skipped patch without a `tool_use_id`).
 pub(crate) fn transform_claude_event(
     payload: &Map<String, Value>,
     enrichment: ClaudePatchEnrichment,
@@ -92,36 +94,58 @@ pub(crate) fn transform_claude_event(
 
     let event = match (event_name.as_str(), tool_name) {
         ("UserPromptSubmit", _) => {
-            text_event(payload, "prompt", MessageRole::User, generated_at_unix_ms).map(Some)
+            text_event(payload, "prompt", MessageRole::User, generated_at_unix_ms)
         }
         ("Stop", _) => text_event(
             payload,
             "last_assistant_message",
             MessageRole::Assistant,
             generated_at_unix_ms,
-        )
-        .map(Some),
-        ("PostToolUse", Some("Write" | "Edit")) => {
-            patch_event(payload, enrichment, generated_at_unix_ms)
+        ),
+        ("PostToolUse", Some(tool_name @ ("Write" | "Edit"))) => {
+            return write_events(payload, tool_name, enrichment, generated_at_unix_ms);
         }
-        ("StopFailure", _) => turn_failure_event(payload, generated_at_unix_ms).map(Some),
+        ("StopFailure", _) => turn_failure_event(payload, generated_at_unix_ms),
         ("PostToolUse" | "PostToolUseFailure", Some(tool_name)) if tool_name.starts_with("mcp__") => {
             let succeeded = event_name == "PostToolUse";
-            claude_mcp_tool_event(payload, succeeded, tool_name, generated_at_unix_ms).map(Some)
+            claude_mcp_tool_event(payload, succeeded, tool_name, generated_at_unix_ms)
+        }
+        ("PostToolUse", Some(tool_name)) => {
+            claude_tool_result_event(payload, tool_name, generated_at_unix_ms)
         }
         ("PostToolUseFailure", Some(tool_name)) => {
-            claude_tool_failure_event(payload, tool_name, generated_at_unix_ms).map(Some)
+            claude_tool_failure_event(payload, tool_name, generated_at_unix_ms)
         }
-        ("PostToolUseFailure", None) => bail!(conversation_trace_validation_error(
-            "field 'tool_name' must be a non-empty string"
-        )),
-        ("PostToolUse", _) => Ok(None),
+        ("PostToolUse" | "PostToolUseFailure", None) => {
+            bail!(conversation_trace_validation_error(
+                "field 'tool_name' must be a non-empty string"
+            ))
+        }
         _ => bail!(conversation_trace_validation_error(&format!(
             "unsupported Claude hook event '{event_name}': supported events are 'UserPromptSubmit', 'Stop', 'StopFailure', 'PostToolUse' and 'PostToolUseFailure'"
         ))),
     }?;
 
-    Ok(event.into_iter().collect())
+    Ok(vec![event])
+}
+
+/// The patch, when one can be built, followed by the tool result. The patch
+/// does not require a `tool_use_id`; the result's identity does.
+fn write_events(
+    payload: &Map<String, Value>,
+    tool_name: &str,
+    enrichment: ClaudePatchEnrichment,
+    generated_at_unix_ms: i64,
+) -> Result<Vec<ConversationEvent>> {
+    let mut events = Vec::from_iter(patch_event(payload, enrichment, generated_at_unix_ms)?);
+    if non_empty_string(payload.get("tool_use_id")).is_some() {
+        events.push(claude_tool_result_event(
+            payload,
+            tool_name,
+            generated_at_unix_ms,
+        )?);
+    }
+    Ok(events)
 }
 
 #[derive(Serialize)]
@@ -281,7 +305,10 @@ fn attribute_claude_patch(
 mod tests {
     use serde_json::{json, Map, Value};
 
-    use crate::services::agent_trace_db::{MessageRole, PartType};
+    use crate::services::agent_trace_db::{
+        InsertMessageInsert, InsertPartInsert, MessageRole, PartType,
+    };
+    use crate::services::hooks::claude_fixture::claude_fixture;
 
     use super::{transform_claude_event, ClaudePatchEnrichment};
 
@@ -295,6 +322,113 @@ mod tests {
         )?;
         assert!(events.len() <= 1, "{event}");
         Ok(events.pop())
+    }
+
+    fn transform_all(event: &Value) -> Vec<(InsertMessageInsert, InsertPartInsert)> {
+        transform_claude_event(
+            event.as_object().expect("event object"),
+            ClaudePatchEnrichment::default(),
+            NOW,
+        )
+        .expect("transform")
+        .into_iter()
+        .map(super::ConversationEvent::into_inserts)
+        .collect()
+    }
+
+    fn expected_result_part(event: &Value) -> Value {
+        let mut expected = json!({
+            "tool_use_id": event["tool_use_id"],
+            "tool_name": event["tool_name"],
+            "input": event["tool_input"],
+            "input_truncated": false,
+            "input_original_bytes": event["tool_input"].to_string().len(),
+            "status": "success",
+            "response": event["tool_response"],
+            "truncated": false,
+            "original_bytes": event["tool_response"].to_string().len(),
+        });
+        for key in [
+            "agent_id",
+            "agent_type",
+            "duration_ms",
+            "mcp_server",
+            "prompt_id",
+        ] {
+            if let Some(value) = event.get(key) {
+                expected[key] = value.clone();
+            }
+        }
+        if let Some(level) = event.pointer("/effort/level") {
+            expected["effort_level"] = level.clone();
+        }
+        expected
+    }
+
+    fn assert_tool_result(
+        event: &Value,
+        (message, part): &(InsertMessageInsert, InsertPartInsert),
+    ) {
+        let tool_use_id = event["tool_use_id"].as_str().expect("tool_use_id");
+        assert_eq!(
+            (message.message_id.as_str(), message.role, part.part_type),
+            (
+                format!("cc:local:result:{tool_use_id}").as_str(),
+                MessageRole::Assistant,
+                PartType::ToolResult
+            )
+        );
+        assert_eq!(part.message_id, message.message_id);
+        assert_eq!(
+            serde_json::from_str::<Value>(&part.text).expect("part JSON"),
+            expected_result_part(event)
+        );
+    }
+
+    #[test]
+    fn successful_tools_of_any_name_build_one_complete_tool_result() {
+        let mut events: Vec<Value> = [
+            "Bash",
+            "Bash-subagent",
+            "Read",
+            "Grep",
+            "Glob",
+            "Agent",
+            "Skill",
+            "WebSearch",
+        ]
+        .iter()
+        .map(|name| claude_fixture(&format!("PostToolUse-{name}")))
+        .collect();
+        let mut unknown = claude_fixture("PostToolUse-Bash");
+        unknown["tool_name"] = "FutureTool".into();
+        unknown["mcp_server"] = json!({"name": "future"});
+        events.push(unknown);
+
+        for event in &events {
+            let inserts = transform_all(event);
+            assert_eq!(inserts.len(), 1, "{event}");
+            assert_tool_result(event, &inserts[0]);
+        }
+    }
+
+    #[test]
+    fn write_and_edit_build_the_patch_followed_by_the_tool_result() {
+        for tool_name in ["Write", "Edit"] {
+            let event = write_event(|event| {
+                event.insert("tool_name".into(), tool_name.into());
+                event.insert("tool_use_id".into(), "toolu_w1".into());
+            });
+            let inserts = transform_all(&event);
+
+            let (result, patch) = inserts.split_last().expect("events");
+            assert_tool_result(&event, result);
+            assert!(patch.len() <= 1);
+            if tool_name == "Write" {
+                assert_eq!(patch[0].0.message_id, "cc:patch:toolu_w1");
+                assert_eq!(patch[0].1.part_type, PartType::Patch);
+            }
+        }
     }
 
     fn write_event(edit: impl FnOnce(&mut Map<String, Value>)) -> Value {
@@ -357,7 +491,7 @@ mod tests {
         let identified = write_event(|event| {
             event.insert("tool_use_id".into(), "toolu_w1".into());
         });
-        let (message, part) = transform(&identified).unwrap().unwrap().into_inserts();
+        let (message, part) = transform_all(&identified).swap_remove(0);
         assert_eq!(
             (
                 message.session_id.as_str(),
@@ -429,16 +563,14 @@ mod tests {
     }
 
     #[test]
-    fn successful_uncaptured_tools_are_ignored_and_malformed_events_are_rejected() {
-        let ignored = [
-            json!({"hook_event_name": "PostToolUse", "session_id": "s1", "tool_name": "Bash"}),
-            json!({"hook_event_name": "PostToolUse", "session_id": "s1"}),
-        ];
-        for event in ignored {
-            assert_eq!(transform(&event).unwrap(), None, "{event}");
-        }
+    fn unpatchable_unidentified_writes_are_ignored_and_malformed_events_are_rejected() {
+        let ignored =
+            json!({"hook_event_name": "PostToolUse", "session_id": "s1", "tool_name": "Write"});
+        assert_eq!(transform(&ignored).unwrap(), None);
 
         let rejected = [
+            json!({"hook_event_name": "PostToolUse", "session_id": "s1", "tool_name": "Bash"}),
+            json!({"hook_event_name": "PostToolUse", "session_id": "s1"}),
             json!({"session_id": "s1", "prompt": "hi"}),
             json!({"hook_event_name": "SessionStart", "session_id": "s1"}),
             json!({"hook_event_name": "UserPromptSubmit", "prompt": "hi"}),

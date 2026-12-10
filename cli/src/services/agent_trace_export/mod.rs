@@ -11,6 +11,10 @@ use crate::services::observability::traits::Logger;
 
 pub const AGENT_TRACE_EXPORT_BATCH_SIZE: usize = 100;
 
+/// A stored tool part holds up to two payloads of the local capture limit, so
+/// this bounds how many of them are in memory before projection.
+const PARTS_READ_PAGE_SIZE: usize = 8;
+
 const EXPORT_ROW_WITHHELD_EVENT: &str = "sce.sync.export_row_withheld";
 
 pub const JS_MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
@@ -169,11 +173,12 @@ impl<'a, L: Logger> AgentTraceExportReader<'a, L> {
             .read_projected_after(
                 cursor,
                 limit,
-                async |cursor| {
+                PARTS_READ_PAGE_SIZE,
+                async |cursor, page_size| {
                     self.db
                         .query_map(
                             SELECT_PARTS_AFTER_SQL,
-                            (cursor, limit_as_i64(limit), LOCAL_MESSAGE_ID_PREFIX),
+                            (cursor, limit_as_i64(page_size), LOCAL_MESSAGE_ID_PREFIX),
                             part_export_row_from_turso,
                         )
                         .await
@@ -228,11 +233,12 @@ impl<'a, L: Logger> AgentTraceExportReader<'a, L> {
             .read_projected_after(
                 cursor,
                 limit,
-                async |cursor| {
+                limit,
+                async |cursor, page_size| {
                     self.db
                         .query_map(
                             SELECT_AGENT_OBSERVATIONS_AFTER_SQL,
-                            (cursor, limit_as_i64(limit), LOCAL_OBSERVATION_ID_PREFIX),
+                            (cursor, limit_as_i64(page_size), LOCAL_OBSERVATION_ID_PREFIX),
                             agent_observation_export_row_from_turso,
                         )
                         .await
@@ -250,20 +256,24 @@ impl<'a, L: Logger> AgentTraceExportReader<'a, L> {
         Ok(rows)
     }
 
-    /// Returns an empty page only when no exportable row remains, because sync
-    /// treats an empty page as the end of the stream.
+    /// Reads pages of at most `page_size` rows, projecting each before reading
+    /// the next, until `limit` rows are exportable or no row remains. Sync
+    /// treats an empty result as the end of the stream.
     async fn read_projected_after<T>(
         &self,
         mut cursor: i64,
         limit: usize,
-        read_page: impl AsyncFn(i64) -> Result<Vec<T>>,
+        page_size: usize,
+        read_page: impl AsyncFn(i64, usize) -> Result<Vec<T>>,
         source_row_id: impl Fn(&T) -> i64,
         project: impl Fn(T) -> Option<T>,
     ) -> Result<Vec<T>> {
+        let mut exportable = Vec::new();
         loop {
-            let page = read_page(cursor).await?;
+            // Never read past the batch, so no projected row is discarded.
+            let requested = page_size.min(limit - exportable.len());
+            let page = read_page(cursor, requested).await?;
             let page_len = page.len();
-            let mut exportable = Vec::with_capacity(page_len);
             for row in page {
                 cursor = source_row_id(&row);
                 match project(row) {
@@ -276,7 +286,7 @@ impl<'a, L: Logger> AgentTraceExportReader<'a, L> {
                     ),
                 }
             }
-            if !exportable.is_empty() || page_len < limit {
+            if exportable.len() == limit || page_len < requested {
                 return Ok(exportable);
             }
         }
@@ -559,7 +569,9 @@ mod tests {
 mod local_only_export {
     use serde_json::{json, Value};
 
-    use super::AgentTraceExportReader;
+    use std::cell::RefCell;
+
+    use super::{AgentTraceExportReader, PARTS_READ_PAGE_SIZE};
     use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
     use crate::services::agent_trace_db::transaction_tests::{message, open, part};
     use crate::services::agent_trace_db::{
@@ -832,5 +844,98 @@ mod local_only_export {
             .await
             .expect("trailing rows")
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn projected_reads_stay_within_the_page_size_and_the_batch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = open(&dir.path().join("agent-trace.db")).await;
+        let reader = AgentTraceExportReader::new(&db, &NoopLogger);
+        let requests = RefCell::new(Vec::new());
+
+        // Rows 1..=40, where 9..=24 are withheld.
+        let rows = reader
+            .read_projected_after(
+                0,
+                20,
+                PARTS_READ_PAGE_SIZE,
+                async |cursor, size| {
+                    requests.borrow_mut().push((cursor, size));
+                    Ok((cursor + 1..=40).take(size).collect())
+                },
+                |row| *row,
+                |row| (!(9..=24).contains(&row)).then_some(row),
+            )
+            .await
+            .expect("read");
+
+        assert_eq!(rows, (1..=8).chain(25..=36).collect::<Vec<i64>>());
+        assert_eq!(
+            requests.into_inner(),
+            [(0, 8), (8, 8), (16, 8), (24, 8), (32, 4)]
+        );
+    }
+
+    async fn insert_numbered_parts(
+        db: &RepositoryAgentTraceDb,
+        ids: std::ops::RangeInclusive<usize>,
+        part_type: &str,
+        text: &str,
+    ) {
+        for id in ids {
+            insert_part(db, &format!("m{id}"), part_type, text).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn parts_batches_fill_across_pages_and_advance_past_withheld_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = open(&dir.path().join("agent-trace.db")).await;
+        // Exportable: 1..=5, 126..=235. Withheld: 6..=125 (more than one batch)
+        // and 236..=250 (trailing).
+        insert_numbered_parts(&db, 1..=5, "text", "kept").await;
+        insert_numbered_parts(&db, 6..=125, "mcp_tool", "not json").await;
+        insert_numbered_parts(&db, 126..=235, "text", "kept").await;
+        insert_numbered_parts(&db, 236..=250, "mcp_tool", "not json").await;
+        let reader = AgentTraceExportReader::new(&db, &NoopLogger);
+
+        let mut cursor = 0;
+        let mut batches = Vec::new();
+        loop {
+            let rows = reader.read_parts_after(cursor, 100).await.expect("parts");
+            let Some(last) = rows.last() else { break };
+            cursor = last.source_row_id;
+            batches.push(rows.iter().map(|row| row.source_row_id).collect::<Vec<_>>());
+        }
+
+        assert_eq!(
+            batches,
+            [
+                (1..=5).chain(126..=220).collect::<Vec<i64>>(),
+                (221..=235).collect(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn large_tool_parts_are_bounded_and_ordered_across_pages() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = open(&dir.path().join("agent-trace.db")).await;
+        let large = json!("a".repeat(1024 * 1024));
+        for id in 1..=20 {
+            let stored = tool_part(&large, &format!(r#""status":"success","response":{id}"#));
+            insert_part(&db, &format!("cc:mcp:{id}"), "mcp_tool", &stored).await;
+        }
+
+        let texts = exported_part_texts(&db).await;
+
+        let responses: Vec<Value> = texts
+            .iter()
+            .map(|text| {
+                assert!(text.len() < 17 * 1024, "{}", text.len());
+                serde_json::from_str::<Value>(text).expect("part JSON")["response"].clone()
+            })
+            .collect();
+        assert_eq!(responses, (1..=20).map(|id| json!(id)).collect::<Vec<_>>());
     }
 }
