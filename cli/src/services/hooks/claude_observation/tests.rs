@@ -1,21 +1,25 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use anyhow::Result;
 use serde_json::{json, Value};
 
 use super::{
-    parse_agent_observation, run_claude_observation_from_payload_with,
+    command_version, parse_agent_observation, run_claude_observation_from_payload_with,
     AGENT_OBSERVATION_WRITE_FAILED_EVENT, DB_WRITE_FAILED_EVENT, ERROR_EVENT,
     SUBAGENT_RESPONSE_WRITE_FAILED_EVENT, USAGE_CAPTURE_FAILED_EVENT,
 };
 use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
 use crate::services::agent_trace_db::{
-    AgentObservationPayload, ClaudeModelStateObservation, ClaudeModelUsageCounters,
-    ClaudeModelUsageInsert, ClaudeModelUsageSnapshot, ObservationKind,
+    AgentObservationPayload, ClaudeModelStateObservation, ClaudeModelSwitchLocal,
+    ClaudeModelUsageCounters, ClaudeModelUsageInsert, ClaudeModelUsageSnapshot,
+    ClaudeSessionStartLocal, ClaudeSubagentStopLocal, ObservationKind,
 };
 use crate::services::error::CliError;
+use crate::services::hooks::claude_fixture::claude_fixture;
 use crate::services::observability::traits::Logger;
+use crate::services::version::PACKAGE_VERSION;
 
 const OBSERVED_AT_MS: i64 = 1_700;
 const OPUS: &str = "claude/claude-opus-5-5";
@@ -68,6 +72,14 @@ impl Fixture {
     }
 
     async fn run(&self, payload: &Value) {
+        self.run_with_claude_version(payload, async || None).await;
+    }
+
+    async fn run_with_claude_version(
+        &self,
+        payload: &Value,
+        claude_version: impl std::ops::AsyncFnOnce() -> Option<String>,
+    ) {
         let db_path = self.db_path();
         let output = run_claude_observation_from_payload_with(
             self.dir.path(),
@@ -77,6 +89,7 @@ impl Fixture {
             async |_: &Path, _: &'static str| -> Result<RepositoryAgentTraceDb> {
                 RepositoryAgentTraceDb::open_for_hooks_without_migrations_at(&db_path).await
             },
+            claude_version,
         )
         .await;
         assert_eq!(output, "");
@@ -139,6 +152,20 @@ impl Fixture {
     }
 }
 
+fn remote(payload: &AgentObservationPayload) -> AgentObservationPayload {
+    payload.to_remote().expect("exportable payload")
+}
+
+fn remote_json(rows: Vec<(Option<String>, String)>) -> Vec<(Option<String>, String)> {
+    rows.into_iter()
+        .map(|(agent_id, payload)| {
+            let payload = serde_json::from_str(&payload).expect("stored payload");
+            let payload = serde_json::to_string(&remote(&payload)).expect("remote payload");
+            (agent_id, payload)
+        })
+        .collect()
+}
+
 fn session_start(model: Option<&str>) -> Value {
     let mut payload = json!({
         "hook_event_name": "SessionStart",
@@ -155,6 +182,10 @@ fn session_start_payload(model_id: Option<&str>) -> AgentObservationPayload {
     AgentObservationPayload::ClaudeSessionStart {
         model_id: model_id.map(str::to_string),
         source: String::from("startup"),
+        local: ClaudeSessionStartLocal {
+            sce_version: Some(PACKAGE_VERSION.to_string()),
+            ..Default::default()
+        },
     }
 }
 
@@ -205,6 +236,7 @@ async fn claude_observation_records_observation_and_state_and_replay_appends() {
                     from_model: String::from("claude/claude-haiku-5-5"),
                     to_model: String::from("claude/claude-sonnet-5-5"),
                     source: String::from("user"),
+                    local: ClaudeModelSwitchLocal::default(),
                 },
             ),
             "agent-7",
@@ -357,7 +389,7 @@ async fn claude_observation_lifecycle_events_append_typed_observation_only() {
 
         assert!(fixture.events().is_empty(), "{:?}", fixture.events());
         assert_eq!(
-            fixture.raw_observations().await,
+            remote_json(fixture.raw_observations().await),
             vec![(
                 expected_agent_id.map(str::to_string),
                 expected_json.to_string()
@@ -499,6 +531,7 @@ async fn claude_observation_unrecognized_event_does_not_open_database() {
             opened = true;
             anyhow::bail!("database must not open for unrecognized events")
         },
+        async || panic!("version discovery runs only on SessionStart"),
     )
     .await;
 
@@ -586,6 +619,7 @@ impl Fixture {
                         | AgentObservationPayload::ClaudeModelInvocationTime { .. }
                 )
             })
+            .map(|(agent_id, payload)| (agent_id, remote(&payload)))
             .collect()
     }
 }
@@ -661,7 +695,10 @@ fn usage(
 fn subagent_stop_row(agent_id: &str) -> ObservationRow {
     (
         Some(agent_id.to_string()),
-        AgentObservationPayload::ClaudeSubagentStop { agent_type: None },
+        AgentObservationPayload::ClaudeSubagentStop {
+            agent_type: None,
+            local: ClaudeSubagentStopLocal::default(),
+        },
     )
 }
 
@@ -670,6 +707,7 @@ fn session_end_row() -> ObservationRow {
         None,
         AgentObservationPayload::ClaudeSessionEnd {
             reason: String::from("prompt_input_exit"),
+            prompt_id: None,
         },
     )
 }
@@ -1273,7 +1311,7 @@ mod subagent_response {
         assistant, usage, user, without, write_transcript, Fixture, OBSERVED_AT_MS,
         SUBAGENT_RESPONSE_WRITE_FAILED_EVENT,
     };
-    use crate::services::agent_trace_db::AgentObservationPayload;
+    use crate::services::agent_trace_db::{AgentObservationPayload, ClaudeSubagentStopLocal};
     use crate::services::hooks::claude_fixture::claude_fixture;
 
     /// A real `SubagentStop` payload, moved into the test session with a
@@ -1368,7 +1406,10 @@ mod subagent_response {
                 fixture.lifecycle_rows().await,
                 [(
                     Some(agent_id.clone()),
-                    AgentObservationPayload::ClaudeSubagentStop { agent_type: None },
+                    AgentObservationPayload::ClaudeSubagentStop {
+                        agent_type: None,
+                        local: ClaudeSubagentStopLocal::default(),
+                    },
                 )],
                 "{name}"
             );
@@ -1569,4 +1610,311 @@ mod tool_call_lifecycle {
         );
         assert_eq!(parts, [(message_id, expected)]);
     }
+}
+
+fn session_fixture(name: &str) -> Value {
+    let mut payload = claude_fixture(name);
+    payload["session_id"] = json!("session-1");
+    payload
+}
+
+async fn stored_and_remote(payload: &Value) -> (Value, Value) {
+    let fixture = Fixture::new(&[]).await;
+    fixture
+        .run_with_claude_version(payload, async || Some(String::from("9.9.9")))
+        .await;
+    let mut rows = fixture.observations().await;
+    assert_eq!(rows.len(), 1, "{payload}");
+    let (_, stored) = rows.remove(0);
+    (
+        serde_json::to_value(&stored).expect("stored JSON"),
+        serde_json::to_value(stored.to_remote()).expect("remote JSON"),
+    )
+}
+
+/// `(fixture name, stored payload, exported payload)`.
+#[allow(clippy::too_many_lines)]
+fn real_payload_cases() -> Vec<(&'static str, Value, Value)> {
+    vec![
+        (
+            "SessionStart-resume",
+            json!({
+                "type": "claude_session_start",
+                "source": "resume",
+                "cwd": "/workspace/repo",
+                "seconds_since_last_response": 1,
+                "context_tokens": 21539,
+                "prompt_cache_likely_expired": false,
+                "estimated_cache_write_usd": 0.1723,
+                "sce_version": PACKAGE_VERSION,
+                "claude_path_version": "9.9.9",
+            }),
+            json!({"type": "claude_session_start", "source": "resume"}),
+        ),
+        (
+            "PostModelSwitch-command",
+            json!({
+                "type": "claude_model_switch",
+                "from_model": OPUS,
+                "to_model": "claude/claude-sonnet-5-5",
+                "source": "command",
+                "requested_model": "sonnet",
+                "context_tokens": 0,
+                "prompt_cache_warm": false,
+                "cache_ttl": "1h",
+                "estimated_cache_write_usd": 0,
+                "pricing": "catalog",
+                "prompt_id": claude_fixture("PostModelSwitch-command")["prompt_id"],
+            }),
+            json!({
+                "type": "claude_model_switch",
+                "from_model": OPUS,
+                "to_model": "claude/claude-sonnet-5-5",
+                "source": "command",
+            }),
+        ),
+        (
+            "PreCompact-manual",
+            json!({
+                "type": "claude_pre_compact",
+                "trigger": "manual",
+                "custom_instructions": "keep it short",
+                "prompt_id": claude_fixture("PreCompact-manual")["prompt_id"],
+            }),
+            json!({"type": "claude_pre_compact", "trigger": "manual"}),
+        ),
+        (
+            "PreCompact-manual-no_instructions",
+            json!({
+                "type": "claude_pre_compact",
+                "trigger": "manual",
+                "prompt_id": claude_fixture("PreCompact-manual-no_instructions")["prompt_id"],
+            }),
+            json!({"type": "claude_pre_compact", "trigger": "manual"}),
+        ),
+        (
+            "PostCompact-manual",
+            json!({
+                "type": "claude_post_compact",
+                "trigger": "manual",
+                "compact_summary": claude_fixture("PostCompact-manual")["compact_summary"],
+                "prompt_id": claude_fixture("PostCompact-manual")["prompt_id"],
+            }),
+            json!({"type": "claude_post_compact", "trigger": "manual"}),
+        ),
+        (
+            "PermissionRequest-Write",
+            json!({
+                "type": "claude_permission_request",
+                "tool_name": "Write",
+                "permission_mode": "default",
+                "tool_input": {"file_path": "/workspace/repo/perm.txt", "content": "x"},
+                "permission_suggestions": [
+                    {"type": "setMode", "mode": "acceptEdits", "destination": "session"}
+                ],
+                "effort_level": "medium",
+                "prompt_id": claude_fixture("PermissionRequest-Write")["prompt_id"],
+            }),
+            json!({
+                "type": "claude_permission_request",
+                "tool_name": "Write",
+                "permission_mode": "default",
+            }),
+        ),
+        (
+            "SessionEnd-other",
+            json!({
+                "type": "claude_session_end",
+                "reason": "other",
+                "prompt_id": claude_fixture("SessionEnd-other")["prompt_id"],
+            }),
+            json!({"type": "claude_session_end", "reason": "other"}),
+        ),
+        (
+            "SubagentStart",
+            json!({
+                "type": "claude_subagent_start",
+                "agent_type": "general-purpose",
+                "prompt_id": claude_fixture("SubagentStart")["prompt_id"],
+            }),
+            json!({"type": "claude_subagent_start", "agent_type": "general-purpose"}),
+        ),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_observation_real_payloads_store_local_fields_and_keep_remote_shape() {
+    for (name, stored, remote) in real_payload_cases() {
+        assert_eq!(
+            stored_and_remote(&session_fixture(name)).await,
+            (stored, remote),
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_observation_subagent_stop_and_denial_keep_complete_local_values() {
+    let tasks = claude_fixture("Stop-background_tasks")["background_tasks"].clone();
+    let crons = json!([{"id": "c1", "schedule": "* * * * *", "recurring": true, "prompt": "p"}]);
+    let mut subagent_stop = session_fixture("SubagentStop");
+    subagent_stop["background_tasks"] = tasks.clone();
+    subagent_stop["session_crons"] = crons.clone();
+    let parsed = parse_agent_observation(&subagent_stop, OBSERVED_AT_MS)
+        .expect("parse")
+        .expect("observation");
+
+    assert_eq!(
+        serde_json::to_value(&parsed.payload).expect("JSON"),
+        json!({
+            "type": "claude_subagent_stop",
+            "agent_type": "general-purpose",
+            "agent_transcript_path": subagent_stop["agent_transcript_path"],
+            "stop_hook_active": false,
+            "effort_level": "medium",
+            "background_tasks": tasks,
+            "session_crons": crons,
+            "prompt_id": subagent_stop["prompt_id"],
+        })
+    );
+    assert_eq!(
+        serde_json::to_value(parsed.payload.to_remote()).expect("JSON"),
+        json!({"type": "claude_subagent_stop", "agent_type": "general-purpose"})
+    );
+
+    let denial = json!({
+        "hook_event_name": "PermissionDenied",
+        "session_id": "session-1",
+        "tool_name": "Bash",
+        "tool_use_id": "toolu_1",
+        "reason": "blocked",
+        "tool_input": {"command": "x".repeat(32 * 1024)},
+        "mcp_server": {"name": "srv"},
+        "effort": {"level": "high"},
+        "prompt_id": "prompt-1",
+    });
+    let (stored, remote) = stored_and_remote(&denial).await;
+    assert_eq!(stored["tool_input"], denial["tool_input"]);
+    assert_eq!(stored["mcp_server"], denial["mcp_server"]);
+    assert_eq!(stored["effort_level"], "high");
+    assert_eq!(stored["prompt_id"], "prompt-1");
+    assert_eq!(
+        remote,
+        json!({
+            "type": "claude_permission_denied",
+            "tool_name": "Bash",
+            "tool_use_id": "toolu_1",
+            "reason": "blocked",
+        })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_observation_unexpected_optional_values_are_omitted() {
+    let mut payload = session_start(None);
+    payload["context_tokens"] = json!("many");
+    payload["prompt_cache_likely_expired"] = json!(1);
+    payload["session_title"] = Value::Null;
+    payload["effort"] = json!("high");
+
+    let (stored, _) = stored_and_remote(&payload).await;
+
+    assert_eq!(
+        stored,
+        json!({
+            "type": "claude_session_start",
+            "source": "startup",
+            "sce_version": PACKAGE_VERSION,
+            "claude_path_version": "9.9.9",
+        })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_observation_invalid_or_missing_prompt_id_is_omitted() {
+    let names = [
+        "PostModelSwitch-command",
+        "PreCompact-manual",
+        "PostCompact-manual",
+        "PermissionRequest-Write",
+        "SubagentStart",
+        "SubagentStop",
+        "SessionEnd-other",
+    ];
+    let denial = json!({
+        "hook_event_name": "PermissionDenied",
+        "session_id": "session-1",
+        "tool_name": "Bash",
+        "tool_use_id": "toolu_1",
+        "reason": "blocked",
+    });
+    for payload in names.map(session_fixture).into_iter().chain([denial]) {
+        for prompt_id in [None, Some(json!(7)), Some(json!("")), Some(Value::Null)] {
+            let mut payload = without(payload.clone(), "prompt_id");
+            if let Some(prompt_id) = prompt_id {
+                payload["prompt_id"] = prompt_id;
+            }
+
+            let (stored, _) = stored_and_remote(&payload).await;
+
+            assert_eq!(stored.get("prompt_id"), None, "{payload}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_start_versions_stores_sce_version_when_discovery_fails() {
+    let fixture = Fixture::new(&[]).await;
+
+    fixture.run(&session_start(None)).await;
+
+    assert_eq!(
+        fixture.observations().await,
+        [(None, session_start_payload(None))]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_start_versions_discovery_runs_only_for_session_start() {
+    let fixture = Fixture::new(&[]).await;
+    for name in [
+        "PreCompact-manual",
+        "PostModelSwitch-command",
+        "SessionEnd-other",
+    ] {
+        fixture
+            .run_with_claude_version(&session_fixture(name), async || {
+                panic!("version discovery ran for {name}")
+            })
+            .await;
+    }
+    assert_eq!(fixture.observations().await.len(), 3);
+}
+
+#[tokio::test]
+async fn session_start_versions_command_version_is_bounded_and_fails_open() {
+    let shell = |script: &str| {
+        let mut command = tokio::process::Command::new("sh");
+        command.args(["-c", script]);
+        command
+    };
+    let limit = Duration::from_secs(10);
+
+    assert_eq!(
+        command_version(shell("echo '2.1.337 (Claude Code)'"), limit).await,
+        Some(String::from("2.1.337"))
+    );
+    assert_eq!(
+        command_version(shell("echo 1.0; exit 1"), limit).await,
+        None
+    );
+    assert_eq!(command_version(shell("true"), limit).await, None);
+    assert_eq!(
+        command_version(tokio::process::Command::new("sce-no-such-program"), limit).await,
+        None
+    );
+    assert_eq!(
+        command_version(shell("exec sleep 30"), Duration::from_millis(50)).await,
+        None
+    );
 }

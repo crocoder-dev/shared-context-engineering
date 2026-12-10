@@ -149,6 +149,7 @@ performs final validation.
   - No other hook runs version discovery.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml session_start_versions`
 - [ ] AC12: Existing lifecycle observations store the additional documented fields locally. This includes `effort_level`, `mcp_server`, `prompt_id`, and complete `background_tasks` and `session_crons` arrays where Claude provides them.
+  - Every lifecycle variant (`ClaudeSessionStart`, `ClaudeModelSwitch`, `ClaudePreCompact`, `ClaudePostCompact`, `ClaudePermissionRequest`, `ClaudePermissionDenied`, `ClaudeSubagentStart`, `ClaudeSubagentStop`, and `ClaudeSessionEnd`) stores a supplied `prompt_id`. It is local-only correlation metadata and is never used for deduplication. A missing or invalid value is omitted.
   - New typed observations exist for `Stop`, `UserPromptSubmit`, and every additional lifecycle hook that T01 validates at runtime.
   - Missing optional fields never fail a hook.
   - Payloads stored before this plan still deserialize.
@@ -647,7 +648,7 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Context impact: localized. Responses of typed Claude subagents are now captured locally. Exported data and schema are unchanged.
   - Context synchronization: synced
 
-- [ ] T11: `Extend existing Claude lifecycle observations and add versions` (status:todo)
+- [x] T11: `Extend existing Claude lifecycle observations and add versions` (status:done)
   - Task ID: T11
   - Scope: In — Add optional, local-only fields to these variants:
     - `ClaudeSessionStart`: `cwd`, `session_title`, `agent_type`, `permission_mode`, `prompt_id`, `seconds_since_last_response`, `context_tokens`, `prompt_cache_likely_expired`, `estimated_cache_write_usd`, `sce_version` (always set from `PACKAGE_VERSION`), and `claude_path_version`.
@@ -664,7 +665,57 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Dependencies: T02
   - Done when: AC11 and AC12 pass for the existing variants. Pre-plan payloads deserialize. Exported payloads equal the pre-plan shape.
   - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_observation`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml session_start_versions`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml local_only_export`
-  - Context synchronization: pending
+  - Completed: 2026-12-10
+  - Files changed:
+    - `cli/src/services/agent_trace_db/mod.rs`
+    - `cli/src/services/agent_trace_db/agent_observation_tests.rs`
+    - `cli/src/services/agent_trace_export/mod.rs`
+    - `cli/src/services/agent_trace_sync/control_plane.rs` (tests only)
+    - `cli/src/services/hooks/claude_observation.rs`
+    - `cli/src/services/hooks/claude_observation/tests.rs`
+    - `context/plans/claude-hook-capture-expansion.md`
+  - Result:
+    - The seven existing lifecycle variants store the listed fields. `to_remote` clears them, so exported payloads keep the pre-plan shape.
+    - Every `ClaudeSessionStart` stores `sce_version`. `claude_path_version` comes from one `claude --version` call with a 2-second timeout, only on `SessionStart`, and fails open. It identifies the executable that `PATH` resolves.
+  - Deviations:
+    - A new optional field with an unexpected JSON type is omitted and does not drop the observation.
+    - `claude_path_version` is the first token of the command output.
+    - The new observation fields are stored complete, without the tool-payload capture limit.
+    - Because observation rows can now be large, export reads them eight at a time, as it reads parts (`PAYLOAD_READ_PAGE_SIZE`). This changes the T15 note that observation page size equals the limit.
+    - Existing tests that compare typed or raw observation rows now compare their remote form.
+  - Verify results:
+    - `... test ... agent_observation`: passed (24 passed).
+    - `... test ... session_start_versions`: passed (3 passed).
+    - `... test ... local_only_export`: passed (10 passed).
+    - Full `test` (992 passed in the main binary), `clippy --all-targets -- -D warnings`, and `fmt --check`: passed. No live Claude Code session was run.
+  - Context impact: localized. Claude lifecycle observations store more local-only fields, and export reads observations in smaller pages. Exported shape and schema are unchanged.
+  - Context synchronization: synced
+
+- [x] T16: `Capture prompt_id on every Claude lifecycle observation` (status:done)
+  - Task ID: T16
+  - Origin: User request after T11 (2026-12-10).
+  - Scope: In — optional local-only `prompt_id` on the eight lifecycle variants that lacked it, cleared by `to_remote`, with capture and export tests. Out — migrations, transcript reads, new abstractions, deduplication changes, and Control Plane changes.
+  - Dependencies: T11
+  - Done when: AC12 `prompt_id` passes, and exported payload shapes are unchanged.
+  - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_observation`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml local_only_export`
+  - Completed: 2026-12-10
+  - Files changed:
+    - `cli/src/services/agent_trace_db/mod.rs`
+    - `cli/src/services/agent_trace_db/agent_observation_tests.rs`
+    - `cli/src/services/agent_trace_export/mod.rs` (tests only)
+    - `cli/src/services/hooks/claude_observation.rs`
+    - `cli/src/services/hooks/claude_observation/tests.rs`
+    - `context/sce/agent-trace-db.md`
+    - `context/plans/claude-hook-capture-expansion.md`
+  - Result:
+    - Every lifecycle variant stores a supplied `prompt_id`. A missing, empty, or non-string value is omitted. Observation identities and exported payloads are unchanged.
+    - `PermissionDenied` has no real fixture, so its tests use a synthetic payload.
+  - Verify results:
+    - `... test ... agent_observation`: passed (25 passed).
+    - `... test ... local_only_export`: passed (10 passed).
+    - Full `test` (993 passed in the main binary), `clippy --all-targets -- -D warnings`, and `fmt --check`: passed. No live Claude Code session was run.
+  - Context impact: localized. Local lifecycle observations gain correlation metadata.
+  - Context synchronization: synced
 
 - [ ] T12: `Add local Stop and UserPromptSubmit lifecycle observations` (status:todo)
   - Task ID: T12

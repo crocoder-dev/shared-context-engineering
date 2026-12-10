@@ -1,5 +1,7 @@
 use super::repository::RepositoryAgentTraceDb;
-use super::{AgentObservation, AgentObservationPayload};
+use super::{
+    AgentObservation, AgentObservationPayload, ClaudeSessionStartLocal, ClaudeSubagentStopLocal,
+};
 
 fn observation(
     agent_id: Option<&str>,
@@ -57,6 +59,7 @@ async fn agent_observation_table_round_trips_tagged_json_payloads() {
                 AgentObservationPayload::ClaudeSessionStart {
                     model_id: Some(String::from("claude/claude-opus-5-5")),
                     source: String::from("startup"),
+                    local: ClaudeSessionStartLocal::default(),
                 },
             ),
             r#"{"type":"claude_session_start","model_id":"claude/claude-opus-5-5","source":"startup"}"#,
@@ -65,7 +68,10 @@ async fn agent_observation_table_round_trips_tagged_json_payloads() {
             observation(
                 Some("agent-9"),
                 0,
-                AgentObservationPayload::ClaudeSubagentStop { agent_type: None },
+                AgentObservationPayload::ClaudeSubagentStop {
+                    agent_type: None,
+                    local: ClaudeSubagentStopLocal::default(),
+                },
             ),
             r#"{"type":"claude_subagent_stop"}"#,
         ),
@@ -462,6 +468,7 @@ async fn claude_model_usage_insert_is_idempotent_and_append_only() {
         5,
         AgentObservationPayload::ClaudeSessionEnd {
             reason: String::from("clear"),
+            prompt_id: None,
         },
     ))
     .await
