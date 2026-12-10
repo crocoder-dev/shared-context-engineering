@@ -93,70 +93,70 @@ How this plan is proven complete. Each criterion is observable and names the
 check that proves it. `/validate` runs these checks; no task in the stack
 performs final validation.
 
-- [ ] AC1: A successful `PostToolUse` for any tool name persists one `tool_result` part with message ID `cc:local:result:<tool_use_id>`. This includes `Bash`, `Read`, `Grep`, `Glob`, `Agent`, `Skill`, `WebSearch`, and the unknown name `FutureTool`.
+- [x] AC1: A successful `PostToolUse` for any tool name persists one `tool_result` part with message ID `cc:local:result:<tool_use_id>`. This includes `Bash`, `Read`, `Grep`, `Glob`, `Agent`, `Skill`, `WebSearch`, and the unknown name `FutureTool`.
   - The part holds `tool_name`, `tool_use_id`, the complete `input`, and the structured `response`.
   - It also holds `duration_ms`, `agent_id`, `agent_type`, `effort_level`, `mcp_server`, and `prompt_id` when Claude supplies them.
   - No code path keeps an allowlist of tool names.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_transforms`
-- [ ] AC2: A successful `Write` or `Edit` persists two parts in one transaction: the existing `cc:patch:<tool_use_id>` patch part, with attribution unchanged, and a `cc:local:result:<tool_use_id>` part. The `cc:mcp:` and `cc:tool:` identities are unchanged.
+- [x] AC2: A successful `Write` or `Edit` persists two parts in one transaction: the existing `cc:patch:<tool_use_id>` patch part, with attribution unchanged, and a `cc:local:result:<tool_use_id>` part. The `cc:mcp:` and `cc:tool:` identities are unchanged.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml conversation_trace`
-- [ ] AC3: Each tool call is classified by `tool_use_id` into one of these outcomes. No code path infers execution or denial heuristically.
+- [x] AC3: Each tool call is classified by `tool_use_id` into one of these outcomes. No code path infers execution or denial heuristically.
   - Requested: a `cc:local:attempt:` `tool_call` part with status `requested`.
   - Succeeded: a `cc:local:result:` part, or a `cc:mcp:` part with status `success`.
   - Failed: a `cc:tool:` part, or a `cc:mcp:` part with status `error`.
   - Denied: a `ClaudePermissionDenied` observation that Claude reported.
   - No completion observed: an attempt part only.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml tool_call_lifecycle`
-- [ ] AC4: Tool inputs, responses, and errors larger than 16 KiB are stored locally unchanged, with JSON types and nesting preserved.
+- [x] AC4: Tool inputs, responses, and errors larger than 16 KiB are stored locally unchanged, with JSON types and nesting preserved.
   - Only a payload above `TOOL_CALL_LOCAL_CAPTURE_LIMIT_BYTES` (8 MiB) is replaced.
   - A replaced payload sets the existing `input_truncated` or `truncated` flag and records the original byte count.
   - A replaced payload also logs `sce.hooks.conversation_trace.capture_truncated`.
   - Truncation that Claude performs never sets these flags.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml tool_call_part`
-- [ ] AC5: The export boundary fails closed:
+- [x] AC5: The export boundary fails closed:
   - Exported `mcp_tool` and `tool_failure` text is re-serialized from the typed remote projection. It is bounded exactly as the former 16 KiB capture bounded it.
   - Exported observation payloads are re-serialized from the typed remote projection.
   - A row that does not deserialize, has an unknown variant or part type, carries an unknown field, or cannot be projected is withheld. Its stored bytes never appear in reader output, and later exportable rows are still returned.
   - Rows written by pre-plan binaries export byte-identical content.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace_export`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml local_only_export`
-- [ ] AC6: No local-only data reaches remote sync from a current SCE binary:
+- [x] AC6: No local-only data reaches remote sync from a current SCE binary:
   - The readers never return a `cc:local:` message ID or a `local-` observation ID.
   - Exported payloads contain no local-only field.
   - A sync run over local-only rows, withheld rows, ID gaps, and trailing local-only rows uploads only exportable rows. Server cursors end at the last exported row.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml local_only_export`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::sync`
-- [ ] AC17: Export memory does not grow with the remote batch size times the local capture limit:
+- [x] AC17: Export memory does not grow with the remote batch size times the local capture limit:
   - Parts are read at most eight rows at a time, and each page is projected before the next is read.
   - The remote batch stays at 100 rows, with unchanged ordering, cursor semantics, local-only filtering, and fail-closed projection. A batch is short only at the table end.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace_export`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml local_only_export`
-- [ ] AC7: One `PostToolBatch` persists one `tool_result` part per `tool_calls` item, in one transaction.
+- [x] AC7: One `PostToolBatch` persists one `tool_result` part per `tool_calls` item, in one transaction.
   - Each part has ID `cc:local:batch:<tool_use_id>`, status `delivered`, and `batch_index` in input order.
   - Each part holds the model-visible `tool_response`.
   - The part never overwrites the `cc:local:result:` part for the same `tool_use_id`.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml post_tool_batch`
-- [ ] AC8: Replaying an event with a stable identity writes no new rows. Stable identities: attempt, result, batch, patch, MCP, and failure. Events without a stable identity, including prompt expansions, are not deduplicated by content.
+- [x] AC8: Replaying an event with a stable identity writes no new rows. Stable identities: attempt, result, batch, patch, MCP, and failure. Events without a stable identity, including prompt expansions, are not deduplicated by content.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml replay`
-- [ ] AC9: A `UserPromptExpansion` persists a `prompt_expansion` part with `expansion_type`, `command_name`, `command_args`, `command_source`, `prompt`, and `prompt_id`. `prompt` is stored exactly as received. Each event gets a fresh `cc:local:expansion:<uuidv7>` message ID, so two expansions with one `prompt_id` both persist. An `/sce-plan` expansion is identifiable by `command_name`. The `UserPromptSubmit` text part stays separate.
+- [x] AC9: A `UserPromptExpansion` persists a `prompt_expansion` part with `expansion_type`, `command_name`, `command_args`, `command_source`, `prompt`, and `prompt_id`. `prompt` is stored exactly as received. Each event gets a fresh `cc:local:expansion:<uuidv7>` message ID, so two expansions with one `prompt_id` both persist. An `/sce-plan` expansion is identifiable by `command_name`. The `UserPromptSubmit` text part stays separate.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml prompt_expansion`
-- [ ] AC10: Every `SubagentStop` completion with a non-empty `agent_type`, `agent_id`, and `last_assistant_message` persists that message under `cc_<session_id>`. The message ID is `cc:local:subagent:<agent_id>:<completion>`:
+- [x] AC10: Every `SubagentStop` completion with a non-empty `agent_type`, `agent_id`, and `last_assistant_message` persists that message under `cc_<session_id>`. The message ID is `cc:local:subagent:<agent_id>:<completion>`:
   - `<completion>` is a fresh UUIDv7, because T01 proved that no completion identifier exists.
   - Two completions of one resumed `agent_id` persist two messages. A replay can duplicate, and it never loses a completion.
   - A `SubagentStop` with an empty or missing `agent_type` (an internal agent) persists no response message. Its lifecycle observation and usage capture are unchanged.
   - No parent relationship is stored, and subagent usage capture is unchanged.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml subagent_response`
-- [ ] AC11: Every `ClaudeSessionStart` stores `sce_version` from `PACKAGE_VERSION`, whether or not Claude Code version discovery succeeds.
+- [x] AC11: Every `ClaudeSessionStart` stores `sce_version` from `PACKAGE_VERSION`, whether or not Claude Code version discovery succeeds.
   - `claude_path_version` is stored only when one bounded `claude --version` call on `SessionStart` succeeds.
   - Its name and documentation state that it identifies the executable resolved through `PATH`, not necessarily the running Claude Code process.
   - No other hook runs version discovery.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml session_start_versions`
-- [ ] AC12: Existing lifecycle observations store the additional documented fields locally. This includes `effort_level`, `mcp_server`, `prompt_id`, and complete `background_tasks` and `session_crons` arrays where Claude provides them.
+- [x] AC12: Existing lifecycle observations store the additional documented fields locally. This includes `effort_level`, `mcp_server`, `prompt_id`, and complete `background_tasks` and `session_crons` arrays where Claude provides them.
   - Every lifecycle variant (`ClaudeSessionStart`, `ClaudeModelSwitch`, `ClaudePreCompact`, `ClaudePostCompact`, `ClaudePermissionRequest`, `ClaudePermissionDenied`, `ClaudeSubagentStart`, `ClaudeSubagentStop`, and `ClaudeSessionEnd`) stores a supplied `prompt_id`. It is local-only correlation metadata and is never used for deduplication. A missing or invalid value is omitted.
   - New typed observations exist for `Stop`, `UserPromptSubmit`, and every additional lifecycle hook that T01 validates at runtime.
   - Missing optional fields never fail a hook.
   - Payloads stored before this plan still deserialize.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_observation`
-- [ ] AC13: Every Claude event on `conversation-trace` writes empty stdout, including `UserPromptSubmit`. Persistence outcomes go to the logger only.
+- [x] AC13: Every Claude event on `conversation-trace` writes empty stdout, including `UserPromptSubmit`. Persistence outcomes go to the logger only.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml silent_claude_stdout`
-- [ ] AC14: Generated Claude settings register these handlers through the existing `sceHookCommand` helper:
+- [x] AC14: Generated Claude settings register these handlers through the existing `sceHookCommand` helper:
   - `conversation-trace` on `PreToolUse`, `PostToolBatch`, and `UserPromptExpansion`.
   - `claude-observation` on each validated lifecycle event.
   Every new handler meets these conditions:
@@ -165,9 +165,9 @@ performs final validation.
   - It is not `async`.
   Existing handlers, user hooks, `sce policy bash`, and `claude-mutation-scope` are unchanged. `WorktreeCreate`, `PreModelSwitch`, and deferred hooks are not registered. Setup merges the handlers, and doctor reports them current.
   - Validate: `nix run .#pkl-check-generated`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml config_merge`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml doctor`
-- [ ] AC15: New capture paths read no Claude JSONL transcript. Capture failures exit 0 with no blocking output on every new event. Failures include invalid payloads, DB failures, DB contention timeouts, and oversized payloads.
+- [x] AC15: New capture paths read no Claude JSONL transcript. Capture failures exit 0 with no blocking output on every new event. Failures include invalid payloads, DB failures, DB contention timeouts, and oversized payloads.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml fail_open`; inspect that `git diff main -- cli/src` adds no call to `read_claude_transcript_usage`, `claude_transcript`, or `claude_bridge_session`.
-- [ ] AC16: Runtime validation uses real Claude Code sessions only. Documentation and synthetic fixtures are not runtime evidence.
+- [x] AC16: Runtime validation uses real Claude Code sessions only. Documentation and synthetic fixtures are not runtime evidence.
   - Committed fixtures come from real payloads captured on Claude Code 2.1.337 (user decision, 2026-12-10: 2.1.337 only, no 2.1.309 capture). The README names the version and records each deferred hook with its reason.
   - The smoke script runs headless sessions on 2.1.337 and passes for these properties:
     - Completeness: every observed `PreToolUse` has an attempt row, and every observed `PostToolUse` has a result row.
@@ -785,7 +785,7 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Context impact: localized. Seven more Claude lifecycle events are captured locally. Exported data and schema are unchanged.
   - Context synchronization: synced
 
-- [ ] T14: `Add a headless Claude hook capture smoke script` (status:todo)
+- [x] T14: `Add a headless Claude hook capture smoke script` (status:done)
   - Task ID: T14
   - Scope: In — Add `scripts/claude-hook-capture-smoke.sh`. For each `--claude <path>` it does the following:
     1. Creates a scratch repository and runs `sce setup --claude`.
@@ -800,7 +800,25 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Dependencies: T07, T08, T09, T10, T11, T13
   - Done when: The script passes on Claude Code 2.1.337 (user decision, 2026-12-10: 2.1.337 only). The README contains the interactive validation record for 2.1.337.
   - Verify: `nix develop -c ./scripts/claude-hook-capture-smoke.sh --claude <2.1.337 path>`
-  - Context synchronization: pending
+  - Completed: 2026-12-10
+  - Files changed:
+    - `scripts/claude-hook-capture-smoke.sh`
+    - `cli/src/services/agent_trace_export/mod.rs` (ignored test only)
+    - `cli/src/services/hooks/fixtures/claude/README.md`
+    - `context/plans/claude-hook-capture-expansion.md`
+  - Result:
+    - The smoke script runs four headless scenarios in a scratch repository with a logging `sce` wrapper, and prints a pass/fail report. It builds a release `sce` unless `--sce-bin` is given, and takes `SCE_SMOKE_MODEL` (default `sonnet`).
+    - The ignored test `claude_smoke_database_exports_no_local_only_row` runs `AgentTraceExportReader` over the smoke database and dumps the rows that the script checks.
+    - The fixtures README records the interactive 2.1.337 session.
+  - Deviations:
+    - The script needs one test-only Rust entry point, because no CLI command exposes the export reader.
+    - The error-log check counts, and does not fail on, `usage_capture_failed` for a transcript that does not exist yet. This happens on the first `UserPromptSubmit` of each session, and `main` registers the same usage capture.
+    - Observation: in the interactive session, a Write rejected at the permission prompt produced an attempt part only, with no `PostToolBatch` item. This matches AC3 "no completion observed". The headless refusal fixture (`PostToolBatch-permission_declined`) did produce a batch item.
+  - Verify results:
+    - `nix develop -c ./scripts/claude-hook-capture-smoke.sh --claude /home/davidabram/.bun/bin/claude` (2.1.337): passed. 112 hook calls, p95 58 ms, max 66 ms.
+    - `fmt --check`, `clippy --all-targets -- -D warnings`, and `test agent_trace_export` (12 passed, 1 ignored): passed.
+  - Context impact: localized. The change adds a manual validation script, a test-only entry point, and a validation record. No production behavior changed.
+  - Context synchronization: synced
 
 ## Open questions
 
@@ -823,3 +841,70 @@ T01 refuted or refined these assumptions from real 2.1.337 payloads (`cli/src/se
 - **T13:** `Setup` has no `prompt_id` or `permission_mode`. `Notification` has no `title`.
 - **T13 and AC14:** Interactive 2.1.337 shows a visible startup warning for an unknown hook event name, and it ignores that event. Registering only events that 2.1.337 knows avoids the warning.
 - **T12:** Background subagent results reach the main thread as `UserPromptSubmit` with a `<task-notification>` prompt. The `ClaudeUserPromptSubmit` observation will record these too.
+
+## Validation Report
+
+**Status:** validated  
+**Date:** 2026-12-10
+
+### Commands run
+
+- `nix develop -c ./scripts/run-cli-cargo.sh fmt --manifest-path cli/Cargo.toml -- --check` -> exit 0 (formatted)
+- `nix develop -c ./scripts/run-cli-cargo.sh clippy --manifest-path cli/Cargo.toml --all-targets -- -D warnings` -> exit 0 (no warnings)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml` -> exit 0 (999 passed, 1 ignored in the main binary)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_transforms` -> exit 0 (6 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml conversation_trace` -> exit 0 (23 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml tool_call_lifecycle` -> exit 0 (2 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml tool_call_part` -> exit 0 (3 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace_export` -> exit 0 (12 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml local_only_export` -> exit 0 (10 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::sync` -> exit 0 (17 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml post_tool_batch` -> exit 0 (4 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml replay` -> exit 0 (14 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml prompt_expansion` -> exit 0 (3 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml subagent_response` -> exit 0 (4 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml session_start_versions` -> exit 0 (3 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_observation` -> exit 0 (25 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml silent_claude_stdout` -> exit 0 (3 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml config_merge` -> exit 0 (23 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml doctor` -> exit 0 (44 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml fail_open` -> exit 0 (2 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_fixture` -> exit 0 (4 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml diff_trace` -> exit 0 (6 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_mutation_scope` -> exit 0 (49 passed)
+- `nix run .#pkl-check-generated` -> exit 0 (181 files)
+- `nix flake check` -> exit 0 (all checks passed, x86_64-linux only)
+- `nix develop -c ./scripts/claude-hook-capture-smoke.sh --claude /home/davidabram/.bun/bin/claude` -> exit 0 (Claude Code 2.1.337, all checks PASS; 112 hook calls, p95 57 ms, max 78 ms)
+- `git diff main -- cli/src` searched for added transcript-read calls -> no matches
+- `ls cli/src/services/hooks/fixtures/claude/` -> exit 0 (`2.1.337/` and `README.md`)
+- Interactive 2.1.337 session, step 4 (`sce sync --format json`, run by the user) -> status ok; 16 `cc:local:` messages, 16 `cc:local:` parts, and 3 `local-` observations skipped, all other rows in range uploaded
+- `git status --short --untracked-files=all` -> exit 0 (no temporary or untracked files)
+
+### Success-criteria verification
+
+- [x] AC1: Successful tools persist result parts -> `claude_transforms` passed
+- [x] AC2: `Write`/`Edit` persist patch and result parts -> `conversation_trace` passed
+- [x] AC3: Tool calls classified without heuristics -> `tool_call_lifecycle` passed
+- [x] AC4: Complete payloads stored up to 8 MiB -> `tool_call_part` passed
+- [x] AC5: Export boundary fails closed -> `agent_trace_export` and `local_only_export` passed
+- [x] AC6: No local-only data reaches sync -> `local_only_export` and `services::sync` passed; smoke export check passed
+- [x] AC17: Export memory bounded by a separate page size -> `agent_trace_export` and `local_only_export` passed
+- [x] AC7: `PostToolBatch` persists one part per item -> `post_tool_batch` passed; smoke batch order passed
+- [x] AC8: Stable identities replay without new rows -> `replay` passed
+- [x] AC9: Prompt expansions persist -> `prompt_expansion` passed; smoke `/sce-plan` check passed
+- [x] AC10: Subagent final responses persist -> `subagent_response` passed; smoke stored 3 completions
+- [x] AC11: SCE and `PATH` Claude versions stored -> `session_start_versions` passed
+- [x] AC12: Lifecycle observations extended -> `agent_observation` passed
+- [x] AC13: Claude `conversation-trace` stdout is empty -> `silent_claude_stdout` passed; smoke check passed
+- [x] AC14: Handlers registered, merged, and current -> `pkl-check-generated`, `config_merge`, `doctor` passed
+- [x] AC15: Fail-open, no new transcript reads -> `fail_open` passed; diff search had no matches
+- [x] AC16: Runtime validation on real sessions -> fixtures listed, `claude_fixture` and smoke passed, interactive record inspected in the fixtures README
+
+### Failed checks and follow-ups
+
+- None.
+
+### Residual risks
+
+- The installed `sce` reports its commit as `(unknown)`, so the manual sync run cannot be tied to this exact checkout.
+- `nix flake check` covered x86_64-linux only.
