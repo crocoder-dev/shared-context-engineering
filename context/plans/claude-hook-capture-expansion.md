@@ -945,7 +945,7 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Context impact: localized. The change adds test-only fixtures, a test-only checker, and a flake source entry. No production behavior changed.
   - Context synchronization: synced
 
-- [ ] T18: `Project tool-call parts to the Control Plane remote shape` (status:todo)
+- [x] T18: `Project tool-call parts to the Control Plane remote shape` (status:done)
   - Task ID: T18
   - Scope: In —
     - Move the JSON-encoded bounding helpers to one crate-visible place with named contract bound constants.
@@ -956,7 +956,48 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Dependencies: T17
   - Done when: AC19 passes, and the existing `agent_trace_export` and `local_only_export` tests pass with updated expectations only where metadata is now exported.
   - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml remote_tool_part`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace_export`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml local_only_export`
-  - Context synchronization: pending
+  - Completed: 2026-12-10
+  - Files changed:
+    - `cli/src/services/agent_trace_export/remote_bounds.rs` (new)
+    - `cli/src/services/agent_trace_export/mod.rs`
+    - `cli/src/services/hooks/tool_call_part.rs`
+    - `cli/src/services/hooks/conversation_trace.rs`
+    - `context/plans/claude-hook-capture-expansion.md`
+  - Result:
+    - The new crate-visible `agent_trace_export::remote_bounds` module holds the JSON-encoded bounding helpers. These are `capture_value`, `capture_text`, and `json_string_bytes`. The module also holds the contract constants `ID_BOUND_BYTES` (3,074), `LONG_BOUND_BYTES` (16,384), and `TOOL_PART_TEXT_MAX_BYTES` (40,960). `TOOL_CALL_CAPTURE_BUDGET_BYTES` is removed, and local capture uses the same helpers. The capture tests moved with the helpers.
+    - `remote_tool_call_part_text(part_type, stored)` projects all four outcomes. It runs these steps in order:
+      - It withholds a row that does not round-trip, or whose status the part type does not allow. Allowed pairs: `tool_call`/`requested`, `tool_result`/`success` and `delivered`, `mcp_tool`/`success` and `error`, and `tool_failure`/`error`.
+      - It withholds a row whose `tool_use_id` or `tool_name` is empty or over the ID bound, or whose stored byte count is not a safe integer.
+      - It keeps the approved metadata. An optional string that is empty or over the ID bound is omitted, as are a `duration_ms` that is not a safe integer and a `batch_index` outside `delivered`.
+      - It projects `mcp_server` through the typed `RemoteMcpServer {name, source}`. Each field has the ID bound. The whole value is omitted when it is not an object or keeps no field.
+      - It bounds `input`, `response`, and `error` to the Long bound.
+      - It then shrinks the largest content field by the excess until the text fits 40,960 bytes, and sets `input_truncated` or `truncated`. The original byte counts keep their stored values.
+    - `read_parts_after` allows `tool_call` and `tool_result`. Their current rows stay excluded by the `cc:local:` filter.
+    - Tests:
+      - 7 `remote_tool_part` tests:
+        - Every real 2.1.337 tool fixture projects unchanged and passes the T17 checker.
+        - MCP server projection.
+        - Long bound at the bound and one byte over, with a multi-byte character and an escaped character at the cut.
+        - ID bounds on required fields (the row is withheld) and on optional fields (the field is omitted).
+        - Safe-integer and status-scoped metadata.
+        - 40,960 bytes exactly, and one byte over.
+        - Status and part-type mismatches, unknown fields, unknown statuses, `content_omitted`, and non-tool part types are withheld.
+      - A new `local_only_export` test: `tool_call` and `tool_result` rows export only outside the `cc:local:` namespace.
+  - Expectation updates:
+    - `oversized_tool_parts_are_bounded_to_16_kib_on_export` now expects `agent_id` to be exported.
+    - `local_text_keeps_nested_payloads_that_upload_bounds`, renamed from `local_text_keeps_nested_payloads_and_metadata_that_upload_drops_or_bounds`, now expects the metadata and the projected `mcp_server` in the remote text.
+    - The `post_tool_batch` test now expects delivered parts to project unchanged instead of being withheld.
+  - Verify results:
+    - `remote_tool_part`: 7 passed.
+    - `agent_trace_export`: 40 passed, 1 ignored (smoke).
+    - `local_only_export`: 11 passed, 1 ignored (smoke).
+    - Also run: `conversation_trace` 23 passed, `tool_call_part` 9 passed, `control_plane_contract` 25 passed, `services::sync` 17 passed, and the full suite (1033 passed, 1 ignored).
+    - `fmt --check` passed. `clippy --all-targets -- -D warnings` passed.
+  - Deviations:
+    - The projection takes the part type, so it can withhold status and part-type mismatches.
+    - `remote_bounds.rs` is `git add -N` so that `nix flake check` sees it.
+  - Context impact: localized to the export boundary. Exported tool part text now carries approved metadata and is bounded by the contract. The reader allowlist gains `tool_call` and `tool_result`. Identities are unchanged. `context/sce/agent-trace-export-readers.md` and the glossary describe the projection and allowlist.
+  - Context synchronization: synced
 
 - [ ] T19: `Project prompt expansion and subagent response parts` (status:todo)
   - Task ID: T19
