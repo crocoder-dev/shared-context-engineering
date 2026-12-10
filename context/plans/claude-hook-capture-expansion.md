@@ -29,6 +29,22 @@ All new capture is local-only. In current SCE binaries, the local-only boundary 
 
 **Downgrade limitation.** SCE does not support a downgrade after expanded local capture is enabled. An SCE binary older than this plan does not know the `cc:local:` and `local-` namespaces. Its `sce sync` can upload local-only records. The user accepted this risk. The plan documents the limitation and adds no compatibility check, migration, or enforcement mechanism.
 
+### Extension: remote export of the new capture (2026-12-10)
+
+T01 to T16 kept all new capture local. This extension (T17 to T23) makes `sce sync` upload the new capture under the Control Plane remote payload contract of [control-plane PR #224](https://github.com/crocoder-dev/control-plane/pull/224) (merged 2026-12-10, head `b1501e95`), as amended by Control Plane commit `56b057f`. The current decision is `context/decisions/2026-12-10-sce-uploads-approved-metadata-and-content-automatically.md`. The contract documents are `context/event-warehouse/sce-remote-payload-contract.md`, `sce-remote-part-contract.md`, and `sce-remote-observation-contract.md` in the Control Plane repository.
+
+- **What uploads.** New captures upload through the existing four streams (`messages`, `parts`, `agent_observations`, and the unchanged `agent_traces`):
+  - `tool_call` (`requested`), `tool_result` (`success` and `delivered`), and `prompt_expansion` parts, and subagent response `text` parts.
+  - The approved new fields of the existing observation variants, and the approved metadata fields of `mcp_tool` and `tool_failure` parts.
+  - The nine new observation types: `claude_stop`, `claude_user_prompt_submit`, `claude_config_change`, `claude_cwd_changed`, `claude_pre_skill_shell_command`, `claude_task_created`, `claude_task_completed`, `claude_notification`, and `claude_setup`.
+- **Metadata and content.** SCE uploads approved metadata (class M) and approved sensitive content (class S) automatically, with no setting. The Control Plane decision `2026-12-10-sce-uploads-approved-metadata-and-content-automatically.md` (commit `56b057f`) defines this behavior. SCE never sets `content_omitted`.
+- **Identities.** New captures are written with the remote identities of the contract: `cc:result:<tool_use_id>`, `cc:attempt:<tool_use_id>`, `cc:batch:<tool_use_id>`, `cc:expansion:<uuidv7>`, `cc:subagent:<agent_id>:<uuidv7>`, and a plain UUIDv7 `observation_id` for the nine new types. The writer stores the remote identity. The exporter maps no identity.
+- **Historical local-only records.** Rows stored with a `cc:local:` message ID or a `local-` observation ID stay excluded by the unchanged SQL filters. They are never uploaded, promoted, copied, or backfilled.
+- **Projection and bounds.** The export boundary stays fail closed. Each exported value is re-serialized from a typed remote projection that keeps only contract-allowlisted fields, including inside nested values, and that applies the contract's JSON-encoded UTF-8 byte bounds at export time. Local capture stays complete up to the 8 MiB local limit. A stored row that does not deserialize, does not round-trip, has an unknown variant or part type, or has a required field that the contract cannot accept is withheld.
+- **Unchanged.** The plan adds no stream, endpoint, `/state` cursor, migration, table, column, local cursor, cursor reset, backfill, or Control Plane change. Batch size, cursor semantics, reconciliation, and the stream loop are unchanged.
+
+The extension supersedes these earlier statements for rows that a current binary writes: "All new capture is local-only" in this summary, the AC5 and AC6 wording that exported payloads contain no local-only field, and the AC16 and Full validation wording that export output contains no new capture. AC18 to AC25 state the current behavior. The Validation Report at the end of this plan covers T01 to T16 only.
+
 Durable capture uses synchronous hooks with explicit short timeouts. Unfinished async hooks can be terminated when a headless session exits. Runtime validation must use real Claude Code sessions, interactive and headless (`claude -p`), on the installed version and on a newer release. Validation covers completeness, ordering, DB contention, and latency. A hook that cannot be produced on a validated version is deferred and is not registered.
 
 The plan reuses the existing types throughout:
@@ -177,6 +193,38 @@ performs final validation.
     - Export: the current binary's export output contains no local-only row.
   - The interactive results come from a recorded manual session.
   - Validate: `ls cli/src/services/hooks/fixtures/claude/`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_fixture`; `nix develop -c ./scripts/claude-hook-capture-smoke.sh --claude <2.1.337 path>`; inspect the interactive validation record in `cli/src/services/hooks/fixtures/claude/README.md`.
+- [ ] AC18: SCE carries a vendored copy of the Control Plane PR #224 contract, as amended by commit `56b057f`: the Control Plane fixture rows, and a machine-readable allowlist with field names, value kinds, requiredness, data classes, and byte bounds for every part and observation shape. A README records Control Plane commit `56b057f`, the source documents, and the decision `2026-12-10-sce-uploads-approved-metadata-and-content-automatically.md`. The test-only contract checker accepts every vendored Control Plane fixture row and rejects an unlisted field, a wrong value kind, and a value one byte over its bound.
+  - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml control_plane_contract`
+- [ ] AC19: Exported `tool_call`, `tool_result`, `mcp_tool`, and `tool_failure` part text conforms to the part contract:
+  - It holds the approved metadata (`agent_id`, `agent_type`, `duration_ms`, `effort_level`, `mcp_server`, `prompt_id`, `batch_index`, `permission_mode`) and the content (`input`, `response`, `error`).
+  - `mcp_server` holds only `name` and `source`.
+  - `input`, `response`, and `error` are each at most 16,384 JSON-encoded bytes. The whole `text` is at most 40,960 UTF-8 bytes. SCE truncates content at a character boundary and sets `input_truncated` or `truncated`, and the original byte counts stay the stored counts.
+  - An optional metadata string over 3,074 JSON-encoded bytes is omitted. A part whose `tool_use_id` or `tool_name` exceeds that bound is withheld.
+  - `content_omitted` is never present.
+  - `mcp_tool` and `tool_failure` rows that a pre-plan binary wrote, and that fit the bounds, still export byte-identical text.
+  - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml remote_tool_part`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace_export`
+- [ ] AC20: Exported `prompt_expansion` text conforms to the prompt expansion contract. `prompt` and `command_args` are each at most 16,384 JSON-encoded bytes, the whole `text` is at most 24,576 UTF-8 bytes, and an over-bound `command_name` withholds the part. An exported subagent response `text` part (message ID `cc:subagent:`) is at most 16,384 bytes as a JSON-encoded string. Other `text` parts export unchanged.
+  - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml remote_prompt_expansion`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml remote_subagent_response`
+- [ ] AC21: Exported payloads of the existing observation variants carry every approved new field of the observation contract, and nothing else:
+  - Nested values (`background_tasks`, `session_crons`, `permission_suggestions`, `mcp_server`) keep only the allowlisted element fields.
+  - Value kinds hold: an integer field is a non-negative safe integer, and a number field is finite and non-negative. An invalid optional value is omitted.
+  - Bounds hold: ID 3,074 bytes, Long 16,384 bytes, Nested 16,384 bytes, 64 elements. A nested value over its bound is omitted whole. A `tool_input` over the Long bound is sent as a truncated JSON string.
+  - A payload over 65,536 bytes drops new S fields, largest first and then by name, until it fits. Existing fields are never dropped or truncated.
+  - A payload with no new field exports byte-identical to its pre-plan form.
+  - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml remote_observation`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml local_only_export`
+- [ ] AC22: The nine new observation types have a remote form that conforms to the observation contract, with the same rules as AC21. A required field over its bound withholds the row.
+  - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml remote_observation`
+- [ ] AC23: A current binary writes every new capture with its remote identity, and identities are stable:
+  - Message IDs: `cc:result:<tool_use_id>`, `cc:attempt:<tool_use_id>`, `cc:batch:<tool_use_id>`, `cc:expansion:<uuidv7>`, and `cc:subagent:<agent_id>:<uuidv7>`. `cc:patch:`, `cc:mcp:`, and `cc:tool:` are unchanged.
+  - The nine new observation types get a plain UUIDv7 `observation_id`. Content-addressed `claude-usage-` and `claude-invocation-time-` IDs are unchanged.
+  - A replay of an event with a stable identity writes no new row. Two expansions or two subagent completions get two distinct IDs.
+  - Each exported part has exactly one exported message with the same `sessionId`, `messageId`, and `generatedAtUnixMs`, and the contract `role`.
+  - No current writer produces a `cc:local:` message ID or a `local-` observation ID.
+  - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml remote_identity`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml replay`
+- [ ] AC24: Historical local-only rows stay excluded. In a database that holds `cc:local:` messages and parts and `local-` observations next to new remote-identity rows, the readers return only the remote-identity rows and exportable older rows. No backfill, copy, promotion, cursor reset, or migration exists.
+  - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml local_only_export`; inspect that `git diff main -- cli/src` adds no migration file and no promotion or ledger code.
+- [ ] AC25: The actual outbound `POST /agent-trace/ingestion/batch` bodies that `sce sync` sends to a scripted control plane conform to the vendored contract. They hold every new capture kind with its remote identity, hold no historical local-only row, respect every byte bound, and keep the existing stream names, batch size, row keys, and cursor semantics. The headless smoke script checks the same properties against real Claude Code 2.1.337 captures.
+  - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml outbound_contract`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::sync`; `nix develop -c ./scripts/claude-hook-capture-smoke.sh --claude <2.1.337 path>`
 
 ### Full validation
 
@@ -194,6 +242,7 @@ which criterion they map to.
   2. Trigger Bash and Read calls, a Write, a denied tool, a `/sce-plan` expansion, a subagent resumed twice, `/compact`, a model switch, and session end.
   3. Confirm that the expected `cc:local:` parts and `local-` observations exist.
   4. Confirm that `sce sync --format json` from the current binary uploads no local-only row.
+- Extension (T17 to T23): `nix develop -c ./scripts/claude-hook-capture-smoke.sh` against Claude Code 2.1.337, headless, passes its remote export checks (AC25).
 
 ### Context sync
 
@@ -218,6 +267,13 @@ which criterion they map to.
 - `context/glossary.md`: `local-only capture`, `withheld row`, the `tool_call` part, the `tool_result` part, and the `prompt_expansion` part.
 - `context/context-map.md`: annotations for the files above.
 - A decision record for the fail-closed local-only boundary and the accepted downgrade limitation. It partially supersedes `context/decisions/2026-12-07-sync-agent-observations-as-fourth-remote-stream.md`, which says the exported `payload` bytes always equal the stored column.
+- Extension (T17 to T23):
+  - `context/sce/agent-trace-export-readers.md`: the remote projections, the contract bounds, the part-type allowlist with `tool_call`, `tool_result`, and `prompt_expansion`, and the subagent response bound. Repair the existing drift: the file says that only `Stop` and `UserPromptSubmit` use the `local-` prefix and that no writer uses it, but nine variants used it in code before this extension. After T22 the prefixes mark only historical rows.
+  - `context/sce/agent-trace-hooks-command-routing.md` and `context/sce/agent-trace-db.md`: the remote identities that writers use, and the `cc:local:` and `local-` prefixes as historical-only.
+  - `context/cli/agent-trace-sync-command.md` and `context/cli/sync-command.md`: what the existing streams now carry, automatic content upload, and the release dependency: release only after the Control Plane deploys ClickHouse migration `014` and the approving transformer.
+  - `context/glossary.md`: `remote identity`, `remote projection`, and the changed meaning of `local-only capture`.
+  - A new decision record: SCE uploads approved metadata and content automatically, and new capture uses remote identities at write time. It partially supersedes `context/decisions/2026-12-10-fail-closed-local-only-export-boundary.md` for new capture and references the Control Plane decision `2026-12-10-sce-uploads-approved-metadata-and-content-automatically.md`.
+  - `context/context-map.md`: annotations for the files above.
 
 ## Task context synchronization lifecycle
 
@@ -261,6 +317,15 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - A `messages.agent_id` column.
   - A per-version capability gate for hook registration.
   - Compatibility, recovery, or enforcement mechanisms for older SCE binaries.
+- **Extension (T17 to T23):**
+  - **In scope:** `cli/src/services/agent_trace_export/` (projections, contract fixtures, and tests), `cli/src/services/hooks/tool_call_part.rs`, `claude_transforms.rs`, `claude_observation.rs`, `cli/src/services/agent_trace_db/mod.rs`, the sync tests in `cli/src/services/sync/sync.rs`, `scripts/claude-hook-capture-smoke.sh`, and `flake.nix` (`workspaceSrc` for the new fixtures).
+  - **Out of scope:** an upload of `cc:local:` or `local-` rows, promotion, backfill, a promotion ledger, cursor resets, migrations, new tables or columns, new endpoints, new streams, a content upload setting, `content_omitted` output, Control Plane changes, and changes to `claude_model_state`, `diff_traces`, or the prompt `text` part upload.
+  - **Constraints:**
+    - The Control Plane PR #224 contract, as amended by commit `56b057f`, is the source of truth for shapes, identities, allowlists, kinds, and bounds. Where its documents and its TypeScript disagree, the plan follows the TypeScript in `apps/event-dwh-transformer/src/agent-observation-added-fields.ts` and records the difference.
+    - The constraint "Existing remote payload shapes ... must not change" now applies only to row keys, stream names, and pre-plan rows. Part `text` and observation `payload` content gains the approved fields.
+    - The local capture limit, local shapes, and the database schema do not change.
+    - The export boundary stays fail closed, and withheld rows keep the existing paging and `sce.sync.export_row_withheld` logging.
+  - **Non-goal:** a generic schema engine or a runtime-loaded allowlist in production code. Production projections are typed Rust; the vendored allowlist is test-only.
 
 ## Assumptions
 
@@ -283,6 +348,17 @@ Persist this field in every plan; this is durable plan state, not chat state:
 - Unsupported events on older Claude Code versions are handled by unconditional registration. `context/decisions/2026-09-01-claude-post-model-switch-compatibility.md` records that Claude Code tolerates unknown events. T01 rechecks this on 2.1.309 against events that exist only in the newer release.
 - `claude --version` runs at most once per `SessionStart`, with a 2-second timeout, and fails open. The field name `claude_path_version` states what it measures.
 - JSON structure is preserved as `serde_json::Value` equality. `preserve_order` is not enabled, so object key order is normalized.
+- Extension assumptions (T17 to T23):
+  - Automatic upload of approved metadata and content, with no setting, follows the Control Plane decision `2026-12-10-sce-uploads-approved-metadata-and-content-automatically.md` (commit `56b057f`), which supersedes the earlier opt-in decision.
+  - "Historical local-only records" means rows with a `cc:local:` message ID or a `local-` observation ID. A row with an exportable identity that the server has not yet acknowledged exports under the new projection, including approved fields that a T05 to T16 binary captured. Such a row uploads once, so no duplicate arises.
+  - The writer stores the remote identity, because an exporter-side mapping could not tell historical `cc:local:` rows from new ones without a schema change.
+  - The identity switch (T22) lands last. Earlier tasks add projections while every new-capture row still has a local-only identity, so no row is withheld and passed by the server cursor before its projection exists.
+  - Remote types reuse `ToolCallPart`, `ToolCallOutcome`, `ToolCallMetadata`, `PromptExpansionPart`, and `AgentObservationPayload` with its `*Local` field structs, because their field names already match the contract. Dedicated remote types exist only for the nested values whose remote allowlist differs from the stored raw JSON: MCP server, background task, cron, and permission suggestion.
+  - The JSON-encoded bounding reuses `json_string_prefix`, `capture_text`, and `capture_value` from `tool_call_part.rs`, moved to one crate-visible place with named constants for each contract bound. `TOOL_CALL_CAPTURE_BUDGET_BYTES` (16 KiB) equals the contract Long bound.
+  - When a tool part exceeds 40,960 bytes or a prompt expansion exceeds 24,576 bytes after field bounds, SCE truncates the largest S field further until the part fits. Metadata alone always fits these bounds.
+  - SCE applies the ID bound to permission-mode strings and leaves membership in the permission-mode set to the Control Plane transformer, which drops unknown values.
+  - Existing (non-"New") observation fields keep their current form. SCE applies no new bound to them, which keeps pre-plan payloads byte-identical.
+  - A message whose part is withheld still exports. This matches the current behavior for withheld `mcp_tool` and `tool_failure` parts.
 
 ## Task stack
 
@@ -820,6 +896,92 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Context impact: localized. The change adds a manual validation script, a test-only entry point, and a validation record. No production behavior changed.
   - Context synchronization: synced
 
+- [ ] T17: `Vendor the Control Plane remote contract as SCE test fixtures` (status:todo)
+  - Task ID: T17
+  - Scope: In —
+    - Copy the Control Plane PR #224 fixtures (`agent_observations_extended.jsonl`, `agent_observations_new_types.jsonl`, `sce_conversation_parts.jsonl`, `sce_conversation_messages.jsonl`) from commit `56b057f` (identical to `b1501e95`) into `cli/src/services/agent_trace_export/fixtures/control_plane/`.
+    - Add `remote-contract.json`: the field allowlist, value kinds, requiredness, data class, and bound of every part shape, observation type, and nested value, and the identity table, transcribed from the three contract documents and `agent-observation-added-fields.ts`.
+    - Add a `README.md` with Control Plane commit `56b057f`, the source files, the decision `context/decisions/2026-12-10-sce-uploads-approved-metadata-and-content-automatically.md`, and the update procedure.
+    - Add a test-only `control_plane_contract` module with checkers for a part row, an observation row, and an identity.
+    - Add the fixture directory to `flake.nix` `workspaceSrc`.
+    Out — production code changes.
+  - Dependencies: none
+  - Done when: AC18 passes. The checker accepts every vendored fixture row and rejects planted violations.
+  - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml control_plane_contract`; `nix flake check`
+  - Context synchronization: pending
+
+- [ ] T18: `Project tool-call parts to the Control Plane remote shape` (status:todo)
+  - Task ID: T18
+  - Scope: In —
+    - Move the JSON-encoded bounding helpers to one crate-visible place with named contract bound constants.
+    - Extend `remote_tool_call_part_text` to project all four outcomes (`requested`, `success`, `error`, `delivered`), keep the approved metadata, project `mcp_server` through a dedicated `{name, source}` type, and apply the ID, Long, and 40,960-byte part bounds.
+    - Add `tool_call` and `tool_result` to the `read_parts_after` allowlist. Their rows stay excluded by the `cc:local:` filter until T22.
+    - Add `remote_tool_part` tests: real 2.1.337 fixtures project to text that the T17 checker accepts; boundary values at exactly the bound and one byte over, with multi-byte characters at the cut; over-bound required IDs are withheld; pre-plan rows stay byte-identical; unknown fields and variants stay withheld.
+    Out — identity changes and other part types.
+  - Dependencies: T17
+  - Done when: AC19 passes, and the existing `agent_trace_export` and `local_only_export` tests pass with updated expectations only where metadata is now exported.
+  - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml remote_tool_part`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace_export`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml local_only_export`
+  - Context synchronization: pending
+
+- [ ] T19: `Project prompt expansion and subagent response parts` (status:todo)
+  - Task ID: T19
+  - Scope: In —
+    - Add a typed `prompt_expansion` projection that reuses `PromptExpansionPart`, with the Long bounds on `prompt` and `command_args`, the 24,576-byte part bound, and ID bounds on the metadata.
+    - Add `prompt_expansion` to the `read_parts_after` allowlist.
+    - Bound `text` parts under a `cc:subagent:` message ID to 16,384 bytes as a JSON-encoded string. Leave other `text` parts unchanged.
+    - Add `remote_prompt_expansion` and `remote_subagent_response` tests against the T17 checker and real fixtures.
+    Out — identity changes.
+  - Dependencies: T17, T18
+  - Done when: AC20 passes.
+  - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml remote_prompt_expansion`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml remote_subagent_response`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace_export`
+  - Context synchronization: pending
+
+- [ ] T20: `Export approved new fields of existing observation variants` (status:todo)
+  - Task ID: T20
+  - Scope: In —
+    - Change `AgentObservationPayload::to_remote()` so that it projects, not clears, the approved new fields of the nine existing lifecycle variants.
+    - Add dedicated remote types for background task, cron, permission suggestion, and MCP server.
+    - Apply value kinds, the ID, Long, Nested, and Elements bounds, the `tool_input` truncated-string form, and the 65,536-byte payload rule.
+    - Add `remote_observation` tests: the vendored Control Plane fixture payloads round-trip through the SCE types; real 2.1.337 fixtures project to payloads that the T17 checker accepts; bound and kind edge cases; pre-plan payloads stay byte-identical.
+    Out — the nine new variants and identity changes.
+  - Dependencies: T17, T18
+  - Done when: AC21 passes.
+  - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml remote_observation`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml local_only_export`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_observation`
+  - Context synchronization: pending
+
+- [ ] T21: `Give the nine new observation types a remote form` (status:todo)
+  - Task ID: T21
+  - Scope: In — `to_remote()` returns a conforming projection for `claude_stop`, `claude_user_prompt_submit`, `claude_config_change`, `claude_cwd_changed`, `claude_pre_skill_shell_command`, `claude_task_created`, `claude_task_completed`, `claude_notification`, and `claude_setup`, reusing the T20 nested types and bounds. An over-bound required field withholds the row. Extend the `remote_observation` tests. Their rows stay excluded by the `local-` filter until T22. Out — identity changes.
+  - Dependencies: T20
+  - Done when: AC22 passes.
+  - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml remote_observation`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml local_only_export`
+  - Context synchronization: pending
+
+- [ ] T22: `Write new Claude captures with remote identities` (status:todo)
+  - Task ID: T22
+  - Scope: In —
+    - Switch the writers to `cc:result:`, `cc:attempt:`, `cc:batch:`, `cc:expansion:<uuidv7>`, and `cc:subagent:<agent_id>:<uuidv7>`.
+    - Write a plain UUIDv7 `observation_id` for the nine new types, and remove the `is_local_only()` writer branch.
+    - Keep `LOCAL_MESSAGE_ID_PREFIX`, `LOCAL_OBSERVATION_ID_PREFIX`, and the SQL filters for historical rows.
+    - Update tests and the smoke script checks that assert `cc:local:` identities.
+    - Add `remote_identity` tests for stability, replay, freshness, message and part pairing, and historical exclusion next to new rows.
+    Out — backfill, promotion, and migrations.
+  - Dependencies: T18, T19, T20, T21
+  - Done when: AC23 and AC24 pass, and the existing capture tests pass with the new identities.
+  - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml remote_identity`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml replay`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml local_only_export`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_observation`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml conversation_trace`
+  - Context synchronization: pending
+
+- [ ] T23: `Add outbound sync contract tests and smoke export checks` (status:todo)
+  - Task ID: T23
+  - Scope: In —
+    - Add `outbound_contract` tests in `services::sync`. Seed a database through the real hook capture paths from the 2.1.337 fixtures, plus historical `cc:local:` and `local-` rows and over-bound payloads. Run sync against the scripted control plane, and check every captured `/batch` body with the T17 checker: identities, pairing, bounds, row keys, stream names, batch size, and cursors.
+    - Extend the smoke script and its ignored export test so that they check remote identities, contract conformance, and the absence of historical local-only rows against real 2.1.337 captures.
+    Out — a live Control Plane upload, and CI wiring of the smoke script.
+  - Dependencies: T22
+  - Done when: AC25 passes.
+  - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml outbound_contract`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::sync`; `nix develop -c ./scripts/claude-hook-capture-smoke.sh --claude <2.1.337 path>`
+  - Context synchronization: pending
+
 ## Open questions
 
 The user decided these earlier questions:
@@ -841,6 +1003,12 @@ T01 refuted or refined these assumptions from real 2.1.337 payloads (`cli/src/se
 - **T13:** `Setup` has no `prompt_id` or `permission_mode`. `Notification` has no `title`.
 - **T13 and AC14:** Interactive 2.1.337 shows a visible startup warning for an unknown hook event name, and it ignores that event. Registering only events that 2.1.337 knows avoids the warning.
 - **T12:** Background subagent results reach the main thread as `UserPromptSubmit` with a `<task-notification>` prompt. The `ClaudeUserPromptSubmit` observation will record these too.
+
+Extension (T17 to T23), non-blocking:
+
+- Rows with an exportable identity that a T05 to T16 binary captured, and that the server has not acknowledged, will upload with their approved new fields and content. Is that acceptable, or must only rows written after T22 carry new fields? The alternative is a write-time marker in the stored payload, which changes the local shape but needs no migration.
+- The Control Plane decision `2026-12-10-sce-uploads-approved-metadata-and-content-automatically.md` records that long sessions with content can exceed the 16 MiB snapshot limit (fewer than 200 maximum-size tool calls), and an `oversized` session has no transcript. Neither repository resolves this.
+- The release must wait until the Control Plane deploys migration `014` and the approving transformer. An earlier release stores the new fields in the raw stores but loses them from the first warehouse transformation. No code check enforces this order.
 
 ## Validation Report
 
