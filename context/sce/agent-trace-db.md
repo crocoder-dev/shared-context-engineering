@@ -21,7 +21,7 @@
   - `ClaudePreCompact`: `custom_instructions`. `ClaudePostCompact`: `compact_summary`.
   - `ClaudePermissionRequest`: `tool_input`, `permission_suggestions`, `mcp_server`, and `effort_level`. `ClaudePermissionDenied`: `tool_input`, `mcp_server`, and `effort_level`.
   - `ClaudeSubagentStop`: `agent_transcript_path`, `stop_hook_active`, `effort_level`, `background_tasks`, and `session_crons`.
-- <a id="local-only-observation-variants"></a>Local-only variants: `AgentObservationPayload::is_local_only()` identifies them, and `to_remote()` returns `None` for them. A field marked `?` is optional.
+- <a id="local-only-observation-variants"></a>Local-only variants: `AgentObservationPayload::is_local_only()` identifies them. The writer gives their rows a `local-` observation ID, so the export reader excludes those rows. `to_remote()` has a [remote form](agent-trace-export-readers.md#remote-observation-projection) for each of them. A field marked `?` is optional.
   - `ClaudeStop { stop_hook_active?, background_tasks?, session_crons?, permission_mode?, effort_level?, prompt_id? }` (`claude_stop`). The two arrays are stored complete.
   - `ClaudeUserPromptSubmit { prompt_id?, session_title?, permission_mode? }` (`claude_user_prompt_submit`).
   - `ClaudeConfigChange { source, file_path? }`, `ClaudeCwdChanged { old_cwd, new_cwd }`, `ClaudeNotification { notification_type, message?, title? }`, and `ClaudeSetup { trigger }`. Each also has `prompt_id?`.

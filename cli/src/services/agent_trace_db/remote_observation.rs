@@ -10,19 +10,54 @@ use crate::services::agent_trace_export::remote_bounds::{
     NESTED_BOUND_BYTES, NESTED_ELEMENTS_MAX, OBSERVATION_PAYLOAD_MAX_BYTES,
 };
 
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum RemoteAgentObservationPayload {
+    Projected(AgentObservationPayload),
+    CwdChanged(RemoteCwdChanged),
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename = "claude_cwd_changed")]
+pub struct RemoteCwdChanged {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    old_cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    new_cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_id: Option<String>,
+}
+
 impl AgentObservationPayload {
-    pub fn to_remote(&self) -> Option<Self> {
-        if self.is_local_only() {
-            return None;
+    pub fn to_remote(&self) -> Option<RemoteAgentObservationPayload> {
+        if let Self::ClaudeCwdChanged {
+            old_cwd,
+            new_cwd,
+            prompt_id,
+        } = self
+        {
+            return Some(RemoteAgentObservationPayload::CwdChanged(
+                RemoteCwdChanged {
+                    old_cwd: long_string(Some(old_cwd)),
+                    new_cwd: long_string(Some(new_cwd)),
+                    prompt_id: id_string(prompt_id.as_ref()),
+                },
+            ));
         }
-        let mut remote = self.project_new_fields();
+        let mut remote = self.project_new_fields()?;
         remote.fit_payload_bound();
+        Some(RemoteAgentObservationPayload::Projected(remote))
+    }
+
+    fn project_new_fields(&self) -> Option<Self> {
+        let mut remote = self.clone();
+        remote.project_existing_variant();
+        remote.project_new_variant()?;
         Some(remote)
     }
 
-    fn project_new_fields(&self) -> Self {
-        let mut remote = self.clone();
-        match &mut remote {
+    fn project_existing_variant(&mut self) {
+        match self {
             Self::ClaudeSessionStart { local, .. } => *local = local.remote(),
             Self::ClaudeModelSwitch { local, .. } => *local = local.remote(),
             Self::ClaudePreCompact {
@@ -60,7 +95,117 @@ impl AgentObservationPayload {
             | Self::ClaudeModelUsage(_)
             | Self::ClaudeModelInvocationTime { .. } => {}
         }
-        remote
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn project_new_variant(&mut self) -> Option<()> {
+        match self {
+            Self::ClaudeStop {
+                stop_hook_active: _,
+                background_tasks,
+                session_crons,
+                permission_mode,
+                effort_level,
+                prompt_id,
+            } => {
+                *background_tasks =
+                    nested_array(background_tasks.as_ref(), RemoteBackgroundTask::project);
+                *session_crons = nested_array(session_crons.as_ref(), RemoteCron::project);
+                *permission_mode = id_string(permission_mode.as_ref());
+                *effort_level = id_string(effort_level.as_ref());
+                *prompt_id = id_string(prompt_id.as_ref());
+            }
+            Self::ClaudeUserPromptSubmit {
+                prompt_id,
+                session_title,
+                permission_mode,
+            } => {
+                *prompt_id = id_string(prompt_id.as_ref());
+                *session_title = long_string(session_title.as_ref());
+                *permission_mode = id_string(permission_mode.as_ref());
+            }
+            Self::ClaudeConfigChange {
+                source,
+                file_path,
+                prompt_id,
+            } => {
+                required(source, ID_BOUND_BYTES)?;
+                *file_path = long_string(file_path.as_ref());
+                *prompt_id = id_string(prompt_id.as_ref());
+            }
+            Self::ClaudePreSkillShellCommand {
+                tool_name,
+                tool_use_id,
+                tool_input: input,
+                command_name,
+                command_source,
+                invoked_by,
+                permission_mode,
+                effort_level,
+                prompt_id,
+            } => {
+                required(tool_name, ID_BOUND_BYTES)?;
+                required(tool_use_id, ID_BOUND_BYTES)?;
+                *input = tool_input(input.as_ref());
+                *command_name = id_string(command_name.as_ref());
+                *command_source = id_string(command_source.as_ref());
+                *invoked_by = id_string(invoked_by.as_ref());
+                *permission_mode = id_string(permission_mode.as_ref());
+                *effort_level = id_string(effort_level.as_ref());
+                *prompt_id = id_string(prompt_id.as_ref());
+            }
+            Self::ClaudeTaskCreated {
+                task_id,
+                task_subject,
+                task_description,
+                teammate_name,
+                team_name,
+                prompt_id,
+            }
+            | Self::ClaudeTaskCompleted {
+                task_id,
+                task_subject,
+                task_description,
+                teammate_name,
+                team_name,
+                prompt_id,
+            } => {
+                required(task_id, ID_BOUND_BYTES)?;
+                *task_subject = long_string(task_subject.as_ref());
+                *task_description = long_string(task_description.as_ref());
+                *teammate_name = id_string(teammate_name.as_ref());
+                *team_name = id_string(team_name.as_ref());
+                *prompt_id = id_string(prompt_id.as_ref());
+            }
+            Self::ClaudeNotification {
+                notification_type,
+                message,
+                title,
+                prompt_id,
+            } => {
+                required(notification_type, ID_BOUND_BYTES)?;
+                *message = long_string(message.as_ref());
+                *title = long_string(title.as_ref());
+                *prompt_id = id_string(prompt_id.as_ref());
+            }
+            Self::ClaudeSetup { trigger, prompt_id } => {
+                required(trigger, ID_BOUND_BYTES)?;
+                *prompt_id = id_string(prompt_id.as_ref());
+            }
+            Self::ClaudeCwdChanged { .. }
+            | Self::ClaudeSessionStart { .. }
+            | Self::ClaudeModelSwitch { .. }
+            | Self::ClaudeSessionEnd { .. }
+            | Self::ClaudePreCompact { .. }
+            | Self::ClaudePostCompact { .. }
+            | Self::ClaudePermissionRequest { .. }
+            | Self::ClaudePermissionDenied { .. }
+            | Self::ClaudeSubagentStart { .. }
+            | Self::ClaudeSubagentStop { .. }
+            | Self::ClaudeModelUsage(_)
+            | Self::ClaudeModelInvocationTime { .. } => {}
+        }
+        Some(())
     }
 
     fn fit_payload_bound(&mut self) {
@@ -407,6 +552,10 @@ impl RemotePermissionRule {
             rule_content: long_field(object, "ruleContent"),
         }
     }
+}
+
+fn required(value: &str, bound: usize) -> Option<()> {
+    (!value.is_empty() && json_string_bytes(value) <= bound).then_some(())
 }
 
 fn bounded_str(value: Option<&str>, bound: usize) -> Option<String> {

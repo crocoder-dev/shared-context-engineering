@@ -1152,13 +1152,61 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Context impact: localized to the export boundary. Exported payloads of the existing observation variants now carry the approved new fields, projected and bounded under the contract. Identities and the new variants are unchanged. `context/sce/agent-trace-export-readers.md`, `context/sce/agent-trace-db.md`, and the glossary describe `to_remote()` as clearing local fields, and need updating.
   - Context synchronization: synced
 
-- [ ] T21: `Give the nine new observation types a remote form` (status:todo)
+- [x] T21: `Give the nine new observation types a remote form` (status:done)
   - Task ID: T21
   - Scope: In — `to_remote()` returns a conforming projection for `claude_stop`, `claude_user_prompt_submit`, `claude_config_change`, `claude_cwd_changed`, `claude_pre_skill_shell_command`, `claude_task_created`, `claude_task_completed`, `claude_notification`, and `claude_setup`, reusing the T20 nested types and bounds. An over-bound required field withholds the row. Extend the `remote_observation` tests. Their rows stay excluded by the `local-` filter until T22. Out — identity changes.
   - Dependencies: T20
   - Done when: AC22 passes.
   - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml remote_observation`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml local_only_export`
-  - Context synchronization: pending
+  - Completed: 2026-12-10
+  - Files changed:
+    - `cli/src/services/agent_trace_db/remote_observation.rs`
+    - `cli/src/services/agent_trace_db/remote_observation/tests.rs`
+    - `cli/src/services/agent_trace_export/mod.rs` (test only)
+    - `cli/src/services/hooks/claude_observation/tests.rs`
+    - `context/plans/claude-hook-capture-expansion.md`
+  - Result:
+    - `to_remote()` no longer returns `None` for the nine new variants. The `is_local_only()` early return is removed from `to_remote()`. `is_local_only()` stays for the writer branch and the `agent_id` parser branch (T22).
+    - The projection is split into `project_existing_variant()` (T20 rules, unchanged) and `project_new_variant()`. Both match every variant by name, with no wildcard arm.
+    - Rules for the new variants:
+      - Contract-required fields (`source`, `tool_name`, `tool_use_id`, `task_id`, `notification_type`, `trigger`) use the ID bound. An empty or over-bound required field withholds the row.
+      - `old_cwd` and `new_cwd` stay required in the local type, but are independently optional remotely, as the contract states. `to_remote()` returns `RemoteAgentObservationPayload`: `Projected` wraps the typed payload, and `CwdChanged` holds the dedicated `RemoteCwdChanged` with optional paths. An empty path or one over the Long bound is omitted; the row, the other path, and `prompt_id` still export.
+      - Optional strings use their ID or Long bound and are omitted when empty or over the bound. `permission_mode` gets the ID bound only, as in T20.
+      - `claude_pre_skill_shell_command.tool_input` over the Long bound becomes a truncated JSON string.
+      - `claude_stop.background_tasks` and `session_crons` reuse `RemoteBackgroundTask`, `RemoteCron`, and the Nested and Elements bounds.
+      - `stop_hook_active` passes through.
+    - Tests:
+      - 7 new `agent_trace_db::remote_observation` tests: the vendored Control Plane new-type payloads round-trip unchanged and conform; payloads with only required fields export; every required field at its bound is kept, and one byte over or empty withholds the row (and the T17 checker rejects the over-bound row); every optional string at its bound is kept, and one byte over or empty is omitted; `tool_input` truncation; `claude_stop` nested allowlists and whole-value omission; each type at every bound conforms and stays within the payload bound.
+      - 1 `claude_observation` test, `remote_observation_real_fixtures_of_new_variants_project_unchanged_and_conform`: real 2.1.337 fixtures of all nine new types project unchanged and pass the T17 checker.
+  - Expectation updates:
+    - `remote_observation_new_types_stay_withheld` is removed. The new tests above replace it.
+    - `local_only_and_unprojectable_observations_are_withheld`: the plain-ID `claude_stop` row is now exportable, so the test uses a `claude_setup` row with an empty `trigger` as the unprojectable new-type row, and adds a `local-3` `claude_stop` row that the `local-` SQL filter still excludes.
+  - Follow-up fix (2026-12-10, after review):
+    - The first T21 version withheld a `claude_cwd_changed` row when `old_cwd` or `new_cwd` was empty or over the Long bound. The contract marks both paths optional, so the remote form now omits each invalid path independently. Local capture, the schema, configuration, and sync are unchanged.
+    - New test `remote_observation_cwd_changed_paths_are_independently_optional_remotely`: valid paths and paths at the bound stay unchanged; either path over the bound, both over, either empty, both empty, and one over with one empty each omit only the invalid paths and keep `prompt_id`; an over-bound `prompt_id` is omitted. The `old_cwd`/`new_cwd` cases are removed from the required-field withhold test.
+    - The session hook logs under `cli/src/**/context/tmp/` that earlier commits added by mistake are removed.
+    - Verify results:
+      - `remote_observation`: 22 passed.
+      - `local_only_export`: 12 passed, 1 ignored.
+      - `agent_observation`: 25 passed. `claude_observation`: 43 passed.
+      - `control_plane_contract`: 26 passed. `services::sync`: 17 passed.
+      - Full suite: 1066 passed, 1 ignored.
+      - `fmt --check` passed. `clippy --all-targets -- -D warnings` passed.
+  - Deviations and interpretations:
+    - The 65,536-byte payload rule is not extended to the new variants. With every field at its bound, no new variant can exceed it (largest stored form is about 33 KiB, or about 49 KiB for `tool_input` counted as JSON text). A test proves this for every type. `fit_payload_bound()` still runs for every variant.
+    - `project_new_variant()` carries `#[allow(clippy::too_many_lines)]`. It is a flat exhaustive match, as in `services/config`.
+    - The contract's `permission_mode` membership list is not enforced, as in T20 and the T17 checker.
+  - Verify results:
+    - `remote_observation`: 21 passed.
+    - `local_only_export`: 12 passed, 1 ignored (smoke).
+    - Also run:
+      - `agent_observation`: 25 passed.
+      - `control_plane_contract`: 26 passed.
+      - `services::sync`: 17 passed.
+      - Full suite: 1065 passed, 1 ignored.
+    - `fmt --check` passed. `clippy --all-targets -- -D warnings` passed.
+  - Context impact: localized to the export boundary. The nine new observation types now have a remote projection, but their stored rows still carry `local-` IDs and stay excluded until T22. Context that says the new variants are withheld by `to_remote()` needs updating, for example `context/sce/agent-trace-export-readers.md` and `context/sce/agent-trace-db.md`.
+  - Context synchronization: synced
 
 - [ ] T22: `Write new Claude captures with remote identities` (status:todo)
   - Task ID: T22
