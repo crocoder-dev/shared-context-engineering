@@ -6,7 +6,7 @@ use turso::Value as TursoValue;
 use uuid::Uuid;
 
 use crate::services::{
-    db::{DbSpec, TursoDb},
+    db::{DbSpec, InsertPairIfAbsent, TransactionStatement, TursoDb},
     patch::{parse_patch, ParsedPatch},
     structured_patch::{derive_claude_structured_patch, ClaudeStructuredPatchDerivationResult},
 };
@@ -724,12 +724,29 @@ async fn insert_parts_with<M: DbSpec>(
     db.execute(&sql, params).await
 }
 
-async fn insert_conversation_event_with<M: DbSpec>(
+async fn insert_conversation_events_with<M: DbSpec>(
     db: &mut TursoDb<M>,
+    events: Vec<(InsertMessageInsert, InsertPartInsert)>,
+    fail_before_part_insert_at: Option<usize>,
+) -> Result<Vec<bool>> {
+    let pairs = events
+        .into_iter()
+        .map(|(message, part)| conversation_event_pair(message, part))
+        .collect::<Result<Vec<_>>>()?;
+
+    db.execute_transactional_insert_pairs_if_absent(
+        CONVERSATION_EVENT_OPERATION_NAME,
+        CONVERSATION_EVENT_RETRY_HINT,
+        &pairs,
+        fail_before_part_insert_at,
+    )
+    .await
+}
+
+fn conversation_event_pair(
     message: InsertMessageInsert,
     part: InsertPartInsert,
-    fail_before_part_insert: bool,
-) -> Result<bool> {
+) -> Result<InsertPairIfAbsent<'static>> {
     if message.session_id != part.session_id || message.message_id != part.message_id {
         bail!(
             "conversation event part ({}, {}) does not belong to message ({}, {})",
@@ -739,33 +756,32 @@ async fn insert_conversation_event_with<M: DbSpec>(
             message.message_id
         );
     }
-    let exists_params = (message.session_id.clone(), message.message_id.clone());
-    let message_params = (
-        message.session_id,
-        message.message_id,
-        message.role.to_string(),
-        message.generated_at_unix_ms,
-    );
-    let part_params = (
-        part.part_type.to_string(),
-        part.text,
-        part.message_id,
-        part.session_id,
-        part.generated_at_unix_ms,
-    );
 
-    db.execute_transactional_insert_pair_if_absent(
-        CONVERSATION_EVENT_OPERATION_NAME,
-        CONVERSATION_EVENT_RETRY_HINT,
-        SELECT_MESSAGE_EXISTS_SQL,
-        exists_params,
-        INSERT_MESSAGE_SQL,
-        message_params,
-        INSERT_PART_SQL,
-        part_params,
-        fail_before_part_insert,
-    )
-    .await
+    Ok(InsertPairIfAbsent {
+        exists: TransactionStatement::new(
+            SELECT_MESSAGE_EXISTS_SQL,
+            (message.session_id.clone(), message.message_id.clone()),
+        )?,
+        first: TransactionStatement::new(
+            INSERT_MESSAGE_SQL,
+            (
+                message.session_id,
+                message.message_id,
+                message.role.to_string(),
+                message.generated_at_unix_ms,
+            ),
+        )?,
+        second: TransactionStatement::new(
+            INSERT_PART_SQL,
+            (
+                part.part_type.to_string(),
+                part.text,
+                part.message_id,
+                part.session_id,
+                part.generated_at_unix_ms,
+            ),
+        )?,
+    })
 }
 
 fn numbered_placeholders(start: usize, count: usize) -> String {

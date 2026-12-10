@@ -12,6 +12,7 @@ use crate::services::patch::{load_patch_from_json, parse_patch as parse_patch_fr
 use super::claude_model_resolver;
 use super::claude_transforms::{
     claude_patch_evidence, transform_claude_event, ClaudePatchEnrichment, ClaudePatchEvidence,
+    ConversationEvent,
 };
 use super::runtime::{
     current_unix_time_ms, open_agent_trace_db_for_hook_runtime,
@@ -159,18 +160,21 @@ async fn persist_claude_conversation_event<L: crate::services::observability::tr
         Some(evidence) => resolve_claude_patch_enrichment(db, &evidence, logger).await,
         None => ClaudePatchEnrichment::default(),
     };
-    let Some(event) = transform_claude_event(request, enrichment, current_unix_time_ms()?)? else {
+    let events = transform_claude_event(request, enrichment, current_unix_time_ms()?)?
+        .into_iter()
+        .map(ConversationEvent::into_inserts)
+        .collect::<Vec<_>>();
+    let Some(part_type) = events.first().map(|(_, part)| part.part_type) else {
         return Ok(String::from(
             "conversation-trace hook ignored Claude event; nothing written.",
         ));
     };
 
-    let (message, part) = event.into_inserts();
-    let part_type = part.part_type;
     let inserted = db
-        .insert_conversation_event(message, part)
+        .insert_conversation_events(events)
         .await
-        .with_context(|| format!("Failed to persist Claude {part_type} event to AgentTraceDb."))?;
+        .with_context(|| format!("Failed to persist Claude {part_type} event to AgentTraceDb."))?
+        .contains(&true);
 
     Ok(if inserted {
         format!("conversation-trace hook persisted Claude {part_type} event to AgentTraceDb.")

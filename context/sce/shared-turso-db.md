@@ -66,11 +66,12 @@ point exists today. Tests: `db::transaction_cancellation_tests` (abandoned
 transaction) and `agent_trace_db::transaction_tests` (whole-transaction retry
 and bounded contention exhaustion on independent connections).
 
-- `execute_transactional_insert_pair_if_absent(operation_name, retry_hint,
-  exists_sql, exists_params, first_sql, first_params, second_sql,
-  second_params, fail_before_second) -> Result<bool>`: checks an existence
-  query, then conditionally runs two inserts inside one transaction only when
-  the row is absent — the original idle-insert-pair primitive.
+- `execute_transactional_insert_pairs_if_absent(operation_name, retry_hint,
+  pairs: &[InsertPairIfAbsent], fail_before_second_at) -> Result<Vec<bool>>`:
+  applies the pairs in order inside one `BEGIN IMMEDIATE` transaction. For each
+  pair, the two inserts run only when its existence query returns no row. Any
+  failure rolls back every pair. An empty list opens no transaction.
+  `fail_before_second_at` injects a test-only failure at one pair index.
 - `execute_transactional_cas_batch(operation_name, retry_hint, guard: &
   TransactionStatement, statements: &[TransactionStatement]) -> Result<bool>`:
   a generic optimistic-concurrency batch. `guard` runs first inside one
