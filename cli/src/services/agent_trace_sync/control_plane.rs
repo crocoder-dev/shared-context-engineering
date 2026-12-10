@@ -594,7 +594,7 @@ mod tests {
         AgentTraceIngestionStateRequest, AgentTraceIngestionStateResponse,
         AuthenticatedControlPlaneClient, ControlPlaneError, CredentialStore, IngestionStream,
     };
-    use crate::services::agent_trace_db::AgentObservationPayload;
+    use crate::services::agent_trace_db::{AgentObservationPayload, ClaudeSessionStartLocal};
     use crate::services::agent_trace_export::AgentTraceAgentObservationExportRow;
     use crate::services::auth::TokenResponse;
     use crate::services::token_storage::StoredTokens;
@@ -1017,6 +1017,7 @@ mod tests {
             AgentObservationPayload::ClaudeSessionStart {
                 model_id: Some("claude/claude-opus-5-5".to_string()),
                 source: "startup".to_string(),
+                local: ClaudeSessionStartLocal::default(),
             }
         );
         assert_ne!(

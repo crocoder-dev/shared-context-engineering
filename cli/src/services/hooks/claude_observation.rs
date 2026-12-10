@@ -1,13 +1,19 @@
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
-use serde_json::Value;
+use serde_json::{Number, Value};
+use tokio::process::Command;
 
 use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
 use crate::services::agent_trace_db::{
     AgentObservation, AgentObservationPayload, ClaudeModelInvocationTimeInsert,
-    ClaudeModelStateObservation, ClaudeModelUsageInsert, MessageRole, ObservationKind, PartType,
+    ClaudeModelStateObservation, ClaudeModelSwitchLocal, ClaudeModelUsageInsert,
+    ClaudePermissionDeniedLocal, ClaudePermissionRequestLocal, ClaudeSessionStartLocal,
+    ClaudeSubagentStopLocal, MessageRole, ObservationKind, PartType,
 };
+use crate::services::version::PACKAGE_VERSION;
 
 use super::claude_model_resolver::{claude_subagent_transcript_path, claude_subagents_dir};
 use super::claude_transcript::{read_claude_transcript_usage, ClaudeTranscriptKind};
@@ -37,6 +43,8 @@ const AGENT_OBSERVATION_WRITE_FAILED_EVENT: &str =
 const SUBAGENT_RESPONSE_WRITE_FAILED_EVENT: &str =
     "sce.hooks.claude_observation.subagent_response_write_failed";
 const USAGE_CAPTURE_FAILED_EVENT: &str = "sce.hooks.claude_observation.usage_capture_failed";
+
+const CLAUDE_VERSION_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum UsageCapture {
@@ -83,6 +91,7 @@ where
         logger,
         observed_at_ms,
         super::open_agent_trace_db_for_hook_runtime,
+        async || command_version(claude_version_command(), CLAUDE_VERSION_TIMEOUT).await,
     )
     .await
 }
@@ -91,16 +100,19 @@ async fn run_claude_observation_from_payload_with<
     L: crate::services::observability::traits::Logger,
     F,
     O,
+    V,
 >(
     repository_root: &Path,
     stdin_payload: &str,
     logger: Option<&L>,
     observed_at_ms: F,
     open_db: O,
+    claude_version: V,
 ) -> String
 where
     F: FnOnce() -> Result<i64>,
     O: std::ops::AsyncFnOnce(&Path, &'static str) -> Result<RepositoryAgentTraceDb>,
+    V: std::ops::AsyncFnOnce() -> Option<String>,
 {
     let parsed = serde_json::from_str::<Value>(stdin_payload)
         .context("Invalid Claude observation payload from STDIN: expected valid JSON.");
@@ -127,13 +139,14 @@ where
             return String::new();
         }
     };
-    let observation = match parse_agent_observation(&parsed, observed_at_ms) {
+    let mut observation = match parse_agent_observation(&parsed, observed_at_ms) {
         Ok(observation) => observation,
         Err(error) => {
             log_fail_open(logger, ERROR_EVENT, &error, session_id.as_deref());
             return String::new();
         }
     };
+    record_claude_path_version(observation.as_mut(), claude_version).await;
     let usage_capture = usage_capture_for(&parsed);
     let hook_session_id = match (&observation, usage_capture) {
         (Some(observation), _) => observation.session_id.clone(),
@@ -204,6 +217,17 @@ where
     String::new()
 }
 
+async fn record_claude_path_version(
+    observation: Option<&mut AgentObservation>,
+    claude_version: impl std::ops::AsyncFnOnce() -> Option<String>,
+) {
+    if let Some(AgentObservationPayload::ClaudeSessionStart { local, .. }) =
+        observation.map(|observation| &mut observation.payload)
+    {
+        local.claude_path_version = claude_version().await;
+    }
+}
+
 async fn append_lifecycle_observation<L: crate::services::observability::traits::Logger>(
     db: &RepositoryAgentTraceDb,
     parsed: &Value,
@@ -240,6 +264,7 @@ fn subagent_response_event(
 ) -> Option<ConversationEvent> {
     let AgentObservationPayload::ClaudeSubagentStop {
         agent_type: Some(_),
+        ..
     } = &observation.payload
     else {
         return None;
@@ -474,6 +499,7 @@ async fn model_state_for(
         AgentObservationPayload::ClaudeSessionStart {
             model_id: Some(model_id),
             source,
+            ..
         } => (
             model_id.clone(),
             ObservationKind::SessionStart,
@@ -579,36 +605,65 @@ fn parse_agent_observation(
         SESSION_START_EVENT => AgentObservationPayload::ClaudeSessionStart {
             model_id: optional_model_id(payload, "model")?,
             source: required_non_empty_string(payload, "source")?,
+            local: session_start_local(payload),
         },
         POST_MODEL_SWITCH_EVENT => AgentObservationPayload::ClaudeModelSwitch {
             from_model: required_model_id(payload, "from_model")?,
             to_model: required_model_id(payload, "to_model")?,
             source: required_non_empty_string(payload, "source")?,
+            local: model_switch_local(payload),
         },
         SESSION_END_EVENT => AgentObservationPayload::ClaudeSessionEnd {
             reason: required_non_empty_string(payload, "reason")?,
+            prompt_id: local_string(payload, "prompt_id"),
         },
         PRE_COMPACT_EVENT => AgentObservationPayload::ClaudePreCompact {
             trigger: required_non_empty_string(payload, "trigger")?,
+            custom_instructions: local_string(payload, "custom_instructions"),
+            prompt_id: local_string(payload, "prompt_id"),
         },
         POST_COMPACT_EVENT => AgentObservationPayload::ClaudePostCompact {
             trigger: required_non_empty_string(payload, "trigger")?,
+            compact_summary: local_string(payload, "compact_summary"),
+            prompt_id: local_string(payload, "prompt_id"),
         },
         PERMISSION_REQUEST_EVENT => AgentObservationPayload::ClaudePermissionRequest {
             tool_name: required_non_empty_string(payload, "tool_name")?,
             permission_mode: optional_non_empty_string(payload, "permission_mode")?,
+            local: ClaudePermissionRequestLocal {
+                tool_input: local_json(payload, "tool_input"),
+                permission_suggestions: local_json(payload, "permission_suggestions"),
+                mcp_server: local_json(payload, "mcp_server"),
+                effort_level: local_effort_level(payload),
+                prompt_id: local_string(payload, "prompt_id"),
+            },
         },
         PERMISSION_DENIED_EVENT => AgentObservationPayload::ClaudePermissionDenied {
             tool_name: required_non_empty_string(payload, "tool_name")?,
             tool_use_id: required_non_empty_string(payload, "tool_use_id")?,
             reason: required_non_empty_string(payload, "reason")?,
             permission_mode: optional_non_empty_string(payload, "permission_mode")?,
+            local: ClaudePermissionDeniedLocal {
+                tool_input: local_json(payload, "tool_input"),
+                mcp_server: local_json(payload, "mcp_server"),
+                effort_level: local_effort_level(payload),
+                prompt_id: local_string(payload, "prompt_id"),
+            },
         },
         SUBAGENT_START_EVENT => AgentObservationPayload::ClaudeSubagentStart {
             agent_type: optional_non_empty_string(payload, "agent_type")?,
+            prompt_id: local_string(payload, "prompt_id"),
         },
         SUBAGENT_STOP_EVENT => AgentObservationPayload::ClaudeSubagentStop {
             agent_type: optional_non_empty_string(payload, "agent_type")?,
+            local: ClaudeSubagentStopLocal {
+                agent_transcript_path: local_string(payload, "agent_transcript_path"),
+                stop_hook_active: local_bool(payload, "stop_hook_active"),
+                effort_level: local_effort_level(payload),
+                background_tasks: local_json(payload, "background_tasks"),
+                session_crons: local_json(payload, "session_crons"),
+                prompt_id: local_string(payload, "prompt_id"),
+            },
         },
         _ => return Ok(None),
     };
@@ -632,6 +687,93 @@ fn parse_agent_observation(
         observed_at_ms,
         payload: observation_payload,
     }))
+}
+
+fn session_start_local(payload: &serde_json::Map<String, Value>) -> ClaudeSessionStartLocal {
+    ClaudeSessionStartLocal {
+        cwd: local_string(payload, "cwd"),
+        session_title: local_string(payload, "session_title"),
+        agent_type: local_string(payload, "agent_type"),
+        permission_mode: local_string(payload, "permission_mode"),
+        prompt_id: local_string(payload, "prompt_id"),
+        seconds_since_last_response: local_number(payload, "seconds_since_last_response"),
+        context_tokens: local_number(payload, "context_tokens"),
+        prompt_cache_likely_expired: local_bool(payload, "prompt_cache_likely_expired"),
+        estimated_cache_write_usd: local_number(payload, "estimated_cache_write_usd"),
+        sce_version: Some(PACKAGE_VERSION.to_string()),
+        claude_path_version: None,
+    }
+}
+
+fn model_switch_local(payload: &serde_json::Map<String, Value>) -> ClaudeModelSwitchLocal {
+    ClaudeModelSwitchLocal {
+        requested_model: local_string(payload, "requested_model"),
+        context_tokens: local_number(payload, "context_tokens"),
+        prompt_cache_warm: local_bool(payload, "prompt_cache_warm"),
+        cache_ttl: local_string(payload, "cache_ttl"),
+        estimated_cache_write_usd: local_number(payload, "estimated_cache_write_usd"),
+        pricing: local_string(payload, "pricing"),
+        prompt_id: local_string(payload, "prompt_id"),
+    }
+}
+
+// Local-only fields are supplementary: an absent or unexpectedly typed value is
+// omitted rather than failing the observation.
+fn local_string(payload: &serde_json::Map<String, Value>, field_name: &str) -> Option<String> {
+    payload
+        .get(field_name)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn local_number(payload: &serde_json::Map<String, Value>, field_name: &str) -> Option<Number> {
+    match payload.get(field_name)? {
+        Value::Number(number) => Some(number.clone()),
+        _ => None,
+    }
+}
+
+fn local_bool(payload: &serde_json::Map<String, Value>, field_name: &str) -> Option<bool> {
+    payload.get(field_name).and_then(Value::as_bool)
+}
+
+fn local_json(payload: &serde_json::Map<String, Value>, field_name: &str) -> Option<Value> {
+    payload
+        .get(field_name)
+        .filter(|value| !value.is_null())
+        .cloned()
+}
+
+fn local_effort_level(payload: &serde_json::Map<String, Value>) -> Option<String> {
+    local_string(payload.get("effort")?.as_object()?, "level")
+}
+
+fn claude_version_command() -> Command {
+    let mut command = Command::new("claude");
+    command.arg("--version");
+    command
+}
+
+/// Returns the first token the command prints, or `None` when it cannot be run,
+/// fails, or outlives `timeout`.
+async fn command_version(mut command: Command, timeout: Duration) -> Option<String> {
+    command
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(timeout, command.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8(output.stdout)
+        .ok()?
+        .split_whitespace()
+        .next()
+        .map(str::to_string)
 }
 
 fn required_model_id(payload: &serde_json::Map<String, Value>, field_name: &str) -> Result<String> {

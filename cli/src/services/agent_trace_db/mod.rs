@@ -1,5 +1,6 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::{Number, Value};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 use turso::Value as TursoValue;
@@ -10,8 +11,6 @@ use crate::services::{
     patch::{parse_patch, ParsedPatch},
     structured_patch::{derive_claude_structured_patch, ClaudeStructuredPatchDerivationResult},
 };
-
-use serde_json::Value;
 
 pub mod lifecycle;
 
@@ -204,25 +203,41 @@ pub enum AgentObservationPayload {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model_id: Option<String>,
         source: String,
+        #[serde(flatten)]
+        local: ClaudeSessionStartLocal,
     },
     ClaudeModelSwitch {
         from_model: String,
         to_model: String,
         source: String,
+        #[serde(flatten)]
+        local: ClaudeModelSwitchLocal,
     },
     ClaudeSessionEnd {
         reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_id: Option<String>,
     },
     ClaudePreCompact {
         trigger: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        custom_instructions: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_id: Option<String>,
     },
     ClaudePostCompact {
         trigger: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compact_summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_id: Option<String>,
     },
     ClaudePermissionRequest {
         tool_name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         permission_mode: Option<String>,
+        #[serde(flatten)]
+        local: ClaudePermissionRequestLocal,
     },
     ClaudePermissionDenied {
         tool_name: String,
@@ -230,14 +245,20 @@ pub enum AgentObservationPayload {
         reason: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         permission_mode: Option<String>,
+        #[serde(flatten)]
+        local: ClaudePermissionDeniedLocal,
     },
     ClaudeSubagentStart {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_id: Option<String>,
     },
     ClaudeSubagentStop {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_type: Option<String>,
+        #[serde(flatten)]
+        local: ClaudeSubagentStopLocal,
     },
     ClaudeModelUsage(ClaudeModelUsageSnapshot),
     ClaudeModelInvocationTime {
@@ -251,20 +272,132 @@ impl AgentObservationPayload {
     /// local-only variant.
     #[allow(clippy::unnecessary_wraps)]
     pub fn to_remote(&self) -> Option<Self> {
-        match self {
-            Self::ClaudeSessionStart { .. }
-            | Self::ClaudeModelSwitch { .. }
-            | Self::ClaudeSessionEnd { .. }
-            | Self::ClaudePreCompact { .. }
-            | Self::ClaudePostCompact { .. }
-            | Self::ClaudePermissionRequest { .. }
-            | Self::ClaudePermissionDenied { .. }
-            | Self::ClaudeSubagentStart { .. }
-            | Self::ClaudeSubagentStop { .. }
-            | Self::ClaudeModelUsage(_)
-            | Self::ClaudeModelInvocationTime { .. } => Some(self.clone()),
+        let mut remote = self.clone();
+        match &mut remote {
+            Self::ClaudeSessionStart { local, .. } => *local = ClaudeSessionStartLocal::default(),
+            Self::ClaudeModelSwitch { local, .. } => *local = ClaudeModelSwitchLocal::default(),
+            Self::ClaudePreCompact {
+                custom_instructions,
+                prompt_id,
+                ..
+            } => {
+                *custom_instructions = None;
+                *prompt_id = None;
+            }
+            Self::ClaudePostCompact {
+                compact_summary,
+                prompt_id,
+                ..
+            } => {
+                *compact_summary = None;
+                *prompt_id = None;
+            }
+            Self::ClaudeSessionEnd { prompt_id, .. }
+            | Self::ClaudeSubagentStart { prompt_id, .. } => *prompt_id = None,
+            Self::ClaudePermissionRequest { local, .. } => {
+                *local = ClaudePermissionRequestLocal::default();
+            }
+            Self::ClaudePermissionDenied { local, .. } => {
+                *local = ClaudePermissionDeniedLocal::default();
+            }
+            Self::ClaudeSubagentStop { local, .. } => *local = ClaudeSubagentStopLocal::default(),
+            Self::ClaudeModelUsage(_) | Self::ClaudeModelInvocationTime { .. } => {}
         }
+        Some(remote)
     }
+}
+
+/// Local-only `SessionStart` fields.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ClaudeSessionStartLocal {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seconds_since_last_response: Option<Number>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<Number>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_likely_expired: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_cache_write_usd: Option<Number>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sce_version: Option<String>,
+    /// Version of the `claude` executable that `PATH` resolves, which is not
+    /// necessarily the running Claude Code process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_path_version: Option<String>,
+}
+
+/// Local-only `PostModelSwitch` fields.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ClaudeModelSwitchLocal {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<Number>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_warm: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_ttl: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_cache_write_usd: Option<Number>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_id: Option<String>,
+}
+
+/// Local-only `PermissionRequest` fields.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ClaudePermissionRequestLocal {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_input: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_suggestions: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_server: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_id: Option<String>,
+}
+
+/// Local-only `PermissionDenied` fields.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ClaudePermissionDeniedLocal {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_input: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_server: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_id: Option<String>,
+}
+
+/// Local-only `SubagentStop` fields.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ClaudeSubagentStopLocal {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_transcript_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_hook_active: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_tasks: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_crons: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]

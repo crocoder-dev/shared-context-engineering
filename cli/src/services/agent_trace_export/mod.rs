@@ -11,9 +11,9 @@ use crate::services::observability::traits::Logger;
 
 pub const AGENT_TRACE_EXPORT_BATCH_SIZE: usize = 100;
 
-/// A stored tool part holds up to two payloads of the local capture limit, so
-/// this bounds how many of them are in memory before projection.
-const PARTS_READ_PAGE_SIZE: usize = 8;
+/// Stored parts and observations can hold large local-only payloads, so this
+/// bounds how many of them are in memory before projection.
+const PAYLOAD_READ_PAGE_SIZE: usize = 8;
 
 const EXPORT_ROW_WITHHELD_EVENT: &str = "sce.sync.export_row_withheld";
 
@@ -173,7 +173,7 @@ impl<'a, L: Logger> AgentTraceExportReader<'a, L> {
             .read_projected_after(
                 cursor,
                 limit,
-                PARTS_READ_PAGE_SIZE,
+                PAYLOAD_READ_PAGE_SIZE,
                 async |cursor, page_size| {
                     self.db
                         .query_map(
@@ -233,7 +233,7 @@ impl<'a, L: Logger> AgentTraceExportReader<'a, L> {
             .read_projected_after(
                 cursor,
                 limit,
-                limit,
+                PAYLOAD_READ_PAGE_SIZE,
                 async |cursor, page_size| {
                     self.db
                         .query_map(
@@ -571,12 +571,13 @@ mod local_only_export {
 
     use std::cell::RefCell;
 
-    use super::{AgentTraceExportReader, PARTS_READ_PAGE_SIZE};
+    use super::{AgentTraceExportReader, PAYLOAD_READ_PAGE_SIZE};
     use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
     use crate::services::agent_trace_db::transaction_tests::{message, open, part};
     use crate::services::agent_trace_db::{
-        AgentObservation, AgentObservationPayload, ClaudeModelUsageCounters,
-        ClaudeModelUsageSnapshot,
+        AgentObservation, AgentObservationPayload, ClaudeModelSwitchLocal,
+        ClaudeModelUsageCounters, ClaudeModelUsageSnapshot, ClaudePermissionDeniedLocal,
+        ClaudePermissionRequestLocal, ClaudeSessionStartLocal, ClaudeSubagentStopLocal,
     };
     use crate::services::observability::traits::NoopLogger;
 
@@ -725,39 +726,53 @@ mod local_only_export {
             AgentObservationPayload::ClaudeSessionStart {
                 model_id: Some(text("m")),
                 source: text("startup"),
+                local: ClaudeSessionStartLocal::default(),
             },
             AgentObservationPayload::ClaudeSessionStart {
                 model_id: None,
                 source: text("resume"),
+                local: ClaudeSessionStartLocal::default(),
             },
             AgentObservationPayload::ClaudeModelSwitch {
                 from_model: text("a"),
                 to_model: text("b"),
                 source: text("user"),
+                local: ClaudeModelSwitchLocal::default(),
             },
             AgentObservationPayload::ClaudeSessionEnd {
                 reason: text("exit"),
+                prompt_id: None,
             },
             AgentObservationPayload::ClaudePreCompact {
                 trigger: text("auto"),
+                custom_instructions: None,
+                prompt_id: None,
             },
             AgentObservationPayload::ClaudePostCompact {
                 trigger: text("manual"),
+                compact_summary: None,
+                prompt_id: None,
             },
             AgentObservationPayload::ClaudePermissionRequest {
                 tool_name: text("Bash"),
                 permission_mode: Some(text("plan")),
+                local: ClaudePermissionRequestLocal::default(),
             },
             AgentObservationPayload::ClaudePermissionDenied {
                 tool_name: text("Bash"),
                 tool_use_id: text("t"),
                 reason: text("no"),
                 permission_mode: None,
+                local: ClaudePermissionDeniedLocal::default(),
             },
             AgentObservationPayload::ClaudeSubagentStart {
                 agent_type: Some(text("Explore")),
+                prompt_id: None,
             },
-            AgentObservationPayload::ClaudeSubagentStop { agent_type: None },
+            AgentObservationPayload::ClaudeSubagentStop {
+                agent_type: None,
+                local: ClaudeSubagentStopLocal::default(),
+            },
             AgentObservationPayload::ClaudeModelUsage(ClaudeModelUsageSnapshot {
                 message_id: text("msg"),
                 request_id: None,
@@ -847,6 +862,54 @@ mod local_only_export {
     }
 
     #[tokio::test]
+    async fn observation_local_only_fields_are_never_exported() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = open(&dir.path().join("agent-trace.db")).await;
+        let stored = [
+            r#"{"type":"claude_session_start","source":"startup","cwd":"/secret","sce_version":"1","claude_path_version":"2","prompt_id":"secret"}"#,
+            r#"{"type":"claude_model_switch","from_model":"a","to_model":"b","source":"user","pricing":"secret","estimated_cache_write_usd":0.1723,"prompt_id":"secret"}"#,
+            r#"{"type":"claude_pre_compact","trigger":"manual","custom_instructions":"secret","prompt_id":"secret"}"#,
+            r#"{"type":"claude_post_compact","trigger":"manual","compact_summary":"secret","prompt_id":"secret"}"#,
+            r#"{"type":"claude_permission_request","tool_name":"Bash","tool_input":{"command":"secret"},"prompt_id":"secret"}"#,
+            r#"{"type":"claude_permission_denied","tool_name":"Bash","tool_use_id":"t","reason":"no","mcp_server":{"name":"secret"},"prompt_id":"secret"}"#,
+            r#"{"type":"claude_subagent_stop","agent_type":"Explore","agent_transcript_path":"/secret","background_tasks":[{"id":"secret"}],"prompt_id":"secret"}"#,
+            r#"{"type":"claude_session_end","reason":"other","prompt_id":"secret"}"#,
+            r#"{"type":"claude_subagent_start","agent_type":"Explore","prompt_id":"secret"}"#,
+        ];
+        for (index, payload) in stored.iter().enumerate() {
+            db.execute(
+                "INSERT INTO agent_observations (observation_id, session_id, harness, observed_at_ms, payload) VALUES (?1, 'cc_s', 'claude', 1, ?2)",
+                (format!("o{index}"), *payload),
+            )
+            .await
+            .expect("insert raw observation");
+        }
+
+        let exported: Vec<String> = AgentTraceExportReader::new(&db, &NoopLogger)
+            .read_agent_observations_after(0, 100)
+            .await
+            .expect("observations")
+            .into_iter()
+            .map(|row| row.payload)
+            .collect();
+
+        assert_eq!(
+            exported,
+            [
+                r#"{"type":"claude_session_start","source":"startup"}"#,
+                r#"{"type":"claude_model_switch","from_model":"a","to_model":"b","source":"user"}"#,
+                r#"{"type":"claude_pre_compact","trigger":"manual"}"#,
+                r#"{"type":"claude_post_compact","trigger":"manual"}"#,
+                r#"{"type":"claude_permission_request","tool_name":"Bash"}"#,
+                r#"{"type":"claude_permission_denied","tool_name":"Bash","tool_use_id":"t","reason":"no"}"#,
+                r#"{"type":"claude_subagent_stop","agent_type":"Explore"}"#,
+                r#"{"type":"claude_session_end","reason":"other"}"#,
+                r#"{"type":"claude_subagent_start","agent_type":"Explore"}"#,
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn projected_reads_stay_within_the_page_size_and_the_batch() {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = open(&dir.path().join("agent-trace.db")).await;
@@ -858,7 +921,7 @@ mod local_only_export {
             .read_projected_after(
                 0,
                 20,
-                PARTS_READ_PAGE_SIZE,
+                PAYLOAD_READ_PAGE_SIZE,
                 async |cursor, size| {
                     requests.borrow_mut().push((cursor, size));
                     Ok((cursor + 1..=40).take(size).collect())
