@@ -668,7 +668,8 @@ pub(crate) fn parse_message_part_updated_item(
         PartType::McpTool
         | PartType::ToolFailure
         | PartType::TurnFailure
-        | PartType::ToolResult => {
+        | PartType::ToolResult
+        | PartType::ToolCall => {
             bail!(conversation_trace_validation_error(&format!(
                 "part_type '{part_type}' is only accepted from Claude hook events"
             )))

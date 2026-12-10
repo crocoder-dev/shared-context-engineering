@@ -60,6 +60,15 @@ settings = new common.RenderedTextFile {
             "command": "\(sceHookCommand("sce hooks claude-mutation-scope"))"
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\(sceHookCommand("sce hooks conversation-trace"))",
+            "timeout": 5
+          }
+        ]
       }
     ],
     "PostToolUse": [

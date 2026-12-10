@@ -1265,3 +1265,157 @@ async fn claude_observation_copied_session_adds_no_usage_or_invocation_time_rows
     );
     assert!(fixture.events().is_empty(), "{:?}", fixture.events());
 }
+
+mod tool_call_lifecycle {
+    use serde_json::{json, Value};
+
+    use super::Fixture;
+    use crate::services::agent_trace_db::AgentObservationPayload;
+    use crate::services::hooks::claude_fixture::claude_fixture;
+    use crate::services::hooks::conversation_trace::{
+        parse_conversation_trace_request, persist_conversation_trace_request,
+    };
+
+    async fn conversation_trace(fixture: &Fixture, event: &Value) {
+        let mut db = fixture.db().await;
+        let request = parse_conversation_trace_request(&event.to_string()).expect("request");
+        let output = persist_conversation_trace_request(&mut db, &request, Some(&fixture.logger))
+            .await
+            .expect("persist");
+        assert_eq!(output, "");
+    }
+
+    fn tool_event(event_name: &str, tool_name: &str, tool_use_id: &str) -> Value {
+        json!({
+            "hook_event_name": event_name,
+            "session_id": "session-1",
+            "tool_name": tool_name,
+            "tool_use_id": tool_use_id,
+            "tool_input": {"command": tool_use_id},
+            "tool_response": {"ok": true},
+            "error": "boom",
+            "reason": "denied by classifier",
+        })
+    }
+
+    /// Message ID, part type, and stored status of every part for one call.
+    async fn parts_of(fixture: &Fixture, tool_use_id: &str) -> Vec<(String, String, Value)> {
+        fixture
+            .db()
+            .await
+            .query_map(
+                "SELECT message_id, type, text FROM parts ORDER BY id ASC",
+                (),
+                |row| {
+                    let text: Value = serde_json::from_str(&row.get::<String>(2)?)?;
+                    Ok((row.get::<String>(0)?, row.get::<String>(1)?, text))
+                },
+            )
+            .await
+            .expect("parts")
+            .into_iter()
+            .filter(|(_, _, text)| text["tool_use_id"] == tool_use_id)
+            .map(|(message_id, part_type, text)| (message_id, part_type, text["status"].clone()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn attempts_and_completions_are_classified_by_tool_use_id() {
+        let fixture = Fixture::new(&[]).await;
+        let completions = [
+            ("Bash", "ok", Some("PostToolUse")),
+            ("Bash", "failed", Some("PostToolUseFailure")),
+            ("mcp__dash0__getSpans", "mcp_ok", Some("PostToolUse")),
+            (
+                "mcp__dash0__getSpans",
+                "mcp_failed",
+                Some("PostToolUseFailure"),
+            ),
+            ("Bash", "denied", None),
+            ("FutureTool", "unfinished", None),
+        ];
+        for (tool_name, tool_use_id, completion) in completions {
+            conversation_trace(&fixture, &tool_event("PreToolUse", tool_name, tool_use_id)).await;
+            if let Some(event_name) = completion {
+                conversation_trace(&fixture, &tool_event(event_name, tool_name, tool_use_id)).await;
+            }
+        }
+        fixture
+            .run(&tool_event("PermissionDenied", "Bash", "denied"))
+            .await;
+
+        for (tool_use_id, completion) in [
+            ("ok", Some(("cc:local:result", "tool_result", "success"))),
+            ("failed", Some(("cc:tool", "tool_failure", "error"))),
+            ("mcp_ok", Some(("cc:mcp", "mcp_tool", "success"))),
+            ("mcp_failed", Some(("cc:mcp", "mcp_tool", "error"))),
+            ("denied", None),
+            ("unfinished", None),
+        ] {
+            let expected: Vec<_> = std::iter::once(("cc:local:attempt", "tool_call", "requested"))
+                .chain(completion)
+                .map(|(namespace, part_type, status)| {
+                    (
+                        format!("{namespace}:{tool_use_id}"),
+                        part_type.to_owned(),
+                        Value::from(status),
+                    )
+                })
+                .collect();
+            assert_eq!(parts_of(&fixture, tool_use_id).await, expected);
+        }
+
+        let denied: Vec<_> = fixture
+            .observations()
+            .await
+            .into_iter()
+            .map(|(_, payload)| match payload {
+                AgentObservationPayload::ClaudePermissionDenied { tool_use_id, .. } => tool_use_id,
+                other => panic!("unexpected observation {other:?}"),
+            })
+            .collect();
+        assert_eq!(denied, ["denied"]);
+    }
+
+    #[tokio::test]
+    async fn attempt_keeps_the_complete_input_and_metadata_once() {
+        let fixture = Fixture::new(&[]).await;
+        let mut event = claude_fixture("PreToolUse-Bash-subagent");
+        event["session_id"] = "session-1".into();
+
+        conversation_trace(&fixture, &event).await;
+        conversation_trace(&fixture, &event).await;
+
+        let parts: Vec<(String, Value)> = fixture
+            .db()
+            .await
+            .query_map("SELECT message_id, text FROM parts", (), |row| {
+                Ok((
+                    row.get::<String>(0)?,
+                    serde_json::from_str(&row.get::<String>(1)?)?,
+                ))
+            })
+            .await
+            .expect("parts");
+        let expected = json!({
+            "tool_use_id": event["tool_use_id"],
+            "tool_name": "Bash",
+            "input": event["tool_input"],
+            "input_truncated": false,
+            "input_original_bytes": event["tool_input"].to_string().len(),
+            "status": "requested",
+            "permission_mode": event["permission_mode"],
+            "truncated": false,
+            "original_bytes": 0,
+            "agent_id": event["agent_id"],
+            "agent_type": event["agent_type"],
+            "effort_level": event["effort"]["level"],
+            "prompt_id": event["prompt_id"],
+        });
+        let message_id = format!(
+            "cc:local:attempt:{}",
+            event["tool_use_id"].as_str().expect("tool_use_id")
+        );
+        assert_eq!(parts, [(message_id, expected)]);
+    }
+}
