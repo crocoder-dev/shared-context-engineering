@@ -291,7 +291,6 @@ fn log_conversation_trace_fail_open<L: crate::services::observability::traits::L
     )
 }
 
-/// Claude adds hook stdout to the model context, so Claude events stay silent.
 fn conversation_trace_fail_open_output(is_claude_event: bool) -> String {
     if is_claude_event {
         String::new()
@@ -1840,7 +1839,6 @@ mod tests {
                 (&failure, "debug claude_event_replayed tool_failure"),
                 (&ignored, "debug claude_event_ignored"),
             ] {
-                // `hook` asserts that stdout is empty.
                 let log = hook(&mut fixture.db, event).await.expect(expected);
                 assert_eq!(log, [expected]);
             }

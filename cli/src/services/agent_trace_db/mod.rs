@@ -22,7 +22,6 @@ mod agent_observation_tests;
 #[cfg(test)]
 pub(crate) mod transaction_tests;
 
-/// Message IDs and observation IDs with these prefixes never leave the machine.
 pub const LOCAL_MESSAGE_ID_PREFIX: &str = "cc:local:";
 pub const LOCAL_OBSERVATION_ID_PREFIX: &str = "local-";
 
@@ -361,8 +360,6 @@ pub enum AgentObservationPayload {
 }
 
 impl AgentObservationPayload {
-    /// Local-only variants are stored under `LOCAL_OBSERVATION_ID_PREFIX` and
-    /// are never uploaded.
     pub fn is_local_only(&self) -> bool {
         matches!(
             self,
@@ -378,8 +375,6 @@ impl AgentObservationPayload {
         )
     }
 
-    /// The form of this payload that may be uploaded, or `None` for a
-    /// local-only variant.
     pub fn to_remote(&self) -> Option<Self> {
         if self.is_local_only() {
             return None;
@@ -429,7 +424,6 @@ impl AgentObservationPayload {
     }
 }
 
-/// Local-only `SessionStart` fields.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ClaudeSessionStartLocal {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -452,13 +446,10 @@ pub struct ClaudeSessionStartLocal {
     pub estimated_cache_write_usd: Option<Number>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sce_version: Option<String>,
-    /// Version of the `claude` executable that `PATH` resolves, which is not
-    /// necessarily the running Claude Code process.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_path_version: Option<String>,
 }
 
-/// Local-only `PostModelSwitch` fields.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ClaudeModelSwitchLocal {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -477,7 +468,6 @@ pub struct ClaudeModelSwitchLocal {
     pub prompt_id: Option<String>,
 }
 
-/// Local-only `PermissionRequest` fields.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ClaudePermissionRequestLocal {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -492,7 +482,6 @@ pub struct ClaudePermissionRequestLocal {
     pub prompt_id: Option<String>,
 }
 
-/// Local-only `PermissionDenied` fields.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ClaudePermissionDeniedLocal {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -505,7 +494,6 @@ pub struct ClaudePermissionDeniedLocal {
     pub prompt_id: Option<String>,
 }
 
-/// Local-only `SubagentStop` fields.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ClaudeSubagentStopLocal {
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -1360,7 +1360,6 @@ mod stop_and_prompt_lifecycle {
     use crate::services::agent_trace_export::AgentTraceExportReader;
     use crate::services::hooks::claude_fixture::claude_fixture;
 
-    /// A real payload, moved into the test session with an empty transcript.
     fn real(fixture: &Fixture, name: &str) -> Value {
         let mut payload = claude_fixture(name);
         write_transcript(&fixture.main_transcript(), &[]);
@@ -1494,8 +1493,6 @@ mod subagent_response {
     use crate::services::agent_trace_db::{AgentObservationPayload, ClaudeSubagentStopLocal};
     use crate::services::hooks::claude_fixture::claude_fixture;
 
-    /// A real `SubagentStop` payload, moved into the test session with a
-    /// readable subagent transcript.
     fn stop(fixture: &Fixture, name: &str) -> Value {
         let mut payload = claude_fixture(name);
         let agent_id = payload["agent_id"].as_str().expect("agent_id").to_string();
@@ -1513,7 +1510,6 @@ mod subagent_response {
         payload
     }
 
-    /// Message ID and text of every stored part, with its message checked.
     async fn responses(fixture: &Fixture) -> Vec<(String, String)> {
         fixture
             .db()
@@ -1670,7 +1666,6 @@ mod tool_call_lifecycle {
         })
     }
 
-    /// Message ID, part type, and stored status of every part for one call.
     async fn parts_of(fixture: &Fixture, tool_use_id: &str) -> Vec<(String, String, Value)> {
         fixture
             .db()
@@ -1812,7 +1807,6 @@ async fn stored_and_remote(payload: &Value) -> (Value, Value) {
     )
 }
 
-/// `(fixture name, stored payload, exported payload)`.
 #[allow(clippy::too_many_lines)]
 fn real_payload_cases() -> Vec<(&'static str, Value, Value)> {
     vec![
@@ -2105,7 +2099,6 @@ mod additional_lifecycle {
     use super::{session_fixture, without, Fixture};
     use crate::services::agent_trace_export::AgentTraceExportReader;
 
-    /// `(fixture name, identifying field, stored payload)`.
     fn cases() -> Vec<(&'static str, &'static str, Value)> {
         let shell = |invoked_by: &str, tool_use_id: &str, prompt_id: &str| {
             json!({

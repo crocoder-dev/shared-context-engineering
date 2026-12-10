@@ -1825,7 +1825,6 @@ mod contract_tests {
                 .await
                 .expect("insert event");
         }
-        // More withheld rows than one batch, followed by a gap and trailing local-only rows.
         for id in (3..=120).chain([200, 250]) {
             insert_observation(&db, id).await;
         }

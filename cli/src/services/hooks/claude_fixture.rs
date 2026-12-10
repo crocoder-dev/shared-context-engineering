@@ -11,7 +11,6 @@ fn fixture_version_root() -> PathBuf {
         .join(CLAUDE_FIXTURE_VERSION)
 }
 
-/// Loads a real Claude Code hook stdin payload by its `<Event>[-<variant>]` name.
 pub(crate) fn claude_fixture(name: &str) -> Value {
     let path = fixture_version_root().join(format!("{name}.json"));
     let text = fs::read_to_string(&path).unwrap_or_else(|error| {

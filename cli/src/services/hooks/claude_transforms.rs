@@ -61,7 +61,6 @@ impl ConversationEvent {
         }
     }
 
-    /// Marks that SCE replaced a payload above the local capture limit.
     pub(super) fn with_truncated_capture(mut self) -> Self {
         self.capture_truncated = true;
         self
@@ -76,12 +75,6 @@ impl ConversationEvent {
     }
 }
 
-/// Transforms one raw Claude hook event into its conversation events, in
-/// persistence order.
-///
-/// An empty list means the event is supported but produces no conversation
-/// records (a skipped patch without a `tool_use_id`, or a batch with no
-/// identified item).
 pub(crate) fn transform_claude_event(
     payload: &Map<String, Value>,
     enrichment: ClaudePatchEnrichment,
@@ -138,8 +131,6 @@ pub(crate) fn transform_claude_event(
     Ok(vec![event])
 }
 
-/// The patch, when one can be built, followed by the tool result. The patch
-/// does not require a `tool_use_id`; the result's identity does.
 fn write_events(
     payload: &Map<String, Value>,
     tool_name: &str,
@@ -203,7 +194,6 @@ struct PromptExpansionPart<'a> {
     prompt_id: Option<&'a str>,
 }
 
-/// `prompt_id` cannot identify the event: several expansions can share one.
 fn prompt_expansion_event(
     payload: &Map<String, Value>,
     generated_at_unix_ms: i64,

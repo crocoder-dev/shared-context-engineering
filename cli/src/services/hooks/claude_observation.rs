@@ -262,9 +262,6 @@ async fn append_lifecycle_observation<L: crate::services::observability::traits:
     }
 }
 
-/// Claude also fires `SubagentStop` for internal agents, which have no
-/// `agent_type`. Completions carry no identifier and a resumed agent reuses its
-/// `agent_id`, so each one gets a fresh message ID.
 fn subagent_response_event(
     parsed: &Value,
     observation: &AgentObservation,
@@ -696,8 +693,6 @@ fn parse_agent_observation(
         | AgentObservationPayload::ClaudeSubagentStop { .. } => {
             Some(required_non_empty_string(payload, "agent_id")?)
         }
-        // `agent_id` is supplementary on local-only events, and an invalid
-        // value must not abort the usage capture some of them drive.
         _ if observation_payload.is_local_only() => local_string(payload, "agent_id"),
         _ => optional_agent_id(payload)?,
     };
@@ -822,8 +817,6 @@ fn model_switch_local(payload: &serde_json::Map<String, Value>) -> ClaudeModelSw
     }
 }
 
-// Local-only fields are supplementary: an absent or unexpectedly typed value is
-// omitted rather than failing the observation.
 fn local_string(payload: &serde_json::Map<String, Value>, field_name: &str) -> Option<String> {
     payload
         .get(field_name)
@@ -860,8 +853,6 @@ fn claude_version_command() -> Command {
     command
 }
 
-/// Returns the first token the command prints, or `None` when it cannot be run,
-/// fails, or outlives `timeout`.
 async fn command_version(mut command: Command, timeout: Duration) -> Option<String> {
     command
         .stdin(Stdio::null())
