@@ -6,11 +6,12 @@ use serde_json::Value;
 use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
 use crate::services::agent_trace_db::{
     AgentObservation, AgentObservationPayload, ClaudeModelInvocationTimeInsert,
-    ClaudeModelStateObservation, ClaudeModelUsageInsert, ObservationKind,
+    ClaudeModelStateObservation, ClaudeModelUsageInsert, MessageRole, ObservationKind, PartType,
 };
 
 use super::claude_model_resolver::{claude_subagent_transcript_path, claude_subagents_dir};
 use super::claude_transcript::{read_claude_transcript_usage, ClaudeTranscriptKind};
+use super::claude_transforms::ConversationEvent;
 use super::{
     current_unix_time_ms, normalize_claude_model_id, prefixed_diff_trace_session_id,
     read_hook_stdin, CLAUDE_TOOL_NAME,
@@ -33,6 +34,8 @@ const DB_OPEN_FAILED_EVENT: &str = "sce.hooks.claude_observation.agent_trace_db_
 const DB_WRITE_FAILED_EVENT: &str = "sce.hooks.claude_observation.agent_trace_db_write_failed";
 const AGENT_OBSERVATION_WRITE_FAILED_EVENT: &str =
     "sce.hooks.claude_observation.agent_observation_write_failed";
+const SUBAGENT_RESPONSE_WRITE_FAILED_EVENT: &str =
+    "sce.hooks.claude_observation.subagent_response_write_failed";
 const USAGE_CAPTURE_FAILED_EVENT: &str = "sce.hooks.claude_observation.usage_capture_failed";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -144,7 +147,11 @@ where
         (None, None) => return String::new(),
     };
 
-    let db = match open_db(
+    let subagent_response = observation
+        .as_ref()
+        .and_then(|observation| subagent_response_event(&parsed, observation));
+
+    let mut db = match open_db(
         repository_root,
         "Failed to open Agent Trace DB for Claude observation persistence.",
     )
@@ -165,6 +172,21 @@ where
     if let Some(observation) = observation {
         append_lifecycle_observation(&db, &parsed, observation, logger, session_id.as_deref())
             .await;
+    }
+
+    if let Some(event) = subagent_response {
+        if let Err(error) = db
+            .insert_conversation_events(vec![event.into_inserts()])
+            .await
+            .context("Failed to persist Claude subagent response.")
+        {
+            log_fail_open(
+                logger,
+                SUBAGENT_RESPONSE_WRITE_FAILED_EVENT,
+                &error,
+                session_id.as_deref(),
+            );
+        }
     }
 
     if let Some(usage_capture) = usage_capture {
@@ -207,6 +229,35 @@ async fn append_lifecycle_observation<L: crate::services::observability::traits:
             session_id,
         );
     }
+}
+
+/// Claude also fires `SubagentStop` for internal agents, which have no
+/// `agent_type`. Completions carry no identifier and a resumed agent reuses its
+/// `agent_id`, so each one gets a fresh message ID.
+fn subagent_response_event(
+    parsed: &Value,
+    observation: &AgentObservation,
+) -> Option<ConversationEvent> {
+    let AgentObservationPayload::ClaudeSubagentStop {
+        agent_type: Some(_),
+    } = &observation.payload
+    else {
+        return None;
+    };
+    let agent_id = observation.agent_id.as_deref()?;
+    let response = parsed
+        .get("last_assistant_message")
+        .and_then(Value::as_str)
+        .filter(|response| !response.trim().is_empty())?;
+
+    Some(ConversationEvent::new(
+        &raw_session_id(parsed)?,
+        format!("cc:local:subagent:{agent_id}:{}", uuid::Uuid::now_v7()),
+        MessageRole::Assistant,
+        PartType::Text,
+        response.to_string(),
+        observation.observed_at_ms,
+    ))
 }
 
 fn usage_capture_for(parsed: &Value) -> Option<UsageCapture> {

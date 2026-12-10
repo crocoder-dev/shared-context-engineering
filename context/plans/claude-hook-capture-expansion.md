@@ -137,10 +137,10 @@ performs final validation.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml replay`
 - [ ] AC9: A `UserPromptExpansion` persists a `prompt_expansion` part with `expansion_type`, `command_name`, `command_args`, `command_source`, `prompt`, and `prompt_id`. `prompt` is stored exactly as received. Each event gets a fresh `cc:local:expansion:<uuidv7>` message ID, so two expansions with one `prompt_id` both persist. An `/sce-plan` expansion is identifiable by `command_name`. The `UserPromptSubmit` text part stays separate.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml prompt_expansion`
-- [ ] AC10: Every `SubagentStop` completion persists its `last_assistant_message` under `cc_<session_id>`. The message ID is `cc:local:subagent:<agent_id>:<completion>`:
-  - `<completion>` is a Claude completion identifier when T01 proves that one exists.
-  - Otherwise `<completion>` is a fresh UUIDv7, so each completion is kept.
+- [ ] AC10: Every `SubagentStop` completion with a non-empty `agent_type`, `agent_id`, and `last_assistant_message` persists that message under `cc_<session_id>`. The message ID is `cc:local:subagent:<agent_id>:<completion>`:
+  - `<completion>` is a fresh UUIDv7, because T01 proved that no completion identifier exists.
   - Two completions of one resumed `agent_id` persist two messages. A replay can duplicate, and it never loses a completion.
+  - A `SubagentStop` with an empty or missing `agent_type` (an internal agent) persists no response message. Its lifecycle observation and usage capture are unchanged.
   - No parent relationship is stored, and subagent usage capture is unchanged.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml subagent_response`
 - [ ] AC11: Every `ClaudeSessionStart` stores `sce_version` from `PACKAGE_VERSION`, whether or not Claude Code version discovery succeeds.
@@ -619,16 +619,33 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Context impact: localized. Claude prompt expansions are now captured locally. Exported data and schema are unchanged.
   - Context synchronization: synced
 
-- [ ] T10: `Persist every subagent final response from SubagentStop` (status:todo)
+- [x] T10: `Persist every subagent final response from SubagentStop` (status:done)
   - Task ID: T10
-  - Scope: In — In `claude_observation.rs`, when `SubagentStop` has a non-empty `last_assistant_message` and `agent_id`:
-    - Build an `assistant` `text` `ConversationEvent` with ID `cc:local:subagent:<agent_id>:<completion>`. Use the completion identifier that T01 proves exists, or otherwise a fresh UUIDv7.
+  - Scope: In — In `claude_observation.rs`, when `SubagentStop` has a non-empty `agent_type`, `agent_id`, and `last_assistant_message`:
+    - Build an `assistant` `text` `ConversationEvent` with ID `cc:local:subagent:<agent_id>:<completion>`. `<completion>` is a fresh UUIDv7.
     - Persist it through `insert_conversation_events` on the already-open DB, after the lifecycle append and before usage capture. Each write fails open independently.
     Out — schema changes, parent inference, and usage changes.
   - Dependencies: T01, T02, T03
-  - Done when: AC10 passes. Two completions under one `agent_id` persist two messages, and usage tests pass unchanged.
+  - Done when: AC10 passes. Two completions under one `agent_id` persist two messages, internal agents persist none, and usage tests pass unchanged.
   - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml subagent_response`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_observation`
-  - Context synchronization: pending
+  - Completed: 2026-12-10
+  - Files changed:
+    - `cli/src/services/hooks/claude_observation.rs`
+    - `cli/src/services/hooks/claude_observation/tests.rs`
+    - `context/plans/claude-hook-capture-expansion.md`
+  - Result:
+    - An eligible `SubagentStop` persists an `assistant` message and a `text` part holding `last_assistant_message` as received, with message ID `cc:local:subagent:<agent_id>:<uuidv7>`, after the lifecycle append and before usage capture.
+    - An empty or missing `agent_type` persists no response. Lifecycle observations and usage capture are unchanged.
+    - A failed response write logs `sce.hooks.claude_observation.subagent_response_write_failed` and fails open.
+  - Deviations:
+    - The `agent_type` filter is a user decision of 2026-12-10 and narrows AC10.
+    - A whitespace-only `last_assistant_message` counts as empty.
+  - Verify results:
+    - `... test ... subagent_response`: passed (4 passed, using the real 2.1.337 resumed and internal-agent fixtures).
+    - `... test ... claude_observation`: passed (29 passed), with the existing usage tests unchanged.
+    - Full `test` (985 passed in the main binary), `clippy --all-targets -- -D warnings`, and `fmt --check`: passed. No live Claude Code session was run.
+  - Context impact: localized. Responses of typed Claude subagents are now captured locally. Exported data and schema are unchanged.
+  - Context synchronization: synced
 
 - [ ] T11: `Extend existing Claude lifecycle observations and add versions` (status:todo)
   - Task ID: T11
@@ -704,10 +721,7 @@ The Assumptions section records the first three decisions.
 
 T01 refuted or refined these assumptions from real 2.1.337 payloads (`cli/src/services/hooks/fixtures/claude/README.md`). Each needs a decision in the task that owns it:
 
-- **T10:** `SubagentStop` also fires for internal agents. These have `agent_type: ""` and no `SubagentStart`:
-  - After `/compact`, `last_assistant_message` is the compaction summary.
-  - After an interactive turn, it repeats the main thread's closing text.
-  - As written, T10 would persist these as subagent responses. Decide whether T10 skips an empty `agent_type`.
+- **T10 (resolved, user decision 2026-12-10):** `SubagentStop` also fires for internal agents. These have `agent_type: ""` and no `SubagentStart`; their `last_assistant_message` is a compaction summary or repeats the main thread's closing text. T10 persists no response when `agent_type` is empty or missing, and leaves lifecycle observations and usage capture unchanged.
 - **T10:** No completion identifier exists, so `<completion>` is a fresh UUIDv7. This confirms the plan's fallback.
 - **T08 and AC3:** `PostToolBatch` items also cover failed calls and calls whose permission was not granted, where `tool_response` is the error or refusal text. A `cc:local:batch:` part with status `delivered` therefore does not mean success. AC3 classification must keep using only `cc:local:result:`, `cc:mcp:`, and `cc:tool:` parts for outcomes.
 - **T11:** `SessionStart.model` is absent on headless `startup` and on `resume`. `SessionStart` has no `permission_mode`, and it has `prompt_id` only on `compact`. Those fields stay optional.

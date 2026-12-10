@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use super::{
     parse_agent_observation, run_claude_observation_from_payload_with,
     AGENT_OBSERVATION_WRITE_FAILED_EVENT, DB_WRITE_FAILED_EVENT, ERROR_EVENT,
-    USAGE_CAPTURE_FAILED_EVENT,
+    SUBAGENT_RESPONSE_WRITE_FAILED_EVENT, USAGE_CAPTURE_FAILED_EVENT,
 };
 use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
 use crate::services::agent_trace_db::{
@@ -1264,6 +1264,157 @@ async fn claude_observation_copied_session_adds_no_usage_or_invocation_time_rows
         vec![invocation_time(None, "msg_1", HISTORICAL_MS)]
     );
     assert!(fixture.events().is_empty(), "{:?}", fixture.events());
+}
+
+mod subagent_response {
+    use serde_json::{json, Value};
+
+    use super::{
+        assistant, usage, user, without, write_transcript, Fixture, OBSERVED_AT_MS,
+        SUBAGENT_RESPONSE_WRITE_FAILED_EVENT,
+    };
+    use crate::services::agent_trace_db::AgentObservationPayload;
+    use crate::services::hooks::claude_fixture::claude_fixture;
+
+    /// A real `SubagentStop` payload, moved into the test session with a
+    /// readable subagent transcript.
+    fn stop(fixture: &Fixture, name: &str) -> Value {
+        let mut payload = claude_fixture(name);
+        let agent_id = payload["agent_id"].as_str().expect("agent_id").to_string();
+        let transcript = fixture.subagent_transcript(&agent_id);
+        write_transcript(
+            &transcript,
+            &[
+                user(Some(&agent_id)),
+                assistant("msg_sub", Some("end_turn"), 7, Some(&agent_id)),
+            ],
+        );
+        payload["session_id"] = json!("session-1");
+        payload["transcript_path"] = json!(fixture.main_transcript().to_string_lossy());
+        payload["agent_transcript_path"] = json!(transcript.to_string_lossy());
+        payload
+    }
+
+    /// Message ID and text of every stored part, with its message checked.
+    async fn responses(fixture: &Fixture) -> Vec<(String, String)> {
+        fixture
+            .db()
+            .await
+            .query_map(
+                "SELECT p.message_id, p.text, p.type, p.session_id, m.role, \
+                 p.generated_at_unix_ms FROM parts p JOIN messages m \
+                 ON m.session_id = p.session_id AND m.message_id = p.message_id \
+                 ORDER BY p.id ASC",
+                (),
+                |row| {
+                    assert_eq!(row.get::<String>(2)?, "text");
+                    assert_eq!(row.get::<String>(3)?, "cc_session-1");
+                    assert_eq!(row.get::<String>(4)?, "assistant");
+                    assert_eq!(row.get::<i64>(5)?, OBSERVED_AT_MS);
+                    Ok((row.get::<String>(0)?, row.get::<String>(1)?))
+                },
+            )
+            .await
+            .expect("parts")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resumed_subagent_keeps_every_completion() {
+        const PREFIX: &str = "cc:local:subagent:afcffb688b1e171ac:";
+        let fixture = Fixture::new(&[]).await;
+        for name in [
+            "SubagentStop-resumed-1",
+            "SubagentStop-resumed-2",
+            "SubagentStop-resumed-3",
+        ] {
+            fixture.run(&stop(&fixture, name)).await;
+        }
+
+        let responses = responses(&fixture).await;
+        let texts: Vec<&str> = responses.iter().map(|(_, text)| text.as_str()).collect();
+        assert_eq!(texts, ["ONE", "TWO", "THREE"]);
+        let mut completions: Vec<uuid::Uuid> = responses
+            .iter()
+            .map(|(id, _)| {
+                let completion = id.strip_prefix(PREFIX).expect("subagent message ID");
+                uuid::Uuid::parse_str(completion).expect("uuid")
+            })
+            .collect();
+        assert!(completions.iter().all(|id| id.get_version_num() == 7));
+        completions.sort();
+        completions.dedup();
+        assert_eq!(completions.len(), 3);
+        assert!(fixture.events().is_empty(), "{:?}", fixture.events());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn internal_agents_keep_lifecycle_and_usage_without_a_response() {
+        for (name, drop_agent_type) in [
+            ("SubagentStop-compaction", false),
+            ("SubagentStop-internal_after_stop", false),
+            ("SubagentStop", true),
+        ] {
+            let fixture = Fixture::new(&[]).await;
+            let mut payload = stop(&fixture, name);
+            if drop_agent_type {
+                payload = without(payload, "agent_type");
+            }
+            let agent_id = payload["agent_id"].as_str().expect("agent_id").to_string();
+
+            fixture.run(&payload).await;
+
+            assert_eq!(responses(&fixture).await, [], "{name}");
+            assert_eq!(
+                fixture.lifecycle_rows().await,
+                [(
+                    Some(agent_id.clone()),
+                    AgentObservationPayload::ClaudeSubagentStop { agent_type: None },
+                )],
+                "{name}"
+            );
+            assert_eq!(
+                fixture.usage_rows().await,
+                [usage(Some(&agent_id), "msg_sub", Some("end_turn"), 7)],
+                "{name}"
+            );
+            assert!(fixture.events().is_empty(), "{:?}", fixture.events());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn response_is_stored_as_received_and_empty_response_is_skipped() {
+        let fixture = Fixture::new(&[]).await;
+        let mut payload = stop(&fixture, "SubagentStop");
+        for response in [json!(""), json!(" \n "), json!(null)] {
+            payload["last_assistant_message"] = response;
+            fixture.run(&payload).await;
+        }
+        fixture
+            .run(&without(payload.clone(), "last_assistant_message"))
+            .await;
+        assert_eq!(responses(&fixture).await, []);
+
+        payload["last_assistant_message"] = json!("  indented\n");
+        fixture.run(&payload).await;
+
+        let responses = responses(&fixture).await;
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0].1, "  indented\n");
+        assert!(fixture.events().is_empty(), "{:?}", fixture.events());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn response_and_observation_writes_fail_independently() {
+        let fixture = Fixture::new(&["parts"]).await;
+        fixture.run(&stop(&fixture, "SubagentStop")).await;
+        assert_eq!(fixture.events(), [SUBAGENT_RESPONSE_WRITE_FAILED_EVENT]);
+        assert_eq!(fixture.lifecycle_rows().await.len(), 1);
+        assert_eq!(fixture.usage_rows().await.len(), 1);
+
+        let fixture = Fixture::new(&["agent_observations"]).await;
+        fixture.run(&stop(&fixture, "SubagentStop")).await;
+        assert_eq!(responses(&fixture).await.len(), 1);
+    }
 }
 
 mod tool_call_lifecycle {
