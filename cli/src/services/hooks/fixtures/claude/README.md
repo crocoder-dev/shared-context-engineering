@@ -132,8 +132,18 @@ These hooks could not be produced on 2.1.337. They are not registered by this pl
 
 ## Interactive validation record
 
-Later tasks (T14 and final validation) fill this section with the interactive session results.
+One interactive TUI session on Linux, driven through `tmux`, in a scratch repository set up with `sce setup --claude` and a release build of this checkout. The hook-invocation log and the Agent Trace DB were checked with the functions of `scripts/claude-hook-capture-smoke.sh`.
 
 | Date | Claude Code | Scenario | Result |
 |---|---|---|---|
-| | | | |
+| 2026-12-10 | 2.1.337 | Read, Bash, and an approved Write | Pass. Each call has an attempt and a result row. The Write also has a patch part. |
+| 2026-12-10 | 2.1.337 | Write rejected at the permission prompt | Pass. The call has an attempt row only: no result row, no batch row, and no `PermissionDenied` observation. |
+| 2026-12-10 | 2.1.337 | `/sce-plan` expansion | Pass. One `prompt_expansion` part. |
+| 2026-12-10 | 2.1.337 | Subagent resumed twice | Pass. Three completions of one `agent_id`, three stored responses. |
+| 2026-12-10 | 2.1.337 | `/compact`, two `/model` switches, `/exit` | Pass. `claude_pre_compact`, `claude_post_compact`, two `claude_model_switch`, and `claude_session_end` observations. |
+| 2026-12-10 | 2.1.337 | Whole session | Pass. 140 hook calls exited 0, `conversation-trace` wrote no stdout, p95 hook wall time was 102 ms (max 110 ms), and the export reader returned no local-only row. |
+| 2026-12-10 | 2.1.337 | `sce sync --format json` with the installed `sce`, in a separate interactive session on this repository | Pass. In the synced ID ranges, 16 `cc:local:` messages, 16 `cc:local:` parts, and 3 `local-` observations were not uploaded. All other rows were: 3 messages, 3 parts, and 13 observations. |
+
+The session did not run a failing tool or `Grep`. The headless smoke script covers both.
+
+Usage capture logs `usage_capture_failed` for a missing transcript on the first `UserPromptSubmit` of a session, because Claude Code has not written the file yet. `main` behaves the same. The smoke script counts these lines and does not fail on them.

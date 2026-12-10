@@ -571,7 +571,10 @@ mod local_only_export {
 
     use std::cell::RefCell;
 
-    use super::{AgentTraceExportReader, PAYLOAD_READ_PAGE_SIZE};
+    use super::{
+        AgentTraceExportReader, LOCAL_MESSAGE_ID_PREFIX, LOCAL_OBSERVATION_ID_PREFIX,
+        PAYLOAD_READ_PAGE_SIZE,
+    };
     use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
     use crate::services::agent_trace_db::transaction_tests::{message, open, part};
     use crate::services::agent_trace_db::{
@@ -1001,5 +1004,97 @@ mod local_only_export {
             })
             .collect();
         assert_eq!(responses, (1..=20).map(|id| json!(id)).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires SCE_SMOKE_AGENT_TRACE_DB and SCE_SMOKE_DUMP"]
+    async fn claude_smoke_database_exports_no_local_only_row() {
+        let var = |name| std::env::var(name).unwrap_or_else(|_| panic!("{name} must be set"));
+        let db =
+            RepositoryAgentTraceDb::open_without_migrations_at(var("SCE_SMOKE_AGENT_TRACE_DB"))
+                .await
+                .expect("open smoke database");
+        let reader = AgentTraceExportReader::new(&db, &NoopLogger);
+
+        let mut messages = Vec::new();
+        let mut cursor = 0;
+        loop {
+            let page = reader
+                .read_messages_after(cursor, 100)
+                .await
+                .expect("messages");
+            let Some(last) = page.last() else { break };
+            cursor = last.source_row_id;
+            messages.extend(page);
+        }
+        let mut parts = Vec::new();
+        cursor = 0;
+        loop {
+            let page = reader.read_parts_after(cursor, 100).await.expect("parts");
+            let Some(last) = page.last() else { break };
+            cursor = last.source_row_id;
+            parts.extend(page);
+        }
+        let mut observations = Vec::new();
+        cursor = 0;
+        loop {
+            let page = reader
+                .read_agent_observations_after(cursor, 100)
+                .await
+                .expect("observations");
+            let Some(last) = page.last() else { break };
+            cursor = last.source_row_id;
+            observations.extend(page);
+        }
+
+        let stored_parts = db
+            .query_map(
+                "SELECT id, message_id, type, text FROM parts ORDER BY id",
+                (),
+                |row| {
+                    Ok(json!({
+                        "id": row.get::<i64>(0)?,
+                        "message_id": row.get::<String>(1)?,
+                        "type": row.get::<String>(2)?,
+                        "text": row.get::<String>(3)?,
+                    }))
+                },
+            )
+            .await
+            .expect("stored parts");
+        let stored_observations = db
+            .query_map(
+                "SELECT id, observation_id, agent_id, payload FROM agent_observations ORDER BY id",
+                (),
+                |row| {
+                    Ok(json!({
+                        "id": row.get::<i64>(0)?,
+                        "observation_id": row.get::<String>(1)?,
+                        "agent_id": row.get::<Option<String>>(2)?,
+                        "payload": row.get::<String>(3)?,
+                    }))
+                },
+            )
+            .await
+            .expect("stored observations");
+        let dump = json!({
+            "parts": stored_parts,
+            "observations": stored_observations,
+            "exported": {
+                "messages": messages,
+                "parts": parts,
+                "observations": observations,
+            },
+        });
+        std::fs::write(var("SCE_SMOKE_DUMP"), dump.to_string()).expect("write dump");
+
+        assert!(messages
+            .iter()
+            .map(|row| &row.message_id)
+            .chain(parts.iter().map(|row| &row.message_id))
+            .all(|id| !id.starts_with(LOCAL_MESSAGE_ID_PREFIX)));
+        assert!(observations
+            .iter()
+            .all(|row| !row.observation_id.starts_with(LOCAL_OBSERVATION_ID_PREFIX)));
     }
 }

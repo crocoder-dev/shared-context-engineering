@@ -36,6 +36,20 @@ This file describes the committed real Claude Code hook payloads and the hook be
 - Default git worktree removal does not run `WorktreeRemove` hooks unless a `WorktreeCreate` hook is registered.
 - Claude Code 2.1.337 ignores an unknown hook event name. The interactive TUI shows a startup warning for it.
 
+## Runtime validation
+
+`scripts/claude-hook-capture-smoke.sh --claude <path>` validates capture against real headless Claude Code sessions. It is a manual check and is not part of CI, because it needs Claude credentials and uses model quota.
+
+- The script builds a release `sce` unless `--sce-bin` is given. It runs the sessions in a scratch repository with isolated SCE state, config, and cache directories.
+- A temporary `sce` wrapper logs each hook call. The script compares that log with the Agent Trace DB.
+- It checks completeness, batch order, silent `conversation-trace` stdout, subagent completions, and a p95 hook wall time of at most 250 ms.
+- The ignored test `claude_smoke_database_exports_no_local_only_row` checks that the export reader returns no local-only row.
+- A scenario that the model does not perform fails the run. The script does not report a vacuous pass.
+
+Claude Code writes a session transcript after the first `UserPromptSubmit` hook starts. Usage capture on that event therefore logs `usage_capture_failed` for a missing file. The script counts these lines and does not fail on them.
+
+The fixtures README records the interactive session results.
+
 ## Related context
 
 - [Agent Trace hooks command routing](agent-trace-hooks-command-routing.md)
