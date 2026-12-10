@@ -297,7 +297,7 @@ fn prompt_expansion_event(
 
     Ok(ConversationEvent::new(
         &session_id,
-        format!("cc:local:expansion:{}", uuid::Uuid::now_v7()),
+        format!("cc:expansion:{}", uuid::Uuid::now_v7()),
         MessageRole::User,
         PartType::PromptExpansion,
         text,
@@ -494,7 +494,7 @@ mod tests {
         assert_eq!(
             (message.message_id.as_str(), message.role, part.part_type),
             (
-                format!("cc:local:result:{tool_use_id}").as_str(),
+                format!("cc:result:{tool_use_id}").as_str(),
                 MessageRole::Assistant,
                 PartType::ToolResult
             )

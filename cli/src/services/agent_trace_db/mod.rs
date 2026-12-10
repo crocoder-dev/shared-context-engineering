@@ -363,7 +363,7 @@ pub enum AgentObservationPayload {
 }
 
 impl AgentObservationPayload {
-    pub fn is_local_only(&self) -> bool {
+    pub fn is_extended_lifecycle_event(&self) -> bool {
         matches!(
             self,
             Self::ClaudeStop { .. }
@@ -691,15 +691,10 @@ async fn insert_agent_observation_with<M: DbSpec>(
 ) -> Result<u64> {
     let payload = serde_json::to_string(&input.payload)
         .context("failed to serialize agent observation payload")?;
-    let observation_id = if input.payload.is_local_only() {
-        format!("{LOCAL_OBSERVATION_ID_PREFIX}{}", Uuid::now_v7())
-    } else {
-        Uuid::now_v7().to_string()
-    };
     db.execute(
         INSERT_AGENT_OBSERVATION_SQL,
         (
-            observation_id,
+            Uuid::now_v7().to_string(),
             input.session_id,
             input.agent_id,
             input.harness,

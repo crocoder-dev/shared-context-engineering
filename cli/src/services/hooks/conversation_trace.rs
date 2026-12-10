@@ -1449,10 +1449,7 @@ mod tests {
                 .await,
                 [
                     [format!("cc:patch:{TOOL_USE}"), String::from("patch")],
-                    [
-                        format!("cc:local:result:{TOOL_USE}"),
-                        String::from("tool_result")
-                    ],
+                    [format!("cc:result:{TOOL_USE}"), String::from("tool_result")],
                 ]
             );
             assert_eq!(row_counts(&fixture.db).await, (2, 2));
@@ -1564,8 +1561,8 @@ mod tests {
 
         fn assert_expansion(row: &[String], expected: &Value) {
             let id = row[0]
-                .strip_prefix("cc:local:expansion:")
-                .expect("local expansion ID");
+                .strip_prefix("cc:expansion:")
+                .expect("remote expansion ID");
             assert_eq!(uuid::Uuid::parse_str(id).unwrap().get_version_num(), 7);
             assert_eq!(row[1..3], ["user", "prompt_expansion"]);
             assert_eq!(&serde_json::from_str::<Value>(&row[3]).unwrap(), expected);
@@ -1679,14 +1676,14 @@ mod tests {
             }
             let tool_use_id = item["tool_use_id"].as_str().expect("tool_use_id");
             (
-                format!("cc:local:batch:{tool_use_id}"),
+                format!("cc:batch:{tool_use_id}"),
                 String::from("tool_result"),
                 part,
             )
         }
 
         #[tokio::test]
-        async fn each_item_persists_one_local_delivered_part_in_batch_order() {
+        async fn each_item_persists_one_delivered_part_in_batch_order() {
             let mut content_blocks = claude_fixture("PostToolBatch-parallel");
             content_blocks["tool_calls"][0]["tool_response"] =
                 json!([{"type": "text", "text": "alpha"}]);
@@ -1737,7 +1734,7 @@ mod tests {
                     expected_part(&batch, 1),
                 ]
             );
-            assert_eq!(result_part[0].0, format!("cc:local:result:{tool_use_id}"));
+            assert_eq!(result_part[0].0, format!("cc:result:{tool_use_id}"));
             assert_eq!(batch["tool_calls"][0]["tool_use_id"], tool_use_id);
         }
 
@@ -1772,6 +1769,187 @@ mod tests {
 
             assert!(hook(&mut fixture.db, &batch).await.is_err());
             assert_eq!(row_counts(&fixture.db).await, (0, 0));
+        }
+    }
+
+    mod remote_identity {
+        use super::*;
+        use crate::services::agent_trace_db::{
+            InsertMessageInsert, InsertPartInsert, MessageRole, PartType,
+        };
+        use crate::services::agent_trace_export::control_plane_contract::{
+            check_message_row, check_part_row,
+        };
+        use crate::services::agent_trace_export::AgentTraceExportReader;
+        use crate::services::hooks::claude_fixture::claude_fixture;
+
+        const READ_TOOL_USE: &str = "toolu_011ZgxmdfG2yfiMQKQKwGR5H";
+        const BATCH_TOOL_USE: &str = "toolu_011TK7AvyeaqWvAfNYu4sV96";
+
+        async fn seed_historical(db: &mut RepositoryAgentTraceDb, session_id: &str) {
+            for (message_id, part_type) in [
+                (
+                    format!("cc:local:result:{READ_TOOL_USE}"),
+                    PartType::ToolResult,
+                ),
+                (
+                    format!("cc:local:attempt:{READ_TOOL_USE}"),
+                    PartType::ToolCall,
+                ),
+                (
+                    format!("cc:local:batch:{BATCH_TOOL_USE}"),
+                    PartType::ToolResult,
+                ),
+                (
+                    String::from("cc:local:expansion:0198c0de-0000-7000-8000-000000000001"),
+                    PartType::PromptExpansion,
+                ),
+            ] {
+                db.insert_conversation_event(
+                    InsertMessageInsert {
+                        session_id: session_id.to_owned(),
+                        message_id: message_id.clone(),
+                        role: MessageRole::Assistant,
+                        generated_at_unix_ms: 1,
+                    },
+                    InsertPartInsert {
+                        part_type,
+                        text: String::from(r#"{"historical":"secret"}"#),
+                        session_id: session_id.to_owned(),
+                        message_id,
+                        generated_at_unix_ms: 1,
+                    },
+                )
+                .await
+                .expect("historical row");
+            }
+        }
+
+        async fn stored_message_ids(db: &RepositoryAgentTraceDb) -> Vec<String> {
+            rows(db, "SELECT message_id FROM parts ORDER BY id")
+                .await
+                .into_iter()
+                .map(|row| row[0].clone())
+                .collect()
+        }
+
+        fn expansion_uuid(message_id: &str) -> uuid::Uuid {
+            let id = message_id
+                .strip_prefix("cc:expansion:")
+                .expect("remote expansion ID");
+            let uuid = uuid::Uuid::parse_str(id).expect("UUID");
+            assert_eq!(uuid.get_version_num(), 7, "{message_id}");
+            uuid
+        }
+
+        #[tokio::test]
+        async fn new_captures_use_stable_remote_identities_and_replays_add_no_rows() {
+            let mut fixture = Fixture::new().await;
+            let stable = [
+                claude_fixture("PreToolUse-Read"),
+                claude_fixture("PostToolUse-Read"),
+                claude_fixture("PostToolBatch-parallel"),
+            ];
+            for event in &stable {
+                hook(&mut fixture.db, event).await.expect("first capture");
+            }
+            let first = stored_message_ids(&fixture.db).await;
+            assert_eq!(
+                first,
+                [
+                    format!("cc:attempt:{READ_TOOL_USE}"),
+                    format!("cc:result:{READ_TOOL_USE}"),
+                    format!("cc:batch:{READ_TOOL_USE}"),
+                    format!("cc:batch:{BATCH_TOOL_USE}"),
+                ]
+            );
+
+            for event in &stable {
+                hook(&mut fixture.db, event).await.expect("replay");
+            }
+            assert_eq!(stored_message_ids(&fixture.db).await, first);
+            assert_eq!(row_counts(&fixture.db).await, (4, 4));
+        }
+
+        #[tokio::test]
+        async fn every_expansion_gets_a_fresh_uuidv7_identity() {
+            let mut fixture = Fixture::new().await;
+            let expansion = claude_fixture("UserPromptExpansion-slash_command");
+
+            hook(&mut fixture.db, &expansion).await.expect("first");
+            hook(&mut fixture.db, &expansion).await.expect("second");
+
+            let ids = stored_message_ids(&fixture.db).await;
+            assert_eq!(ids.len(), 2);
+            assert_ne!(expansion_uuid(&ids[0]), expansion_uuid(&ids[1]));
+            assert_eq!(row_counts(&fixture.db).await, (2, 2));
+        }
+
+        #[tokio::test]
+        async fn exported_new_rows_pair_and_conform_while_historical_rows_stay_excluded() {
+            let mut fixture = Fixture::new().await;
+            let session_id = format!(
+                "cc_{}",
+                claude_fixture("PostToolUse-Read")["session_id"]
+                    .as_str()
+                    .expect("session_id")
+            );
+            seed_historical(&mut fixture.db, &session_id).await;
+            for name in [
+                "PreToolUse-Read",
+                "PostToolUse-Read",
+                "PostToolBatch-parallel",
+                "UserPromptExpansion-slash_command",
+            ] {
+                hook(&mut fixture.db, &claude_fixture(name))
+                    .await
+                    .expect(name);
+            }
+
+            let reader = AgentTraceExportReader::new(&fixture.db, &NoopLogger);
+            let messages = reader.read_messages_after(0, 100).await.expect("messages");
+            let parts = reader.read_parts_after(0, 100).await.expect("parts");
+
+            let exported: Vec<&str> = parts.iter().map(|row| row.message_id.as_str()).collect();
+            assert_eq!(
+                exported[..4],
+                [
+                    format!("cc:attempt:{READ_TOOL_USE}"),
+                    format!("cc:result:{READ_TOOL_USE}"),
+                    format!("cc:batch:{READ_TOOL_USE}"),
+                    format!("cc:batch:{BATCH_TOOL_USE}"),
+                ]
+            );
+            assert_eq!(exported.len(), 5);
+            expansion_uuid(exported[4]);
+            assert_eq!(
+                messages
+                    .iter()
+                    .map(|row| row.message_id.as_str())
+                    .collect::<Vec<_>>(),
+                exported
+            );
+            assert_eq!(row_counts(&fixture.db).await, (9, 9));
+
+            for part in &parts {
+                let part_row = serde_json::to_value(part).expect("part row");
+                assert_eq!(check_part_row(&part_row), [], "{}", part.message_id);
+                let paired: Vec<_> = messages
+                    .iter()
+                    .filter(|message| {
+                        message.session_id == part.session_id
+                            && message.message_id == part.message_id
+                    })
+                    .collect();
+                assert_eq!(paired.len(), 1, "{}", part.message_id);
+                let message_row = serde_json::to_value(paired[0]).expect("message row");
+                assert_eq!(
+                    check_message_row(&message_row, &part_row),
+                    [],
+                    "{}",
+                    part.message_id
+                );
+            }
         }
     }
 

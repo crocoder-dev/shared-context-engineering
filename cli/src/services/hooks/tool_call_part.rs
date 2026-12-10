@@ -157,7 +157,7 @@ pub(super) fn claude_tool_result_event(
         ToolCallPhase::Succeeded,
         tool_name,
         PartType::ToolResult,
-        "cc:local:result",
+        "cc:result",
         generated_at_unix_ms,
     )
 }
@@ -172,7 +172,7 @@ pub(super) fn claude_tool_attempt_event(
         ToolCallPhase::Requested,
         tool_name,
         PartType::ToolCall,
-        "cc:local:attempt",
+        "cc:attempt",
         generated_at_unix_ms,
     )
 }
@@ -218,7 +218,7 @@ pub(super) fn claude_tool_batch_events(
                 ToolCallPhase::Delivered,
                 tool_name,
                 PartType::ToolResult,
-                "cc:local:batch",
+                "cc:batch",
                 generated_at_unix_ms,
             )
         })
@@ -662,10 +662,6 @@ mod tests {
             }
         }
 
-        fn remote_message_id(message_id: &str) -> String {
-            message_id.replacen("cc:local:", "cc:", 1)
-        }
-
         fn assert_conforms(part_type: &str, message_id: &str, text: &str) {
             let violations = check_part(part_type, message_id, text);
             assert!(violations.is_empty(), "{message_id}: {violations:?}");
@@ -683,7 +679,7 @@ mod tests {
                     let remote = remote_tool_call_part_text(part.part_type, &part.text)
                         .unwrap_or_else(|| panic!("{name} should project"));
                     assert_eq!(remote, part.text, "{name}");
-                    assert_conforms(&part_type, &remote_message_id(&part.message_id), &remote);
+                    assert_conforms(&part_type, &part.message_id, &remote);
                     projected.push((name.clone(), part_type));
                 }
             }

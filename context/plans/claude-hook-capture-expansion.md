@@ -1208,7 +1208,7 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Context impact: localized to the export boundary. The nine new observation types now have a remote projection, but their stored rows still carry `local-` IDs and stay excluded until T22. Context that says the new variants are withheld by `to_remote()` needs updating, for example `context/sce/agent-trace-export-readers.md` and `context/sce/agent-trace-db.md`.
   - Context synchronization: synced
 
-- [ ] T22: `Write new Claude captures with remote identities` (status:todo)
+- [x] T22: `Write new Claude captures with remote identities` (status:done)
   - Task ID: T22
   - Scope: In —
     - Switch the writers to `cc:result:`, `cc:attempt:`, `cc:batch:`, `cc:expansion:<uuidv7>`, and `cc:subagent:<agent_id>:<uuidv7>`.
@@ -1220,7 +1220,37 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Dependencies: T18, T19, T20, T21
   - Done when: AC23 and AC24 pass, and the existing capture tests pass with the new identities.
   - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml remote_identity`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml replay`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml local_only_export`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_observation`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml conversation_trace`
-  - Context synchronization: pending
+  - Completed: 2026-12-10
+  - Files changed:
+    - `cli/src/services/agent_trace_db/mod.rs`
+    - `cli/src/services/hooks/claude_observation.rs`
+    - `cli/src/services/hooks/claude_observation/tests.rs`
+    - `cli/src/services/hooks/claude_transforms.rs`
+    - `cli/src/services/hooks/conversation_trace.rs`
+    - `cli/src/services/hooks/tool_call_part.rs`
+    - `scripts/claude-hook-capture-smoke.sh`
+    - `context/plans/claude-hook-capture-expansion.md`
+  - Result:
+    - Writers store remote identities: `cc:attempt:`, `cc:result:`, and `cc:batch:<tool_use_id>` (`tool_call_part.rs`), `cc:expansion:<uuidv7>` (`claude_transforms.rs`), and `cc:subagent:<agent_id>:<uuidv7>` built from `SUBAGENT_RESPONSE_MESSAGE_ID_PREFIX` (`claude_observation.rs`).
+    - `insert_agent_observation_with` writes a plain UUIDv7 `observation_id` for every variant. The `local-` writer branch is removed.
+    - `AgentObservationPayload::is_local_only()` is renamed to `is_extended_lifecycle_event()`, and `parse_local_only_payload` to `parse_extended_lifecycle_payload`. The predicate now only selects the lenient `agent_id` parsing for the nine new types.
+    - `LOCAL_MESSAGE_ID_PREFIX`, `LOCAL_OBSERVATION_ID_PREFIX`, and the SQL filters are unchanged and now match only historical rows. No migration, backfill, promotion, or cursor change.
+    - Tests:
+      - Hook tests that expected `cc:local:` or `local-` IDs for new captures now expect the remote IDs. Two observation tests now assert a plain UUIDv7 row that exports its stored payload, instead of asserting an empty export. The `remote_message_id` mapping helper in `tool_call_part.rs` tests is removed.
+      - New `conversation_trace::tests::remote_identity` (3 tests): exact attempt, result, and batch IDs from real 2.1.337 fixtures, with replay adding no rows; two identical expansions get distinct UUIDv7 IDs; with historical `cc:local:` rows seeded in the same session, only the new rows export, and each exported part pairs with exactly one exported message and passes `check_part_row` and `check_message_row`.
+      - New `claude_observation::tests::remote_identity` (2 tests): each of the nine new types, run twice next to a seeded `local-` row, stores 18 distinct plain UUIDv7 IDs that all export and pass `check_observation_row`, while the historical row stays excluded. Repeated and resumed `SubagentStop` completions get 3 distinct `cc:subagent:<agent_id>:<uuidv7>` IDs that pair and conform, while a seeded `cc:local:subagent:` row stays excluded.
+    - Smoke script: the attempt, result, batch, and subagent coverage checks use the remote prefixes. The export check still rejects any `cc:local:` or `local-` row.
+  - Verify results:
+    - `remote_identity`: 5 passed.
+    - `replay`: 15 passed.
+    - `local_only_export`: 12 passed, 1 ignored (smoke).
+    - `claude_observation`: 45 passed.
+    - `conversation_trace`: 26 passed.
+    - Also run: full suite 1071 passed, 1 ignored; `fmt --check` passed; `clippy --all-targets -- -D warnings` passed; `bash -n scripts/claude-hook-capture-smoke.sh` passed.
+    - AC23 inspection: outside tests, `cc:local:` and `local-` appear only in the two prefix constants. AC24 inspection: `git diff main -- cli/src` adds no migration file.
+    - The headless smoke script was not run in this task. T23 owns its run against 2.1.337.
+  - Context impact: cross-domain. New capture now has remote identities and uploads through `sce sync`. The `cc:local:` and `local-` prefixes mark only historical rows. Affected areas: `context/sce/agent-trace-hooks-command-routing.md`, `context/sce/agent-trace-db.md`, `context/sce/agent-trace-export-readers.md`, `context/cli/agent-trace-sync-command.md`, `context/cli/sync-command.md`, `context/glossary.md`, `context/context-map.md`, and the extension decision record listed under Context sync.
+  - Context synchronization: synced
 
 - [ ] T23: `Add outbound sync contract tests and smoke export checks` (status:todo)
   - Task ID: T23
