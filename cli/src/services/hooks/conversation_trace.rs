@@ -173,7 +173,18 @@ async fn persist_claude_conversation_event<L: crate::services::observability::tr
         Some(evidence) => resolve_claude_patch_enrichment(db, &evidence, logger).await,
         None => ClaudePatchEnrichment::default(),
     };
-    let events = transform_claude_event(request, enrichment, current_unix_time_ms()?)?
+    let events = transform_claude_event(request, enrichment, current_unix_time_ms()?)?;
+    if let Some(log) = logger {
+        if events.iter().any(ConversationEvent::capture_truncated) {
+            log.warn(
+                "sce.hooks.conversation_trace.capture_truncated",
+                "Replaced a tool payload above the local capture limit.",
+                &[],
+                session_id,
+            );
+        }
+    }
+    let events = events
         .into_iter()
         .map(ConversationEvent::into_inserts)
         .collect::<Vec<_>>();
@@ -1450,6 +1461,25 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Value>(&parts[1][3]).unwrap(),
             json!({"error": "rate_limit", "error_details": null, "message": "API Error: Rate limit reached"})
+        );
+    }
+
+    #[tokio::test]
+    async fn conversation_trace_logs_replaced_payloads_without_their_content() {
+        let mut fixture = Fixture::new().await;
+        let mut event = bash_failure(SESSION, "toolu_big");
+        event["error"] = "x"
+            .repeat(crate::services::hooks::tool_call_part::TOOL_CALL_LOCAL_CAPTURE_LIMIT_BYTES)
+            .into();
+
+        let log = hook(&mut fixture.db, &event).await.expect("persists");
+
+        assert_eq!(
+            log,
+            [
+                "warn capture_truncated",
+                "debug claude_event_persisted tool_failure"
+            ]
         );
     }
 

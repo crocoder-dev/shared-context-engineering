@@ -641,7 +641,7 @@ mod local_only_export {
         let stored = tool_part(
             &json!(large),
             &format!(
-                r#""status":"success","response":{}"#,
+                r#""status":"success","response":{},"agent_id":"secret""#,
                 json!({"blob": large})
             ),
         );
@@ -658,6 +658,7 @@ mod local_only_export {
         assert!(json!(response).to_string().len() <= 16 * 1024);
         assert_eq!(exported["truncated"], true);
         assert_eq!(exported["original_bytes"], 4);
+        assert_eq!(exported.get("agent_id"), None);
     }
 
     #[tokio::test]
@@ -671,7 +672,7 @@ mod local_only_export {
         }
         let unknown_field = tool_part(
             &json!(1),
-            r#""status":"success","response":1,"agent_id":"secret""#,
+            r#""status":"success","response":1,"future_field":"secret""#,
         );
         let unknown_status = tool_part(&json!(1), r#""status":"requested""#);
         insert_part(&db, "m2", "mcp_tool", &unknown_field).await;

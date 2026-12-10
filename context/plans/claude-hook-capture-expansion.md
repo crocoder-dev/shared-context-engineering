@@ -422,7 +422,7 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Context impact: localized. Claude `conversation-trace` stdout changed; captured rows and schema are unchanged.
   - Context synchronization: synced
 
-- [ ] T05: `Store complete tool payloads locally with an explicit resource limit` (status:todo)
+- [x] T05: `Store complete tool payloads locally with an explicit resource limit` (status:done)
   - Task ID: T05
   - Scope: In — In `tool_call_part.rs`:
     - Capture with `TOOL_CALL_LOCAL_CAPTURE_LIMIT_BYTES` (8 MiB). Keep the 16 KiB constant only for the T02 projection.
@@ -432,7 +432,26 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Dependencies: T02
   - Done when: AC4 passes, and the exported text of the same rows equals the 16 KiB-bounded remote form.
   - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml tool_call_part`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace_export`
-  - Context synchronization: pending
+  - Completed: 2026-12-10
+  - Files changed:
+    - `cli/src/services/hooks/tool_call_part.rs`
+    - `cli/src/services/hooks/claude_transforms.rs`
+    - `cli/src/services/hooks/conversation_trace.rs`
+    - `cli/src/services/agent_trace_export/mod.rs` (tests only)
+    - `context/plans/claude-hook-capture-expansion.md`
+  - Result:
+    - `mcp_tool` and `tool_failure` capture keeps each `input`, `response`, and `error` up to `TOOL_CALL_LOCAL_CAPTURE_LIMIT_BYTES` (8 MiB). A larger payload is replaced by a prefix, flagged, and keeps its original byte count.
+    - The part stores optional `agent_id`, `agent_type`, `duration_ms`, `effort_level` (from `effort.level`), `mcp_server`, and `prompt_id`.
+    - `remote_tool_call_part_text` bounds each payload to 16 KiB and drops those fields.
+    - A replaced payload logs the warning `sce.hooks.conversation_trace.capture_truncated` with the session ID and no payload content.
+  - Deviations:
+    - The `local_only_export` test that used `agent_id` as its unknown field now uses `future_field`, because `agent_id` is a known local-only field.
+  - Verify results:
+    - `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml tool_call_part`: passed (3 passed).
+    - `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace_export`: passed (8 passed).
+    - Full `test` (966 passed in the main binary), `clippy --all-targets -- -D warnings`, and `fmt --check`: passed.
+  - Context impact: localized. Local tool-call part content and size limit changed. Exported shape and schema are unchanged.
+  - Context synchronization: synced
 
 - [ ] T06: `Capture every successful Claude tool execution` (status:todo)
   - Task ID: T06

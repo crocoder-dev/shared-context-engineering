@@ -24,6 +24,7 @@ use super::tool_call_part::{claude_mcp_tool_event, claude_tool_failure_event};
 pub(crate) struct ConversationEvent {
     message: InsertMessageInsert,
     part: InsertPartInsert,
+    capture_truncated: bool,
 }
 
 impl ConversationEvent {
@@ -53,7 +54,18 @@ impl ConversationEvent {
                 message_id,
                 generated_at_unix_ms,
             },
+            capture_truncated: false,
         }
+    }
+
+    /// Marks that SCE replaced a payload above the local capture limit.
+    pub(super) fn with_truncated_capture(mut self) -> Self {
+        self.capture_truncated = true;
+        self
+    }
+
+    pub(super) fn capture_truncated(&self) -> bool {
+        self.capture_truncated
     }
 
     pub(crate) fn into_inserts(self) -> (InsertMessageInsert, InsertPartInsert) {
