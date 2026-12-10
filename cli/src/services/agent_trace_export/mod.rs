@@ -13,6 +13,9 @@ pub const AGENT_TRACE_EXPORT_BATCH_SIZE: usize = 100;
 
 const PAYLOAD_READ_PAGE_SIZE: usize = 8;
 
+#[cfg(test)]
+pub(crate) mod control_plane_contract;
+
 const EXPORT_ROW_WITHHELD_EVENT: &str = "sce.sync.export_row_withheld";
 
 pub const JS_MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;

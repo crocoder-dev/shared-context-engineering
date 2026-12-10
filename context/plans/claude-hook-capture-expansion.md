@@ -896,7 +896,7 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Context impact: localized. The change adds a manual validation script, a test-only entry point, and a validation record. No production behavior changed.
   - Context synchronization: synced
 
-- [ ] T17: `Vendor the Control Plane remote contract as SCE test fixtures` (status:todo)
+- [x] T17: `Vendor the Control Plane remote contract as SCE test fixtures` (status:done)
   - Task ID: T17
   - Scope: In —
     - Copy the Control Plane PR #224 fixtures (`agent_observations_extended.jsonl`, `agent_observations_new_types.jsonl`, `sce_conversation_parts.jsonl`, `sce_conversation_messages.jsonl`) from commit `56b057f` (identical to `b1501e95`) into `cli/src/services/agent_trace_export/fixtures/control_plane/`.
@@ -908,7 +908,42 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Dependencies: none
   - Done when: AC18 passes. The checker accepts every vendored fixture row and rejects planted violations.
   - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml control_plane_contract`; `nix flake check`
-  - Context synchronization: pending
+  - Completed: 2026-12-10
+  - Files changed:
+    - `cli/src/services/agent_trace_export/fixtures/control_plane/` (`agent_observations_extended.jsonl`, `agent_observations_new_types.jsonl`, `sce_conversation_parts.jsonl`, `sce_conversation_messages.jsonl`, `remote-contract.json`, `README.md`)
+    - `cli/src/services/agent_trace_export/control_plane_contract.rs`
+    - `cli/src/services/agent_trace_export/control_plane_contract/tests.rs`
+    - `cli/src/services/agent_trace_export/mod.rs` (`#[cfg(test)]` module declaration only)
+    - `flake.nix`
+    - `context/plans/claude-hook-capture-expansion.md`
+  - Result:
+    - The four Control Plane fixtures are copied byte for byte from commit `56b057f` with `git show`.
+    - `remote-contract.json` records, for every part shape, observation type, and nested value:
+      - the field allowlist
+      - value kinds
+      - requiredness
+      - data class
+      - bounds and the "New" marker
+    - It also records the outbound row keys and the identity templates.
+    - The crate-visible, test-only `control_plane_contract` module provides `check_part_row`, `check_message_row`, `check_part`, `check_observation_row`, `check_observation_payload`, and `check_observation_identity`. Each returns typed `Violation` values.
+    - 25 tests cover the following:
+      - Every vendored part, message, and observation row is accepted.
+      - The fixture metadata and content split agrees with the transcribed data classes.
+      - The fixtures exercise every structured part field and every new observation field.
+      - Planted violations are rejected: unlisted fields at the top level and nested, wrong kinds, status rules, and local-only or mismatched identities.
+      - Bounds are checked at exactly the bound and one byte over, with JSON escapes and multi-byte characters: the ID, Long, Nested, and Elements bounds, the 40,960 and 24,576 part text bounds, the subagent response bound, and the existing 512 UTF-16 code unit rule.
+  - Deviations and checker interpretations (recorded in the fixtures README):
+    - Permission mode membership is not enforced, per the plan assumption. Membership is left to the transformer.
+    - `Req*` fields are treated as required.
+    - The 65,536-byte payload bound fails only a payload that holds a new S field. Reason: the transformer never drops existing fields, so an oversized `claude_model_usage` payload is valid. The payload bound is measured on the stored form, where the transformer replaces each `json` field (`tool_input`) with its JSON text string. The `tool_input` field bound still uses the submitted value. Fixed 2026-12-10 after T17 completed; regression tests cover nested JSON, escaped `"` and `\`, multibyte characters, and payloads that fit before the conversion but exceed the bound after it.
+    - The checker accepts `content_omitted: true` as the contract allows. The T18 and T19 projection tests assert that SCE never sets it.
+    - The new files had to be `git add -N` (intent-to-add) so that `nix flake check` sees them.
+  - Verify results:
+    - `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml control_plane_contract`: 25 passed (re-run 2026-12-10 after the payload-bound fix).
+    - `nix flake check`: all checks passed.
+    - `fmt --check` and `clippy --all-targets -- -D warnings`: passed.
+  - Context impact: localized. The change adds test-only fixtures, a test-only checker, and a flake source entry. No production behavior changed.
+  - Context synchronization: synced
 
 - [ ] T18: `Project tool-call parts to the Control Plane remote shape` (status:todo)
   - Task ID: T18

@@ -1,0 +1,9 @@
+{"metadata_only":{"type":"claude_stop","stop_hook_active":false,"permission_mode":"default","effort_level":"medium","prompt_id":"p-1"},"content":{"background_tasks":[{"agent_type":"general-purpose","command":"pnpm test","description":"Reply ONE","id":"bg-1","name":"tests","server":"srv","status":"running","tool":"Bash","type":"subagent"}],"session_crons":[{"id":"cron-1","prompt":"check the build","recurring":false,"schedule":"*/5 * * * *"}]}}
+{"metadata_only":{"type":"claude_user_prompt_submit","permission_mode":"default","prompt_id":"p-1"},"content":{"session_title":"Fix the build"}}
+{"metadata_only":{"type":"claude_config_change","source":"local_settings","prompt_id":"p-1"},"content":{"file_path":"/home/fixture/project/.claude/settings.local.json"}}
+{"metadata_only":{"type":"claude_cwd_changed","prompt_id":"p-1"},"content":{"old_cwd":"/home/fixture/project","new_cwd":"/home/fixture/project/sub"}}
+{"metadata_only":{"type":"claude_pre_skill_shell_command","tool_name":"Bash","tool_use_id":"toolu_01:preamble-0","command_name":"shelly","command_source":"projectSettings","invoked_by":"claude","permission_mode":"default","effort_level":"medium","prompt_id":"p-1"},"content":{"tool_input":{"command":"echo SHELL_OK"}}}
+{"metadata_only":{"type":"claude_task_created","task_id":"1","teammate_name":"reviewer","team_name":"core","prompt_id":"p-1"},"content":{"task_subject":"demo task","task_description":"demo task"}}
+{"metadata_only":{"type":"claude_task_completed","task_id":"1","teammate_name":"reviewer","team_name":"core","prompt_id":"p-1"},"content":{"task_subject":"demo task","task_description":"demo task"}}
+{"metadata_only":{"type":"claude_notification","notification_type":"idle_prompt","prompt_id":"p-1"},"content":{"message":"Claude is waiting for your input","title":"Claude Code"}}
+{"metadata_only":{"type":"claude_setup","trigger":"init","prompt_id":"p-1"},"content":{}}

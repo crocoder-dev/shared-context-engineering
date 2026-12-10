@@ -63,6 +63,16 @@ The internal page size is separate from the batch size. Parts and observations a
 
 An SCE binary without this boundary can upload local-only records. SCE does not support a downgrade after expanded local capture is enabled.
 
+## Remote contract conformance checker (test-only)
+
+The Control Plane defines the remote payload contract for exported rows. SCE carries a vendored, test-only copy in `cli/src/services/agent_trace_export/fixtures/control_plane/`. The source is Control Plane PR #224, as amended by commit `56b057f`.
+
+- The four Control Plane fixture files are copied byte for byte. They are warehouse rows, so the tests convert them to the outbound row form.
+- `remote-contract.json` is a machine-readable transcription of the contract. For every part shape, observation type, and nested value, it records the field allowlist, value kinds, requiredness, data classes (`M`, `S`, `M+S`), bounds, and the "New" marker. It also holds the outbound row keys and the message and observation identity templates.
+- The README in that directory names the source documents and the update procedure. It also states how the checker interprets the contract where the contract text leaves a choice.
+
+The `#[cfg(test)]` module `agent_trace_export::control_plane_contract` checks one row against this file. It provides `check_part_row`, `check_message_row`, `check_part`, `check_observation_row`, `check_observation_payload`, and `check_observation_identity`, and each returns typed `Violation` values. Production code does not read the vendored contract. The production projections are typed Rust code. `flake.nix` includes the fixture directory in `workspaceSrc`, so the Nix test build can read it.
+
 ## What does not exist
 
 This reader introduces no local sync state and no outbound transport:
