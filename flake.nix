@@ -275,6 +275,7 @@
             (pkgs.lib.fileset.maybeMissing ./cli/src/services/hooks/claude_mutation_scope/fixtures)
             (pkgs.lib.fileset.maybeMissing ./cli/src/services/hooks/codex_mutation_scope/fixtures)
             (pkgs.lib.fileset.maybeMissing ./cli/src/services/hooks/fixtures)
+            (pkgs.lib.fileset.maybeMissing ./cli/src/services/agent_trace_export/fixtures)
             (pkgs.lib.fileset.maybeMissing ./cli/migrations)
             cliBuildInputFileset
             (pkgs.lib.fileset.maybeMissing ./cli/assets/hooks)

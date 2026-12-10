@@ -1,0 +1,326 @@
+{
+  "source": {
+    "repository": "crocoder-dev/control-plane",
+    "pull_request": 224,
+    "commit": "56b057f62a9af90e3eea6abf737703e940436c17",
+    "documents": [
+      "context/event-warehouse/sce-remote-payload-contract.md",
+      "context/event-warehouse/sce-remote-part-contract.md",
+      "context/event-warehouse/sce-remote-observation-contract.md",
+      "apps/event-dwh-transformer/src/agent-observation-added-fields.ts"
+    ]
+  },
+  "bounds": {
+    "id": 3074,
+    "long": 16384,
+    "nested": 16384,
+    "elements": 64,
+    "payload": 65536,
+    "existing_string_utf16_units": 512
+  },
+  "enums": {
+    "permission_mode": ["default", "plan", "acceptEdits", "auto", "dontAsk", "bypassPermissions"]
+  },
+  "row_keys": {
+    "messages": ["sourceRowId", "sessionId", "messageId", "role", "generatedAtUnixMs"],
+    "parts": ["sourceRowId", "sessionId", "messageId", "type", "text", "generatedAtUnixMs"],
+    "agent_observations": ["sourceRowId", "observationId", "sessionId", "agentId", "harness", "observedAtMs", "payload"]
+  },
+  "value_types": {
+    "mcp_server": {
+      "kind": "object",
+      "fields": {
+        "name": { "kind": "string", "bound": "id", "class": "M" },
+        "source": { "kind": "string", "bound": "id", "class": "M" }
+      }
+    },
+    "background_task": {
+      "kind": "object",
+      "fields": {
+        "id": { "kind": "string", "bound": "id", "class": "M" },
+        "type": { "kind": "string", "bound": "id", "class": "M" },
+        "status": { "kind": "string", "bound": "id", "class": "M" },
+        "agent_type": { "kind": "string", "bound": "id", "class": "M" },
+        "server": { "kind": "string", "bound": "id", "class": "M" },
+        "tool": { "kind": "string", "bound": "id", "class": "M" },
+        "name": { "kind": "string", "bound": "id", "class": "M" },
+        "description": { "kind": "string", "bound": "long", "class": "S" },
+        "command": { "kind": "string", "bound": "long", "class": "S" }
+      }
+    },
+    "cron": {
+      "kind": "object",
+      "fields": {
+        "id": { "kind": "string", "bound": "id", "class": "M" },
+        "schedule": { "kind": "string", "bound": "id", "class": "M" },
+        "recurring": { "kind": "boolean", "class": "M" },
+        "prompt": { "kind": "string", "bound": "long", "class": "S" }
+      }
+    },
+    "permission_rule": {
+      "kind": "object",
+      "fields": {
+        "toolName": { "kind": "string", "bound": "id", "class": "M" },
+        "ruleContent": { "kind": "string", "bound": "long", "class": "S" }
+      }
+    },
+    "permission_suggestion": {
+      "kind": "object",
+      "fields": {
+        "type": { "kind": "string", "bound": "id", "class": "M" },
+        "behavior": { "kind": "string", "bound": "id", "class": "M" },
+        "mode": { "kind": "string", "bound": "id", "class": "M" },
+        "destination": { "kind": "string", "bound": "id", "class": "M" },
+        "rules": { "kind": "array", "element": { "ref": "permission_rule" }, "class": "S" },
+        "directories": { "kind": "array", "element": { "kind": "string", "bound": "long" }, "class": "S" }
+      }
+    },
+    "usage_iteration": {
+      "kind": "object",
+      "fields": {
+        "input_tokens": { "kind": "integer", "class": "M" },
+        "output_tokens": { "kind": "integer", "class": "M" },
+        "cache_read_input_tokens": { "kind": "integer", "class": "M" },
+        "cache_creation_input_tokens": { "kind": "integer", "class": "M" },
+        "cache_creation_5m_input_tokens": { "kind": "integer", "class": "M" },
+        "cache_creation_1h_input_tokens": { "kind": "integer", "class": "M" }
+      }
+    }
+  },
+  "parts": {
+    "tool": {
+      "part_types": {
+        "tool_call": ["requested"],
+        "tool_result": ["success", "delivered"],
+        "mcp_tool": ["success", "error"],
+        "tool_failure": ["error"]
+      },
+      "text_max_bytes": 40960,
+      "fields": {
+        "tool_use_id": { "kind": "string", "bound": "id", "class": "M", "required": true },
+        "tool_name": { "kind": "string", "bound": "id", "class": "M", "required": true },
+        "status": { "kind": "enum", "values": ["requested", "success", "error", "delivered"], "class": "M", "required": true },
+        "input": { "kind": "json", "nullable": true, "bound": "long", "class": "S" },
+        "input_truncated": { "kind": "boolean", "class": "M", "required": true },
+        "input_original_bytes": { "kind": "integer", "class": "M", "required": true },
+        "response": { "kind": "json", "nullable": true, "bound": "long", "class": "S", "statuses": ["success", "delivered"] },
+        "error": { "kind": "string", "allow_empty": true, "bound": "long", "class": "S", "statuses": ["error"] },
+        "is_interrupt": { "kind": "boolean", "only_true": true, "class": "M", "statuses": ["error"] },
+        "truncated": { "kind": "boolean", "class": "M", "required": true },
+        "original_bytes": { "kind": "integer", "class": "M", "required": true },
+        "permission_mode": { "kind": "string", "bound": "id", "membership": "permission_mode", "class": "M", "statuses": ["requested"] },
+        "agent_id": { "kind": "string", "bound": "id", "class": "M" },
+        "agent_type": { "kind": "string", "bound": "id", "class": "M" },
+        "duration_ms": { "kind": "integer", "class": "M" },
+        "effort_level": { "kind": "string", "bound": "id", "class": "M" },
+        "mcp_server": { "ref": "mcp_server", "bound": "nested", "class": "M" },
+        "prompt_id": { "kind": "string", "bound": "id", "class": "M" },
+        "batch_index": { "kind": "integer", "class": "M", "statuses": ["delivered"] },
+        "content_omitted": { "kind": "boolean", "only_true": true, "class": "M" }
+      }
+    },
+    "prompt_expansion": {
+      "part_types": { "prompt_expansion": [] },
+      "text_max_bytes": 24576,
+      "fields": {
+        "expansion_type": { "kind": "string", "bound": "id", "class": "M" },
+        "command_name": { "kind": "string", "bound": "id", "class": "M", "required": true },
+        "command_args": { "kind": "string", "allow_empty": true, "bound": "long", "class": "S" },
+        "command_source": { "kind": "string", "bound": "id", "class": "M" },
+        "prompt": { "kind": "string", "bound": "long", "class": "S" },
+        "prompt_id": { "kind": "string", "bound": "id", "class": "M" },
+        "content_omitted": { "kind": "boolean", "only_true": true, "class": "M" }
+      }
+    },
+    "subagent_response": {
+      "part_type": "text",
+      "message_id_prefix": "cc:subagent:",
+      "class": "S",
+      "encoded_string_max_bytes": 16384
+    },
+    "unchanged_part_types": ["text", "reasoning", "patch", "question", "turn_failure"]
+  },
+  "observations": {
+    "subagent_types_require_agent_id": ["claude_subagent_start", "claude_subagent_stop"],
+    "existing_types": {
+      "claude_session_start": {
+        "source": { "kind": "enum", "values": ["startup", "resume", "clear", "compact"], "class": "M", "required": true },
+        "model_id": { "kind": "string", "bound": "id", "class": "M" },
+        "cwd": { "kind": "string", "bound": "long", "class": "S", "new": true },
+        "session_title": { "kind": "string", "bound": "long", "class": "S", "new": true },
+        "agent_type": { "kind": "string", "bound": "id", "class": "M", "new": true },
+        "permission_mode": { "kind": "string", "bound": "id", "membership": "permission_mode", "class": "M", "new": true },
+        "prompt_id": { "kind": "string", "bound": "id", "class": "M", "new": true },
+        "seconds_since_last_response": { "kind": "number", "class": "M", "new": true },
+        "context_tokens": { "kind": "integer", "class": "M", "new": true },
+        "prompt_cache_likely_expired": { "kind": "boolean", "class": "M", "new": true },
+        "estimated_cache_write_usd": { "kind": "number", "class": "M", "new": true },
+        "sce_version": { "kind": "string", "bound": "id", "class": "M", "new": true },
+        "claude_path_version": { "kind": "string", "bound": "id", "class": "M", "new": true }
+      },
+      "claude_model_switch": {
+        "from_model": { "kind": "string", "bound": "id", "class": "M", "required": true },
+        "to_model": { "kind": "string", "bound": "id", "class": "M", "required": true },
+        "source": { "kind": "string", "bound": "id", "class": "M", "required": true },
+        "requested_model": { "kind": "string", "bound": "id", "class": "M", "new": true },
+        "context_tokens": { "kind": "integer", "class": "M", "new": true },
+        "prompt_cache_warm": { "kind": "boolean", "class": "M", "new": true },
+        "cache_ttl": { "kind": "string", "bound": "id", "class": "M", "new": true },
+        "estimated_cache_write_usd": { "kind": "number", "class": "M", "new": true },
+        "pricing": { "kind": "string", "bound": "id", "class": "M", "new": true },
+        "prompt_id": { "kind": "string", "bound": "id", "class": "M", "new": true }
+      },
+      "claude_session_end": {
+        "reason": { "kind": "enum", "values": ["clear", "logout", "prompt_input_exit", "bypass_permissions_disabled", "other"], "class": "M", "required": true },
+        "prompt_id": { "kind": "string", "bound": "id", "class": "M", "new": true }
+      },
+      "claude_pre_compact": {
+        "trigger": { "kind": "enum", "values": ["manual", "auto"], "class": "M", "required": true },
+        "custom_instructions": { "kind": "string", "bound": "long", "class": "S", "new": true },
+        "prompt_id": { "kind": "string", "bound": "id", "class": "M", "new": true }
+      },
+      "claude_post_compact": {
+        "trigger": { "kind": "enum", "values": ["manual", "auto"], "class": "M", "required": true },
+        "compact_summary": { "kind": "string", "bound": "long", "class": "S", "new": true },
+        "prompt_id": { "kind": "string", "bound": "id", "class": "M", "new": true }
+      },
+      "claude_permission_request": {
+        "tool_name": { "kind": "string", "bound": "id", "class": "M", "required": true },
+        "permission_mode": { "kind": "string", "bound": "id", "membership": "permission_mode", "class": "M" },
+        "tool_input": { "kind": "json", "bound": "long", "class": "S", "new": true },
+        "permission_suggestions": { "kind": "array", "element": { "ref": "permission_suggestion" }, "bound": "nested", "class": "M+S", "new": true },
+        "mcp_server": { "ref": "mcp_server", "bound": "nested", "class": "M", "new": true },
+        "effort_level": { "kind": "string", "bound": "id", "class": "M", "new": true },
+        "prompt_id": { "kind": "string", "bound": "id", "class": "M", "new": true }
+      },
+      "claude_permission_denied": {
+        "tool_name": { "kind": "string", "bound": "id", "class": "M", "required": true },
+        "tool_use_id": { "kind": "string", "bound": "id", "class": "M", "required": true },
+        "reason": { "kind": "string", "bound": "long", "class": "S" },
+        "permission_mode": { "kind": "string", "bound": "id", "membership": "permission_mode", "class": "M" },
+        "tool_input": { "kind": "json", "bound": "long", "class": "S", "new": true },
+        "mcp_server": { "ref": "mcp_server", "bound": "nested", "class": "M", "new": true },
+        "effort_level": { "kind": "string", "bound": "id", "class": "M", "new": true },
+        "prompt_id": { "kind": "string", "bound": "id", "class": "M", "new": true }
+      },
+      "claude_subagent_start": {
+        "agent_type": { "kind": "string", "bound": "id", "class": "M" },
+        "prompt_id": { "kind": "string", "bound": "id", "class": "M", "new": true }
+      },
+      "claude_subagent_stop": {
+        "agent_type": { "kind": "string", "bound": "id", "class": "M" },
+        "agent_transcript_path": { "kind": "string", "bound": "long", "class": "S", "new": true },
+        "stop_hook_active": { "kind": "boolean", "class": "M", "new": true },
+        "effort_level": { "kind": "string", "bound": "id", "class": "M", "new": true },
+        "background_tasks": { "kind": "array", "element": { "ref": "background_task" }, "bound": "nested", "class": "M+S", "new": true },
+        "session_crons": { "kind": "array", "element": { "ref": "cron" }, "bound": "nested", "class": "M+S", "new": true },
+        "prompt_id": { "kind": "string", "bound": "id", "class": "M", "new": true }
+      },
+      "claude_model_usage": {
+        "message_id": { "kind": "string", "bound": "id", "class": "M", "required": true },
+        "request_id": { "kind": "string", "bound": "id", "class": "M" },
+        "model_id": { "kind": "string", "bound": "id", "class": "M" },
+        "stop_reason": { "kind": "enum", "values": ["end_turn", "max_tokens", "stop_sequence", "tool_use", "pause_turn", "refusal", "model_context_window_exceeded"], "class": "M" },
+        "input_tokens": { "kind": "integer", "class": "M" },
+        "output_tokens": { "kind": "integer", "class": "M" },
+        "cache_read_input_tokens": { "kind": "integer", "class": "M" },
+        "cache_creation_input_tokens": { "kind": "integer", "class": "M" },
+        "cache_creation_5m_input_tokens": { "kind": "integer", "class": "M" },
+        "cache_creation_1h_input_tokens": { "kind": "integer", "class": "M" },
+        "iterations": { "kind": "array", "element": { "ref": "usage_iteration" }, "class": "M" }
+      },
+      "claude_model_invocation_time": {
+        "message_id": { "kind": "string", "bound": "id", "class": "M", "required": true },
+        "invocation_at_ms": { "kind": "integer", "class": "M", "required": true }
+      }
+    },
+    "new_types": {
+      "claude_stop": {
+        "stop_hook_active": { "kind": "boolean", "class": "M" },
+        "background_tasks": { "kind": "array", "element": { "ref": "background_task" }, "bound": "nested", "class": "M+S" },
+        "session_crons": { "kind": "array", "element": { "ref": "cron" }, "bound": "nested", "class": "M+S" },
+        "permission_mode": { "kind": "string", "bound": "id", "membership": "permission_mode", "class": "M" },
+        "effort_level": { "kind": "string", "bound": "id", "class": "M" },
+        "prompt_id": { "kind": "string", "bound": "id", "class": "M" }
+      },
+      "claude_user_prompt_submit": {
+        "prompt_id": { "kind": "string", "bound": "id", "class": "M" },
+        "session_title": { "kind": "string", "bound": "long", "class": "S" },
+        "permission_mode": { "kind": "string", "bound": "id", "membership": "permission_mode", "class": "M" }
+      },
+      "claude_config_change": {
+        "source": { "kind": "string", "bound": "id", "class": "M", "required": true },
+        "file_path": { "kind": "string", "bound": "long", "class": "S" },
+        "prompt_id": { "kind": "string", "bound": "id", "class": "M" }
+      },
+      "claude_cwd_changed": {
+        "old_cwd": { "kind": "string", "bound": "long", "class": "S" },
+        "new_cwd": { "kind": "string", "bound": "long", "class": "S" },
+        "prompt_id": { "kind": "string", "bound": "id", "class": "M" }
+      },
+      "claude_pre_skill_shell_command": {
+        "tool_name": { "kind": "string", "bound": "id", "class": "M", "required": true },
+        "tool_use_id": { "kind": "string", "bound": "id", "class": "M", "required": true },
+        "tool_input": { "kind": "json", "bound": "long", "class": "S" },
+        "command_name": { "kind": "string", "bound": "id", "class": "M" },
+        "command_source": { "kind": "string", "bound": "id", "class": "M" },
+        "invoked_by": { "kind": "string", "bound": "id", "class": "M" },
+        "permission_mode": { "kind": "string", "bound": "id", "membership": "permission_mode", "class": "M" },
+        "effort_level": { "kind": "string", "bound": "id", "class": "M" },
+        "prompt_id": { "kind": "string", "bound": "id", "class": "M" }
+      },
+      "claude_task_created": {
+        "task_id": { "kind": "string", "bound": "id", "class": "M", "required": true },
+        "task_subject": { "kind": "string", "bound": "long", "class": "S" },
+        "task_description": { "kind": "string", "bound": "long", "class": "S" },
+        "teammate_name": { "kind": "string", "bound": "id", "class": "M" },
+        "team_name": { "kind": "string", "bound": "id", "class": "M" },
+        "prompt_id": { "kind": "string", "bound": "id", "class": "M" }
+      },
+      "claude_task_completed": {
+        "task_id": { "kind": "string", "bound": "id", "class": "M", "required": true },
+        "task_subject": { "kind": "string", "bound": "long", "class": "S" },
+        "task_description": { "kind": "string", "bound": "long", "class": "S" },
+        "teammate_name": { "kind": "string", "bound": "id", "class": "M" },
+        "team_name": { "kind": "string", "bound": "id", "class": "M" },
+        "prompt_id": { "kind": "string", "bound": "id", "class": "M" }
+      },
+      "claude_notification": {
+        "notification_type": { "kind": "string", "bound": "id", "class": "M", "required": true },
+        "message": { "kind": "string", "bound": "long", "class": "S" },
+        "title": { "kind": "string", "bound": "long", "class": "S" },
+        "prompt_id": { "kind": "string", "bound": "id", "class": "M" }
+      },
+      "claude_setup": {
+        "trigger": { "kind": "string", "bound": "id", "class": "M", "required": true },
+        "prompt_id": { "kind": "string", "bound": "id", "class": "M" }
+      }
+    }
+  },
+  "identities": {
+    "local_message_id_prefix": "cc:local:",
+    "local_observation_id_prefix": "local-",
+    "messages": [
+      { "part_type": "text", "message_id": "<uuidv7>", "roles": ["user", "assistant"] },
+      { "part_type": "text", "message_id": "cc:subagent:<agent_id>:<uuidv7>", "roles": ["assistant"] },
+      { "part_type": "reasoning", "message_id": "<uuidv7>", "roles": ["assistant"] },
+      { "part_type": "question", "message_id": "<uuidv7>", "roles": ["assistant"] },
+      { "part_type": "patch", "message_id": "cc:patch:<tool_use_id>", "roles": ["assistant"] },
+      { "part_type": "patch", "message_id": "<uuidv7>", "roles": ["assistant"] },
+      { "part_type": "mcp_tool", "message_id": "cc:mcp:<tool_use_id>", "roles": ["assistant"] },
+      { "part_type": "tool_failure", "message_id": "cc:tool:<tool_use_id>", "roles": ["assistant"] },
+      { "part_type": "turn_failure", "message_id": "<uuidv7>", "roles": ["assistant"] },
+      { "part_type": "tool_result", "status": "success", "message_id": "cc:result:<tool_use_id>", "roles": ["assistant"] },
+      { "part_type": "tool_call", "status": "requested", "message_id": "cc:attempt:<tool_use_id>", "roles": ["assistant"] },
+      { "part_type": "tool_result", "status": "delivered", "message_id": "cc:batch:<tool_use_id>", "roles": ["assistant"] },
+      { "part_type": "prompt_expansion", "message_id": "cc:expansion:<uuidv7>", "roles": ["user"] }
+    ],
+    "observations": {
+      "default": "<uuidv7>",
+      "by_type": {
+        "claude_model_usage": "claude-usage-<sha256>",
+        "claude_model_invocation_time": "claude-invocation-time-<sha256>"
+      }
+    }
+  }
+}
