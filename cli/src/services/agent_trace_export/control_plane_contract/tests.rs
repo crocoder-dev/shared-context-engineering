@@ -960,3 +960,38 @@ fn tool_input_field_bound_uses_the_submitted_value() {
         vec![over_bytes("payload.tool_input", LONG_BOUND + 1, LONG_BOUND)]
     );
 }
+
+#[test]
+fn observation_integers_follow_number_is_safe_integer() {
+    for text in ["42.0", "4.2e1", "-0.0", "9007199254740991.0"] {
+        let integral: Value = serde_json::from_str(text).expect("JSON number");
+        assert_eq!(
+            check_observation_payload(&json!({
+                "type": "claude_model_switch",
+                "from_model": "a",
+                "to_model": "b",
+                "source": "c",
+                "context_tokens": integral,
+            })),
+            vec![],
+            "{text}"
+        );
+    }
+    for text in ["42.5", "-1.0", "9007199254740992.0", "1e300"] {
+        let invalid: Value = serde_json::from_str(text).expect("JSON number");
+        assert_eq!(
+            check_observation_payload(&json!({
+                "type": "claude_model_switch",
+                "from_model": "a",
+                "to_model": "b",
+                "source": "c",
+                "context_tokens": invalid,
+            })),
+            vec![violation(
+                "payload.context_tokens",
+                ViolationKind::WrongKind(Kind::Integer)
+            )],
+            "{text}"
+        );
+    }
+}

@@ -1058,7 +1058,7 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Context impact: localized to the export boundary. The reader allowlist gains `prompt_expansion`. Exported prompt expansion text is projected and bounded, and `cc:subagent:` text is bounded. Identities are unchanged. `context/sce/agent-trace-export-readers.md` and the glossary should describe the projection, the bounds, and the allowlist.
   - Context synchronization: synced
 
-- [ ] T20: `Export approved new fields of existing observation variants` (status:todo)
+- [x] T20: `Export approved new fields of existing observation variants` (status:done)
   - Task ID: T20
   - Scope: In —
     - Change `AgentObservationPayload::to_remote()` so that it projects, not clears, the approved new fields of the nine existing lifecycle variants.
@@ -1069,7 +1069,88 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Dependencies: T17, T18
   - Done when: AC21 passes.
   - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml remote_observation`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml local_only_export`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_observation`
-  - Context synchronization: pending
+  - Completed: 2026-12-10
+  - Files changed:
+    - `cli/src/services/agent_trace_db/remote_observation.rs` (new)
+    - `cli/src/services/agent_trace_db/remote_observation/tests.rs` (new)
+    - `cli/src/services/agent_trace_db/mod.rs` (the clearing `to_remote()` is removed, and the module is declared)
+    - `cli/src/services/agent_trace_export/remote_bounds.rs`
+    - `cli/src/services/agent_trace_export/mod.rs` (test only)
+    - `cli/src/services/hooks/claude_observation/tests.rs`
+    - `context/plans/claude-hook-capture-expansion.md`
+  - Result:
+    - `AgentObservationPayload::to_remote()` moved to the new `agent_trace_db::remote_observation` module. It projects the approved new fields of the nine existing lifecycle variants and no longer clears them.
+      - Existing fields are copied unchanged, and no new bound applies to them.
+      - `claude_model_usage` and `claude_model_invocation_time` are returned unchanged.
+      - The nine new variants still return `None`, as before (T21).
+    - Each `*Local` struct has a `remote()` method that builds the struct field by field. A new field therefore cannot be added without a projection decision. The rules:
+      - A new string is omitted when it is empty or over its ID or Long bound. `permission_mode` gets the ID bound only.
+      - `context_tokens` is kept only as a non-negative safe integer. `seconds_since_last_response` and `estimated_cache_write_usd` are kept only as finite, non-negative numbers.
+      - `tool_input`: a value over the Long bound becomes a JSON-string prefix through `remote_bounds::capture_value`.
+    - New typed remote values: `RemoteMcpServer`, `RemoteBackgroundTask`, `RemoteCron`, `RemotePermissionSuggestion`, and `RemotePermissionRule` (camelCase `toolName` and `ruleContent`).
+      - Each keeps only its allowlisted fields. An element field of the wrong kind, empty, or over its bound is dropped.
+      - A nested value is omitted whole in these cases: it is not an array or object, an array has a non-object element or an invalid string element, it has more than 64 elements, or it exceeds 16,384 encoded bytes.
+      - An `mcp_server` that keeps no field is omitted, as in T18.
+    - Payload bound: the size is measured on the stored form, with `tool_input` counted as its JSON text string. While the size exceeds 65,536 bytes, SCE drops the new S field (the typed `NewContentField`) with the largest stored size, and breaks ties by name.
+    - `remote_bounds` gained `NESTED_BOUND_BYTES`, `NESTED_ELEMENTS_MAX`, and `OBSERVATION_PAYLOAD_MAX_BYTES`.
+    - Tests:
+      - 12 `agent_trace_db::remote_observation` tests:
+        - The vendored Control Plane payloads round-trip unchanged and conform.
+        - Payloads without new fields stay byte-identical, even when existing fields exceed the new bounds.
+        - The new types stay withheld.
+        - ID and Long string bounds: exactly at the bound and one byte over, with multi-byte and escaped characters; empty strings.
+        - Integer and number kinds: the safe-integer edge, negative values, and fractions.
+        - `tool_input` at the Long bound and one byte over, as an object and as a string.
+        - Nested allowlists, and nested values omitted whole.
+        - The payload bound: an exact fit and one byte over; the stored-form measurement; largest first with a name tie-break; existing and M fields never dropped.
+      - 1 `claude_observation` test, `remote_observation_real_fixtures_of_existing_variants_project_unchanged_and_conform`: every real 2.1.337 fixture of an existing variant projects unchanged and passes the T17 checker.
+  - Expectation updates:
+    - `observation_local_only_fields_are_never_exported` is replaced by `observation_new_fields_export_through_the_remote_projection`. The new test expects the projected new fields, with unlisted nested fields, an over-bound `prompt_id`, and a negative `context_tokens` removed, and runs the T17 checker on each payload.
+    - `agent_observation_real_payloads_store_local_fields_and_keep_remote_shape` is renamed `..._and_export_them_unchanged`, and the subagent-stop and denial test now expects the exported new fields and a truncated `tool_input`.
+    - The lifecycle tests that used `to_remote()` only to compare existing fields now use a test-only `existing_fields` helper. Their assertions are unchanged.
+  - Deviations and interpretations:
+    - A new Long string over its bound (for example `cwd`, `compact_summary`, or `agent_transcript_path`) is omitted, not truncated. The observation contract says the transformer drops an over-bound new optional field, and AC21 names only `tool_input` as truncated.
+    - The vendored `claude_permission_denied` fixture has no `reason`, which the SCE type requires. The test supplies one, per the contract's "Sensitive Rust-required fields" table.
+    - Inside a nested array, an invalid element field is dropped and the element is kept, possibly as `{}`. An invalid element invalidates the whole array.
+  - Verify results:
+    - `remote_observation`: 13 passed.
+    - `local_only_export`: 12 passed, 1 ignored (smoke).
+    - `agent_observation`: 25 passed.
+    - Also run:
+      - `control_plane_contract`: 25 passed.
+      - `services::sync`: 17 passed.
+      - Full suite: 1055 passed, 1 ignored.
+    - `fmt --check` passed. `clippy --all-targets -- -D warnings` passed. `nix flake check`: all checks passed.
+    - The new files are `git add -N` so that `nix flake check` sees them.
+  - Follow-up fixes (2026-12-10, after review):
+    - `project_new_fields()` now matches every `AgentObservationPayload` variant by name, with no wildcard arm. A new variant fails to compile until it has a projection decision. The behavior of every variant is unchanged.
+    - Integer validation now matches the Control Plane's `Number.isSafeInteger()`. The new `remote_bounds::non_negative_safe_integer` check is shared by the projection and the test-only contract checker:
+      - Accepted: non-negative integral JSON numbers up to 2^53 - 1, including `42.0`, `4.2e1`, and `-0.0`.
+      - Rejected: fractional, negative, and out-of-range values.
+      - The projection sends an accepted value as an integer (`42.0` becomes `42`). The float is converted only when it is integral and within 2^53 - 1, so the conversion loses nothing.
+    - The code comments added by T20 were removed, per the user's request.
+    - New tests:
+      - `non_negative_safe_integer_matches_number_is_safe_integer` in `remote_bounds`.
+      - `remote_observation_integral_floats_are_safe_integers_normalized_to_integers`.
+      - `observation_integers_follow_number_is_safe_integer` in `control_plane_contract`.
+    - Files changed:
+      - `cli/src/services/agent_trace_db/remote_observation.rs`
+      - `cli/src/services/agent_trace_db/remote_observation/tests.rs`
+      - `cli/src/services/agent_trace_export/remote_bounds.rs`
+      - `cli/src/services/agent_trace_export/control_plane_contract.rs`
+      - `cli/src/services/agent_trace_export/control_plane_contract/tests.rs`
+      - `cli/src/services/hooks/claude_observation/tests.rs` (one comment removed)
+      - `context/sce/agent-trace-export-readers.md`
+    - Verify results:
+      - `remote_observation`: 14 passed.
+      - `control_plane_contract`: 26 passed.
+      - `local_only_export`: 12 passed, 1 ignored.
+      - `agent_observation`: 25 passed.
+      - `non_negative_safe_integer`: 1 passed.
+      - Full suite: 1058 passed, 1 ignored.
+      - `fmt --check` passed. `clippy --all-targets -- -D warnings` passed.
+  - Context impact: localized to the export boundary. Exported payloads of the existing observation variants now carry the approved new fields, projected and bounded under the contract. Identities and the new variants are unchanged. `context/sce/agent-trace-export-readers.md`, `context/sce/agent-trace-db.md`, and the glossary describe `to_remote()` as clearing local fields, and need updating.
+  - Context synchronization: synced
 
 - [ ] T21: `Give the nine new observation types a remote form` (status:todo)
   - Task ID: T21

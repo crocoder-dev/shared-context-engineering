@@ -14,6 +14,8 @@ use crate::services::{
 
 pub mod lifecycle;
 
+mod remote_observation;
+
 pub mod repository;
 
 #[cfg(test)]
@@ -374,54 +376,6 @@ impl AgentObservationPayload {
                 | Self::ClaudeNotification { .. }
                 | Self::ClaudeSetup { .. }
         )
-    }
-
-    pub fn to_remote(&self) -> Option<Self> {
-        if self.is_local_only() {
-            return None;
-        }
-        let mut remote = self.clone();
-        match &mut remote {
-            Self::ClaudeSessionStart { local, .. } => *local = ClaudeSessionStartLocal::default(),
-            Self::ClaudeModelSwitch { local, .. } => *local = ClaudeModelSwitchLocal::default(),
-            Self::ClaudePreCompact {
-                custom_instructions,
-                prompt_id,
-                ..
-            } => {
-                *custom_instructions = None;
-                *prompt_id = None;
-            }
-            Self::ClaudePostCompact {
-                compact_summary,
-                prompt_id,
-                ..
-            } => {
-                *compact_summary = None;
-                *prompt_id = None;
-            }
-            Self::ClaudeSessionEnd { prompt_id, .. }
-            | Self::ClaudeSubagentStart { prompt_id, .. } => *prompt_id = None,
-            Self::ClaudePermissionRequest { local, .. } => {
-                *local = ClaudePermissionRequestLocal::default();
-            }
-            Self::ClaudePermissionDenied { local, .. } => {
-                *local = ClaudePermissionDeniedLocal::default();
-            }
-            Self::ClaudeSubagentStop { local, .. } => *local = ClaudeSubagentStopLocal::default(),
-            Self::ClaudeStop { .. }
-            | Self::ClaudeUserPromptSubmit { .. }
-            | Self::ClaudeConfigChange { .. }
-            | Self::ClaudeCwdChanged { .. }
-            | Self::ClaudePreSkillShellCommand { .. }
-            | Self::ClaudeTaskCreated { .. }
-            | Self::ClaudeTaskCompleted { .. }
-            | Self::ClaudeNotification { .. }
-            | Self::ClaudeSetup { .. }
-            | Self::ClaudeModelUsage(_)
-            | Self::ClaudeModelInvocationTime { .. } => {}
-        }
-        Some(remote)
     }
 }
 

@@ -1,7 +1,12 @@
-use serde_json::Value;
+use serde_json::{Number, Value};
+
+use super::JS_MAX_SAFE_INTEGER;
 
 pub(crate) const ID_BOUND_BYTES: usize = 3_074;
 pub(crate) const LONG_BOUND_BYTES: usize = 16 * 1024;
+pub(crate) const NESTED_BOUND_BYTES: usize = 16 * 1024;
+pub(crate) const NESTED_ELEMENTS_MAX: usize = 64;
+pub(crate) const OBSERVATION_PAYLOAD_MAX_BYTES: usize = 64 * 1024;
 pub(crate) const TOOL_PART_TEXT_MAX_BYTES: usize = 40 * 1024;
 pub(crate) const PROMPT_EXPANSION_TEXT_MAX_BYTES: usize = 24 * 1024;
 pub(crate) const EMPTY_JSON_STRING_BYTES: usize = 2;
@@ -50,6 +55,21 @@ pub(crate) fn is_remote_id(value: &str) -> bool {
     !value.is_empty() && json_string_bytes(value) <= ID_BOUND_BYTES
 }
 
+pub(crate) fn non_negative_safe_integer(number: &Number) -> Option<u64> {
+    let max = JS_MAX_SAFE_INTEGER.unsigned_abs();
+    if let Some(integer) = number.as_u64() {
+        return (integer <= max).then_some(integer);
+    }
+    if number.is_i64() {
+        return None;
+    }
+    let float = number.as_f64()?;
+    #[allow(clippy::cast_precision_loss)]
+    let in_range = float.fract() == 0.0 && (0.0..=max as f64).contains(&float);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    in_range.then_some(float as u64)
+}
+
 pub(crate) fn json_string_bytes(text: &str) -> usize {
     2 + text.chars().map(json_escaped_len).sum::<usize>()
 }
@@ -77,7 +97,9 @@ fn json_escaped_len(character: char) -> usize {
 mod tests {
     use serde_json::{json, Value};
 
-    use super::{capture_text, capture_value, json_string_bytes, LONG_BOUND_BYTES};
+    use super::{
+        capture_text, capture_value, json_string_bytes, non_negative_safe_integer, LONG_BOUND_BYTES,
+    };
 
     const BOUND: usize = LONG_BOUND_BYTES;
 
@@ -126,6 +148,38 @@ mod tests {
         ] {
             let encoded = Value::from(text.as_str()).to_string().len();
             assert_eq!(json_string_bytes(&text), encoded);
+        }
+    }
+
+    #[test]
+    fn non_negative_safe_integer_matches_number_is_safe_integer() {
+        let check = |text: &str| {
+            let number: serde_json::Number = serde_json::from_str(text).expect("JSON number");
+            non_negative_safe_integer(&number)
+        };
+
+        for (text, expected) in [
+            ("0", 0),
+            ("42", 42),
+            ("42.0", 42),
+            ("4.2e1", 42),
+            ("-0.0", 0),
+            ("9007199254740991", 9_007_199_254_740_991),
+            ("9007199254740991.0", 9_007_199_254_740_991),
+        ] {
+            assert_eq!(check(text), Some(expected), "{text}");
+        }
+        for text in [
+            "42.5",
+            "0.000001",
+            "-1",
+            "-1.0",
+            "9007199254740992",
+            "9007199254740992.0",
+            "18446744073709551615",
+            "1e300",
+        ] {
+            assert_eq!(check(text), None, "{text}");
         }
     }
 }
