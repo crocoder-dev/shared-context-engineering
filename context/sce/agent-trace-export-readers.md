@@ -50,11 +50,11 @@ Each stream has an owned `serde::Serialize` export-row DTO (`AgentTraceMessageEx
 
 ## Export boundary
 
-The readers fail closed. A current binary uploads only data that it can identify as exportable ([decision](../decisions/2026-12-10-fail-closed-local-only-export-boundary.md)). Tool part text follows the Control Plane part contract ([decision](../decisions/2026-12-10-export-tool-parts-under-control-plane-part-contract.md)).
+The readers fail closed. A current binary uploads only data that it can identify as exportable ([decision](../decisions/2026-12-10-fail-closed-local-only-export-boundary.md)). Tool part text follows the Control Plane part contract ([decision](../decisions/2026-12-10-export-tool-parts-under-control-plane-part-contract.md)). Prompt expansion and subagent response parts follow the same contract ([decision](../decisions/2026-12-10-export-prompt-expansion-and-subagent-response-parts-under-control-plane-part-contract.md)).
 
 - **Local-only identities.** `read_messages_after` and `read_parts_after` exclude `message_id` values with the `cc:local:` prefix. `read_agent_observations_after` excludes `observation_id` values with the `local-` prefix. The writer gives that prefix to the nine local-only observation variants: Claude `Stop`, `UserPromptSubmit`, `ConfigChange`, `CwdChanged`, `PreSkillShellCommand`, `TaskCreated`, `TaskCompleted`, `Notification`, and `Setup`. The constants are `LOCAL_MESSAGE_ID_PREFIX` and `LOCAL_OBSERVATION_ID_PREFIX` in `agent_trace_db`. Claude `tool_result` parts use `cc:local:result:`, `PostToolBatch` `tool_result` parts use `cc:local:batch:`, `tool_call` parts use `cc:local:attempt:`, `prompt_expansion` parts use `cc:local:expansion:`, and Claude subagent response `text` parts use `cc:local:subagent:`.
-- **Part-type allowlist.** `read_parts_after` reads only `text`, `reasoning`, `patch`, `question`, `mcp_tool`, `tool_failure`, `turn_failure`, `tool_call`, and `tool_result`. `prompt_expansion` is not on the list. Current `tool_call` and `tool_result` rows have `cc:local:` message IDs, so the identity filter still excludes them.
-- **Typed projection.** `tool_call`, `tool_result`, `mcp_tool`, and `tool_failure` text is re-serialized through `remote_tool_call_part_text(part_type, text)`. See [Remote tool part projection](#remote-tool-part-projection). Observation payloads are re-serialized through `AgentObservationPayload::to_remote()`, which clears [local-only observation fields](agent-trace-db.md#local-only-observation-fields) and returns `None` for a local-only variant. Other part types pass through unchanged.
+- **Part-type allowlist.** `read_parts_after` reads only `text`, `reasoning`, `patch`, `question`, `mcp_tool`, `tool_failure`, `turn_failure`, `tool_call`, `tool_result`, and `prompt_expansion`. Current `tool_call`, `tool_result`, `prompt_expansion`, and subagent response rows have `cc:local:` message IDs, so the identity filter still excludes them.
+- **Typed projection.** `tool_call`, `tool_result`, `mcp_tool`, and `tool_failure` text is re-serialized through `remote_tool_call_part_text(part_type, text)`. See [Remote tool part projection](#remote-tool-part-projection). `prompt_expansion` text and subagent response `text` parts are projected as described in [Remote prompt expansion and subagent response projection](#remote-prompt-expansion-and-subagent-response-projection). Observation payloads are re-serialized through `AgentObservationPayload::to_remote()`, which clears [local-only observation fields](agent-trace-db.md#local-only-observation-fields) and returns `None` for a local-only variant. Other part types pass through unchanged.
 - **Withheld rows.** A row is withheld when it does not deserialize, does not round-trip (for example, an unknown field), or has no remote form. The reader logs `sce.sync.export_row_withheld` with `source_row_id` only.
 
 ## Remote tool part projection
@@ -68,6 +68,19 @@ The readers fail closed. A current binary uploads only data that it can identify
 - **Flags.** A cut sets `input_truncated` or `truncated`. `input_original_bytes` and `original_bytes` keep their stored values. The projection never writes `content_omitted`.
 
 A stored row without metadata that fits the bounds exports byte-identical text.
+
+## Remote prompt expansion and subagent response projection
+
+`remote_prompt_expansion_part_text` in `hooks::claude_transforms` produces the `prompt_expansion` text of the Control Plane part contract. It uses the `remote_bounds` helpers and `PROMPT_EXPANSION_TEXT_MAX_BYTES` (24,576 bytes).
+
+- **Withheld rows.** An empty `command_name`, or one over the ID bound, withholds the row. A row that does not round-trip through `PromptExpansionPart` is also withheld. This includes a row with an unknown field or with `content_omitted`.
+- **Metadata.** `expansion_type`, `command_source`, and `prompt_id` are omitted when they are `null`, empty, or over the ID bound.
+- **Content.** `prompt` and `command_args` are each cut to the Long bound at a character boundary. No truncation flag is written, because the contract defines none for this shape. A `null` field and an empty `prompt` are omitted. An empty `command_args` is kept.
+- **Part bound.** When the whole text exceeds 24,576 bytes, the remaining content budget is split between `prompt` and `command_args`. A field smaller than half of the budget keeps its size, and the other field takes the rest. Otherwise each field gets half.
+
+The stored local shape keeps every key and stores an absent optional as `null`. Only the remote text omits them.
+
+A `text` part whose message ID starts with `SUBAGENT_RESPONSE_MESSAGE_ID_PREFIX` (`cc:subagent:`, in `agent_trace_db`) is cut to 16,384 bytes as a JSON-encoded string. Other `text` parts, and other part types under that prefix, export unchanged.
 
 For parts and observations, a batch is filled across internal reads: the reader projects each internal page before it reads the next, and continues until it has `limit` exportable rows or reaches the table end. A batch therefore holds fewer rows than `limit` only at the table end, and it is empty only when no exportable row remains, because sync stops on an empty batch. The cursor is the `source_row_id` of the last returned row.
 

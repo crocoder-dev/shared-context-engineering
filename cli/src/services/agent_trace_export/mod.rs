@@ -4,10 +4,12 @@ use serde_json::Value;
 
 use crate::services::agent_trace_db::{
     repository::RepositoryAgentTraceDb, AgentObservationPayload, MessageRole, PartType,
-    LOCAL_MESSAGE_ID_PREFIX, LOCAL_OBSERVATION_ID_PREFIX,
+    LOCAL_MESSAGE_ID_PREFIX, LOCAL_OBSERVATION_ID_PREFIX, SUBAGENT_RESPONSE_MESSAGE_ID_PREFIX,
 };
+use crate::services::hooks::claude_transforms::remote_prompt_expansion_part_text;
 use crate::services::hooks::tool_call_part::remote_tool_call_part_text;
 use crate::services::observability::traits::Logger;
+use remote_bounds::{capture_text, LONG_BOUND_BYTES};
 
 pub const AGENT_TRACE_EXPORT_BATCH_SIZE: usize = 100;
 
@@ -111,7 +113,7 @@ const SELECT_PARTS_AFTER_SQL: &str =
 FROM parts
 WHERE id > ?1
   AND substr(message_id, 1, length(?3)) <> ?3
-  AND type IN ('text', 'reasoning', 'patch', 'question', 'mcp_tool', 'tool_failure', 'turn_failure', 'tool_call', 'tool_result')
+  AND type IN ('text', 'reasoning', 'patch', 'question', 'mcp_tool', 'tool_failure', 'turn_failure', 'tool_call', 'tool_result', 'prompt_expansion')
 ORDER BY id ASC
 LIMIT ?2";
 
@@ -293,6 +295,18 @@ impl<'a, L: Logger> AgentTraceExportReader<'a, L> {
 }
 
 fn remote_part_row(mut row: AgentTracePartExportRow) -> Option<AgentTracePartExportRow> {
+    if row.part_type == PartType::PromptExpansion.to_string() {
+        row.text = remote_prompt_expansion_part_text(&row.text)?;
+        return Some(row);
+    }
+    if row.part_type == PartType::Text.to_string()
+        && row
+            .message_id
+            .starts_with(SUBAGENT_RESPONSE_MESSAGE_ID_PREFIX)
+    {
+        row.text = capture_text(&row.text, LONG_BOUND_BYTES).value;
+        return Some(row);
+    }
     let tool_part_type = [
         PartType::ToolCall,
         PartType::ToolResult,
@@ -771,6 +785,35 @@ mod local_only_export {
     }
 
     #[tokio::test]
+    async fn prompt_expansion_parts_export_projected_only_outside_the_local_namespace() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = open(&dir.path().join("agent-trace.db")).await;
+        let stored = r#"{"expansion_type":"skill","command_name":"sce-plan","command_args":null,"command_source":null,"prompt":"/sce-plan","prompt_id":null}"#;
+        insert_part(&db, "cc:local:expansion:a", "prompt_expansion", stored).await;
+        insert_part(&db, "cc:expansion:b", "prompt_expansion", stored).await;
+        insert_part(&db, "cc:expansion:c", "prompt_expansion", "secret").await;
+
+        let rows = AgentTraceExportReader::new(&db, &NoopLogger)
+            .read_parts_after(0, 100)
+            .await
+            .expect("parts");
+        let exported: Vec<(&str, Value)> = rows
+            .iter()
+            .map(|row| {
+                let text = serde_json::from_str(&row.text).expect("part JSON");
+                (row.message_id.as_str(), text)
+            })
+            .collect();
+        assert_eq!(
+            exported,
+            [(
+                "cc:expansion:b",
+                json!({"expansion_type": "skill", "command_name": "sce-plan", "prompt": "/sce-plan"})
+            )]
+        );
+    }
+
+    #[tokio::test]
     async fn every_existing_observation_variant_exports_byte_identical_payloads() {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = open(&dir.path().join("agent-trace.db")).await;
@@ -1143,5 +1186,137 @@ mod local_only_export {
         assert!(observations
             .iter()
             .all(|row| !row.observation_id.starts_with(LOCAL_OBSERVATION_ID_PREFIX)));
+    }
+}
+
+#[cfg(test)]
+mod remote_subagent_response {
+    use serde_json::Value;
+
+    use super::AgentTraceExportReader;
+    use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
+    use crate::services::agent_trace_db::transaction_tests::open;
+    use crate::services::agent_trace_export::control_plane_contract::check_part;
+    use crate::services::hooks::claude_fixture::claude_fixture;
+    use crate::services::observability::traits::NoopLogger;
+
+    const LONG: usize = 16_384;
+
+    async fn insert_part(
+        db: &RepositoryAgentTraceDb,
+        message_id: &str,
+        part_type: &str,
+        text: &str,
+    ) {
+        db.execute(
+            "INSERT INTO parts (type, text, message_id, session_id, generated_at_unix_ms)
+             VALUES (?1, ?2, ?3, 'cc_session', 1)",
+            (part_type, text, message_id),
+        )
+        .await
+        .expect("insert part");
+    }
+
+    async fn exported_parts(db: &RepositoryAgentTraceDb) -> Vec<(String, String)> {
+        AgentTraceExportReader::new(db, &NoopLogger)
+            .read_parts_after(0, 100)
+            .await
+            .expect("read parts")
+            .into_iter()
+            .map(|row| (row.message_id, row.text))
+            .collect()
+    }
+
+    fn encoded(text: &str) -> usize {
+        Value::from(text).to_string().len()
+    }
+
+    fn subagent_message_id(agent_id: &str, completion: usize) -> String {
+        format!("cc:subagent:{agent_id}:0198c0de-0000-7000-8000-{completion:012}")
+    }
+
+    #[tokio::test]
+    async fn real_fixture_subagent_responses_export_unchanged_and_conform() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = open(&dir.path().join("agent-trace.db")).await;
+        let mut expected = Vec::new();
+        for (completion, name) in [
+            "SubagentStop",
+            "SubagentStop-resumed-1",
+            "SubagentStop-resumed-2",
+            "SubagentStop-resumed-3",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let event = claude_fixture(name);
+            let agent_id = event["agent_id"].as_str().expect("agent_id");
+            let response = event["last_assistant_message"].as_str().expect("response");
+            let message_id = subagent_message_id(agent_id, completion);
+            insert_part(&db, &message_id, "text", response).await;
+            expected.push((message_id, response.to_owned()));
+        }
+
+        let exported = exported_parts(&db).await;
+        assert_eq!(exported, expected);
+        for (message_id, text) in &exported {
+            let violations = check_part("text", message_id, text);
+            assert!(violations.is_empty(), "{message_id}: {violations:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn subagent_responses_are_cut_to_the_bound_and_other_text_is_unchanged() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = open(&dir.path().join("agent-trace.db")).await;
+        let at_bound = format!("{}€", "a".repeat(LONG - encoded("€")));
+        assert_eq!(encoded(&at_bound), LONG);
+        let over_bound = format!("{at_bound}b");
+        let escaped_cut = format!("{}\"", "a".repeat(LONG - 3));
+        assert_eq!(encoded(&escaped_cut), LONG + 1);
+        let long_text = "\"".repeat(LONG);
+
+        let rows = [
+            (subagent_message_id("agent-1", 1), "text", at_bound.as_str()),
+            (
+                subagent_message_id("agent-1", 2),
+                "text",
+                over_bound.as_str(),
+            ),
+            (
+                subagent_message_id("agent-1", 3),
+                "text",
+                escaped_cut.as_str(),
+            ),
+            ("cc:local:subagent:agent-1:x".to_owned(), "text", "secret"),
+            ("prompt-message".to_owned(), "text", long_text.as_str()),
+            ("cc:subagentish".to_owned(), "text", long_text.as_str()),
+            (
+                subagent_message_id("agent-1", 4),
+                "reasoning",
+                long_text.as_str(),
+            ),
+        ];
+        for (message_id, part_type, text) in &rows {
+            insert_part(&db, message_id, part_type, text).await;
+        }
+
+        let exported = exported_parts(&db).await;
+        let texts: Vec<&str> = exported.iter().map(|(_, text)| text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                at_bound.as_str(),
+                at_bound.as_str(),
+                &escaped_cut[..LONG - 3],
+                long_text.as_str(),
+                long_text.as_str(),
+                long_text.as_str(),
+            ]
+        );
+        for (message_id, text) in &exported[..3] {
+            let violations = check_part("text", message_id, text);
+            assert!(violations.is_empty(), "{message_id}: {violations:?}");
+        }
     }
 }

@@ -4,8 +4,8 @@ use serde_json::{Map, Value};
 
 use crate::services::agent_trace_db::{MessageRole, PartType};
 use crate::services::agent_trace_export::remote_bounds::{
-    capture_text, capture_value, json_string_bytes, ID_BOUND_BYTES, LONG_BOUND_BYTES,
-    TOOL_PART_TEXT_MAX_BYTES,
+    capture_text, capture_value, is_remote_id, json_string_bytes, EMPTY_JSON_STRING_BYTES,
+    LONG_BOUND_BYTES, TOOL_PART_TEXT_MAX_BYTES,
 };
 use crate::services::agent_trace_export::JS_MAX_SAFE_INTEGER;
 
@@ -388,8 +388,6 @@ fn bounded_tool_part_text(mut part: ToolCallPart) -> Option<String> {
     }
 }
 
-const EMPTY_JSON_STRING_BYTES: usize = 2;
-
 impl ToolCallOutcome {
     fn is_allowed_for(&self, part_type: PartType) -> bool {
         matches!(
@@ -487,10 +485,6 @@ impl RemoteMcpServer {
         };
         (projected.name.is_some() || projected.source.is_some()).then_some(projected)
     }
-}
-
-fn is_remote_id(value: &str) -> bool {
-    !value.is_empty() && json_string_bytes(value) <= ID_BOUND_BYTES
 }
 
 fn is_safe_integer<T: TryInto<i64>>(value: T) -> bool {

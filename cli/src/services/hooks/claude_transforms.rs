@@ -1,11 +1,15 @@
 use std::path::PathBuf;
 
 use anyhow::{bail, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::services::agent_trace_db::{
     InsertMessageInsert, InsertPartInsert, MessageRole, PartType,
+};
+use crate::services::agent_trace_export::remote_bounds::{
+    capture_text, is_remote_id, json_string_bytes, EMPTY_JSON_STRING_BYTES, LONG_BOUND_BYTES,
+    PROMPT_EXPANSION_TEXT_MAX_BYTES,
 };
 use crate::services::patch::{ParsedPatch, PatchAttribution};
 use crate::services::structured_patch::{build_claude_post_tool_use_patch, PatchBuildResult};
@@ -184,14 +188,88 @@ fn turn_failure_event(
     ))
 }
 
-#[derive(Serialize)]
-struct PromptExpansionPart<'a> {
-    expansion_type: Option<&'a str>,
-    command_name: &'a str,
-    command_args: Option<&'a str>,
-    command_source: Option<&'a str>,
-    prompt: &'a str,
-    prompt_id: Option<&'a str>,
+#[derive(Serialize, Deserialize)]
+struct PromptExpansionPart {
+    expansion_type: Option<String>,
+    command_name: String,
+    command_args: Option<String>,
+    command_source: Option<String>,
+    prompt: Option<String>,
+    prompt_id: Option<String>,
+}
+
+pub(crate) fn remote_prompt_expansion_part_text(stored: &str) -> Option<String> {
+    let stored: Value = serde_json::from_str(stored).ok()?;
+    let part = PromptExpansionPart::deserialize(&stored).ok()?;
+    if serde_json::to_value(&part).ok()? != stored || !is_remote_id(&part.command_name) {
+        return None;
+    }
+
+    let remote_id = |value: Option<String>| value.filter(|value| is_remote_id(value));
+    let long =
+        |value: Option<String>| value.map(|value| capture_text(&value, LONG_BOUND_BYTES).value);
+    let mut part = PromptExpansionPart {
+        expansion_type: remote_id(part.expansion_type),
+        command_name: part.command_name,
+        command_args: long(part.command_args),
+        command_source: remote_id(part.command_source),
+        prompt: long(part.prompt),
+        prompt_id: remote_id(part.prompt_id),
+    };
+    loop {
+        let text = part.remote_text()?;
+        let Some(excess) = text
+            .len()
+            .checked_sub(PROMPT_EXPANSION_TEXT_MAX_BYTES)
+            .filter(|excess| *excess > 0)
+        else {
+            return Some(text);
+        };
+        let content_bytes = |content: &Option<String>| {
+            content.as_deref().map_or(0, |content| {
+                json_string_bytes(content) - EMPTY_JSON_STRING_BYTES
+            })
+        };
+        let prompt_bytes = content_bytes(&part.prompt);
+        let args_bytes = content_bytes(&part.command_args);
+        let budget = (prompt_bytes + args_bytes)
+            .checked_sub(excess)
+            .filter(|_| prompt_bytes + args_bytes > 0)?;
+        let (prompt_limit, args_limit) = share_budget(prompt_bytes, args_bytes, budget);
+        for (content, limit) in [
+            (&mut part.prompt, prompt_limit),
+            (&mut part.command_args, args_limit),
+        ] {
+            if let Some(content) = content {
+                *content = capture_text(content, limit + EMPTY_JSON_STRING_BYTES).value;
+            }
+        }
+    }
+}
+
+/// Splits `budget` so that a field smaller than half keeps its size and the
+/// other takes the rest; otherwise both get half.
+fn share_budget(first: usize, second: usize, budget: usize) -> (usize, usize) {
+    let half = budget / 2;
+    if first <= half {
+        (first, budget - first)
+    } else if second <= half {
+        (budget - second, second)
+    } else {
+        (half, budget - half)
+    }
+}
+
+impl PromptExpansionPart {
+    /// The contract rejects `null` for these optional strings and an empty
+    /// `prompt`, although the stored local shape keeps both.
+    fn remote_text(&self) -> Option<String> {
+        let Value::Object(mut object) = serde_json::to_value(self).ok()? else {
+            return None;
+        };
+        object.retain(|key, value| !value.is_null() && (key != "prompt" || value != ""));
+        serde_json::to_string(&object).ok()
+    }
 }
 
 fn prompt_expansion_event(
@@ -201,16 +279,19 @@ fn prompt_expansion_event(
     let required = |field| {
         required_non_empty_string_field(payload, field, conversation_trace_validation_error)
     };
-    let optional = |field| payload.get(field).and_then(Value::as_str);
+    let optional = |field| {
+        payload
+            .get(field)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
     let session_id = required("session_id")?;
-    let command_name = required("command_name")?;
-    let prompt = required("prompt")?;
     let text = serde_json::to_string(&PromptExpansionPart {
         expansion_type: optional("expansion_type"),
-        command_name: &command_name,
+        command_name: required("command_name")?,
         command_args: optional("command_args"),
         command_source: optional("command_source"),
-        prompt: &prompt,
+        prompt: Some(required("prompt")?),
         prompt_id: optional("prompt_id"),
     })?;
 
@@ -627,6 +708,222 @@ mod tests {
         ];
         for event in rejected {
             assert!(transform(&event).is_err(), "{event}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod remote_prompt_expansion {
+    use serde_json::{json, Map, Value};
+
+    use super::{remote_prompt_expansion_part_text, transform_claude_event, ClaudePatchEnrichment};
+    use crate::services::agent_trace_export::control_plane_contract::check_part;
+    use crate::services::hooks::claude_fixture::claude_fixture;
+
+    const ID: usize = 3_074;
+    const LONG: usize = 16_384;
+    const TEXT_MAX: usize = 24_576;
+    const MESSAGE_ID: &str = "cc:expansion:0198c0de-0000-7000-8000-000000000001";
+
+    fn stored(fields: &Value) -> String {
+        let mut part = json!({
+            "expansion_type": null, "command_name": "deploy", "command_args": null,
+            "command_source": null, "prompt": null, "prompt_id": null,
+        });
+        for (key, value) in fields.as_object().unwrap() {
+            part[key] = value.clone();
+        }
+        part.to_string()
+    }
+
+    fn project(fields: &Value) -> Option<Value> {
+        let text = remote_prompt_expansion_part_text(&stored(fields))?;
+        assert_conforms(&text);
+        Some(serde_json::from_str(&text).unwrap())
+    }
+
+    fn assert_conforms(text: &str) {
+        let violations = check_part("prompt_expansion", MESSAGE_ID, text);
+        assert!(violations.is_empty(), "{violations:?}");
+        assert!(text.len() <= TEXT_MAX);
+        let text: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(text.get("content_omitted"), None);
+    }
+
+    fn encoded(text: &str) -> usize {
+        Value::from(text).to_string().len()
+    }
+
+    /// A string whose JSON encoding takes exactly `bytes` bytes and ends in
+    /// `tail` (a multi-byte or escaped character).
+    fn sized(bytes: usize, tail: &str) -> String {
+        let text = format!("{}{tail}", "a".repeat(bytes - encoded(tail)));
+        assert_eq!(encoded(&text), bytes);
+        text
+    }
+
+    #[test]
+    fn real_fixture_expansions_project_their_fields_and_conform() {
+        for name in [
+            "UserPromptExpansion-skill",
+            "UserPromptExpansion-slash_command",
+        ] {
+            let event = claude_fixture(name);
+            let part = transform_claude_event(
+                event.as_object().unwrap(),
+                ClaudePatchEnrichment::default(),
+                1,
+            )
+            .unwrap()
+            .pop()
+            .unwrap()
+            .into_inserts()
+            .1;
+            let text = remote_prompt_expansion_part_text(&part.text)
+                .unwrap_or_else(|| panic!("{name} should project"));
+            assert_conforms(&text);
+
+            let expected: Map<String, Value> = [
+                "expansion_type",
+                "command_name",
+                "command_args",
+                "command_source",
+                "prompt",
+                "prompt_id",
+            ]
+            .into_iter()
+            .filter_map(|key| Some((key.to_owned(), event.get(key)?.clone())))
+            .collect();
+            assert_eq!(
+                serde_json::from_str::<Value>(&text).unwrap(),
+                Value::Object(expected),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn null_optional_fields_and_an_empty_prompt_are_omitted() {
+        assert_eq!(
+            project(&json!({"prompt": ""})).unwrap(),
+            json!({"command_name": "deploy"})
+        );
+        assert_eq!(
+            project(&json!({"command_args": "", "prompt": "p"})).unwrap(),
+            json!({"command_name": "deploy", "command_args": "", "prompt": "p"})
+        );
+    }
+
+    #[test]
+    fn prompt_and_command_args_are_cut_to_the_long_bound_at_character_boundaries() {
+        for tail in ["é", "€", "\"", "\u{01}"] {
+            for field in ["prompt", "command_args"] {
+                let at_bound = sized(LONG, tail);
+                let projected = project(&json!({ field: at_bound })).unwrap();
+                assert_eq!(projected[field], at_bound.as_str());
+
+                let over_bound = format!("{at_bound}b");
+                let projected = project(&json!({ field: over_bound })).unwrap();
+                assert_eq!(projected[field], at_bound.as_str());
+
+                let cut_inside = format!("{}{tail}", "a".repeat(LONG - encoded(tail) + 1));
+                let projected = project(&json!({ field: cut_inside })).unwrap();
+                let kept = projected[field].as_str().unwrap();
+                assert_eq!(kept, "a".repeat(LONG - encoded(tail) + 1));
+                assert!(encoded(kept) <= LONG);
+            }
+        }
+    }
+
+    #[test]
+    fn whole_text_is_shrunk_to_the_part_bound_from_the_largest_content_field() {
+        let base = stored(&json!({"command_args": "", "prompt": "x"}));
+        let base_len = remote_prompt_expansion_part_text(&base).unwrap().len();
+        let args_len = LONG - 2;
+        let prompt_len = TEXT_MAX - base_len + 1 - args_len;
+        assert!(prompt_len < args_len);
+
+        let fits = json!({"command_args": "a".repeat(args_len), "prompt": "p".repeat(prompt_len)});
+        let projected = remote_prompt_expansion_part_text(&stored(&fits)).unwrap();
+        let mut expected = fits.clone();
+        expected["command_name"] = "deploy".into();
+        assert_eq!(serde_json::from_str::<Value>(&projected).unwrap(), expected);
+
+        let one_over =
+            json!({"command_args": "a".repeat(args_len), "prompt": "p".repeat(prompt_len + 1)});
+        let projected = project(&one_over).unwrap();
+        assert_eq!(projected["prompt"], "p".repeat(prompt_len + 1).as_str());
+        assert_eq!(projected["command_args"], "a".repeat(args_len - 1).as_str());
+
+        let both_long = json!({
+            "command_args": "€".repeat(LONG), "prompt": "\"".repeat(LONG),
+            "expansion_type": "e".repeat(ID - 2), "command_source": "s".repeat(ID - 2),
+            "prompt_id": "i".repeat(ID - 2),
+        });
+        let projected = project(&both_long).unwrap();
+        for key in ["expansion_type", "command_source", "prompt_id"] {
+            assert_eq!(projected[key], both_long[key], "{key}");
+        }
+        let kept = ["command_args", "prompt"].map(|key| {
+            let kept = projected[key].as_str().unwrap();
+            assert!(both_long[key].as_str().unwrap().starts_with(kept), "{key}");
+            assert!(!kept.is_empty(), "{key}");
+            encoded(kept)
+        });
+        assert!(kept[0].abs_diff(kept[1]) <= 3, "{kept:?}");
+    }
+
+    #[test]
+    fn id_bounds_withhold_the_part_or_omit_the_optional_field() {
+        let at_bound = "n".repeat(ID - 2);
+        let over_bound = "n".repeat(ID - 1);
+        assert_eq!(
+            project(&json!({"command_name": at_bound})).unwrap()["command_name"],
+            at_bound.as_str()
+        );
+        for command_name in [over_bound.as_str(), ""] {
+            assert_eq!(
+                remote_prompt_expansion_part_text(&stored(
+                    &json!({ "command_name": command_name })
+                )),
+                None
+            );
+        }
+        for key in ["expansion_type", "command_source", "prompt_id"] {
+            assert_eq!(
+                project(&json!({ key: at_bound })).unwrap()[key],
+                at_bound.as_str()
+            );
+            for value in [over_bound.as_str(), ""] {
+                assert_eq!(
+                    project(&json!({ key: value })).unwrap().get(key),
+                    None,
+                    "{key}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unprojectable_rows_are_withheld() {
+        let mut unknown = serde_json::from_str::<Value>(&stored(&json!({}))).unwrap();
+        unknown["future_field"] = "secret".into();
+        let mut omitted = serde_json::from_str::<Value>(&stored(&json!({}))).unwrap();
+        omitted["content_omitted"] = true.into();
+        let mut missing = serde_json::from_str::<Value>(&stored(&json!({}))).unwrap();
+        missing.as_object_mut().unwrap().remove("prompt_id");
+        let mut wrong_kind = serde_json::from_str::<Value>(&stored(&json!({}))).unwrap();
+        wrong_kind["prompt"] = 1.into();
+
+        for text in [
+            "not json".to_owned(),
+            unknown.to_string(),
+            omitted.to_string(),
+            missing.to_string(),
+            wrong_kind.to_string(),
+            json!({"command_name": null}).to_string(),
+        ] {
+            assert_eq!(remote_prompt_expansion_part_text(&text), None, "{text}");
         }
     }
 }

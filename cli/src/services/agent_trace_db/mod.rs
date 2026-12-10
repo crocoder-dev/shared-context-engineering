@@ -24,6 +24,7 @@ pub(crate) mod transaction_tests;
 
 pub const LOCAL_MESSAGE_ID_PREFIX: &str = "cc:local:";
 pub const LOCAL_OBSERVATION_ID_PREFIX: &str = "local-";
+pub const SUBAGENT_RESPONSE_MESSAGE_ID_PREFIX: &str = "cc:subagent:";
 
 pub const PAYLOAD_TYPE_PATCH: &str = "patch";
 pub const PAYLOAD_TYPE_STRUCTURED: &str = "structured";
