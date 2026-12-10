@@ -665,7 +665,10 @@ pub(crate) fn parse_message_part_updated_item(
         }
         PartType::Text | PartType::Reasoning => raw_text,
         PartType::Question => validate_question_part_text(raw_text)?,
-        PartType::McpTool | PartType::ToolFailure | PartType::TurnFailure => {
+        PartType::McpTool
+        | PartType::ToolFailure
+        | PartType::TurnFailure
+        | PartType::ToolResult => {
             bail!(conversation_trace_validation_error(&format!(
                 "part_type '{part_type}' is only accepted from Claude hook events"
             )))
@@ -991,7 +994,7 @@ mod tests {
 
             let parts = rows(
                 &self.db,
-                "SELECT session_id, message_id, type, text FROM parts",
+                "SELECT session_id, message_id, type, text FROM parts WHERE type = 'patch'",
             )
             .await;
             assert_eq!(parts.len(), 1, "one patch part per Write");
@@ -1316,7 +1319,7 @@ mod tests {
     async fn claude_tool_event_replays_write_nothing() {
         let cases = [
             (
-                "patch",
+                "patch and tool result",
                 write_event(SESSION, TOOL_USE),
                 vec![write_event(SESSION, TOOL_USE)],
             ),
@@ -1346,6 +1349,7 @@ mod tests {
             let mut fixture = Fixture::new().await;
             hook(&mut fixture.db, &first).await.expect(case);
             let stored = rows(&fixture.db, "SELECT text FROM parts").await;
+            let counts = row_counts(&fixture.db).await;
 
             for replay in &replays {
                 let log = hook(&mut fixture.db, replay).await.expect(case);
@@ -1355,7 +1359,7 @@ mod tests {
                     "{case}: {log:?}"
                 );
             }
-            assert_eq!(row_counts(&fixture.db).await, (1, 1), "{case}");
+            assert_eq!(row_counts(&fixture.db).await, counts, "{case}");
             assert_eq!(
                 rows(&fixture.db, "SELECT text FROM parts").await,
                 stored,
@@ -1378,11 +1382,13 @@ mod tests {
             bash_failure(SESSION, "toolu_1"),
             bash_failure("other-session", "toolu_1"),
         ];
-        for (index, event) in events.iter().enumerate() {
+        let mut expected = 0;
+        for event in &events {
             hook(&mut fixture.db, event)
                 .await
                 .expect("distinct event persists");
-            assert_eq!(row_counts(&fixture.db).await, (index + 1, index + 1));
+            expected += if event["tool_name"] == "Write" { 2 } else { 1 };
+            assert_eq!(row_counts(&fixture.db).await, (expected, expected));
         }
     }
 
@@ -1413,14 +1419,33 @@ mod tests {
             assert!(hook(&mut fixture.db, event).await.is_err(), "{event}");
         }
 
-        let mut bash_success = bash_failure(SESSION, "toolu_bash_1");
-        bash_success["hook_event_name"] = "PostToolUse".into();
-        let log = hook(&mut fixture.db, &bash_success)
-            .await
-            .expect("successful non-captured tool is ignored");
-        assert_eq!(log, ["debug claude_event_ignored"]);
-
         assert_eq!(row_counts(&fixture.db).await, (0, 0));
+    }
+
+    #[tokio::test]
+    async fn claude_write_persists_patch_and_tool_result_once() {
+        let mut fixture = Fixture::new().await;
+        let event = write_event(SESSION, TOOL_USE);
+
+        for expected in ["claude_event_persisted", "claude_event_replayed"] {
+            let log = hook(&mut fixture.db, &event).await.expect(expected);
+            assert_eq!(log, [format!("debug {expected} patch")]);
+            assert_eq!(
+                rows(
+                    &fixture.db,
+                    "SELECT message_id, type FROM parts ORDER BY id"
+                )
+                .await,
+                [
+                    [format!("cc:patch:{TOOL_USE}"), String::from("patch")],
+                    [
+                        format!("cc:local:result:{TOOL_USE}"),
+                        String::from("tool_result")
+                    ],
+                ]
+            );
+            assert_eq!(row_counts(&fixture.db).await, (2, 2));
+        }
     }
 
     #[tokio::test]
@@ -1572,8 +1597,9 @@ mod tests {
         async fn persisted_replayed_and_ignored_outcomes_are_logged_not_printed() {
             let mut fixture = Fixture::new().await;
             let failure = bash_failure(SESSION, "toolu_bash_1");
-            let mut ignored = failure.clone();
-            ignored["hook_event_name"] = "PostToolUse".into();
+            let ignored = json!({
+                "hook_event_name": "PostToolUse", "session_id": SESSION, "tool_name": "Write",
+            });
 
             for (event, expected) in [
                 (&failure, "debug claude_event_persisted tool_failure"),

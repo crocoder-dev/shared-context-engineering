@@ -124,6 +124,23 @@ pub(super) fn claude_tool_failure_event(
     )
 }
 
+/// Builds the local-only `tool_result` event for a successful non-MCP Claude
+/// tool call, with message ID `cc:local:result:<tool_use_id>`.
+pub(super) fn claude_tool_result_event(
+    payload: &Map<String, Value>,
+    tool_name: &str,
+    generated_at_unix_ms: i64,
+) -> Result<ConversationEvent> {
+    tool_call_event(
+        payload,
+        true,
+        tool_name,
+        PartType::ToolResult,
+        "cc:local:result",
+        generated_at_unix_ms,
+    )
+}
+
 fn tool_call_event(
     payload: &Map<String, Value>,
     succeeded: bool,

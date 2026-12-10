@@ -52,12 +52,14 @@ Each stream has an owned `serde::Serialize` export-row DTO (`AgentTraceMessageEx
 
 The readers fail closed. A current binary uploads only data that it can identify as exportable ([decision](../decisions/2026-12-10-fail-closed-local-only-export-boundary.md)).
 
-- **Local-only identities.** `read_messages_after` and `read_parts_after` exclude `message_id` values with the `cc:local:` prefix. `read_agent_observations_after` excludes `observation_id` values with the `local-` prefix. The constants are `LOCAL_MESSAGE_ID_PREFIX` and `LOCAL_OBSERVATION_ID_PREFIX` in `agent_trace_db`. No writer uses either prefix yet.
-- **Part-type allowlist.** `read_parts_after` reads only `text`, `reasoning`, `patch`, `question`, `mcp_tool`, `tool_failure`, and `turn_failure`.
+- **Local-only identities.** `read_messages_after` and `read_parts_after` exclude `message_id` values with the `cc:local:` prefix. `read_agent_observations_after` excludes `observation_id` values with the `local-` prefix. The constants are `LOCAL_MESSAGE_ID_PREFIX` and `LOCAL_OBSERVATION_ID_PREFIX` in `agent_trace_db`. Claude `tool_result` parts use `cc:local:result:`. No writer uses the `local-` prefix yet.
+- **Part-type allowlist.** `read_parts_after` reads only `text`, `reasoning`, `patch`, `question`, `mcp_tool`, `tool_failure`, and `turn_failure`. `tool_result` is not on the list.
 - **Typed projection.** `mcp_tool` and `tool_failure` text is re-serialized through `remote_tool_call_part_text`, which bounds each payload to 16 KiB (`TOOL_CALL_CAPTURE_BUDGET_BYTES`) and drops the local-only fields `agent_id`, `agent_type`, `duration_ms`, `effort_level`, `mcp_server`, and `prompt_id`. Observation payloads are re-serialized through `AgentObservationPayload::to_remote()`, which returns `None` for a local-only variant. Other part types pass through unchanged.
 - **Withheld rows.** A row is withheld when it does not deserialize, does not round-trip (for example, an unknown field), or has no remote form. The reader logs `sce.sync.export_row_withheld` with `source_row_id` only.
 
-A page can hold fewer rows than `limit`. The reader reads further pages until it has an exportable row or reaches the table end. It returns an empty page only when no exportable row remains, because sync stops on an empty page.
+For parts and observations, a batch is filled across internal reads: the reader projects each internal page before it reads the next, and continues until it has `limit` exportable rows or reaches the table end. A batch therefore holds fewer rows than `limit` only at the table end, and it is empty only when no exportable row remains, because sync stops on an empty batch. The cursor is the `source_row_id` of the last returned row.
+
+The internal page size is separate from the batch size. Parts are read at most eight rows at a time (`PARTS_READ_PAGE_SIZE`), because one stored tool part can hold two payloads of the 8 MiB local capture limit. Observations use `limit` as the page size.
 
 An SCE binary without this boundary can upload local-only records. SCE does not support a downgrade after expanded local capture is enabled.
 

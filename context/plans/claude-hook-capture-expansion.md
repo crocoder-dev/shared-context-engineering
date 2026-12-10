@@ -124,6 +124,10 @@ performs final validation.
   - Exported payloads contain no local-only field.
   - A sync run over local-only rows, withheld rows, ID gaps, and trailing local-only rows uploads only exportable rows. Server cursors end at the last exported row.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml local_only_export`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::sync`
+- [ ] AC17: Export memory does not grow with the remote batch size times the local capture limit:
+  - Parts are read at most eight rows at a time, and each page is projected before the next is read.
+  - The remote batch stays at 100 rows, with unchanged ordering, cursor semantics, local-only filtering, and fail-closed projection. A batch is short only at the table end.
+  - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace_export`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml local_only_export`
 - [ ] AC7: One `PostToolBatch` persists one `tool_result` part per `tool_calls` item, in one transaction.
   - Each part has ID `cc:local:batch:<tool_use_id>`, status `delivered`, and `batch_index` in input order.
   - Each part holds the model-visible `tool_response`.
@@ -453,7 +457,7 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Context impact: localized. Local tool-call part content and size limit changed. Exported shape and schema are unchanged.
   - Context synchronization: synced
 
-- [ ] T06: `Capture every successful Claude tool execution` (status:todo)
+- [x] T06: `Capture every successful Claude tool execution` (status:done)
   - Task ID: T06
   - Scope: In —
     - Add `PartType::ToolResult` and `claude_tool_result_event` through the shared `tool_call_event`, with namespace `cc:local:result`.
@@ -465,7 +469,54 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Dependencies: T03, T04, T05
   - Done when: AC1 and AC2 pass. The patch attribution, `diff-trace`, and mutation-scope tests pass unchanged.
   - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_transforms`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml diff_trace`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_mutation_scope`
-  - Context synchronization: pending
+  - Completed: 2026-12-10
+  - Files changed:
+    - `cli/src/services/agent_trace_db/mod.rs`
+    - `cli/src/services/hooks/claude_transforms.rs`
+    - `cli/src/services/hooks/conversation_trace.rs`
+    - `cli/src/services/hooks/tool_call_part.rs`
+    - `context/plans/claude-hook-capture-expansion.md`
+  - Result:
+    - A successful non-MCP `PostToolUse` of any tool name persists a `tool_result` part with message ID `cc:local:result:<tool_use_id>`.
+    - `Write` and `Edit` persist the unchanged patch part and the result part in one transaction.
+    - The normalized OpenCode and Pi path rejects `tool_result`.
+  - Deviations:
+    - A `Write` or `Edit` without `tool_use_id` still persists its patch, with no result part. Any other successful tool without `tool_name` or `tool_use_id` is a fail-open validation error.
+    - Existing tests that asserted one row per `Write`, or an ignored successful Bash call, were updated.
+  - Verify results:
+    - `... test ... claude_transforms`: passed (6 passed).
+    - `... test ... diff_trace`: passed (6 passed).
+    - `... test ... claude_mutation_scope`: passed (49 passed).
+    - `... test ... conversation_trace` (AC2): passed (16 passed).
+    - Full `test` (969 passed in the main binary), `clippy --all-targets -- -D warnings`, and `fmt --check`: passed.
+  - Context impact: localized. Claude successful tool executions are now captured locally. Exported data and schema are unchanged.
+  - Context synchronization: synced
+
+- [x] T15: `Bound export memory with a separate internal parts page size` (status:done)
+  - Task ID: T15
+  - Origin: User request during T06 (2026-12-10).
+  - Scope: In — In `agent_trace_export/mod.rs`, read parts at most eight rows at a time, project each page before reading the next, and accumulate until the batch limit or the table end, through `read_projected_after`. Add tests, measure memory with a large-payload workload, and update the plan and context. Out — new dependencies, streaming abstractions, migrations, and changes to the sync loop or Control Plane.
+  - Dependencies: T02, T05
+  - Done when: AC17 passes, and a large-payload measurement shows lower peak memory.
+  - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace_export`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml local_only_export`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::sync`
+  - Completed: 2026-12-10
+  - Files changed:
+    - `cli/src/services/agent_trace_export/mod.rs`
+    - `context/sce/agent-trace-export-readers.md`
+    - `context/plans/claude-hook-capture-expansion.md`
+  - Result:
+    - `PARTS_READ_PAGE_SIZE` (8) is separate from `AGENT_TRACE_EXPORT_BATCH_SIZE` (100). `read_projected_after` fills a batch across pages and never requests more rows than the batch still needs.
+    - Memory measurement (temporary debug-build test, not committed): one `read_parts_after(0, 100)` over 100 `mcp_tool` parts, each with an 8 MiB input and an 8 MiB response. Process peak RSS (`VmHWM`) was 1881 MiB before and 348 MiB after, from a 79 MiB start, with 100 rows and 3,294,700 exported text bytes in both runs.
+  - Deviations:
+    - Observations share the helper, so their batches also fill past withheld rows. Their page size stays equal to the limit.
+    - Part types that are exported unbounded (`text`, `reasoning`, `patch`, `question`, `turn_failure`) still accumulate up to the batch size, as before.
+  - Verify results:
+    - `... test ... agent_trace_export`: passed (11 passed).
+    - `... test ... local_only_export`: passed (9 passed).
+    - `... test ... services::sync`: passed (17 passed).
+    - Full `test` (972 passed in the main binary), `clippy --all-targets -- -D warnings`, and `fmt --check`: passed.
+  - Context impact: localized. Export reader memory use and batch filling changed. Exported content, batch size, cursors, and schema are unchanged.
+  - Context synchronization: synced
 
 - [ ] T07: `Capture attempted Claude tool calls from PreToolUse` (status:todo)
   - Task ID: T07
