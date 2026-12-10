@@ -112,9 +112,13 @@ async fn conversation_event_failure_before_part_rolls_back_message() {
     let dir = tempfile::tempdir().unwrap();
     let mut db = open(&dir.path().join("agent-trace.db")).await;
 
-    super::insert_conversation_event_with(&mut db, message("failed"), part("failed"), true)
-        .await
-        .unwrap_err();
+    super::insert_conversation_events_with(
+        &mut db,
+        vec![(message("failed"), part("failed"))],
+        Some(0),
+    )
+    .await
+    .unwrap_err();
 
     assert_eq!(pair_counts(&db, "failed").await, (0, 0));
     assert!(db
@@ -136,4 +140,46 @@ async fn conversation_event_rejects_part_of_another_message() {
     assert!(error.to_string().contains("does not belong"), "{error}");
     assert_eq!(pair_counts(&db, "owner").await, (0, 0));
     assert_eq!(pair_counts(&db, "other").await, (0, 0));
+}
+
+fn events(ids: &[&str]) -> Vec<(InsertMessageInsert, InsertPartInsert)> {
+    ids.iter().map(|id| (message(id), part(id))).collect()
+}
+
+#[tokio::test]
+async fn conversation_event_list_mid_list_failure_rolls_back_every_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = open(&dir.path().join("agent-trace.db")).await;
+
+    super::insert_conversation_events_with(&mut db, events(&["a", "b", "c"]), Some(1))
+        .await
+        .unwrap_err();
+
+    for id in ["a", "b", "c"] {
+        assert_eq!(pair_counts(&db, id).await, (0, 0), "{id}");
+    }
+}
+
+#[tokio::test]
+async fn conversation_event_list_inserts_only_absent_events_and_replay_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = open(&dir.path().join("agent-trace.db")).await;
+    db.insert_conversation_event(message("b"), part("b"))
+        .await
+        .unwrap();
+
+    let first = db
+        .insert_conversation_events(events(&["a", "b", "c"]))
+        .await
+        .unwrap();
+    let replay = db
+        .insert_conversation_events(events(&["a", "b", "c"]))
+        .await
+        .unwrap();
+
+    assert_eq!(first, [true, false, true]);
+    assert_eq!(replay, [false, false, false]);
+    for id in ["a", "b", "c"] {
+        assert_eq!(pair_counts(&db, id).await, (1, 1), "{id}");
+    }
 }

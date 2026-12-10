@@ -365,7 +365,7 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Context impact: cross-domain. Sync export behavior, the export reader contract, and the local-only ID namespaces changed. The database schema is unchanged.
   - Context synchronization: synced
 
-- [ ] T03: `Persist ordered Claude conversation events in one transaction` (status:todo)
+- [x] T03: `Persist ordered Claude conversation events in one transaction` (status:done)
   - Task ID: T03
   - Scope: In —
     - Extend `TursoDb::execute_transactional_insert_pair_if_absent` to an ordered list of pairs. Each pair is checked for existence and inserted only when absent, in one `BEGIN IMMEDIATE` transaction with the existing retry policy.
@@ -375,7 +375,28 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Dependencies: none
   - Done when: Existing Claude and Codex tests pass unchanged. A mid-list failure rolls back every row. A replayed list writes nothing.
   - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml transaction_tests`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml conversation_trace`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml codex`
-  - Context synchronization: pending
+  - Completed: 2026-12-10
+  - Files changed:
+    - `cli/src/services/db/mod.rs`
+    - `cli/src/services/agent_trace_db/mod.rs`
+    - `cli/src/services/agent_trace_db/repository.rs`
+    - `cli/src/services/agent_trace_db/transaction_tests.rs`
+    - `cli/src/services/hooks/claude_transforms.rs`
+    - `cli/src/services/hooks/conversation_trace.rs`
+    - `context/plans/claude-hook-capture-expansion.md`
+  - Result:
+    - `execute_transactional_insert_pairs_if_absent` replaces the single-pair helper. It applies an ordered list of `InsertPairIfAbsent` in one `BEGIN IMMEDIATE` transaction with the existing retry policy, and returns one inserted flag per pair.
+    - `RepositoryAgentTraceDb::insert_conversation_events` was added, and `insert_conversation_event` wraps it. Every pair is checked for message/part agreement before any write.
+    - `transform_claude_event` returns `Result<Vec<ConversationEvent>>`. An empty list means nothing is written.
+  - Deviations:
+    - The `claude_transforms` test helper and the injected-failure call in `transaction_tests` were adapted to the new signatures. Their assertions are unchanged.
+  - Verify results:
+    - `... test ... transaction_tests`: passed (7 passed).
+    - `... test ... conversation_trace`: passed (11 passed).
+    - `... test ... codex`: passed (41 passed).
+    - Full `test`, `clippy --all-targets -- -D warnings`, and `fmt --check`: passed.
+  - Context impact: localized. Internal persistence and transform signatures changed, with no change to captured events, behavior, or schema.
+  - Context synchronization: synced
 
 - [ ] T04: `Make Claude conversation-trace capture silent on stdout` (status:todo)
   - Task ID: T04

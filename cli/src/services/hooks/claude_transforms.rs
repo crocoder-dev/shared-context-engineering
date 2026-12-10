@@ -61,15 +61,16 @@ impl ConversationEvent {
     }
 }
 
-/// Transforms one raw Claude hook event into at most one conversation event.
+/// Transforms one raw Claude hook event into its conversation events, in
+/// persistence order.
 ///
-/// `Ok(None)` means the event is supported but produces no conversation
+/// An empty list means the event is supported but produces no conversation
 /// records (a successful non-captured tool, or a skipped patch).
 pub(crate) fn transform_claude_event(
     payload: &Map<String, Value>,
     enrichment: ClaudePatchEnrichment,
     generated_at_unix_ms: i64,
-) -> Result<Option<ConversationEvent>> {
+) -> Result<Vec<ConversationEvent>> {
     let event_name = required_non_empty_string_field(
         payload,
         "hook_event_name",
@@ -77,7 +78,7 @@ pub(crate) fn transform_claude_event(
     )?;
     let tool_name = non_empty_string(payload.get("tool_name"));
 
-    match (event_name.as_str(), tool_name) {
+    let event = match (event_name.as_str(), tool_name) {
         ("UserPromptSubmit", _) => {
             text_event(payload, "prompt", MessageRole::User, generated_at_unix_ms).map(Some)
         }
@@ -106,7 +107,9 @@ pub(crate) fn transform_claude_event(
         _ => bail!(conversation_trace_validation_error(&format!(
             "unsupported Claude hook event '{event_name}': supported events are 'UserPromptSubmit', 'Stop', 'StopFailure', 'PostToolUse' and 'PostToolUseFailure'"
         ))),
-    }
+    }?;
+
+    Ok(event.into_iter().collect())
 }
 
 #[derive(Serialize)]
@@ -273,11 +276,13 @@ mod tests {
     const NOW: i64 = 1_700_000_000_000;
 
     fn transform(event: &Value) -> anyhow::Result<Option<super::ConversationEvent>> {
-        transform_claude_event(
+        let mut events = transform_claude_event(
             event.as_object().expect("event object"),
             ClaudePatchEnrichment::default(),
             NOW,
-        )
+        )?;
+        assert!(events.len() <= 1, "{event}");
+        Ok(events.pop())
     }
 
     fn write_event(edit: impl FnOnce(&mut Map<String, Value>)) -> Value {

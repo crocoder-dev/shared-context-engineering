@@ -223,32 +223,34 @@ async fn apply_migration(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn execute_insert_pair_if_absent_body(
     tx: &turso::transaction::Transaction<'_>,
     db_name: &str,
-    exists_sql: &str,
-    exists_params: turso::params::Params,
-    first_sql: &str,
-    first_params: turso::params::Params,
-    second_sql: &str,
-    second_params: turso::params::Params,
+    pair: &InsertPairIfAbsent<'_>,
     fail_before_second: bool,
 ) -> std::result::Result<bool, WriteAttemptFailure> {
-    let mut rows = tx.query(exists_sql, exists_params).await.map_err(|e| {
-        classify_turso_error(
-            db_name,
-            &format!("existence check failed: {exists_sql}"),
-            &e,
-        )
-    })?;
+    let InsertPairIfAbsent {
+        exists,
+        first,
+        second,
+    } = pair;
+    let mut rows = tx
+        .query(exists.sql, exists.params.clone())
+        .await
+        .map_err(|e| {
+            classify_turso_error(
+                db_name,
+                &format!("existence check failed: {}", exists.sql),
+                &e,
+            )
+        })?;
     let already_exists = rows
         .next()
         .await
         .map_err(|e| {
             classify_turso_error(
                 db_name,
-                &format!("existence row fetch failed: {exists_sql}"),
+                &format!("existence row fetch failed: {}", exists.sql),
                 &e,
             )
         })?
@@ -258,9 +260,11 @@ async fn execute_insert_pair_if_absent_body(
         return Ok(false);
     }
 
-    tx.execute(first_sql, first_params)
+    tx.execute(first.sql, first.params.clone())
         .await
-        .map_err(|e| classify_turso_error(db_name, &format!("execute failed: {first_sql}"), &e))?;
+        .map_err(|e| {
+            classify_turso_error(db_name, &format!("execute failed: {}", first.sql), &e)
+        })?;
 
     if fail_before_second {
         return Err(WriteAttemptFailure::Deterministic(anyhow::anyhow!(
@@ -268,11 +272,20 @@ async fn execute_insert_pair_if_absent_body(
         )));
     }
 
-    tx.execute(second_sql, second_params)
+    tx.execute(second.sql, second.params.clone())
         .await
-        .map_err(|e| classify_turso_error(db_name, &format!("execute failed: {second_sql}"), &e))?;
+        .map_err(|e| {
+            classify_turso_error(db_name, &format!("execute failed: {}", second.sql), &e)
+        })?;
 
     Ok(true)
+}
+
+/// `first` and `second` run only when `exists` returns no row.
+pub struct InsertPairIfAbsent<'a> {
+    pub exists: TransactionStatement<'a>,
+    pub first: TransactionStatement<'a>,
+    pub second: TransactionStatement<'a>,
 }
 
 pub struct TransactionStatement<'a> {
@@ -380,20 +393,15 @@ impl<A: WriteAttempt<bool>> RetryOperation<CasBatchAttemptOutcome> for CasPlainA
     }
 }
 
-struct InsertPairAttempt<'a> {
+struct InsertPairsAttempt<'a, 'b> {
     conn: &'a mut turso::Connection,
     db_name: &'a str,
-    exists_sql: &'a str,
-    exists_params: turso::params::Params,
-    first_sql: &'a str,
-    first_params: turso::params::Params,
-    second_sql: &'a str,
-    second_params: turso::params::Params,
-    fail_before_second: bool,
+    pairs: &'a [InsertPairIfAbsent<'b>],
+    fail_before_second_at: Option<usize>,
 }
 
-impl WriteAttempt<bool> for InsertPairAttempt<'_> {
-    async fn run(&mut self, _attempt: u32) -> std::result::Result<bool, WriteAttemptFailure> {
+impl WriteAttempt<Vec<bool>> for InsertPairsAttempt<'_, '_> {
+    async fn run(&mut self, _attempt: u32) -> std::result::Result<Vec<bool>, WriteAttemptFailure> {
         let db_name = self.db_name;
         let tx = turso::transaction::Transaction::new(
             &mut *self.conn,
@@ -402,31 +410,22 @@ impl WriteAttempt<bool> for InsertPairAttempt<'_> {
         .await
         .map_err(|e| classify_turso_error(db_name, "failed to begin transaction", &e))?;
 
-        let outcome = execute_insert_pair_if_absent_body(
-            &tx,
-            db_name,
-            self.exists_sql,
-            self.exists_params.clone(),
-            self.first_sql,
-            self.first_params.clone(),
-            self.second_sql,
-            self.second_params.clone(),
-            self.fail_before_second,
-        )
-        .await;
-
-        match outcome {
-            Ok(inserted) => {
-                tx.commit().await.map_err(|e| {
-                    classify_turso_error(db_name, "failed to commit transaction", &e)
-                })?;
-                Ok(inserted)
-            }
-            Err(failure) => {
-                let _ = tx.rollback().await;
-                Err(failure)
+        let mut inserted = Vec::with_capacity(self.pairs.len());
+        for (index, pair) in self.pairs.iter().enumerate() {
+            let fail_before_second = self.fail_before_second_at == Some(index);
+            match execute_insert_pair_if_absent_body(&tx, db_name, pair, fail_before_second).await {
+                Ok(pair_inserted) => inserted.push(pair_inserted),
+                Err(failure) => {
+                    let _ = tx.rollback().await;
+                    return Err(failure);
+                }
             }
         }
+
+        tx.commit()
+            .await
+            .map_err(|e| classify_turso_error(db_name, "failed to commit transaction", &e))?;
+        Ok(inserted)
     }
 }
 
@@ -1052,40 +1051,24 @@ impl<M: DbSpec> TursoDb<M> {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub async fn execute_transactional_insert_pair_if_absent(
+    /// Applies every pair in order within one transaction and reports, per pair,
+    /// whether it was inserted. Any failure rolls back the whole list.
+    pub async fn execute_transactional_insert_pairs_if_absent(
         &mut self,
         operation_name: &str,
         retry_hint: &str,
-        exists_sql: &str,
-        exists_params: impl turso::params::IntoParams,
-        first_sql: &str,
-        first_params: impl turso::params::IntoParams,
-        second_sql: &str,
-        second_params: impl turso::params::IntoParams,
-        fail_before_second: bool,
-    ) -> Result<bool> {
-        let db_name = M::db_name();
-        let exists_params = turso::params::IntoParams::into_params(exists_params).map_err(|e| {
-            anyhow::anyhow!("{db_name} parameter conversion failed: {exists_sql}: {e}")
-        })?;
-        let first_params = turso::params::IntoParams::into_params(first_params).map_err(|e| {
-            anyhow::anyhow!("{db_name} parameter conversion failed: {first_sql}: {e}")
-        })?;
-        let second_params = turso::params::IntoParams::into_params(second_params).map_err(|e| {
-            anyhow::anyhow!("{db_name} parameter conversion failed: {second_sql}: {e}")
-        })?;
+        pairs: &[InsertPairIfAbsent<'_>],
+        fail_before_second_at: Option<usize>,
+    ) -> Result<Vec<bool>> {
+        if pairs.is_empty() {
+            return Ok(Vec::new());
+        }
 
-        let attempt = InsertPairAttempt {
+        let attempt = InsertPairsAttempt {
             conn: &mut self.core.conn,
-            db_name,
-            exists_sql,
-            exists_params,
-            first_sql,
-            first_params,
-            second_sql,
-            second_params,
-            fail_before_second,
+            db_name: M::db_name(),
+            pairs,
+            fail_before_second_at,
         };
 
         if let Some(policy) = write_contention_policy::<M>() {

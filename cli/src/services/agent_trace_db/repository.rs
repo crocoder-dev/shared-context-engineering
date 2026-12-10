@@ -11,7 +11,7 @@ use crate::{
 use super::{
     diff_trace_patches_before_commit_with, insert_agent_observation_with, insert_agent_trace_with,
     insert_claude_model_invocation_times_with, insert_claude_model_usage_snapshots_with,
-    insert_conversation_event_with, insert_diff_trace_with, insert_messages_with,
+    insert_conversation_events_with, insert_diff_trace_with, insert_messages_with,
     insert_parts_with, recent_diff_trace_patches_with, upsert_claude_model_state_with,
     AgentObservation, AgentTraceInsert, ClaudeModelInvocationTimeInsert,
     ClaudeModelStateObservation, ClaudeModelUsageInsert, CommitTimeCutoff, DiffTraceInsert,
@@ -410,6 +410,18 @@ impl RepositoryAgentTraceDb {
         message: InsertMessageInsert,
         part: InsertPartInsert,
     ) -> Result<bool> {
-        insert_conversation_event_with(self, message, part, false).await
+        let inserted = self
+            .insert_conversation_events(vec![(message, part)])
+            .await?;
+        Ok(inserted == [true])
+    }
+
+    /// Writes the events in order within one transaction, skipping those whose
+    /// message already exists.
+    pub async fn insert_conversation_events(
+        &mut self,
+        events: Vec<(InsertMessageInsert, InsertPartInsert)>,
+    ) -> Result<Vec<bool>> {
+        insert_conversation_events_with(self, events, None).await
     }
 }

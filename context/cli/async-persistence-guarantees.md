@@ -6,7 +6,7 @@ Verified guarantees, known limits and PR staging for the directly awaited Turso 
 Each statement points to a test, a type-level argument or a named limitation.
 
 - **Exclusive transactions:** `execute_transactional_cas_batch` and
-  `execute_transactional_insert_pair_if_absent` take `&mut self` and use the
+  `execute_transactional_insert_pairs_if_absent` take `&mut self` and use the
   checked `Transaction::new`, so no other operation on the same adapter can enter
   an active transaction (compile-time argument). Turso 0.8.1 rolls back lazily:
   an abandoned uncommitted transaction leaves no committed partial state and the

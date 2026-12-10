@@ -136,7 +136,7 @@ capture" below for the other two). Both follow the same shape:
   `part_type = "text"` part (`text = last_assistant_message`). Both call
   `RepositoryAgentTraceDb::insert_conversation_event`, which runs the
   existence check plus both inserts inside one `BEGIN IMMEDIATE` transaction
-  (`TursoDb::execute_transactional_insert_pair_if_absent` in
+  (`TursoDb::execute_transactional_insert_pairs_if_absent` in
   `cli/src/services/db/mod.rs`): a replayed or concurrent duplicate delivery is
   a no-op leaving exactly one message row and one part row, not only the
   parent message row that the plain `messages` table's own `ON CONFLICT
