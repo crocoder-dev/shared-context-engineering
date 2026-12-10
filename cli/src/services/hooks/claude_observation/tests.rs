@@ -619,7 +619,7 @@ impl Fixture {
                         | AgentObservationPayload::ClaudeModelInvocationTime { .. }
                 )
             })
-            .map(|(agent_id, payload)| (agent_id, remote(&payload)))
+            .map(|(agent_id, payload)| (agent_id, payload.to_remote().unwrap_or(payload)))
             .collect()
     }
 }
@@ -712,6 +712,31 @@ fn session_end_row() -> ObservationRow {
     )
 }
 
+fn stop_row() -> ObservationRow {
+    (
+        None,
+        AgentObservationPayload::ClaudeStop {
+            stop_hook_active: None,
+            background_tasks: None,
+            session_crons: None,
+            permission_mode: None,
+            effort_level: None,
+            prompt_id: None,
+        },
+    )
+}
+
+fn user_prompt_submit_row() -> ObservationRow {
+    (
+        None,
+        AgentObservationPayload::ClaudeUserPromptSubmit {
+            prompt_id: None,
+            session_title: None,
+            permission_mode: None,
+        },
+    )
+}
+
 async fn session_with_two_subagents() -> Fixture {
     let fixture = Fixture::new(&[]).await;
     write_transcript(
@@ -739,9 +764,13 @@ async fn claude_observation_usage_events_read_their_own_transcripts_and_replay_a
     let sub_a = usage(Some(SUBAGENT_A), "msg_a", Some("end_turn"), 7);
     let sub_b = usage(Some(SUBAGENT_B), "msg_b", Some("end_turn"), 7);
     let cases: [(PayloadFor, Vec<ObservationRow>, Vec<UsageRow>); 6] = [
-        (|f| f.hook("Stop"), vec![], vec![main.clone()]),
+        (|f| f.hook("Stop"), vec![stop_row()], vec![main.clone()]),
         (|f| f.hook("StopFailure"), vec![], vec![main.clone()]),
-        (|f| f.hook("UserPromptSubmit"), vec![], vec![main.clone()]),
+        (
+            |f| f.hook("UserPromptSubmit"),
+            vec![user_prompt_submit_row()],
+            vec![main.clone()],
+        ),
         (
             |f| f.subagent_stop(SUBAGENT_A),
             vec![subagent_stop_row(SUBAGENT_A)],
@@ -857,7 +886,10 @@ async fn claude_observation_interrupted_subagent_is_captured_only_by_session_end
     let mut swept = main_only;
     swept.push(usage(Some(SUBAGENT_A), "msg_interrupted", None, 3));
     assert_eq!(fixture.usage_rows().await, swept);
-    assert_eq!(fixture.lifecycle_rows().await, vec![session_end_row()]);
+    assert_eq!(
+        fixture.lifecycle_rows().await,
+        vec![user_prompt_submit_row(), stop_row(), session_end_row()]
+    );
     assert!(fixture.events().is_empty(), "{:?}", fixture.events());
 }
 
@@ -1019,8 +1051,11 @@ async fn claude_observation_forked_subagent_stop_before_parent_stop_keeps_parent
 #[tokio::test(flavor = "multi_thread")]
 async fn claude_observation_usage_capture_fails_open_and_keeps_lifecycle_observation() {
     let cases: [(PayloadFor, Vec<ObservationRow>); 4] = [
-        (|f| f.hook("Stop"), vec![]),
-        (|f| without(f.hook("Stop"), "transcript_path"), vec![]),
+        (|f| f.hook("Stop"), vec![stop_row()]),
+        (
+            |f| without(f.hook("Stop"), "transcript_path"),
+            vec![stop_row()],
+        ),
         (Fixture::session_end, vec![session_end_row()]),
         (
             |f| f.subagent_stop(SUBAGENT_A),
@@ -1287,7 +1322,11 @@ async fn claude_observation_copied_session_adds_no_usage_or_invocation_time_rows
     ];
     write_transcript(&fixture.main_transcript(), &history);
     fixture.run(&fixture.hook("Stop")).await;
-    let before = fixture.raw_observations().await;
+    assert_eq!(
+        fixture.invocation_time_rows().await,
+        vec![invocation_time(None, "msg_1", HISTORICAL_MS)]
+    );
+    let before = transcript_derived_observation_ids(&fixture).await;
 
     let copy_path = fixture.dir.path().join("project").join("session-2.jsonl");
     write_transcript(&copy_path, &history);
@@ -1296,12 +1335,153 @@ async fn claude_observation_copied_session_adds_no_usage_or_invocation_time_rows
     copy_stop["transcript_path"] = json!(copy_path.to_string_lossy());
     fixture.run(&copy_stop).await;
 
-    assert_eq!(fixture.raw_observations().await, before);
-    assert_eq!(
-        fixture.invocation_time_rows().await,
-        vec![invocation_time(None, "msg_1", HISTORICAL_MS)]
-    );
+    assert_eq!(transcript_derived_observation_ids(&fixture).await, before);
     assert!(fixture.events().is_empty(), "{:?}", fixture.events());
+}
+
+async fn transcript_derived_observation_ids(fixture: &Fixture) -> Vec<String> {
+    fixture
+        .db()
+        .await
+        .query_map(
+            "SELECT observation_id FROM agent_observations \
+             WHERE observation_id LIKE 'claude-%' ORDER BY id ASC",
+            (),
+            |row| row.get::<String>(0).map_err(Into::into),
+        )
+        .await
+        .expect("transcript-derived observation rows")
+}
+
+mod stop_and_prompt_lifecycle {
+    use serde_json::{json, Value};
+
+    use super::{usage, user, write_transcript, Fixture};
+    use crate::services::agent_trace_export::AgentTraceExportReader;
+    use crate::services::hooks::claude_fixture::claude_fixture;
+
+    /// A real payload, moved into the test session with an empty transcript.
+    fn real(fixture: &Fixture, name: &str) -> Value {
+        let mut payload = claude_fixture(name);
+        write_transcript(&fixture.main_transcript(), &[]);
+        payload["session_id"] = json!("session-1");
+        payload["transcript_path"] = json!(fixture.main_transcript().to_string_lossy());
+        payload
+    }
+
+    async fn stored(fixture: &Fixture) -> Vec<(String, Value)> {
+        fixture
+            .db()
+            .await
+            .query_map(
+                "SELECT observation_id, payload FROM agent_observations ORDER BY id ASC",
+                (),
+                |row| {
+                    Ok((
+                        row.get::<String>(0)?,
+                        serde_json::from_str(&row.get::<String>(1)?)?,
+                    ))
+                },
+            )
+            .await
+            .expect("agent_observations rows")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn real_payloads_append_one_local_row_without_conversation_text() {
+        let cases = [
+            (
+                "Stop",
+                json!({
+                    "type": "claude_stop",
+                    "stop_hook_active": false,
+                    "background_tasks": [],
+                    "session_crons": [],
+                    "permission_mode": "default",
+                    "effort_level": "medium",
+                    "prompt_id": "11ed5ab6-4ee2-46ee-af90-361b4d7f5bbf",
+                }),
+            ),
+            (
+                "Stop-background_tasks",
+                json!({
+                    "type": "claude_stop",
+                    "stop_hook_active": false,
+                    "background_tasks": [{
+                        "id": "afcffb688b1e171ac",
+                        "type": "subagent",
+                        "status": "running",
+                        "description": "Reply ONE",
+                        "agent_type": "general-purpose",
+                    }],
+                    "session_crons": [],
+                    "permission_mode": "default",
+                    "effort_level": "medium",
+                    "prompt_id": "2cbedd3b-7621-485a-ae8f-d90f4c66e26e",
+                }),
+            ),
+            (
+                "UserPromptSubmit",
+                json!({
+                    "type": "claude_user_prompt_submit",
+                    "permission_mode": "default",
+                    "prompt_id": "6ec9be50-12fd-43eb-8416-9d0eae1c9372",
+                }),
+            ),
+        ];
+
+        for (name, expected) in cases {
+            let fixture = Fixture::new(&[]).await;
+
+            fixture.run(&real(&fixture, name)).await;
+
+            let rows = stored(&fixture).await;
+            assert_eq!(rows.len(), 1, "{name}");
+            let (observation_id, payload) = &rows[0];
+            let id = observation_id.strip_prefix("local-").expect("local ID");
+            assert_eq!(uuid::Uuid::parse_str(id).unwrap().get_version_num(), 7);
+            assert_eq!(payload, &expected, "{name}");
+            let db = fixture.db().await;
+            assert!(AgentTraceExportReader::new(&db, &fixture.logger)
+                .read_agent_observations_after(0, 100)
+                .await
+                .expect("export")
+                .is_empty());
+            assert!(fixture.events().is_empty(), "{:?}", fixture.events());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn session_title_is_stored_and_invalid_optional_fields_keep_usage_capture() {
+        for event in ["Stop", "UserPromptSubmit"] {
+            let fixture = Fixture::new(&[]).await;
+            write_transcript(
+                &fixture.main_transcript(),
+                &[
+                    user(None),
+                    super::assistant("msg_main", Some("end_turn"), 40, None),
+                ],
+            );
+            let mut payload = fixture.hook(event);
+            payload["agent_id"] = json!("");
+            payload["permission_mode"] = json!(7);
+            payload["session_title"] = json!("Title");
+
+            fixture.run(&payload).await;
+
+            assert_eq!(
+                fixture.usage_rows().await,
+                vec![usage(None, "msg_main", Some("end_turn"), 40)]
+            );
+            let expected = if event == "Stop" {
+                json!({"type": "claude_stop"})
+            } else {
+                json!({"type": "claude_user_prompt_submit", "session_title": "Title"})
+            };
+            assert_eq!(stored(&fixture).await[0].1, expected);
+            assert!(fixture.events().is_empty(), "{:?}", fixture.events());
+        }
+    }
 }
 
 mod subagent_response {

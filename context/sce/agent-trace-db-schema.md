@@ -55,7 +55,7 @@ The `parts` migration creates:
 Migration `009_agent_observations` creates the append-only `agent_observations` table:
 
 - `id INTEGER PRIMARY KEY`
-- `observation_id TEXT NOT NULL UNIQUE` — UUID v7 generated at write time for lifecycle observations; `claude-usage-` plus the SHA-256 hex digest of the serialized payload for Claude usage snapshots
+- `observation_id TEXT NOT NULL UNIQUE` — UUID v7 generated at write time for lifecycle observations (`local-<uuidv7>` for a local-only variant); `claude-usage-` plus the SHA-256 hex digest of the serialized payload for Claude usage snapshots
 - `session_id TEXT NOT NULL` — harness-prefixed session ID, for example `cc_<session_id>`
 - `agent_id TEXT` (nullable) — `NULL` for the main agent
 - `harness TEXT NOT NULL` — producing harness, for example `claude`
