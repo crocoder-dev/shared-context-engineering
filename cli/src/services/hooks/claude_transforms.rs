@@ -17,7 +17,8 @@ use super::conversation_trace::{
 use super::diff_trace::extract_direct_claude_model_id;
 use super::runtime::{prefixed_conversation_trace_session_id, CLAUDE_TOOL_NAME};
 use super::tool_call_part::{
-    claude_mcp_tool_event, claude_tool_failure_event, claude_tool_result_event,
+    claude_mcp_tool_event, claude_tool_attempt_event, claude_tool_failure_event,
+    claude_tool_result_event,
 };
 
 /// One Claude conversation event: a message and its single part, sharing the
@@ -105,6 +106,9 @@ pub(crate) fn transform_claude_event(
         ("PostToolUse", Some(tool_name @ ("Write" | "Edit"))) => {
             return write_events(payload, tool_name, enrichment, generated_at_unix_ms);
         }
+        ("PreToolUse", Some(tool_name)) => {
+            claude_tool_attempt_event(payload, tool_name, generated_at_unix_ms)
+        }
         ("StopFailure", _) => turn_failure_event(payload, generated_at_unix_ms),
         ("PostToolUse" | "PostToolUseFailure", Some(tool_name)) if tool_name.starts_with("mcp__") => {
             let succeeded = event_name == "PostToolUse";
@@ -116,13 +120,13 @@ pub(crate) fn transform_claude_event(
         ("PostToolUseFailure", Some(tool_name)) => {
             claude_tool_failure_event(payload, tool_name, generated_at_unix_ms)
         }
-        ("PostToolUse" | "PostToolUseFailure", None) => {
+        ("PreToolUse" | "PostToolUse" | "PostToolUseFailure", None) => {
             bail!(conversation_trace_validation_error(
                 "field 'tool_name' must be a non-empty string"
             ))
         }
         _ => bail!(conversation_trace_validation_error(&format!(
-            "unsupported Claude hook event '{event_name}': supported events are 'UserPromptSubmit', 'Stop', 'StopFailure', 'PostToolUse' and 'PostToolUseFailure'"
+            "unsupported Claude hook event '{event_name}': supported events are 'UserPromptSubmit', 'Stop', 'StopFailure', 'PreToolUse', 'PostToolUse' and 'PostToolUseFailure'"
         ))),
     }?;
 

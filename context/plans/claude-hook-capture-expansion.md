@@ -518,7 +518,7 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Context impact: localized. Export reader memory use and batch filling changed. Exported content, batch size, cursors, and schema are unchanged.
   - Context synchronization: synced
 
-- [ ] T07: `Capture attempted Claude tool calls from PreToolUse` (status:todo)
+- [x] T07: `Capture attempted Claude tool calls from PreToolUse` (status:done)
   - Task ID: T07
   - Scope: In —
     - Add `PartType::ToolCall` and `ToolCallOutcome::Requested { permission_mode }`.
@@ -529,7 +529,29 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Dependencies: T06
   - Done when: AC3 passes. The existing `PreToolUse` entries are byte-identical next to the new entry.
   - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml tool_call_lifecycle`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml config_merge`; `nix run .#pkl-check-generated`
-  - Context synchronization: pending
+  - Completed: 2026-12-10
+  - Files changed:
+    - `.claude/settings.json`
+    - `cli/src/services/agent_trace_db/mod.rs`
+    - `cli/src/services/hooks/claude_observation/tests.rs`
+    - `cli/src/services/hooks/claude_transforms.rs`
+    - `cli/src/services/hooks/conversation_trace.rs`
+    - `cli/src/services/hooks/tool_call_part.rs`
+    - `config/pkl/renderers/claude-content.pkl`
+    - `context/plans/claude-hook-capture-expansion.md`
+  - Result:
+    - `PreToolUse` for any tool name, MCP included, persists a `tool_call` part with message ID `cc:local:attempt:<tool_use_id>`, status `requested`, the complete input, the T05 metadata, and `permission_mode` when supplied.
+    - A requested part keeps the common shape with `truncated: false` and `original_bytes: 0`. It is not exportable, and the normalized OpenCode and Pi path rejects `tool_call`.
+    - A separate synchronous `conversation-trace` registration on `PreToolUse` (no matcher, `timeout: 5`) was added. The existing entries are unchanged.
+  - Deviations:
+    - The `tool_call_lifecycle` tests live in `claude_observation/tests.rs`, so denial goes through the real `PermissionDenied` observation path.
+  - Verify results:
+    - `... test ... tool_call_lifecycle`: passed (2 passed).
+    - `... test ... config_merge`: passed (22 passed).
+    - `nix run .#pkl-check-generated`: passed, and the generated hooks equal the repository `.claude/settings.json` hooks.
+    - Full `test` (974 passed in the main binary), `clippy --all-targets -- -D warnings`, and `fmt --check`: passed. No live Claude Code session was run.
+  - Context impact: localized. Attempted Claude tool calls are now captured locally. Exported data and schema are unchanged.
+  - Context synchronization: synced
 
 - [ ] T08: `Capture model-visible tool results from PostToolBatch` (status:todo)
   - Task ID: T08

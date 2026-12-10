@@ -76,6 +76,28 @@ enum ToolCallOutcome {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         is_interrupt: bool,
     },
+    /// Local-only: Claude attempted the call. No completion is implied.
+    Requested {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permission_mode: Option<String>,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum ToolCallPhase {
+    Requested,
+    Succeeded,
+    Failed,
+}
+
+impl ToolCallPhase {
+    fn completion(succeeded: bool) -> Self {
+        if succeeded {
+            Self::Succeeded
+        } else {
+            Self::Failed
+        }
+    }
 }
 
 struct Captured<T> {
@@ -99,7 +121,7 @@ pub(super) fn claude_mcp_tool_event(
     }
     tool_call_event(
         payload,
-        succeeded,
+        ToolCallPhase::completion(succeeded),
         tool_name,
         PartType::McpTool,
         "cc:mcp",
@@ -116,7 +138,7 @@ pub(super) fn claude_tool_failure_event(
 ) -> Result<ConversationEvent> {
     tool_call_event(
         payload,
-        false,
+        ToolCallPhase::Failed,
         tool_name,
         PartType::ToolFailure,
         "cc:tool",
@@ -133,7 +155,7 @@ pub(super) fn claude_tool_result_event(
 ) -> Result<ConversationEvent> {
     tool_call_event(
         payload,
-        true,
+        ToolCallPhase::Succeeded,
         tool_name,
         PartType::ToolResult,
         "cc:local:result",
@@ -141,9 +163,26 @@ pub(super) fn claude_tool_result_event(
     )
 }
 
+/// Builds the local-only `tool_call` event for an attempted Claude tool call of
+/// any name, with message ID `cc:local:attempt:<tool_use_id>`.
+pub(super) fn claude_tool_attempt_event(
+    payload: &Map<String, Value>,
+    tool_name: &str,
+    generated_at_unix_ms: i64,
+) -> Result<ConversationEvent> {
+    tool_call_event(
+        payload,
+        ToolCallPhase::Requested,
+        tool_name,
+        PartType::ToolCall,
+        "cc:local:attempt",
+        generated_at_unix_ms,
+    )
+}
+
 fn tool_call_event(
     payload: &Map<String, Value>,
-    succeeded: bool,
+    phase: ToolCallPhase,
     tool_name: &str,
     part_type: PartType,
     message_id_namespace: &str,
@@ -165,26 +204,36 @@ fn tool_call_event(
         payload.get("tool_input").cloned().unwrap_or_default(),
         limit,
     );
-    let (outcome, truncated, original_bytes) = if succeeded {
-        let response = capture_value(
-            payload.get("tool_response").cloned().unwrap_or_default(),
-            limit,
-        );
-        let outcome = ToolCallOutcome::Success {
-            response: response.value,
-        };
-        (outcome, response.truncated, response.original_bytes)
-    } else {
-        let error = payload
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let error = capture_text(error, limit);
-        let outcome = ToolCallOutcome::Error {
-            error: error.value,
-            is_interrupt: payload.get("is_interrupt").and_then(Value::as_bool) == Some(true),
-        };
-        (outcome, error.truncated, error.original_bytes)
+    let (outcome, truncated, original_bytes) = match phase {
+        ToolCallPhase::Requested => {
+            let outcome = ToolCallOutcome::Requested {
+                permission_mode: non_empty_string(payload.get("permission_mode"))
+                    .map(str::to_owned),
+            };
+            (outcome, false, 0)
+        }
+        ToolCallPhase::Succeeded => {
+            let response = capture_value(
+                payload.get("tool_response").cloned().unwrap_or_default(),
+                limit,
+            );
+            let outcome = ToolCallOutcome::Success {
+                response: response.value,
+            };
+            (outcome, response.truncated, response.original_bytes)
+        }
+        ToolCallPhase::Failed => {
+            let error = payload
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let error = capture_text(error, limit);
+            let outcome = ToolCallOutcome::Error {
+                error: error.value,
+                is_interrupt: payload.get("is_interrupt").and_then(Value::as_bool) == Some(true),
+            };
+            (outcome, error.truncated, error.original_bytes)
+        }
     };
 
     let capture_truncated = input.truncated || truncated;
@@ -244,6 +293,7 @@ pub(crate) fn remote_tool_call_part_text(stored: &str) -> Option<String> {
             *error = captured.value;
             part.truncated |= captured.truncated;
         }
+        ToolCallOutcome::Requested { .. } => return None,
     }
     serde_json::to_string(&part).ok()
 }
