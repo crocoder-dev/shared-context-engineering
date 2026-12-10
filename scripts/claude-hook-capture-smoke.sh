@@ -215,27 +215,27 @@ $calls[0] as $calls
       "\($calls | length) calls, \([$calls[] | select(.status != 0)] | length) unfinished or non-zero"),
     check([$trace[] | select(.stdout != "")] | length == 0; "silent conversation-trace stdout";
       "\($trace | length) calls"),
-    covered([event("PreToolUse") | "cc:local:attempt:\(.tool_use_id)"]; $stored;
+    covered([event("PreToolUse") | "cc:attempt:\(.tool_use_id)"]; $stored;
       "every PreToolUse has an attempt row"),
-    covered([event("PostToolUse") | "cc:local:result:\(.tool_use_id)"]; $stored;
+    covered([event("PostToolUse") | "cc:result:\(.tool_use_id)"]; $stored;
       "every PostToolUse has a result row"),
     covered([event("PostToolUseFailure") | "cc:tool:\(.tool_use_id)"]; $stored;
       "every PostToolUseFailure has a failure row"),
-    covered([$batches[][] | "cc:local:batch:\(.)"]; $stored;
+    covered([$batches[][] | "cc:batch:\(.)"]; $stored;
       "no lost batch rows"),
     check([$batches[] | select(length >= 2)] | length > 0; "parallel batch exercised";
       "largest batch has \([$batches[] | length] | max // 0) calls"),
     check(
       all($batches[];
-        [.[] | $by_message["cc:local:batch:\(.)"] // empty] as $rows
+        [.[] | $by_message["cc:batch:\(.)"] // empty] as $rows
         | ($rows | length) == length
           and ($rows | map(.id)) == ($rows | map(.id) | sort)
           and ($rows | map(.text | fromjson | .batch_index)) == [range(length)]);
       "batch order"; "\($batches | length) batches"),
     check(
       all(event("PostToolUse");
-        $by_message["cc:local:attempt:\(.tool_use_id)"] as $attempt
-        | $by_message["cc:local:result:\(.tool_use_id)"] as $result
+        $by_message["cc:attempt:\(.tool_use_id)"] as $attempt
+        | $by_message["cc:result:\(.tool_use_id)"] as $result
         | $attempt != null and $result != null and $attempt.id < $result.id);
       "attempt stored before result"; "per tool_use_id"),
     (["Read", "Grep", "Bash", "Write", "Agent", "SendMessage"]
@@ -248,7 +248,7 @@ $calls[0] as $calls
     check(
       all($completions | unique[];
         . as $agent
-        | ([$stored[] | select(startswith("cc:local:subagent:\($agent):"))] | unique | length)
+        | ([$stored[] | select(startswith("cc:subagent:\($agent):"))] | unique | length)
           == ([$completions[] | select(. == $agent)] | length));
       "every subagent completion stored"; "\($completions | length) completions"),
     check(([$completions | group_by(.)[] | length] | max // 0) >= 3;

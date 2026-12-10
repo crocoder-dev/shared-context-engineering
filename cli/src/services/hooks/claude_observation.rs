@@ -12,6 +12,7 @@ use crate::services::agent_trace_db::{
     ClaudeModelStateObservation, ClaudeModelSwitchLocal, ClaudeModelUsageInsert,
     ClaudePermissionDeniedLocal, ClaudePermissionRequestLocal, ClaudeSessionStartLocal,
     ClaudeSubagentStopLocal, MessageRole, ObservationKind, PartType,
+    SUBAGENT_RESPONSE_MESSAGE_ID_PREFIX,
 };
 use crate::services::version::PACKAGE_VERSION;
 
@@ -281,7 +282,10 @@ fn subagent_response_event(
 
     Some(ConversationEvent::new(
         &raw_session_id(parsed)?,
-        format!("cc:local:subagent:{agent_id}:{}", uuid::Uuid::now_v7()),
+        format!(
+            "{SUBAGENT_RESPONSE_MESSAGE_ID_PREFIX}{agent_id}:{}",
+            uuid::Uuid::now_v7()
+        ),
         MessageRole::Assistant,
         PartType::Text,
         response.to_string(),
@@ -678,7 +682,7 @@ fn parse_agent_observation(
                 prompt_id: local_string(payload, "prompt_id"),
             },
         },
-        _ => match parse_local_only_payload(&event_name, payload)? {
+        _ => match parse_extended_lifecycle_payload(&event_name, payload)? {
             Some(observation_payload) => observation_payload,
             None => return Ok(None),
         },
@@ -693,7 +697,7 @@ fn parse_agent_observation(
         | AgentObservationPayload::ClaudeSubagentStop { .. } => {
             Some(required_non_empty_string(payload, "agent_id")?)
         }
-        _ if observation_payload.is_local_only() => local_string(payload, "agent_id"),
+        _ if observation_payload.is_extended_lifecycle_event() => local_string(payload, "agent_id"),
         _ => optional_agent_id(payload)?,
     };
 
@@ -706,7 +710,7 @@ fn parse_agent_observation(
     }))
 }
 
-fn parse_local_only_payload(
+fn parse_extended_lifecycle_payload(
     event_name: &str,
     payload: &serde_json::Map<String, Value>,
 ) -> Result<Option<AgentObservationPayload>> {

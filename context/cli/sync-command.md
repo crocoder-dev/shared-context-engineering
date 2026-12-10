@@ -151,8 +151,9 @@ architecture.
 
 - [Agent Trace sync architecture](agent-trace-sync-command.md)
 - [Agent Trace storage](agent-trace-storage.md)
-- [Agent Trace export readers](../sce/agent-trace-export-readers.md) — local-only and withheld rows never upload from a current binary. Older binaries can upload local-only records, so a downgrade after expanded local capture is unsupported.
+- [Agent Trace export readers](../sce/agent-trace-export-readers.md) — new Claude capture uploads with its remote identity, while historical local-only and withheld rows never upload from a current binary. Older binaries can upload historical local-only records, so a downgrade after expanded local capture is unsupported.
 - [Fail closed at the Agent Trace export boundary](../decisions/2026-12-10-fail-closed-local-only-export-boundary.md)
+- [Write new Claude capture with remote identities](../decisions/2026-12-10-write-new-claude-capture-with-remote-identities.md)
 - [CLI stdout/stderr contract](../sce/cli-stdout-stderr-contract.md)
 - [CLI error-code taxonomy](../sce/cli-error-code-taxonomy.md)
 - [Trace-sync progress stream contract](../decisions/2026-08-13-trace-sync-progress-stream-contract.md)

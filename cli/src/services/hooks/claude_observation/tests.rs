@@ -656,6 +656,12 @@ impl Fixture {
     }
 }
 
+fn assert_plain_uuidv7(observation_id: &str) {
+    let id = uuid::Uuid::parse_str(observation_id).expect("plain UUID observation ID");
+    assert_eq!(id.get_version_num(), 7, "{observation_id}");
+    assert_eq!(id.to_string(), observation_id);
+}
+
 fn without(mut payload: Value, field: &str) -> Value {
     payload.as_object_mut().expect("object").remove(field);
     payload
@@ -1388,7 +1394,7 @@ async fn transcript_derived_observation_ids(fixture: &Fixture) -> Vec<String> {
 mod stop_and_prompt_lifecycle {
     use serde_json::{json, Value};
 
-    use super::{usage, user, write_transcript, Fixture};
+    use super::{assert_plain_uuidv7, usage, user, write_transcript, Fixture};
     use crate::services::agent_trace_export::AgentTraceExportReader;
     use crate::services::hooks::claude_fixture::claude_fixture;
 
@@ -1419,7 +1425,7 @@ mod stop_and_prompt_lifecycle {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn real_payloads_append_one_local_row_without_conversation_text() {
+    async fn real_payloads_append_one_exportable_row_without_conversation_text() {
         let cases = [
             (
                 "Stop",
@@ -1469,15 +1475,19 @@ mod stop_and_prompt_lifecycle {
             let rows = stored(&fixture).await;
             assert_eq!(rows.len(), 1, "{name}");
             let (observation_id, payload) = &rows[0];
-            let id = observation_id.strip_prefix("local-").expect("local ID");
-            assert_eq!(uuid::Uuid::parse_str(id).unwrap().get_version_num(), 7);
+            assert_plain_uuidv7(observation_id);
             assert_eq!(payload, &expected, "{name}");
             let db = fixture.db().await;
-            assert!(AgentTraceExportReader::new(&db, &fixture.logger)
+            let exported = AgentTraceExportReader::new(&db, &fixture.logger)
                 .read_agent_observations_after(0, 100)
                 .await
-                .expect("export")
-                .is_empty());
+                .expect("export");
+            assert_eq!(exported.len(), 1, "{name}");
+            assert_eq!(&exported[0].observation_id, observation_id);
+            assert_eq!(
+                &serde_json::from_str::<Value>(&exported[0].payload).unwrap(),
+                &expected
+            );
             assert!(fixture.events().is_empty(), "{:?}", fixture.events());
         }
     }
@@ -1525,7 +1535,7 @@ mod subagent_response {
     use crate::services::agent_trace_db::{AgentObservationPayload, ClaudeSubagentStopLocal};
     use crate::services::hooks::claude_fixture::claude_fixture;
 
-    fn stop(fixture: &Fixture, name: &str) -> Value {
+    pub(super) fn stop(fixture: &Fixture, name: &str) -> Value {
         let mut payload = claude_fixture(name);
         let agent_id = payload["agent_id"].as_str().expect("agent_id").to_string();
         let transcript = fixture.subagent_transcript(&agent_id);
@@ -1566,7 +1576,7 @@ mod subagent_response {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn resumed_subagent_keeps_every_completion() {
-        const PREFIX: &str = "cc:local:subagent:afcffb688b1e171ac:";
+        const PREFIX: &str = "cc:subagent:afcffb688b1e171ac:";
         let fixture = Fixture::new(&[]).await;
         for name in [
             "SubagentStop-resumed-1",
@@ -1744,14 +1754,14 @@ mod tool_call_lifecycle {
             .await;
 
         for (tool_use_id, completion) in [
-            ("ok", Some(("cc:local:result", "tool_result", "success"))),
+            ("ok", Some(("cc:result", "tool_result", "success"))),
             ("failed", Some(("cc:tool", "tool_failure", "error"))),
             ("mcp_ok", Some(("cc:mcp", "mcp_tool", "success"))),
             ("mcp_failed", Some(("cc:mcp", "mcp_tool", "error"))),
             ("denied", None),
             ("unfinished", None),
         ] {
-            let expected: Vec<_> = std::iter::once(("cc:local:attempt", "tool_call", "requested"))
+            let expected: Vec<_> = std::iter::once(("cc:attempt", "tool_call", "requested"))
                 .chain(completion)
                 .map(|(namespace, part_type, status)| {
                     (
@@ -1812,7 +1822,7 @@ mod tool_call_lifecycle {
             "prompt_id": event["prompt_id"],
         });
         let message_id = format!(
-            "cc:local:attempt:{}",
+            "cc:attempt:{}",
             event["tool_use_id"].as_str().expect("tool_use_id")
         );
         assert_eq!(parts, [(message_id, expected)]);
@@ -2118,7 +2128,7 @@ async fn session_start_versions_command_version_is_bounded_and_fails_open() {
 mod additional_lifecycle {
     use serde_json::{json, Value};
 
-    use super::{session_fixture, without, Fixture};
+    use super::{assert_plain_uuidv7, session_fixture, without, Fixture};
     use crate::services::agent_trace_export::AgentTraceExportReader;
 
     fn cases() -> Vec<(&'static str, &'static str, Value)> {
@@ -2239,7 +2249,7 @@ mod additional_lifecycle {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn real_payloads_append_one_local_row_that_is_never_exported() {
+    async fn real_payloads_append_one_row_that_exports_with_a_plain_uuidv7() {
         for (name, _, expected) in cases() {
             let fixture = Fixture::new(&[]).await;
 
@@ -2247,15 +2257,21 @@ mod additional_lifecycle {
 
             let rows = stored(&fixture).await;
             assert_eq!(rows.len(), 1, "{name}");
-            assert!(rows[0].0.starts_with("local-"), "{name}");
+            assert_plain_uuidv7(&rows[0].0);
             assert_eq!(rows[0].1, expected, "{name}");
             assert_eq!(fixture.model_state_row_count().await, 0, "{name}");
             let db = fixture.db().await;
-            assert!(AgentTraceExportReader::new(&db, &fixture.logger)
+            let exported = AgentTraceExportReader::new(&db, &fixture.logger)
                 .read_agent_observations_after(0, 100)
                 .await
-                .expect("export")
-                .is_empty());
+                .expect("export");
+            assert_eq!(exported.len(), 1, "{name}");
+            assert_eq!(exported[0].observation_id, rows[0].0, "{name}");
+            assert_eq!(
+                serde_json::from_str::<Value>(&exported[0].payload).unwrap(),
+                expected,
+                "{name}"
+            );
             assert!(fixture.events().is_empty(), "{:?}", fixture.events());
         }
     }
@@ -2342,7 +2358,7 @@ fn remote_observation_real_fixtures_of_new_variants_project_unchanged_and_confor
         let Ok(Some(observation)) = parse_agent_observation(&payload, OBSERVED_AT_MS) else {
             continue;
         };
-        if !observation.payload.is_local_only() {
+        if !observation.payload.is_extended_lifecycle_event() {
             continue;
         }
         let stored = serde_json::to_value(&observation.payload).expect("stored JSON");
@@ -2354,4 +2370,176 @@ fn remote_observation_real_fixtures_of_new_variants_project_unchanged_and_confor
         projected_types.insert(stored["type"].as_str().expect("type").to_owned());
     }
     assert_eq!(projected_types.len(), 9, "{projected_types:?}");
+}
+
+mod remote_identity {
+    use std::collections::BTreeSet;
+
+    use serde_json::{json, Value};
+
+    use super::subagent_response::stop;
+    use super::{assert_plain_uuidv7, session_fixture, write_transcript, Fixture};
+    use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
+    use crate::services::agent_trace_export::control_plane_contract::{
+        check_message_row, check_observation_row, check_part_row,
+    };
+    use crate::services::agent_trace_export::AgentTraceExportReader;
+
+    const NEW_TYPE_FIXTURES: [&str; 9] = [
+        "Stop",
+        "UserPromptSubmit",
+        "ConfigChange-local_settings",
+        "CwdChanged",
+        "PreSkillShellCommand-claude",
+        "TaskCreated",
+        "TaskCompleted",
+        "Notification-idle_prompt",
+        "Setup-init",
+    ];
+    const HISTORICAL_OBSERVATION_ID: &str = "local-0198c0de-0000-7000-8000-000000000001";
+    const HISTORICAL_SUBAGENT_MESSAGE_ID: &str =
+        "cc:local:subagent:afcffb688b1e171ac:0198c0de-0000-7000-8000-000000000002";
+
+    fn lifecycle_event(fixture: &Fixture, name: &str) -> Value {
+        let mut payload = session_fixture(name);
+        write_transcript(&fixture.main_transcript(), &[]);
+        payload["transcript_path"] = json!(fixture.main_transcript().to_string_lossy());
+        payload
+    }
+
+    async fn seed_historical(db: &RepositoryAgentTraceDb) {
+        db.execute(
+            "INSERT INTO agent_observations
+             (observation_id, session_id, agent_id, harness, observed_at_ms, payload)
+             VALUES (?1, 'cc_session-1', NULL, 'claude', 1, '{\"type\":\"claude_stop\"}')",
+            [HISTORICAL_OBSERVATION_ID],
+        )
+        .await
+        .expect("historical observation");
+        db.execute(
+            "INSERT INTO messages (session_id, message_id, role, generated_at_unix_ms)
+             VALUES ('cc_session-1', ?1, 'assistant', 1)",
+            [HISTORICAL_SUBAGENT_MESSAGE_ID],
+        )
+        .await
+        .expect("historical message");
+        db.execute(
+            "INSERT INTO parts (type, text, message_id, session_id, generated_at_unix_ms)
+             VALUES ('text', 'secret', ?1, 'cc_session-1', 1)",
+            [HISTORICAL_SUBAGENT_MESSAGE_ID],
+        )
+        .await
+        .expect("historical part");
+    }
+
+    async fn new_type_observation_ids(db: &RepositoryAgentTraceDb) -> Vec<(String, String)> {
+        db.query_map(
+            "SELECT observation_id, json_extract(payload, '$.type') FROM agent_observations
+             WHERE observation_id <> ?1 ORDER BY id",
+            [HISTORICAL_OBSERVATION_ID],
+            |row| Ok((row.get::<String>(0)?, row.get::<String>(1)?)),
+        )
+        .await
+        .expect("observation rows")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn new_observation_types_get_fresh_plain_uuidv7_ids_that_export_next_to_historical_rows()
+    {
+        let fixture = Fixture::new(&[]).await;
+        let db = fixture.db().await;
+        seed_historical(&db).await;
+        for name in NEW_TYPE_FIXTURES {
+            let event = lifecycle_event(&fixture, name);
+            fixture.run(&event).await;
+            fixture.run(&event).await;
+        }
+
+        let stored = new_type_observation_ids(&db).await;
+        assert_eq!(stored.len(), 2 * NEW_TYPE_FIXTURES.len(), "{stored:?}");
+        for (observation_id, _) in &stored {
+            assert_plain_uuidv7(observation_id);
+        }
+        let distinct: BTreeSet<&str> = stored.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(distinct.len(), stored.len());
+        assert_eq!(
+            stored
+                .iter()
+                .map(|(_, kind)| kind.as_str())
+                .collect::<BTreeSet<_>>()
+                .len(),
+            NEW_TYPE_FIXTURES.len()
+        );
+
+        let exported = AgentTraceExportReader::new(&db, &fixture.logger)
+            .read_agent_observations_after(0, 100)
+            .await
+            .expect("export");
+        let exported_ids: BTreeSet<&str> = exported
+            .iter()
+            .map(|row| row.observation_id.as_str())
+            .collect();
+        assert_eq!(exported_ids, distinct);
+        for row in &exported {
+            let row_json = serde_json::to_value(row).expect("observation row");
+            assert_eq!(check_observation_row(&row_json), [], "{row_json}");
+        }
+        assert!(fixture.events().is_empty(), "{:?}", fixture.events());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn subagent_completions_get_fresh_remote_ids_that_pair_and_export_without_history() {
+        let fixture = Fixture::new(&[]).await;
+        let db = fixture.db().await;
+        seed_historical(&db).await;
+        let completion = stop(&fixture, "SubagentStop-resumed-1");
+        fixture.run(&completion).await;
+        fixture.run(&completion).await;
+        fixture.run(&stop(&fixture, "SubagentStop-resumed-2")).await;
+
+        let reader = AgentTraceExportReader::new(&db, &fixture.logger);
+        let messages = reader.read_messages_after(0, 100).await.expect("messages");
+        let parts = reader.read_parts_after(0, 100).await.expect("parts");
+
+        let exported: Vec<&str> = parts.iter().map(|row| row.message_id.as_str()).collect();
+        assert_eq!(exported.len(), 3, "{exported:?}");
+        let completions: BTreeSet<uuid::Uuid> = exported
+            .iter()
+            .map(|id| {
+                let completion = id
+                    .strip_prefix("cc:subagent:afcffb688b1e171ac:")
+                    .expect("remote subagent ID");
+                let uuid = uuid::Uuid::parse_str(completion).expect("UUID");
+                assert_eq!(uuid.get_version_num(), 7, "{id}");
+                uuid
+            })
+            .collect();
+        assert_eq!(completions.len(), 3);
+        assert_eq!(
+            messages
+                .iter()
+                .map(|row| row.message_id.as_str())
+                .collect::<Vec<_>>(),
+            exported
+        );
+        for part in &parts {
+            let part_row = serde_json::to_value(part).expect("part row");
+            assert_eq!(check_part_row(&part_row), [], "{}", part.message_id);
+            let paired: Vec<_> = messages
+                .iter()
+                .filter(|message| {
+                    message.session_id == part.session_id && message.message_id == part.message_id
+                })
+                .collect();
+            assert_eq!(paired.len(), 1, "{}", part.message_id);
+            let message_row = serde_json::to_value(paired[0]).expect("message row");
+            assert_eq!(
+                check_message_row(&message_row, &part_row),
+                [],
+                "{}",
+                part.message_id
+            );
+        }
+        assert!(fixture.events().is_empty(), "{:?}", fixture.events());
+    }
 }
