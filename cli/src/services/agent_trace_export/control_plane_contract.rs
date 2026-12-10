@@ -5,7 +5,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use super::JS_MAX_SAFE_INTEGER;
+use super::remote_bounds::non_negative_safe_integer;
 
 const CONTRACT_JSON: &str = include_str!("fixtures/control_plane/remote-contract.json");
 const CLAUDE_SESSION_ID_PREFIX: &str = "cc_";
@@ -799,8 +799,9 @@ pub(crate) fn encoded_bytes(value: &Value) -> usize {
 
 fn is_safe_integer(value: &Value) -> bool {
     value
-        .as_i64()
-        .is_some_and(|number| (0..=JS_MAX_SAFE_INTEGER).contains(&number))
+        .as_number()
+        .and_then(non_negative_safe_integer)
+        .is_some()
 }
 
 fn template_matches(template: &str, value: &str, tool_use_id: Option<&str>) -> bool {

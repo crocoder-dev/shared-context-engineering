@@ -14,7 +14,8 @@ use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
 use crate::services::agent_trace_db::{
     AgentObservationPayload, ClaudeModelStateObservation, ClaudeModelSwitchLocal,
     ClaudeModelUsageCounters, ClaudeModelUsageInsert, ClaudeModelUsageSnapshot,
-    ClaudeSessionStartLocal, ClaudeSubagentStopLocal, ObservationKind,
+    ClaudePermissionDeniedLocal, ClaudePermissionRequestLocal, ClaudeSessionStartLocal,
+    ClaudeSubagentStopLocal, ObservationKind,
 };
 use crate::services::error::CliError;
 use crate::services::hooks::claude_fixture::claude_fixture;
@@ -152,15 +153,46 @@ impl Fixture {
     }
 }
 
-fn remote(payload: &AgentObservationPayload) -> AgentObservationPayload {
-    payload.to_remote().expect("exportable payload")
+fn existing_fields(payload: &AgentObservationPayload) -> AgentObservationPayload {
+    let mut payload = payload.clone();
+    match &mut payload {
+        AgentObservationPayload::ClaudeSessionStart { local, .. } => {
+            *local = ClaudeSessionStartLocal::default();
+        }
+        AgentObservationPayload::ClaudeModelSwitch { local, .. } => {
+            *local = ClaudeModelSwitchLocal::default();
+        }
+        AgentObservationPayload::ClaudePreCompact {
+            custom_instructions,
+            prompt_id,
+            ..
+        } => (*custom_instructions, *prompt_id) = (None, None),
+        AgentObservationPayload::ClaudePostCompact {
+            compact_summary,
+            prompt_id,
+            ..
+        } => (*compact_summary, *prompt_id) = (None, None),
+        AgentObservationPayload::ClaudeSessionEnd { prompt_id, .. }
+        | AgentObservationPayload::ClaudeSubagentStart { prompt_id, .. } => *prompt_id = None,
+        AgentObservationPayload::ClaudePermissionRequest { local, .. } => {
+            *local = ClaudePermissionRequestLocal::default();
+        }
+        AgentObservationPayload::ClaudePermissionDenied { local, .. } => {
+            *local = ClaudePermissionDeniedLocal::default();
+        }
+        AgentObservationPayload::ClaudeSubagentStop { local, .. } => {
+            *local = ClaudeSubagentStopLocal::default();
+        }
+        _ => {}
+    }
+    payload
 }
 
-fn remote_json(rows: Vec<(Option<String>, String)>) -> Vec<(Option<String>, String)> {
+fn existing_fields_json(rows: Vec<(Option<String>, String)>) -> Vec<(Option<String>, String)> {
     rows.into_iter()
         .map(|(agent_id, payload)| {
             let payload = serde_json::from_str(&payload).expect("stored payload");
-            let payload = serde_json::to_string(&remote(&payload)).expect("remote payload");
+            let payload = serde_json::to_string(&existing_fields(&payload)).expect("payload JSON");
             (agent_id, payload)
         })
         .collect()
@@ -389,7 +421,7 @@ async fn claude_observation_lifecycle_events_append_typed_observation_only() {
 
         assert!(fixture.events().is_empty(), "{:?}", fixture.events());
         assert_eq!(
-            remote_json(fixture.raw_observations().await),
+            existing_fields_json(fixture.raw_observations().await),
             vec![(
                 expected_agent_id.map(str::to_string),
                 expected_json.to_string()
@@ -619,7 +651,7 @@ impl Fixture {
                         | AgentObservationPayload::ClaudeModelInvocationTime { .. }
                 )
             })
-            .map(|(agent_id, payload)| (agent_id, payload.to_remote().unwrap_or(payload)))
+            .map(|(agent_id, payload)| (agent_id, existing_fields(&payload)))
             .collect()
     }
 }
@@ -1808,7 +1840,7 @@ async fn stored_and_remote(payload: &Value) -> (Value, Value) {
 }
 
 #[allow(clippy::too_many_lines)]
-fn real_payload_cases() -> Vec<(&'static str, Value, Value)> {
+fn real_payload_cases() -> Vec<(&'static str, Value)> {
     vec![
         (
             "SessionStart-resume",
@@ -1823,7 +1855,6 @@ fn real_payload_cases() -> Vec<(&'static str, Value, Value)> {
                 "sce_version": PACKAGE_VERSION,
                 "claude_path_version": "9.9.9",
             }),
-            json!({"type": "claude_session_start", "source": "resume"}),
         ),
         (
             "PostModelSwitch-command",
@@ -1840,12 +1871,6 @@ fn real_payload_cases() -> Vec<(&'static str, Value, Value)> {
                 "pricing": "catalog",
                 "prompt_id": claude_fixture("PostModelSwitch-command")["prompt_id"],
             }),
-            json!({
-                "type": "claude_model_switch",
-                "from_model": OPUS,
-                "to_model": "claude/claude-sonnet-5-5",
-                "source": "command",
-            }),
         ),
         (
             "PreCompact-manual",
@@ -1855,7 +1880,6 @@ fn real_payload_cases() -> Vec<(&'static str, Value, Value)> {
                 "custom_instructions": "keep it short",
                 "prompt_id": claude_fixture("PreCompact-manual")["prompt_id"],
             }),
-            json!({"type": "claude_pre_compact", "trigger": "manual"}),
         ),
         (
             "PreCompact-manual-no_instructions",
@@ -1864,7 +1888,6 @@ fn real_payload_cases() -> Vec<(&'static str, Value, Value)> {
                 "trigger": "manual",
                 "prompt_id": claude_fixture("PreCompact-manual-no_instructions")["prompt_id"],
             }),
-            json!({"type": "claude_pre_compact", "trigger": "manual"}),
         ),
         (
             "PostCompact-manual",
@@ -1874,7 +1897,6 @@ fn real_payload_cases() -> Vec<(&'static str, Value, Value)> {
                 "compact_summary": claude_fixture("PostCompact-manual")["compact_summary"],
                 "prompt_id": claude_fixture("PostCompact-manual")["prompt_id"],
             }),
-            json!({"type": "claude_post_compact", "trigger": "manual"}),
         ),
         (
             "PermissionRequest-Write",
@@ -1889,11 +1911,6 @@ fn real_payload_cases() -> Vec<(&'static str, Value, Value)> {
                 "effort_level": "medium",
                 "prompt_id": claude_fixture("PermissionRequest-Write")["prompt_id"],
             }),
-            json!({
-                "type": "claude_permission_request",
-                "tool_name": "Write",
-                "permission_mode": "default",
-            }),
         ),
         (
             "SessionEnd-other",
@@ -1902,7 +1919,6 @@ fn real_payload_cases() -> Vec<(&'static str, Value, Value)> {
                 "reason": "other",
                 "prompt_id": claude_fixture("SessionEnd-other")["prompt_id"],
             }),
-            json!({"type": "claude_session_end", "reason": "other"}),
         ),
         (
             "SubagentStart",
@@ -1911,17 +1927,16 @@ fn real_payload_cases() -> Vec<(&'static str, Value, Value)> {
                 "agent_type": "general-purpose",
                 "prompt_id": claude_fixture("SubagentStart")["prompt_id"],
             }),
-            json!({"type": "claude_subagent_start", "agent_type": "general-purpose"}),
         ),
     ]
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn agent_observation_real_payloads_store_local_fields_and_keep_remote_shape() {
-    for (name, stored, remote) in real_payload_cases() {
+async fn agent_observation_real_payloads_store_local_fields_and_export_them_unchanged() {
+    for (name, stored) in real_payload_cases() {
         assert_eq!(
             stored_and_remote(&session_fixture(name)).await,
-            (stored, remote),
+            (stored.clone(), stored),
             "{name}"
         );
     }
@@ -1953,7 +1968,7 @@ async fn agent_observation_subagent_stop_and_denial_keep_complete_local_values()
     );
     assert_eq!(
         serde_json::to_value(parsed.payload.to_remote()).expect("JSON"),
-        json!({"type": "claude_subagent_stop", "agent_type": "general-purpose"})
+        serde_json::to_value(&parsed.payload).expect("JSON")
     );
 
     let denial = json!({
@@ -1972,13 +1987,20 @@ async fn agent_observation_subagent_stop_and_denial_keep_complete_local_values()
     assert_eq!(stored["mcp_server"], denial["mcp_server"]);
     assert_eq!(stored["effort_level"], "high");
     assert_eq!(stored["prompt_id"], "prompt-1");
+    let input_text = denial["tool_input"].to_string();
+    let cut = remote["tool_input"].as_str().expect("truncated tool_input");
+    assert!(input_text.starts_with(cut));
+    assert!(remote["tool_input"].to_string().len() <= 16 * 1024);
     assert_eq!(
-        remote,
+        without(remote, "tool_input"),
         json!({
             "type": "claude_permission_denied",
             "tool_name": "Bash",
             "tool_use_id": "toolu_1",
             "reason": "blocked",
+            "mcp_server": {"name": "srv"},
+            "effort_level": "high",
+            "prompt_id": "prompt-1",
         })
     );
 }
@@ -2271,4 +2293,40 @@ mod additional_lifecycle {
         );
         assert!(fixture.events().is_empty(), "{:?}", fixture.events());
     }
+}
+
+#[test]
+fn remote_observation_real_fixtures_of_existing_variants_project_unchanged_and_conform() {
+    use crate::services::agent_trace_export::control_plane_contract::check_observation_payload;
+    use crate::services::hooks::claude_fixture::claude_fixture_names;
+
+    let existing_events = [
+        "SessionStart",
+        "PostModelSwitch",
+        "SessionEnd",
+        "PreCompact",
+        "PostCompact",
+        "PermissionRequest",
+        "PermissionDenied",
+        "SubagentStart",
+        "SubagentStop",
+    ];
+    let mut projected = Vec::new();
+    for name in claude_fixture_names() {
+        let payload = session_fixture(&name);
+        if !existing_events.contains(&payload["hook_event_name"].as_str().expect("event")) {
+            continue;
+        }
+        let observation = parse_agent_observation(&payload, OBSERVED_AT_MS)
+            .expect("parse")
+            .expect("observation");
+        let stored = serde_json::to_value(&observation.payload).expect("stored JSON");
+        let remote =
+            serde_json::to_value(observation.payload.to_remote().expect("remote")).expect("JSON");
+
+        assert_eq!(check_observation_payload(&remote), [], "{name}");
+        assert_eq!(remote, stored, "{name}");
+        projected.push(name);
+    }
+    assert!(projected.len() >= 15, "{projected:?}");
 }

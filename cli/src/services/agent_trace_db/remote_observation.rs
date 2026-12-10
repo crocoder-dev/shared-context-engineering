@@ -1,0 +1,495 @@
+use serde::Serialize;
+use serde_json::{Map, Number, Value};
+
+use super::{
+    AgentObservationPayload, ClaudeModelSwitchLocal, ClaudePermissionDeniedLocal,
+    ClaudePermissionRequestLocal, ClaudeSessionStartLocal, ClaudeSubagentStopLocal,
+};
+use crate::services::agent_trace_export::remote_bounds::{
+    capture_value, json_string_bytes, non_negative_safe_integer, ID_BOUND_BYTES, LONG_BOUND_BYTES,
+    NESTED_BOUND_BYTES, NESTED_ELEMENTS_MAX, OBSERVATION_PAYLOAD_MAX_BYTES,
+};
+
+impl AgentObservationPayload {
+    pub fn to_remote(&self) -> Option<Self> {
+        if self.is_local_only() {
+            return None;
+        }
+        let mut remote = self.project_new_fields();
+        remote.fit_payload_bound();
+        Some(remote)
+    }
+
+    fn project_new_fields(&self) -> Self {
+        let mut remote = self.clone();
+        match &mut remote {
+            Self::ClaudeSessionStart { local, .. } => *local = local.remote(),
+            Self::ClaudeModelSwitch { local, .. } => *local = local.remote(),
+            Self::ClaudePreCompact {
+                custom_instructions,
+                prompt_id,
+                ..
+            } => {
+                *custom_instructions = long_string(custom_instructions.as_ref());
+                *prompt_id = id_string(prompt_id.as_ref());
+            }
+            Self::ClaudePostCompact {
+                compact_summary,
+                prompt_id,
+                ..
+            } => {
+                *compact_summary = long_string(compact_summary.as_ref());
+                *prompt_id = id_string(prompt_id.as_ref());
+            }
+            Self::ClaudeSessionEnd { prompt_id, .. }
+            | Self::ClaudeSubagentStart { prompt_id, .. } => {
+                *prompt_id = id_string(prompt_id.as_ref());
+            }
+            Self::ClaudePermissionRequest { local, .. } => *local = local.remote(),
+            Self::ClaudePermissionDenied { local, .. } => *local = local.remote(),
+            Self::ClaudeSubagentStop { local, .. } => *local = local.remote(),
+            Self::ClaudeStop { .. }
+            | Self::ClaudeUserPromptSubmit { .. }
+            | Self::ClaudeConfigChange { .. }
+            | Self::ClaudeCwdChanged { .. }
+            | Self::ClaudePreSkillShellCommand { .. }
+            | Self::ClaudeTaskCreated { .. }
+            | Self::ClaudeTaskCompleted { .. }
+            | Self::ClaudeNotification { .. }
+            | Self::ClaudeSetup { .. }
+            | Self::ClaudeModelUsage(_)
+            | Self::ClaudeModelInvocationTime { .. } => {}
+        }
+        remote
+    }
+
+    fn fit_payload_bound(&mut self) {
+        while self.stored_bytes() > OBSERVATION_PAYLOAD_MAX_BYTES {
+            let Some((field, _)) = self
+                .new_content_fields()
+                .into_iter()
+                .min_by_key(|(field, bytes)| (std::cmp::Reverse(*bytes), field.name()))
+            else {
+                return;
+            };
+            self.drop_new_content(field);
+        }
+    }
+
+    fn stored_bytes(&self) -> usize {
+        let Ok(Value::Object(mut object)) = serde_json::to_value(self) else {
+            return 0;
+        };
+        if let Some(input) = object.get_mut("tool_input") {
+            *input = Value::String(input.to_string());
+        }
+        Value::Object(object).to_string().len()
+    }
+
+    fn new_content_fields(&self) -> Vec<(NewContentField, usize)> {
+        let string = |field, value: &Option<String>| {
+            value
+                .as_deref()
+                .map(|text| (field, json_string_bytes(text)))
+        };
+        let value = |field, value: &Option<Value>| {
+            value.as_ref().map(|value| (field, value.to_string().len()))
+        };
+        let stored_input = |value: &Option<Value>| {
+            value.as_ref().map(|value| {
+                (
+                    NewContentField::ToolInput,
+                    json_string_bytes(&value.to_string()),
+                )
+            })
+        };
+        let fields = match self {
+            Self::ClaudeSessionStart { local, .. } => vec![
+                string(NewContentField::Cwd, &local.cwd),
+                string(NewContentField::SessionTitle, &local.session_title),
+            ],
+            Self::ClaudePreCompact {
+                custom_instructions,
+                ..
+            } => vec![string(
+                NewContentField::CustomInstructions,
+                custom_instructions,
+            )],
+            Self::ClaudePostCompact {
+                compact_summary, ..
+            } => vec![string(NewContentField::CompactSummary, compact_summary)],
+            Self::ClaudePermissionRequest { local, .. } => vec![
+                stored_input(&local.tool_input),
+                value(
+                    NewContentField::PermissionSuggestions,
+                    &local.permission_suggestions,
+                ),
+            ],
+            Self::ClaudePermissionDenied { local, .. } => vec![stored_input(&local.tool_input)],
+            Self::ClaudeSubagentStop { local, .. } => vec![
+                string(
+                    NewContentField::AgentTranscriptPath,
+                    &local.agent_transcript_path,
+                ),
+                value(NewContentField::BackgroundTasks, &local.background_tasks),
+                value(NewContentField::SessionCrons, &local.session_crons),
+            ],
+            _ => Vec::new(),
+        };
+        fields.into_iter().flatten().collect()
+    }
+
+    fn drop_new_content(&mut self, field: NewContentField) {
+        match (self, field) {
+            (Self::ClaudeSessionStart { local, .. }, NewContentField::Cwd) => local.cwd = None,
+            (Self::ClaudeSessionStart { local, .. }, NewContentField::SessionTitle) => {
+                local.session_title = None;
+            }
+            (
+                Self::ClaudePreCompact {
+                    custom_instructions,
+                    ..
+                },
+                NewContentField::CustomInstructions,
+            ) => *custom_instructions = None,
+            (
+                Self::ClaudePostCompact {
+                    compact_summary, ..
+                },
+                NewContentField::CompactSummary,
+            ) => *compact_summary = None,
+            (Self::ClaudePermissionRequest { local, .. }, NewContentField::ToolInput) => {
+                local.tool_input = None;
+            }
+            (
+                Self::ClaudePermissionRequest { local, .. },
+                NewContentField::PermissionSuggestions,
+            ) => {
+                local.permission_suggestions = None;
+            }
+            (Self::ClaudePermissionDenied { local, .. }, NewContentField::ToolInput) => {
+                local.tool_input = None;
+            }
+            (Self::ClaudeSubagentStop { local, .. }, NewContentField::AgentTranscriptPath) => {
+                local.agent_transcript_path = None;
+            }
+            (Self::ClaudeSubagentStop { local, .. }, NewContentField::BackgroundTasks) => {
+                local.background_tasks = None;
+            }
+            (Self::ClaudeSubagentStop { local, .. }, NewContentField::SessionCrons) => {
+                local.session_crons = None;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl ClaudeSessionStartLocal {
+    fn remote(&self) -> Self {
+        Self {
+            cwd: long_string(self.cwd.as_ref()),
+            session_title: long_string(self.session_title.as_ref()),
+            agent_type: id_string(self.agent_type.as_ref()),
+            permission_mode: id_string(self.permission_mode.as_ref()),
+            prompt_id: id_string(self.prompt_id.as_ref()),
+            seconds_since_last_response: non_negative_number(
+                self.seconds_since_last_response.as_ref(),
+            ),
+            context_tokens: safe_integer(self.context_tokens.as_ref()),
+            prompt_cache_likely_expired: self.prompt_cache_likely_expired,
+            estimated_cache_write_usd: non_negative_number(self.estimated_cache_write_usd.as_ref()),
+            sce_version: id_string(self.sce_version.as_ref()),
+            claude_path_version: id_string(self.claude_path_version.as_ref()),
+        }
+    }
+}
+
+impl ClaudeModelSwitchLocal {
+    fn remote(&self) -> Self {
+        Self {
+            requested_model: id_string(self.requested_model.as_ref()),
+            context_tokens: safe_integer(self.context_tokens.as_ref()),
+            prompt_cache_warm: self.prompt_cache_warm,
+            cache_ttl: id_string(self.cache_ttl.as_ref()),
+            estimated_cache_write_usd: non_negative_number(self.estimated_cache_write_usd.as_ref()),
+            pricing: id_string(self.pricing.as_ref()),
+            prompt_id: id_string(self.prompt_id.as_ref()),
+        }
+    }
+}
+
+impl ClaudePermissionRequestLocal {
+    fn remote(&self) -> Self {
+        Self {
+            tool_input: tool_input(self.tool_input.as_ref()),
+            permission_suggestions: nested_array(
+                self.permission_suggestions.as_ref(),
+                RemotePermissionSuggestion::project,
+            ),
+            mcp_server: mcp_server(self.mcp_server.as_ref()),
+            effort_level: id_string(self.effort_level.as_ref()),
+            prompt_id: id_string(self.prompt_id.as_ref()),
+        }
+    }
+}
+
+impl ClaudePermissionDeniedLocal {
+    fn remote(&self) -> Self {
+        Self {
+            tool_input: tool_input(self.tool_input.as_ref()),
+            mcp_server: mcp_server(self.mcp_server.as_ref()),
+            effort_level: id_string(self.effort_level.as_ref()),
+            prompt_id: id_string(self.prompt_id.as_ref()),
+        }
+    }
+}
+
+impl ClaudeSubagentStopLocal {
+    fn remote(&self) -> Self {
+        Self {
+            agent_transcript_path: long_string(self.agent_transcript_path.as_ref()),
+            stop_hook_active: self.stop_hook_active,
+            effort_level: id_string(self.effort_level.as_ref()),
+            background_tasks: nested_array(
+                self.background_tasks.as_ref(),
+                RemoteBackgroundTask::project,
+            ),
+            session_crons: nested_array(self.session_crons.as_ref(), RemoteCron::project),
+            prompt_id: id_string(self.prompt_id.as_ref()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NewContentField {
+    Cwd,
+    SessionTitle,
+    CustomInstructions,
+    CompactSummary,
+    ToolInput,
+    PermissionSuggestions,
+    AgentTranscriptPath,
+    BackgroundTasks,
+    SessionCrons,
+}
+
+impl NewContentField {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Cwd => "cwd",
+            Self::SessionTitle => "session_title",
+            Self::CustomInstructions => "custom_instructions",
+            Self::CompactSummary => "compact_summary",
+            Self::ToolInput => "tool_input",
+            Self::PermissionSuggestions => "permission_suggestions",
+            Self::AgentTranscriptPath => "agent_transcript_path",
+            Self::BackgroundTasks => "background_tasks",
+            Self::SessionCrons => "session_crons",
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct RemoteMcpServer {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct RemoteBackgroundTask {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    task_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    command: Option<String>,
+}
+
+impl RemoteBackgroundTask {
+    fn project(object: &Map<String, Value>) -> Self {
+        Self {
+            id: id_field(object, "id"),
+            task_type: id_field(object, "type"),
+            status: id_field(object, "status"),
+            agent_type: id_field(object, "agent_type"),
+            server: id_field(object, "server"),
+            tool: id_field(object, "tool"),
+            name: id_field(object, "name"),
+            description: long_field(object, "description"),
+            command: long_field(object, "command"),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct RemoteCron {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schedule: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recurring: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt: Option<String>,
+}
+
+impl RemoteCron {
+    fn project(object: &Map<String, Value>) -> Self {
+        Self {
+            id: id_field(object, "id"),
+            schedule: id_field(object, "schedule"),
+            recurring: object.get("recurring").and_then(Value::as_bool),
+            prompt: long_field(object, "prompt"),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct RemotePermissionSuggestion {
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    suggestion_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    behavior: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    destination: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rules: Option<Vec<RemotePermissionRule>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    directories: Option<Vec<String>>,
+}
+
+impl RemotePermissionSuggestion {
+    fn project(object: &Map<String, Value>) -> Self {
+        Self {
+            suggestion_type: id_field(object, "type"),
+            behavior: id_field(object, "behavior"),
+            mode: id_field(object, "mode"),
+            destination: id_field(object, "destination"),
+            rules: bounded_elements(object.get("rules"), |rule| {
+                rule.as_object().map(RemotePermissionRule::project)
+            }),
+            directories: bounded_elements(object.get("directories"), |directory| {
+                bounded_str(directory.as_str(), LONG_BOUND_BYTES)
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RemotePermissionRule {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rule_content: Option<String>,
+}
+
+impl RemotePermissionRule {
+    fn project(object: &Map<String, Value>) -> Self {
+        Self {
+            tool_name: id_field(object, "toolName"),
+            rule_content: long_field(object, "ruleContent"),
+        }
+    }
+}
+
+fn bounded_str(value: Option<&str>, bound: usize) -> Option<String> {
+    value
+        .filter(|text| !text.is_empty() && json_string_bytes(text) <= bound)
+        .map(str::to_owned)
+}
+
+fn id_string(value: Option<&String>) -> Option<String> {
+    bounded_str(value.map(String::as_str), ID_BOUND_BYTES)
+}
+
+fn long_string(value: Option<&String>) -> Option<String> {
+    bounded_str(value.map(String::as_str), LONG_BOUND_BYTES)
+}
+
+fn string_field(object: &Map<String, Value>, key: &str, bound: usize) -> Option<String> {
+    bounded_str(object.get(key).and_then(Value::as_str), bound)
+}
+
+fn id_field(object: &Map<String, Value>, key: &str) -> Option<String> {
+    string_field(object, key, ID_BOUND_BYTES)
+}
+
+fn long_field(object: &Map<String, Value>, key: &str) -> Option<String> {
+    string_field(object, key, LONG_BOUND_BYTES)
+}
+
+fn safe_integer(value: Option<&Number>) -> Option<Number> {
+    value.and_then(non_negative_safe_integer).map(Number::from)
+}
+
+fn non_negative_number(value: Option<&Number>) -> Option<Number> {
+    value
+        .filter(|number| {
+            number
+                .as_f64()
+                .is_some_and(|float| float.is_finite() && float >= 0.0)
+        })
+        .cloned()
+}
+
+fn tool_input(value: Option<&Value>) -> Option<Value> {
+    value
+        .filter(|value| !value.is_null())
+        .map(|value| capture_value(value.clone(), LONG_BOUND_BYTES).value)
+}
+
+fn mcp_server(value: Option<&Value>) -> Option<Value> {
+    let object = value?.as_object()?;
+    let server = RemoteMcpServer {
+        name: id_field(object, "name"),
+        source: id_field(object, "source"),
+    };
+    if server.name.is_none() && server.source.is_none() {
+        return None;
+    }
+    within_nested_bound(&server)
+}
+
+fn nested_array<T: Serialize>(
+    value: Option<&Value>,
+    project: impl Fn(&Map<String, Value>) -> T,
+) -> Option<Value> {
+    let elements = bounded_elements(value, |element| element.as_object().map(&project))?;
+    within_nested_bound(&elements)
+}
+
+fn bounded_elements<T>(
+    value: Option<&Value>,
+    project: impl Fn(&Value) -> Option<T>,
+) -> Option<Vec<T>> {
+    let elements = value?.as_array()?;
+    if elements.len() > NESTED_ELEMENTS_MAX {
+        return None;
+    }
+    elements.iter().map(project).collect()
+}
+
+fn within_nested_bound(value: &impl Serialize) -> Option<Value> {
+    let value = serde_json::to_value(value).ok()?;
+    (value.to_string().len() <= NESTED_BOUND_BYTES).then_some(value)
+}
+
+#[cfg(test)]
+mod tests;

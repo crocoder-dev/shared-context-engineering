@@ -54,7 +54,7 @@ The readers fail closed. A current binary uploads only data that it can identify
 
 - **Local-only identities.** `read_messages_after` and `read_parts_after` exclude `message_id` values with the `cc:local:` prefix. `read_agent_observations_after` excludes `observation_id` values with the `local-` prefix. The writer gives that prefix to the nine local-only observation variants: Claude `Stop`, `UserPromptSubmit`, `ConfigChange`, `CwdChanged`, `PreSkillShellCommand`, `TaskCreated`, `TaskCompleted`, `Notification`, and `Setup`. The constants are `LOCAL_MESSAGE_ID_PREFIX` and `LOCAL_OBSERVATION_ID_PREFIX` in `agent_trace_db`. Claude `tool_result` parts use `cc:local:result:`, `PostToolBatch` `tool_result` parts use `cc:local:batch:`, `tool_call` parts use `cc:local:attempt:`, `prompt_expansion` parts use `cc:local:expansion:`, and Claude subagent response `text` parts use `cc:local:subagent:`.
 - **Part-type allowlist.** `read_parts_after` reads only `text`, `reasoning`, `patch`, `question`, `mcp_tool`, `tool_failure`, `turn_failure`, `tool_call`, `tool_result`, and `prompt_expansion`. Current `tool_call`, `tool_result`, `prompt_expansion`, and subagent response rows have `cc:local:` message IDs, so the identity filter still excludes them.
-- **Typed projection.** `tool_call`, `tool_result`, `mcp_tool`, and `tool_failure` text is re-serialized through `remote_tool_call_part_text(part_type, text)`. See [Remote tool part projection](#remote-tool-part-projection). `prompt_expansion` text and subagent response `text` parts are projected as described in [Remote prompt expansion and subagent response projection](#remote-prompt-expansion-and-subagent-response-projection). Observation payloads are re-serialized through `AgentObservationPayload::to_remote()`, which clears [local-only observation fields](agent-trace-db.md#local-only-observation-fields) and returns `None` for a local-only variant. Other part types pass through unchanged.
+- **Typed projection.** `tool_call`, `tool_result`, `mcp_tool`, and `tool_failure` text is re-serialized through `remote_tool_call_part_text(part_type, text)`. See [Remote tool part projection](#remote-tool-part-projection). `prompt_expansion` text and subagent response `text` parts are projected as described in [Remote prompt expansion and subagent response projection](#remote-prompt-expansion-and-subagent-response-projection). Observation payloads are re-serialized through `AgentObservationPayload::to_remote()`. See [Remote observation projection](#remote-observation-projection). It returns `None` for a [local-only variant](agent-trace-db.md#local-only-observation-variants). Other part types pass through unchanged.
 - **Withheld rows.** A row is withheld when it does not deserialize, does not round-trip (for example, an unknown field), or has no remote form. The reader logs `sce.sync.export_row_withheld` with `source_row_id` only.
 
 ## Remote tool part projection
@@ -82,9 +82,25 @@ The stored local shape keeps every key and stores an absent optional as `null`. 
 
 A `text` part whose message ID starts with `SUBAGENT_RESPONSE_MESSAGE_ID_PREFIX` (`cc:subagent:`, in `agent_trace_db`) is cut to 16,384 bytes as a JSON-encoded string. Other `text` parts, and other part types under that prefix, export unchanged.
 
+## Remote observation projection
+
+`AgentObservationPayload::to_remote()` in `agent_trace_db::remote_observation` produces the observation payload of the Control Plane observation contract ([decision](../decisions/2026-12-10-export-observation-new-fields-under-control-plane-observation-contract.md)). It covers the nine existing lifecycle variants. `claude_model_usage` and `claude_model_invocation_time` are returned unchanged. The nine local-only variants have no remote form.
+
+- **Existing fields.** These fields are copied unchanged, and no new bound applies to them. A payload without [new observation fields](agent-trace-db.md#new-observation-fields) exports byte-identical.
+- **Strings.** A new string is omitted when it is empty or over its ID bound or Long bound. `permission_mode` gets the ID bound only.
+- **Numbers.** An integer must satisfy `Number.isSafeInteger()` and be non-negative. An integral number such as `42.0` is accepted and exported as `42`. A number must be finite and non-negative. An invalid value is omitted.
+- **`tool_input`.** A value over the Long bound is sent as a string prefix of its JSON text.
+- **Nested values.** `mcp_server`, `background_tasks`, `session_crons`, and `permission_suggestions` (with `rules` and `directories`) are rebuilt from typed remote structs. Only allowlisted element fields are kept, and an invalid element field is dropped. A nested value is omitted whole in these cases:
+  - It has the wrong shape.
+  - It holds a non-object element or an invalid string element.
+  - It has more than 64 elements (`NESTED_ELEMENTS_MAX`).
+  - Its encoding is over 16,384 bytes (`NESTED_BOUND_BYTES`).
+  - It is an `mcp_server` that keeps no field.
+- **Payload bound.** The size is measured on the stored form, with `tool_input` counted as its JSON text string. While the size exceeds 65,536 bytes (`OBSERVATION_PAYLOAD_MAX_BYTES`), the new S field with the largest stored size is dropped. Ties are broken by name. Existing fields and M fields are never dropped.
+
 For parts and observations, a batch is filled across internal reads: the reader projects each internal page before it reads the next, and continues until it has `limit` exportable rows or reaches the table end. A batch therefore holds fewer rows than `limit` only at the table end, and it is empty only when no exportable row remains, because sync stops on an empty batch. The cursor is the `source_row_id` of the last returned row.
 
-The internal page size is separate from the batch size. Parts and observations are read at most eight rows at a time (`PAYLOAD_READ_PAGE_SIZE`). One stored tool part can hold two payloads of the 8 MiB local capture limit, and an observation can hold large local-only fields.
+The internal page size is separate from the batch size. Parts and observations are read at most eight rows at a time (`PAYLOAD_READ_PAGE_SIZE`). One stored tool part can hold two payloads of the 8 MiB local capture limit, and an observation can hold large stored fields.
 
 An SCE binary without this boundary can upload local-only records. SCE does not support a downgrade after expanded local capture is enabled.
 

@@ -959,51 +959,59 @@ mod local_only_export {
     }
 
     #[tokio::test]
-    async fn observation_local_only_fields_are_never_exported() {
+    async fn observation_new_fields_export_through_the_remote_projection() {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = open(&dir.path().join("agent-trace.db")).await;
+        let over_id = "i".repeat(3_073);
         let stored = [
-            r#"{"type":"claude_session_start","source":"startup","cwd":"/secret","sce_version":"1","claude_path_version":"2","prompt_id":"secret"}"#,
-            r#"{"type":"claude_model_switch","from_model":"a","to_model":"b","source":"user","pricing":"secret","estimated_cache_write_usd":0.1723,"prompt_id":"secret"}"#,
-            r#"{"type":"claude_pre_compact","trigger":"manual","custom_instructions":"secret","prompt_id":"secret"}"#,
-            r#"{"type":"claude_post_compact","trigger":"manual","compact_summary":"secret","prompt_id":"secret"}"#,
-            r#"{"type":"claude_permission_request","tool_name":"Bash","tool_input":{"command":"secret"},"prompt_id":"secret"}"#,
-            r#"{"type":"claude_permission_denied","tool_name":"Bash","tool_use_id":"t","reason":"no","mcp_server":{"name":"secret"},"prompt_id":"secret"}"#,
-            r#"{"type":"claude_subagent_stop","agent_type":"Explore","agent_transcript_path":"/secret","background_tasks":[{"id":"secret"}],"prompt_id":"secret"}"#,
-            r#"{"type":"claude_session_end","reason":"other","prompt_id":"secret"}"#,
-            r#"{"type":"claude_subagent_start","agent_type":"Explore","prompt_id":"secret"}"#,
+            json!({"type":"claude_session_start","source":"startup","cwd":"/repo","sce_version":"1","claude_path_version":"2","prompt_id":"p","context_tokens":-1}),
+            json!({"type":"claude_model_switch","from_model":"a","to_model":"b","source":"user","pricing":"catalog","estimated_cache_write_usd":0.1723,"prompt_id":over_id}),
+            json!({"type":"claude_pre_compact","trigger":"manual","custom_instructions":"keep it","prompt_id":"p"}),
+            json!({"type":"claude_post_compact","trigger":"manual","compact_summary":"summary","prompt_id":"p"}),
+            json!({"type":"claude_permission_request","tool_name":"Bash","tool_input":{"command":"ls"},"permission_suggestions":[{"type":"addRules","secret":1}],"prompt_id":"p"}),
+            json!({"type":"claude_permission_denied","tool_name":"Bash","tool_use_id":"t","reason":"no","mcp_server":{"name":"srv","url":"https://secret"},"prompt_id":"p"}),
+            json!({"type":"claude_subagent_stop","agent_type":"Explore","agent_transcript_path":"/agent.jsonl","background_tasks":[{"id":"bg","pid":7}],"prompt_id":"p"}),
+            json!({"type":"claude_session_end","reason":"other","prompt_id":"p"}),
+            json!({"type":"claude_subagent_start","agent_type":"Explore","prompt_id":"p"}),
         ];
         for (index, payload) in stored.iter().enumerate() {
             db.execute(
                 "INSERT INTO agent_observations (observation_id, session_id, harness, observed_at_ms, payload) VALUES (?1, 'cc_s', 'claude', 1, ?2)",
-                (format!("o{index}"), *payload),
+                (format!("o{index}"), payload.to_string()),
             )
             .await
             .expect("insert raw observation");
         }
 
-        let exported: Vec<String> = AgentTraceExportReader::new(&db, &NoopLogger)
+        let exported: Vec<Value> = AgentTraceExportReader::new(&db, &NoopLogger)
             .read_agent_observations_after(0, 100)
             .await
             .expect("observations")
             .into_iter()
-            .map(|row| row.payload)
+            .map(|row| serde_json::from_str(&row.payload).expect("exported JSON"))
             .collect();
 
         assert_eq!(
             exported,
             [
-                r#"{"type":"claude_session_start","source":"startup"}"#,
-                r#"{"type":"claude_model_switch","from_model":"a","to_model":"b","source":"user"}"#,
-                r#"{"type":"claude_pre_compact","trigger":"manual"}"#,
-                r#"{"type":"claude_post_compact","trigger":"manual"}"#,
-                r#"{"type":"claude_permission_request","tool_name":"Bash"}"#,
-                r#"{"type":"claude_permission_denied","tool_name":"Bash","tool_use_id":"t","reason":"no"}"#,
-                r#"{"type":"claude_subagent_stop","agent_type":"Explore"}"#,
-                r#"{"type":"claude_session_end","reason":"other"}"#,
-                r#"{"type":"claude_subagent_start","agent_type":"Explore"}"#,
+                json!({"type":"claude_session_start","source":"startup","cwd":"/repo","sce_version":"1","claude_path_version":"2","prompt_id":"p"}),
+                json!({"type":"claude_model_switch","from_model":"a","to_model":"b","source":"user","pricing":"catalog","estimated_cache_write_usd":0.1723}),
+                stored[2].clone(),
+                stored[3].clone(),
+                json!({"type":"claude_permission_request","tool_name":"Bash","tool_input":{"command":"ls"},"permission_suggestions":[{"type":"addRules"}],"prompt_id":"p"}),
+                json!({"type":"claude_permission_denied","tool_name":"Bash","tool_use_id":"t","reason":"no","mcp_server":{"name":"srv"},"prompt_id":"p"}),
+                json!({"type":"claude_subagent_stop","agent_type":"Explore","agent_transcript_path":"/agent.jsonl","background_tasks":[{"id":"bg"}],"prompt_id":"p"}),
+                stored[7].clone(),
+                stored[8].clone(),
             ]
         );
+        for payload in &exported {
+            assert_eq!(
+                super::control_plane_contract::check_observation_payload(payload),
+                [],
+                "{payload}"
+            );
+        }
     }
 
     #[tokio::test]
