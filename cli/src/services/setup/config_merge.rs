@@ -696,6 +696,47 @@ mod tests {
     }
 
     #[test]
+    fn embedded_settings_register_additional_lifecycle_hooks_and_merge_as_current() {
+        let generated_bytes = crate::services::setup::CLAUDE_EMBEDDED_ASSETS
+            .iter()
+            .find(|asset| asset.relative_path == "settings.json")
+            .expect("embedded Claude settings")
+            .bytes;
+        let existing = json!({"hooks": {"Notification": [user_hook_entry()]}});
+
+        let generated: Value = serde_json::from_slice(generated_bytes).unwrap();
+        let merged = merge_claude_settings(&existing, &generated, "settings.json").unwrap();
+
+        let mut sce_entry = sce_hook_entry("sce hooks claude-observation");
+        sce_entry["hooks"][0]["timeout"] = json!(5);
+        for event in [
+            "ConfigChange",
+            "CwdChanged",
+            "PreSkillShellCommand",
+            "TaskCreated",
+            "TaskCompleted",
+            "Notification",
+            "Setup",
+        ] {
+            assert_eq!(generated["hooks"][event], json!([sce_entry]), "{event}");
+        }
+        assert_eq!(
+            merged["hooks"]["Notification"],
+            json!([user_hook_entry(), sce_entry])
+        );
+        for event in ["WorktreeCreate", "PreModelSwitch", "InstructionsLoaded"] {
+            assert_eq!(generated["hooks"].get(event), None, "{event}");
+        }
+        let merged = serde_json::to_vec(&merged).unwrap();
+        assert!(claude_settings_fragment_is_current(&merged, generated_bytes).unwrap());
+        assert!(!claude_settings_fragment_is_current(
+            &serde_json::to_vec(&existing).unwrap(),
+            generated_bytes
+        )
+        .unwrap());
+    }
+
+    #[test]
     fn missing_file_returns_generated_bytes_verbatim() {
         let generated_bytes = b"{\"$schema\":\"x\"}";
         let result =

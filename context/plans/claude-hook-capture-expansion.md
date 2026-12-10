@@ -749,7 +749,7 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Context impact: localized. `Stop` and `UserPromptSubmit` now append local-only observations. Exported data and schema are unchanged.
   - Context synchronization: synced
 
-- [ ] T13: `Register and capture additional validated Claude lifecycle hooks` (status:todo)
+- [x] T13: `Register and capture additional validated Claude lifecycle hooks` (status:done)
   - Task ID: T13
   - Scope: In —
     - For each hook that T01 validated at runtime, add a local-only typed variant and a parser branch: `ConfigChange`, `CwdChanged`, `PreSkillShellCommand`, `TaskCreated`, `TaskCompleted`, `Notification`, and `Setup`. Use only the fields seen in real payloads and in the contract. T01 deferred `InstructionsLoaded`, `DirectoryAdded`, `TeammateIdle`, `Elicitation`, `ElicitationResult`, and `WorktreeRemove` (see the fixtures README).
@@ -759,7 +759,31 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Dependencies: T01, T12
   - Done when: AC12 and AC14 pass for the validated hooks. Each real fixture persists one `local-` row. Partial payloads exit 0 with no stdout. Doctor reports regenerated settings as current.
   - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_observation`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml fail_open`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml config_merge`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml doctor`; `nix run .#pkl-check-generated`
-  - Context synchronization: pending
+  - Completed: 2026-12-10
+  - Files changed:
+    - `.claude/settings.json`
+    - `cli/src/services/agent_trace_db/mod.rs`
+    - `cli/src/services/hooks/claude_observation.rs`
+    - `cli/src/services/hooks/claude_observation/tests.rs`
+    - `cli/src/services/setup/config_merge.rs`
+    - `config/pkl/renderers/claude-content.pkl`
+    - `context/plans/claude-hook-capture-expansion.md`
+  - Result:
+    - `ConfigChange`, `CwdChanged`, `PreSkillShellCommand`, `TaskCreated`, `TaskCompleted`, `Notification`, and `Setup` each append one local-only typed observation with a `local-` ID. None is exported.
+    - Each has a synchronous `claude-observation` registration with `timeout: 5`. `.claude/settings.json` was regenerated.
+  - Deviations:
+    - Only identifying fields are required (`source`; `old_cwd` and `new_cwd`; `tool_name` and `tool_use_id`; `task_id`; `notification_type`; `trigger`). Other fields are omitted when absent or invalid, including `agent_id`.
+    - `title`, `teammate_name`, and `team_name` come from the documented contract and appear in no real fixture. `scratchpad_dir` is not captured.
+    - No doctor test was changed. Doctor currency uses `claude_settings_fragment_is_current`, which the new `config_merge` test checks against the embedded settings.
+  - Verify results:
+    - `... test ... claude_observation`: passed (41 passed).
+    - `... test ... fail_open`: passed (2 passed).
+    - `... test ... config_merge`: passed (23 passed).
+    - `... test ... doctor`: passed (44 passed).
+    - `nix run .#pkl-check-generated`: passed.
+    - Full `test` (999 passed in the main binary), `clippy --all-targets -- -D warnings`, and `fmt --check`: passed. No live Claude Code session was run.
+  - Context impact: localized. Seven more Claude lifecycle events are captured locally. Exported data and schema are unchanged.
+  - Context synchronization: synced
 
 - [ ] T14: `Add a headless Claude hook capture smoke script` (status:todo)
   - Task ID: T14
