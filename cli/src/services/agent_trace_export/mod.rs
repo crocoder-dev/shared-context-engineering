@@ -923,8 +923,9 @@ mod local_only_export {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = open(&dir.path().join("agent-trace.db")).await;
         insert_observation(&db, "local-1", KEPT).await;
+        insert_observation(&db, "local-3", r#"{"type":"claude_stop"}"#).await;
         for (id, payload) in [
-            ("a", r#"{"type":"claude_stop"}"#),
+            ("a", r#"{"type":"claude_setup","trigger":""}"#),
             (
                 "b",
                 r#"{"type":"claude_session_end","reason":"x","cwd":"/secret"}"#,

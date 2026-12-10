@@ -7,6 +7,10 @@ const OBSERVATIONS_EXTENDED_FIXTURE: &str = include_str!(
     "../../agent_trace_export/fixtures/control_plane/agent_observations_extended.jsonl"
 );
 
+const OBSERVATIONS_NEW_TYPES_FIXTURE: &str = include_str!(
+    "../../agent_trace_export/fixtures/control_plane/agent_observations_new_types.jsonl"
+);
+
 const ID_BOUND: usize = 3_074;
 const LONG_BOUND: usize = 16_384;
 const NESTED_BOUND: usize = 16_384;
@@ -113,14 +117,313 @@ fn remote_observation_payloads_without_new_fields_stay_byte_identical_past_new_b
     }
 }
 
+fn new_type_payloads() -> Vec<Value> {
+    OBSERVATIONS_NEW_TYPES_FIXTURE
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| {
+            let fixture: Value = serde_json::from_str(line).expect("fixture JSON");
+            let mut payload = fixture["metadata_only"]
+                .as_object()
+                .expect("metadata")
+                .clone();
+            payload.extend(fixture["content"].as_object().expect("content").clone());
+            Value::Object(payload)
+        })
+        .collect()
+}
+
+fn new_type_payload(observation_type: &str) -> Value {
+    new_type_payloads()
+        .into_iter()
+        .find(|payload| payload["type"] == observation_type)
+        .expect("vendored payload for the type")
+}
+
 #[test]
-fn remote_observation_new_types_stay_withheld() {
+fn remote_observation_vendored_new_type_payloads_round_trip_unchanged() {
+    let payloads = new_type_payloads();
+    let types: Vec<&str> = payloads
+        .iter()
+        .map(|payload| payload["type"].as_str().expect("type"))
+        .collect();
+    assert_eq!(
+        types,
+        [
+            "claude_stop",
+            "claude_user_prompt_submit",
+            "claude_config_change",
+            "claude_cwd_changed",
+            "claude_pre_skill_shell_command",
+            "claude_task_created",
+            "claude_task_completed",
+            "claude_notification",
+            "claude_setup",
+        ]
+    );
+    for payload in payloads {
+        assert_eq!(remote_conforming(&payload), payload);
+    }
+}
+
+#[test]
+fn remote_observation_new_types_with_only_required_fields_export() {
     for stored in [
         json!({"type": "claude_stop"}),
-        json!({"type": "claude_user_prompt_submit", "prompt_id": "p"}),
+        json!({"type": "claude_user_prompt_submit"}),
+        json!({"type": "claude_config_change", "source": "user_settings"}),
+        json!({"type": "claude_cwd_changed", "old_cwd": "/a", "new_cwd": "/b"}),
+        json!({"type": "claude_pre_skill_shell_command", "tool_name": "Bash", "tool_use_id": "t:0"}),
+        json!({"type": "claude_task_created", "task_id": "1"}),
+        json!({"type": "claude_task_completed", "task_id": "1"}),
+        json!({"type": "claude_notification", "notification_type": "idle_prompt"}),
         json!({"type": "claude_setup", "trigger": "init"}),
     ] {
-        assert_eq!(remote(&stored), None, "{stored}");
+        assert_eq!(remote_conforming(&stored), stored);
+    }
+}
+
+#[test]
+fn remote_observation_new_type_required_fields_withhold_the_row_when_empty_or_over_bound() {
+    for (observation_type, field, bound) in [
+        ("claude_config_change", "source", ID_BOUND),
+        ("claude_pre_skill_shell_command", "tool_name", ID_BOUND),
+        ("claude_pre_skill_shell_command", "tool_use_id", ID_BOUND),
+        ("claude_task_created", "task_id", ID_BOUND),
+        ("claude_task_completed", "task_id", ID_BOUND),
+        ("claude_notification", "notification_type", ID_BOUND),
+        ("claude_setup", "trigger", ID_BOUND),
+    ] {
+        let payload = new_type_payload(observation_type);
+
+        let at_bound = with(payload.clone(), field, json!(sized(bound)));
+        assert_eq!(remote_conforming(&at_bound), at_bound, "{field}");
+
+        let over = with(payload.clone(), field, json!(sized(bound + 1)));
+        assert_eq!(remote(&over), None, "{observation_type}.{field} over");
+        assert_ne!(check_observation_payload(&over), [], "{field}");
+
+        let empty = with(payload, field, json!(""));
+        assert_eq!(remote(&empty), None, "{observation_type}.{field} empty");
+    }
+}
+
+#[test]
+fn remote_observation_new_type_optional_strings_keep_their_bound_and_drop_one_byte_over() {
+    for (observation_type, field, bound) in [
+        ("claude_stop", "permission_mode", ID_BOUND),
+        ("claude_stop", "effort_level", ID_BOUND),
+        ("claude_stop", "prompt_id", ID_BOUND),
+        ("claude_user_prompt_submit", "prompt_id", ID_BOUND),
+        ("claude_user_prompt_submit", "session_title", LONG_BOUND),
+        ("claude_user_prompt_submit", "permission_mode", ID_BOUND),
+        ("claude_config_change", "file_path", LONG_BOUND),
+        ("claude_config_change", "prompt_id", ID_BOUND),
+        ("claude_cwd_changed", "prompt_id", ID_BOUND),
+        ("claude_pre_skill_shell_command", "command_name", ID_BOUND),
+        ("claude_pre_skill_shell_command", "command_source", ID_BOUND),
+        ("claude_pre_skill_shell_command", "invoked_by", ID_BOUND),
+        (
+            "claude_pre_skill_shell_command",
+            "permission_mode",
+            ID_BOUND,
+        ),
+        ("claude_pre_skill_shell_command", "effort_level", ID_BOUND),
+        ("claude_pre_skill_shell_command", "prompt_id", ID_BOUND),
+        ("claude_task_created", "task_subject", LONG_BOUND),
+        ("claude_task_created", "task_description", LONG_BOUND),
+        ("claude_task_created", "teammate_name", ID_BOUND),
+        ("claude_task_created", "team_name", ID_BOUND),
+        ("claude_task_created", "prompt_id", ID_BOUND),
+        ("claude_task_completed", "task_subject", LONG_BOUND),
+        ("claude_task_completed", "task_description", LONG_BOUND),
+        ("claude_task_completed", "teammate_name", ID_BOUND),
+        ("claude_task_completed", "team_name", ID_BOUND),
+        ("claude_task_completed", "prompt_id", ID_BOUND),
+        ("claude_notification", "message", LONG_BOUND),
+        ("claude_notification", "title", LONG_BOUND),
+        ("claude_notification", "prompt_id", ID_BOUND),
+        ("claude_setup", "prompt_id", ID_BOUND),
+    ] {
+        let payload = new_type_payload(observation_type);
+        let expected_without = without(payload.clone(), field);
+
+        let at_bound = with(payload.clone(), field, json!(sized(bound)));
+        assert_eq!(
+            remote_conforming(&at_bound),
+            at_bound,
+            "{observation_type}.{field}"
+        );
+
+        let over = with(payload.clone(), field, json!(sized(bound + 1)));
+        assert_eq!(
+            remote_conforming(&over),
+            expected_without,
+            "{observation_type}.{field} over"
+        );
+
+        let empty = with(payload, field, json!(""));
+        assert_eq!(
+            remote_conforming(&empty),
+            expected_without,
+            "{observation_type}.{field} empty"
+        );
+    }
+}
+
+#[test]
+fn remote_observation_cwd_changed_paths_are_independently_optional_remotely() {
+    let valid = json!({
+        "type": "claude_cwd_changed",
+        "old_cwd": "/home/fixture/project",
+        "new_cwd": "/home/fixture/project/sub",
+        "prompt_id": "p-1",
+    });
+    assert_eq!(remote_conforming(&valid), valid);
+
+    let at_bound = with(
+        with(valid.clone(), "old_cwd", json!(sized(LONG_BOUND))),
+        "new_cwd",
+        json!(sized(LONG_BOUND)),
+    );
+    assert_eq!(remote_conforming(&at_bound), at_bound);
+
+    let over = || json!(sized(LONG_BOUND + 1));
+    for (stored, expected) in [
+        (
+            with(valid.clone(), "old_cwd", over()),
+            without(valid.clone(), "old_cwd"),
+        ),
+        (
+            with(valid.clone(), "new_cwd", over()),
+            without(valid.clone(), "new_cwd"),
+        ),
+        (
+            with(with(valid.clone(), "old_cwd", over()), "new_cwd", over()),
+            json!({"type": "claude_cwd_changed", "prompt_id": "p-1"}),
+        ),
+        (
+            with(valid.clone(), "old_cwd", json!("")),
+            without(valid.clone(), "old_cwd"),
+        ),
+        (
+            with(valid.clone(), "new_cwd", json!("")),
+            without(valid.clone(), "new_cwd"),
+        ),
+        (
+            with(
+                with(valid.clone(), "old_cwd", json!("")),
+                "new_cwd",
+                json!(""),
+            ),
+            json!({"type": "claude_cwd_changed", "prompt_id": "p-1"}),
+        ),
+        (
+            with(with(valid.clone(), "old_cwd", over()), "new_cwd", json!("")),
+            json!({"type": "claude_cwd_changed", "prompt_id": "p-1"}),
+        ),
+    ] {
+        assert_eq!(remote_conforming(&stored), expected, "{expected}");
+    }
+
+    let over_prompt = with(valid.clone(), "prompt_id", json!(sized(ID_BOUND + 1)));
+    assert_eq!(remote_conforming(&over_prompt), without(valid, "prompt_id"));
+}
+
+#[test]
+fn remote_observation_pre_skill_shell_command_tool_input_over_the_long_bound_is_truncated() {
+    let payload = new_type_payload("claude_pre_skill_shell_command");
+    let fits = json!({"command": sized(LONG_BOUND - 12)});
+    assert_eq!(encoded(&fits), LONG_BOUND);
+    let stored = with(payload.clone(), "tool_input", fits);
+    assert_eq!(remote_conforming(&stored), stored);
+
+    let over = json!({"command": format!("{}\"€", "a".repeat(LONG_BOUND - 18))});
+    assert_eq!(encoded(&over), LONG_BOUND + 1);
+    let remote = remote_conforming(&with(payload.clone(), "tool_input", over.clone()));
+    let cut = remote["tool_input"]
+        .as_str()
+        .expect("truncated JSON string");
+    assert!(over.to_string().starts_with(cut));
+    assert!(encoded(&remote["tool_input"]) <= LONG_BOUND);
+    assert_eq!(
+        without(remote, "tool_input"),
+        without(payload, "tool_input")
+    );
+}
+
+#[test]
+fn remote_observation_stop_nested_values_keep_only_allowlisted_fields_and_omit_invalid_values() {
+    let stop = json!({"type": "claude_stop", "stop_hook_active": true});
+    let stored = with(
+        with(
+            stop.clone(),
+            "background_tasks",
+            json!([{"id": "bg-1", "type": "subagent", "output_file": "/tmp/o", "description": ""}]),
+        ),
+        "session_crons",
+        json!([{"id": "c", "recurring": "yes", "durable": true, "prompt": "p"}]),
+    );
+    assert_eq!(
+        remote_conforming(&stored),
+        with(
+            with(
+                stop.clone(),
+                "background_tasks",
+                json!([{"id": "bg-1", "type": "subagent"}])
+            ),
+            "session_crons",
+            json!([{"id": "c", "prompt": "p"}]),
+        )
+    );
+
+    for (field, value) in [
+        ("background_tasks", json!({"id": "bg-1"})),
+        ("background_tasks", json!(["bg-1"])),
+        (
+            "session_crons",
+            json!(vec![json!({"id": "c"}); ELEMENTS + 1]),
+        ),
+        (
+            "session_crons",
+            json!([{"prompt": sized(LONG_BOUND)}, {"prompt": sized(LONG_BOUND)}]),
+        ),
+    ] {
+        assert_eq!(
+            remote_conforming(&with(stop.clone(), field, value)),
+            stop,
+            "{field}"
+        );
+    }
+
+    let at_elements = with(
+        stop.clone(),
+        "session_crons",
+        json!(vec![json!({"id": "c"}); ELEMENTS]),
+    );
+    assert_eq!(remote_conforming(&at_elements), at_elements);
+}
+
+#[test]
+fn remote_observation_new_types_at_every_bound_stay_within_the_payload_bound() {
+    let long = || json!(sized(LONG_BOUND));
+    let id = || json!(sized(ID_BOUND));
+    let crons = json!(vec![json!({"prompt": sized(NESTED_BOUND / 2 - 30)}); 2]);
+    let tasks = json!(vec![json!({"command": sized(NESTED_BOUND / 2 - 30)}); 2]);
+    for stored in [
+        json!({"type": "claude_stop", "stop_hook_active": false, "background_tasks": tasks, "session_crons": crons, "permission_mode": id(), "effort_level": id(), "prompt_id": id()}),
+        json!({"type": "claude_user_prompt_submit", "prompt_id": id(), "session_title": long(), "permission_mode": id()}),
+        json!({"type": "claude_config_change", "source": id(), "file_path": long(), "prompt_id": id()}),
+        json!({"type": "claude_cwd_changed", "old_cwd": long(), "new_cwd": long(), "prompt_id": id()}),
+        json!({"type": "claude_pre_skill_shell_command", "tool_name": id(), "tool_use_id": id(), "tool_input": long(), "command_name": id(), "command_source": id(), "invoked_by": id(), "permission_mode": id(), "effort_level": id(), "prompt_id": id()}),
+        json!({"type": "claude_task_created", "task_id": id(), "task_subject": long(), "task_description": long(), "teammate_name": id(), "team_name": id(), "prompt_id": id()}),
+        json!({"type": "claude_task_completed", "task_id": id(), "task_subject": long(), "task_description": long(), "teammate_name": id(), "team_name": id(), "prompt_id": id()}),
+        json!({"type": "claude_notification", "notification_type": id(), "message": long(), "title": long(), "prompt_id": id()}),
+        json!({"type": "claude_setup", "trigger": id(), "prompt_id": id()}),
+    ] {
+        let remote = remote_conforming(&stored);
+        assert_eq!(remote, stored);
+        assert!(stored_bytes(&remote) <= PAYLOAD_BOUND, "{}", stored["type"]);
     }
 }
 

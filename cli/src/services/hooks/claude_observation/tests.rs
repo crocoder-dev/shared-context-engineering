@@ -2330,3 +2330,28 @@ fn remote_observation_real_fixtures_of_existing_variants_project_unchanged_and_c
     }
     assert!(projected.len() >= 15, "{projected:?}");
 }
+
+#[test]
+fn remote_observation_real_fixtures_of_new_variants_project_unchanged_and_conform() {
+    use crate::services::agent_trace_export::control_plane_contract::check_observation_payload;
+    use crate::services::hooks::claude_fixture::claude_fixture_names;
+
+    let mut projected_types = std::collections::BTreeSet::new();
+    for name in claude_fixture_names() {
+        let payload = session_fixture(&name);
+        let Ok(Some(observation)) = parse_agent_observation(&payload, OBSERVED_AT_MS) else {
+            continue;
+        };
+        if !observation.payload.is_local_only() {
+            continue;
+        }
+        let stored = serde_json::to_value(&observation.payload).expect("stored JSON");
+        let remote =
+            serde_json::to_value(observation.payload.to_remote().expect("remote")).expect("JSON");
+
+        assert_eq!(check_observation_payload(&remote), [], "{name}");
+        assert_eq!(remote, stored, "{name}");
+        projected_types.insert(stored["type"].as_str().expect("type").to_owned());
+    }
+    assert_eq!(projected_types.len(), 9, "{projected_types:?}");
+}
