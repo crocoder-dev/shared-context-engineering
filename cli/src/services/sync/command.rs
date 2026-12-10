@@ -1,6 +1,6 @@
 use std::io::Write;
 
-use crate::app::ContextWithRepoRoot;
+use crate::app::{ContextWithRepoRoot, HasLogger};
 use crate::services::error::{CliError, UserError};
 use crate::services::sync::progress::{
     IndicatifProgressReporter, NoopProgressReporter, ProgressReporter,
@@ -51,7 +51,7 @@ impl SyncCommand {
         stderr: &mut W,
     ) -> Result<String, CliError>
     where
-        C: ContextWithRepoRoot,
+        C: HasLogger + ContextWithRepoRoot,
         W: Write,
     {
         let clock = SystemSyncProgressClock;
@@ -66,7 +66,7 @@ impl SyncCommand {
         clock: &Clock,
     ) -> Result<String, CliError>
     where
-        C: ContextWithRepoRoot,
+        C: HasLogger + ContextWithRepoRoot,
         W: Write,
         Clock: SyncProgressClock,
     {
@@ -75,9 +75,13 @@ impl SyncCommand {
         let report = match self.request.format {
             crate::services::output_format::OutputFormat::Text => {
                 let mut progress = IndicatifProgressReporter::new(stderr);
-                let result =
-                    run_current_sync_with_progress_and_clock(&repo_root, &mut progress, clock)
-                        .await;
+                let result = run_current_sync_with_progress_and_clock(
+                    &repo_root,
+                    context.logger(),
+                    &mut progress,
+                    clock,
+                )
+                .await;
                 if result.is_ok() {
                     progress.finish_successfully();
                 }
@@ -85,7 +89,13 @@ impl SyncCommand {
             }
             crate::services::output_format::OutputFormat::Json => {
                 let mut progress = NoopProgressReporter;
-                run_current_sync_with_progress_and_clock(&repo_root, &mut progress, clock).await
+                run_current_sync_with_progress_and_clock(
+                    &repo_root,
+                    context.logger(),
+                    &mut progress,
+                    clock,
+                )
+                .await
             }
         }
         .map_err(classify_sync_error)?;

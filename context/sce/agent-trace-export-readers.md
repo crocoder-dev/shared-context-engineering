@@ -1,6 +1,6 @@
 # Agent Trace export readers (read-only)
 
-`cli/src/services/agent_trace_export/mod.rs` defines `AgentTraceExportReader<'a>`, the local read/export boundary between one repository-scoped Agent Trace source database and outbound sync. It is purely additive over the existing schema: it adds no table, no migration, and no writer.
+`cli/src/services/agent_trace_export/mod.rs` defines `AgentTraceExportReader<'a, L: Logger>`, the local read/export boundary between one repository-scoped Agent Trace source database and outbound sync. It is purely additive over the existing schema: it adds no table, no migration, and no writer.
 
 ## Layering
 
@@ -16,11 +16,11 @@ flowchart LR
 
 ## Composition point
 
-`AgentTraceExportReader::new(&db)` takes a `&RepositoryAgentTraceDb` directly. The reader does not resolve storage, open a database, or generate identity itself. The existing storage resolver composes cleanly with it:
+`AgentTraceExportReader::new(&db, &logger)` takes a `&RepositoryAgentTraceDb` and a `Logger`. The reader does not resolve storage, open a database, or generate identity itself. The existing storage resolver composes cleanly with it:
 
 ```rust
 let storage = resolve_agent_trace_storage(&context).await?;
-let reader = AgentTraceExportReader::new(&storage.db);
+let reader = AgentTraceExportReader::new(&storage.db, logger);
 let rows = reader.read_messages_after(cursor, limit).await?;
 ```
 
@@ -31,13 +31,7 @@ let rows = reader.read_messages_after(cursor, limit).await?;
 
 ## Reader contract
 
-Four async methods, one per exported table, sharing one shape: `(cursor: i64, limit: usize) -> Result<Vec<...>>`, awaiting the DB query and row materialization, running
-
-```sql
-SELECT ... FROM <table> WHERE id > ?1 ORDER BY id ASC LIMIT ?2
-```
-
-against `messages`, `parts`, `agent_traces`, and `agent_observations` respectively (`read_messages_after`, `read_parts_after`, `read_agent_traces_after`, `read_agent_observations_after`). `diff_traces` is a local-only capture stream with no reader method. `cursor` is the last server-accepted `id` for that stream; the reader makes no gap or contiguity assumption about IDs. `claude_model_state` is local attribution state outside these reader methods and has no reader method or sync cursor. `agent_traces.trace_json` is returned raw and unmodified — no patch parsing, no JSON reparsing.
+Four async methods, one per exported table, sharing one shape: `(cursor: i64, limit: usize) -> Result<Vec<...>>`, awaiting the DB query and row materialization. Each query selects `WHERE id > ?1 ORDER BY id ASC LIMIT ?2`, with the extra filters in [Export boundary](#export-boundary). The four methods read `messages`, `parts`, `agent_traces`, and `agent_observations` respectively (`read_messages_after`, `read_parts_after`, `read_agent_traces_after`, `read_agent_observations_after`). `diff_traces` is a local-only capture stream with no reader method. `cursor` is the last server-accepted `id` for that stream; the reader makes no gap or contiguity assumption about IDs. `claude_model_state` is local attribution state outside these reader methods and has no reader method or sync cursor. `agent_traces.trace_json` is returned raw and unmodified — no patch parsing, no JSON reparsing.
 
 Every call validates, before executing any query:
 
@@ -52,7 +46,20 @@ Each stream has an owned `serde::Serialize` export-row DTO (`AgentTraceMessageEx
 
 `AgentTraceAgentTraceExportRow` carries `commit_patch_id: Option<String>`, read from the nullable `agent_traces.commit_patch_id` column (migration `007_commit_patch_id`, see [agent-trace-db.md](agent-trace-db.md)) and returned unchanged. It always serializes as `commitPatchId`: a lowercase hex Git patch ID string, or `null` when the post-commit fingerprint was unavailable (empty commit, merge commit, helper failure) or the row predates migration `007`. The field is never omitted, and adding it does not change `traceJson` bytes, the other existing fields, or `sourceRowId` ordering.
 
-`AgentTraceAgentObservationExportRow` serializes with exactly the keys `sourceRowId`, `observationId`, `sessionId`, `agentId`, `harness`, `observedAtMs`, and `payload`. `agentId` is always present and is `null` for main-agent rows. `payload` is a JSON string whose bytes equal the stored `agent_observations.payload` column. The reader does not parse or canonicalize it. The reader validates `sourceRowId` and `observedAtMs` as JS-safe integers.
+`AgentTraceAgentObservationExportRow` serializes with exactly the keys `sourceRowId`, `observationId`, `sessionId`, `agentId`, `harness`, `observedAtMs`, and `payload`. `agentId` is always present and is `null` for main-agent rows. `payload` is a JSON string that the reader re-serializes from the typed stored value (see [Export boundary](#export-boundary)). The reader validates `sourceRowId` and `observedAtMs` as JS-safe integers.
+
+## Export boundary
+
+The readers fail closed. A current binary uploads only data that it can identify as exportable ([decision](../decisions/2026-12-10-fail-closed-local-only-export-boundary.md)).
+
+- **Local-only identities.** `read_messages_after` and `read_parts_after` exclude `message_id` values with the `cc:local:` prefix. `read_agent_observations_after` excludes `observation_id` values with the `local-` prefix. The constants are `LOCAL_MESSAGE_ID_PREFIX` and `LOCAL_OBSERVATION_ID_PREFIX` in `agent_trace_db`. No writer uses either prefix yet.
+- **Part-type allowlist.** `read_parts_after` reads only `text`, `reasoning`, `patch`, `question`, `mcp_tool`, `tool_failure`, and `turn_failure`.
+- **Typed projection.** `mcp_tool` and `tool_failure` text is re-serialized through `remote_tool_call_part_text`, which bounds each payload to 16 KiB. Observation payloads are re-serialized through `AgentObservationPayload::to_remote()`, which returns `None` for a local-only variant. Other part types pass through unchanged.
+- **Withheld rows.** A row is withheld when it does not deserialize, does not round-trip (for example, an unknown field), or has no remote form. The reader logs `sce.sync.export_row_withheld` with `source_row_id` only.
+
+A page can hold fewer rows than `limit`. The reader reads further pages until it has an exportable row or reaches the table end. It returns an empty page only when no exportable row remains, because sync stops on an empty page.
+
+An SCE binary without this boundary can upload local-only records. SCE does not support a downgrade after expanded local capture is enabled.
 
 ## What does not exist
 

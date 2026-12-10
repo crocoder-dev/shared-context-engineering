@@ -1,9 +1,17 @@
 use anyhow::{bail, Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use crate::services::agent_trace_db::{repository::RepositoryAgentTraceDb, MessageRole};
+use crate::services::agent_trace_db::{
+    repository::RepositoryAgentTraceDb, AgentObservationPayload, MessageRole, PartType,
+    LOCAL_MESSAGE_ID_PREFIX, LOCAL_OBSERVATION_ID_PREFIX,
+};
+use crate::services::hooks::tool_call_part::remote_tool_call_part_text;
+use crate::services::observability::traits::Logger;
 
 pub const AGENT_TRACE_EXPORT_BATCH_SIZE: usize = 100;
+
+const EXPORT_ROW_WITHHELD_EVENT: &str = "sce.sync.export_row_withheld";
 
 pub const JS_MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 
@@ -87,7 +95,7 @@ pub struct AgentTraceAgentObservationExportRow {
 const SELECT_MESSAGES_AFTER_SQL: &str =
     "SELECT id, session_id, message_id, role, generated_at_unix_ms
 FROM messages
-WHERE id > ?1
+WHERE id > ?1 AND substr(message_id, 1, length(?3)) <> ?3
 ORDER BY id ASC
 LIMIT ?2";
 
@@ -95,6 +103,8 @@ const SELECT_PARTS_AFTER_SQL: &str =
     "SELECT id, session_id, message_id, type, text, generated_at_unix_ms
 FROM parts
 WHERE id > ?1
+  AND substr(message_id, 1, length(?3)) <> ?3
+  AND type IN ('text', 'reasoning', 'patch', 'question', 'mcp_tool', 'tool_failure', 'turn_failure')
 ORDER BY id ASC
 LIMIT ?2";
 
@@ -108,17 +118,18 @@ LIMIT ?2";
 const SELECT_AGENT_OBSERVATIONS_AFTER_SQL: &str =
     "SELECT id, observation_id, session_id, agent_id, harness, observed_at_ms, payload
 FROM agent_observations
-WHERE id > ?1
+WHERE id > ?1 AND substr(observation_id, 1, length(?3)) <> ?3
 ORDER BY id ASC
 LIMIT ?2";
 
-pub struct AgentTraceExportReader<'a> {
+pub struct AgentTraceExportReader<'a, L> {
     db: &'a RepositoryAgentTraceDb,
+    logger: &'a L,
 }
 
-impl<'a> AgentTraceExportReader<'a> {
-    pub fn new(db: &'a RepositoryAgentTraceDb) -> Self {
-        Self { db }
+impl<'a, L: Logger> AgentTraceExportReader<'a, L> {
+    pub fn new(db: &'a RepositoryAgentTraceDb, logger: &'a L) -> Self {
+        Self { db, logger }
     }
 
     pub async fn read_messages_after(
@@ -133,7 +144,7 @@ impl<'a> AgentTraceExportReader<'a> {
             .db
             .query_map(
                 SELECT_MESSAGES_AFTER_SQL,
-                (cursor, limit_as_i64(limit)),
+                (cursor, limit_as_i64(limit), LOCAL_MESSAGE_ID_PREFIX),
                 message_export_row_from_turso,
             )
             .await?;
@@ -155,11 +166,20 @@ impl<'a> AgentTraceExportReader<'a> {
         validate_limit(limit)?;
 
         let rows = self
-            .db
-            .query_map(
-                SELECT_PARTS_AFTER_SQL,
-                (cursor, limit_as_i64(limit)),
-                part_export_row_from_turso,
+            .read_projected_after(
+                cursor,
+                limit,
+                async |cursor| {
+                    self.db
+                        .query_map(
+                            SELECT_PARTS_AFTER_SQL,
+                            (cursor, limit_as_i64(limit), LOCAL_MESSAGE_ID_PREFIX),
+                            part_export_row_from_turso,
+                        )
+                        .await
+                },
+                |row| row.source_row_id,
+                remote_part_row,
             )
             .await?;
 
@@ -205,11 +225,20 @@ impl<'a> AgentTraceExportReader<'a> {
         validate_limit(limit)?;
 
         let rows = self
-            .db
-            .query_map(
-                SELECT_AGENT_OBSERVATIONS_AFTER_SQL,
-                (cursor, limit_as_i64(limit)),
-                agent_observation_export_row_from_turso,
+            .read_projected_after(
+                cursor,
+                limit,
+                async |cursor| {
+                    self.db
+                        .query_map(
+                            SELECT_AGENT_OBSERVATIONS_AFTER_SQL,
+                            (cursor, limit_as_i64(limit), LOCAL_OBSERVATION_ID_PREFIX),
+                            agent_observation_export_row_from_turso,
+                        )
+                        .await
+                },
+                |row| row.source_row_id,
+                remote_observation_row,
             )
             .await?;
 
@@ -220,6 +249,61 @@ impl<'a> AgentTraceExportReader<'a> {
 
         Ok(rows)
     }
+
+    /// Returns an empty page only when no exportable row remains, because sync
+    /// treats an empty page as the end of the stream.
+    async fn read_projected_after<T>(
+        &self,
+        mut cursor: i64,
+        limit: usize,
+        read_page: impl AsyncFn(i64) -> Result<Vec<T>>,
+        source_row_id: impl Fn(&T) -> i64,
+        project: impl Fn(T) -> Option<T>,
+    ) -> Result<Vec<T>> {
+        loop {
+            let page = read_page(cursor).await?;
+            let page_len = page.len();
+            let mut exportable = Vec::with_capacity(page_len);
+            for row in page {
+                cursor = source_row_id(&row);
+                match project(row) {
+                    Some(row) => exportable.push(row),
+                    None => self.logger.warn(
+                        EXPORT_ROW_WITHHELD_EVENT,
+                        "Withheld a local row that cannot be projected for upload.",
+                        &[("source_row_id", &cursor.to_string())],
+                        None,
+                    ),
+                }
+            }
+            if !exportable.is_empty() || page_len < limit {
+                return Ok(exportable);
+            }
+        }
+    }
+}
+
+fn remote_part_row(mut row: AgentTracePartExportRow) -> Option<AgentTracePartExportRow> {
+    let is_tool_call = [PartType::McpTool, PartType::ToolFailure]
+        .iter()
+        .any(|part_type| part_type.to_string() == row.part_type);
+    if is_tool_call {
+        row.text = remote_tool_call_part_text(&row.text)?;
+    }
+    Some(row)
+}
+
+fn remote_observation_row(
+    mut row: AgentTraceAgentObservationExportRow,
+) -> Option<AgentTraceAgentObservationExportRow> {
+    let stored: Value = serde_json::from_str(&row.payload).ok()?;
+    let payload = AgentObservationPayload::deserialize(&stored).ok()?;
+    // Deserialization ignores unknown fields; a lossy round trip reveals them.
+    if serde_json::to_value(&payload).ok()? != stored {
+        return None;
+    }
+    row.payload = serde_json::to_string(&payload.to_remote()?).ok()?;
+    Some(row)
 }
 
 fn message_export_row_from_turso(row: &turso::Row) -> Result<AgentTraceMessageExportRow> {
@@ -320,6 +404,7 @@ mod tests {
     use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
     use crate::services::agent_trace_db::transaction_tests::open;
     use crate::services::agent_trace_db::AgentTraceInsert;
+    use crate::services::observability::traits::NoopLogger;
 
     const RAW_TRACE_JSON: &str = "{\"b\": 1,\n  \"a\":2 }";
     const PATCH_ID: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -342,7 +427,7 @@ mod tests {
             .expect("insert agent trace");
         }
 
-        let rows = AgentTraceExportReader::new(&db)
+        let rows = AgentTraceExportReader::new(&db, &NoopLogger)
             .read_agent_traces_after(0, 100)
             .await
             .expect("read agent traces");
@@ -371,7 +456,8 @@ mod tests {
                 && row["remoteUrl"] == "https://example.test/repo.git"));
     }
 
-    const RAW_OBSERVATION_PAYLOAD: &str = "{ \"z\":1,\n\t\"type\" : \"claude_session_start\"}";
+    const RAW_OBSERVATION_PAYLOAD: &str =
+        "{ \"source\":\"startup\",\n\t\"type\" : \"claude_session_start\"}";
 
     async fn insert_observation(db: &RepositoryAgentTraceDb, id: i64, agent_id: Option<&str>) {
         db.execute(
@@ -395,13 +481,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_agent_observations_after_exports_raw_payload_with_exact_keys() {
+    async fn read_agent_observations_after_reserializes_payload_with_exact_keys() {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = open(&dir.path().join("agent-trace.db")).await;
         insert_observation(&db, 1, None).await;
         insert_observation(&db, 2, Some("agent-9")).await;
 
-        let rows = AgentTraceExportReader::new(&db)
+        let rows = AgentTraceExportReader::new(&db, &NoopLogger)
             .read_agent_observations_after(0, 100)
             .await
             .expect("read agent observations");
@@ -432,8 +518,8 @@ mod tests {
         assert_eq!(main_agent["harness"], "claude");
         assert_eq!(main_agent["observedAtMs"], 1_001);
         assert_eq!(
-            main_agent["payload"].as_str().map(str::as_bytes),
-            Some(RAW_OBSERVATION_PAYLOAD.as_bytes())
+            main_agent["payload"].as_str(),
+            Some(r#"{"type":"claude_session_start","source":"startup"}"#)
         );
     }
 
@@ -444,7 +530,7 @@ mod tests {
         for id in [3, 5, 8, 13, 21] {
             insert_observation(&db, id, None).await;
         }
-        let reader = AgentTraceExportReader::new(&db);
+        let reader = AgentTraceExportReader::new(&db, &NoopLogger);
 
         let first = reader
             .read_agent_observations_after(4, 2)
@@ -466,5 +552,284 @@ mod tests {
 
         assert!(reader.read_agent_observations_after(-1, 2).await.is_err());
         assert!(reader.read_agent_observations_after(0, 0).await.is_err());
+    }
+}
+
+#[cfg(test)]
+mod local_only_export {
+    use serde_json::{json, Value};
+
+    use super::AgentTraceExportReader;
+    use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
+    use crate::services::agent_trace_db::transaction_tests::{message, open, part};
+    use crate::services::agent_trace_db::{
+        AgentObservation, AgentObservationPayload, ClaudeModelUsageCounters,
+        ClaudeModelUsageSnapshot,
+    };
+    use crate::services::observability::traits::NoopLogger;
+
+    async fn insert_part(
+        db: &RepositoryAgentTraceDb,
+        message_id: &str,
+        part_type: &str,
+        text: &str,
+    ) {
+        db.execute(
+            "INSERT INTO parts (type, text, message_id, session_id, generated_at_unix_ms)
+             VALUES (?1, ?2, ?3, 'session', 1)",
+            (part_type, text, message_id),
+        )
+        .await
+        .expect("insert part");
+    }
+
+    async fn insert_observation(db: &RepositoryAgentTraceDb, observation_id: &str, payload: &str) {
+        db.execute(
+            "INSERT INTO agent_observations
+             (observation_id, session_id, agent_id, harness, observed_at_ms, payload)
+             VALUES (?1, 'cc_session-a', NULL, 'claude', 1, ?2)",
+            (observation_id, payload),
+        )
+        .await
+        .expect("insert observation");
+    }
+
+    async fn exported_part_texts(db: &RepositoryAgentTraceDb) -> Vec<String> {
+        AgentTraceExportReader::new(db, &NoopLogger)
+            .read_parts_after(0, 100)
+            .await
+            .expect("read parts")
+            .into_iter()
+            .map(|row| row.text)
+            .collect()
+    }
+
+    fn tool_part(input: &Value, outcome: &str) -> String {
+        format!(
+            r#"{{"tool_use_id":"t","tool_name":"mcp__a__b","input":{input},"input_truncated":false,"input_original_bytes":9,{outcome},"truncated":false,"original_bytes":4}}"#
+        )
+    }
+
+    #[tokio::test]
+    async fn current_tool_parts_export_byte_identical_text() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = open(&dir.path().join("agent-trace.db")).await;
+        let success = tool_part(
+            &json!({"a": 0.1, "b": 985.699_999_999_999_9, "c": [null, 18_446_744_073_709_551_615_u64]}),
+            r#""status":"success","response":{"ok":true}"#,
+        );
+        let error = tool_part(&json!(null), r#""status":"error","error":"boom""#);
+        let interrupted = tool_part(
+            &json!("x"),
+            r#""status":"error","error":"stop","is_interrupt":true"#,
+        );
+        insert_part(&db, "cc:mcp:a", "mcp_tool", &success).await;
+        insert_part(&db, "cc:tool:b", "tool_failure", &error).await;
+        insert_part(&db, "cc:tool:c", "tool_failure", &interrupted).await;
+
+        assert_eq!(
+            exported_part_texts(&db).await,
+            [success, error, interrupted]
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_tool_parts_are_bounded_to_16_kib_on_export() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = open(&dir.path().join("agent-trace.db")).await;
+        let large = "a".repeat(20 * 1024);
+        let stored = tool_part(
+            &json!(large),
+            &format!(
+                r#""status":"success","response":{}"#,
+                json!({"blob": large})
+            ),
+        );
+        insert_part(&db, "cc:mcp:a", "mcp_tool", &stored).await;
+
+        let exported: Value =
+            serde_json::from_str(&exported_part_texts(&db).await[0]).expect("part JSON");
+
+        assert_eq!(exported["input"], "a".repeat(16 * 1024 - 2));
+        assert_eq!(exported["input_truncated"], true);
+        assert_eq!(exported["input_original_bytes"], 9);
+        let response = exported["response"].as_str().expect("response prefix");
+        assert!(response.starts_with(r#"{"blob":"aaa"#));
+        assert!(json!(response).to_string().len() <= 16 * 1024);
+        assert_eq!(exported["truncated"], true);
+        assert_eq!(exported["original_bytes"], 4);
+    }
+
+    #[tokio::test]
+    async fn local_only_and_unprojectable_parts_and_messages_are_withheld() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut db = open(&dir.path().join("agent-trace.db")).await;
+        for id in ["cc:local:result:t", "cc:localish", "m"] {
+            db.insert_conversation_event(message(id), part(id))
+                .await
+                .expect("insert event");
+        }
+        let unknown_field = tool_part(
+            &json!(1),
+            r#""status":"success","response":1,"agent_id":"secret""#,
+        );
+        let unknown_status = tool_part(&json!(1), r#""status":"requested""#);
+        insert_part(&db, "m2", "mcp_tool", &unknown_field).await;
+        insert_part(&db, "m3", "tool_failure", &unknown_status).await;
+        insert_part(&db, "m4", "mcp_tool", "not json").await;
+        insert_part(&db, "m5", "tool_result", "secret").await;
+        insert_part(&db, "m6", "turn_failure", "kept").await;
+        insert_part(&db, "cc:local:attempt:t", "text", "secret").await;
+
+        let reader = AgentTraceExportReader::new(&db, &NoopLogger);
+        let messages = reader.read_messages_after(0, 100).await.expect("messages");
+        let message_ids: Vec<&str> = messages.iter().map(|row| row.message_id.as_str()).collect();
+        assert_eq!(message_ids, ["cc:localish", "m"]);
+
+        // A page limit of one forces the reader past every withheld row.
+        let mut cursor = 0;
+        let mut texts = Vec::new();
+        while let Some(row) = reader
+            .read_parts_after(cursor, 1)
+            .await
+            .expect("parts")
+            .pop()
+        {
+            cursor = row.source_row_id;
+            texts.push((row.message_id, row.text));
+        }
+        let expected = [("cc:localish", "text"), ("m", "text"), ("m6", "kept")]
+            .map(|(id, text)| (id.to_string(), text.to_string()));
+        assert_eq!(texts, expected);
+    }
+
+    #[tokio::test]
+    async fn every_existing_observation_variant_exports_byte_identical_payloads() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = open(&dir.path().join("agent-trace.db")).await;
+        let text = |value: &str| value.to_string();
+        let payloads = [
+            AgentObservationPayload::ClaudeSessionStart {
+                model_id: Some(text("m")),
+                source: text("startup"),
+            },
+            AgentObservationPayload::ClaudeSessionStart {
+                model_id: None,
+                source: text("resume"),
+            },
+            AgentObservationPayload::ClaudeModelSwitch {
+                from_model: text("a"),
+                to_model: text("b"),
+                source: text("user"),
+            },
+            AgentObservationPayload::ClaudeSessionEnd {
+                reason: text("exit"),
+            },
+            AgentObservationPayload::ClaudePreCompact {
+                trigger: text("auto"),
+            },
+            AgentObservationPayload::ClaudePostCompact {
+                trigger: text("manual"),
+            },
+            AgentObservationPayload::ClaudePermissionRequest {
+                tool_name: text("Bash"),
+                permission_mode: Some(text("plan")),
+            },
+            AgentObservationPayload::ClaudePermissionDenied {
+                tool_name: text("Bash"),
+                tool_use_id: text("t"),
+                reason: text("no"),
+                permission_mode: None,
+            },
+            AgentObservationPayload::ClaudeSubagentStart {
+                agent_type: Some(text("Explore")),
+            },
+            AgentObservationPayload::ClaudeSubagentStop { agent_type: None },
+            AgentObservationPayload::ClaudeModelUsage(ClaudeModelUsageSnapshot {
+                message_id: text("msg"),
+                request_id: None,
+                model_id: Some(text("m")),
+                stop_reason: None,
+                counters: ClaudeModelUsageCounters {
+                    input_tokens: Some(1),
+                    ..ClaudeModelUsageCounters::default()
+                },
+                iterations: Some(vec![ClaudeModelUsageCounters::default()]),
+            }),
+            AgentObservationPayload::ClaudeModelInvocationTime {
+                message_id: text("msg"),
+                invocation_at_ms: 7,
+            },
+        ];
+        for payload in &payloads {
+            db.insert_agent_observation(AgentObservation {
+                session_id: text("cc_s"),
+                agent_id: None,
+                harness: "claude",
+                observed_at_ms: 1,
+                payload: payload.clone(),
+            })
+            .await
+            .expect("insert observation");
+        }
+        let stored: Vec<String> = db
+            .query_map(
+                "SELECT payload FROM agent_observations ORDER BY id",
+                (),
+                |row| row.get::<String>(0).map_err(Into::into),
+            )
+            .await
+            .expect("stored payloads");
+
+        let exported: Vec<String> = AgentTraceExportReader::new(&db, &NoopLogger)
+            .read_agent_observations_after(0, 100)
+            .await
+            .expect("observations")
+            .into_iter()
+            .map(|row| row.payload)
+            .collect();
+
+        assert_eq!(exported.len(), payloads.len());
+        assert_eq!(exported, stored);
+    }
+
+    #[tokio::test]
+    async fn local_only_and_unprojectable_observations_are_withheld() {
+        const KEPT: &str = r#"{"type":"claude_session_end","reason":"exit"}"#;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = open(&dir.path().join("agent-trace.db")).await;
+        insert_observation(&db, "local-1", KEPT).await;
+        for (id, payload) in [
+            ("a", r#"{"type":"claude_stop"}"#),
+            (
+                "b",
+                r#"{"type":"claude_session_end","reason":"x","cwd":"/secret"}"#,
+            ),
+            (
+                "c",
+                r#"{"type":"claude_model_usage","message_id":"m","iterations":[{"secret":1}]}"#,
+            ),
+            ("d", r#"{"type":"claude_session_end"}"#),
+            ("e", "not json"),
+        ] {
+            insert_observation(&db, id, payload).await;
+        }
+        insert_observation(&db, "kept", KEPT).await;
+        insert_observation(&db, "local-2", KEPT).await;
+        let reader = AgentTraceExportReader::new(&db, &NoopLogger);
+
+        let rows = reader
+            .read_agent_observations_after(0, 2)
+            .await
+            .expect("observations");
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].observation_id, "kept");
+        assert_eq!(rows[0].payload, KEPT);
+        assert!(reader
+            .read_agent_observations_after(rows[0].source_row_id, 2)
+            .await
+            .expect("trailing rows")
+            .is_empty());
     }
 }
