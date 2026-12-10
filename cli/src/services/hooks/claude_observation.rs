@@ -532,6 +532,8 @@ async fn model_state_for(
         | AgentObservationPayload::ClaudePermissionDenied { .. }
         | AgentObservationPayload::ClaudeSubagentStart { .. }
         | AgentObservationPayload::ClaudeSubagentStop { .. }
+        | AgentObservationPayload::ClaudeStop { .. }
+        | AgentObservationPayload::ClaudeUserPromptSubmit { .. }
         | AgentObservationPayload::ClaudeModelUsage(_)
         | AgentObservationPayload::ClaudeModelInvocationTime { .. } => return None,
     };
@@ -665,6 +667,8 @@ fn parse_agent_observation(
                 prompt_id: local_string(payload, "prompt_id"),
             },
         },
+        STOP_EVENT => stop_payload(payload),
+        USER_PROMPT_SUBMIT_EVENT => user_prompt_submit_payload(payload),
         _ => return Ok(None),
     };
 
@@ -677,6 +681,12 @@ fn parse_agent_observation(
         | AgentObservationPayload::ClaudeSubagentStop { .. } => {
             Some(required_non_empty_string(payload, "agent_id")?)
         }
+        // These events also drive usage capture, which an invalid `agent_id`
+        // must not abort.
+        AgentObservationPayload::ClaudeStop { .. }
+        | AgentObservationPayload::ClaudeUserPromptSubmit { .. } => {
+            local_string(payload, "agent_id")
+        }
         _ => optional_agent_id(payload)?,
     };
 
@@ -687,6 +697,25 @@ fn parse_agent_observation(
         observed_at_ms,
         payload: observation_payload,
     }))
+}
+
+fn stop_payload(payload: &serde_json::Map<String, Value>) -> AgentObservationPayload {
+    AgentObservationPayload::ClaudeStop {
+        stop_hook_active: local_bool(payload, "stop_hook_active"),
+        background_tasks: local_json(payload, "background_tasks"),
+        session_crons: local_json(payload, "session_crons"),
+        permission_mode: local_string(payload, "permission_mode"),
+        effort_level: local_effort_level(payload),
+        prompt_id: local_string(payload, "prompt_id"),
+    }
+}
+
+fn user_prompt_submit_payload(payload: &serde_json::Map<String, Value>) -> AgentObservationPayload {
+    AgentObservationPayload::ClaudeUserPromptSubmit {
+        prompt_id: local_string(payload, "prompt_id"),
+        session_title: local_string(payload, "session_title"),
+        permission_mode: local_string(payload, "permission_mode"),
+    }
 }
 
 fn session_start_local(payload: &serde_json::Map<String, Value>) -> ClaudeSessionStartLocal {

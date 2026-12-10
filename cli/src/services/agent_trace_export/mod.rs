@@ -839,6 +839,7 @@ mod local_only_export {
             ),
             ("d", r#"{"type":"claude_session_end"}"#),
             ("e", "not json"),
+            ("f", r#"{"type":"claude_future_event"}"#),
         ] {
             insert_observation(&db, id, payload).await;
         }

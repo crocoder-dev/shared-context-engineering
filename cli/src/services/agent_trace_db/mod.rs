@@ -260,6 +260,28 @@ pub enum AgentObservationPayload {
         #[serde(flatten)]
         local: ClaudeSubagentStopLocal,
     },
+    ClaudeStop {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop_hook_active: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        background_tasks: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_crons: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permission_mode: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort_level: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_id: Option<String>,
+    },
+    ClaudeUserPromptSubmit {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permission_mode: Option<String>,
+    },
     ClaudeModelUsage(ClaudeModelUsageSnapshot),
     ClaudeModelInvocationTime {
         message_id: String,
@@ -268,10 +290,21 @@ pub enum AgentObservationPayload {
 }
 
 impl AgentObservationPayload {
+    /// Local-only variants are stored under `LOCAL_OBSERVATION_ID_PREFIX` and
+    /// are never uploaded.
+    pub fn is_local_only(&self) -> bool {
+        matches!(
+            self,
+            Self::ClaudeStop { .. } | Self::ClaudeUserPromptSubmit { .. }
+        )
+    }
+
     /// The form of this payload that may be uploaded, or `None` for a
     /// local-only variant.
-    #[allow(clippy::unnecessary_wraps)]
     pub fn to_remote(&self) -> Option<Self> {
+        if self.is_local_only() {
+            return None;
+        }
         let mut remote = self.clone();
         match &mut remote {
             Self::ClaudeSessionStart { local, .. } => *local = ClaudeSessionStartLocal::default(),
@@ -301,7 +334,10 @@ impl AgentObservationPayload {
                 *local = ClaudePermissionDeniedLocal::default();
             }
             Self::ClaudeSubagentStop { local, .. } => *local = ClaudeSubagentStopLocal::default(),
-            Self::ClaudeModelUsage(_) | Self::ClaudeModelInvocationTime { .. } => {}
+            Self::ClaudeStop { .. }
+            | Self::ClaudeUserPromptSubmit { .. }
+            | Self::ClaudeModelUsage(_)
+            | Self::ClaudeModelInvocationTime { .. } => {}
         }
         Some(remote)
     }
@@ -626,10 +662,15 @@ async fn insert_agent_observation_with<M: DbSpec>(
 ) -> Result<u64> {
     let payload = serde_json::to_string(&input.payload)
         .context("failed to serialize agent observation payload")?;
+    let observation_id = if input.payload.is_local_only() {
+        format!("{LOCAL_OBSERVATION_ID_PREFIX}{}", Uuid::now_v7())
+    } else {
+        Uuid::now_v7().to_string()
+    };
     db.execute(
         INSERT_AGENT_OBSERVATION_SQL,
         (
-            Uuid::now_v7().to_string(),
+            observation_id,
             input.session_id,
             input.agent_id,
             input.harness,

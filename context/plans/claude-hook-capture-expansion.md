@@ -717,7 +717,7 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Context impact: localized. Local lifecycle observations gain correlation metadata.
   - Context synchronization: synced
 
-- [ ] T12: `Add local Stop and UserPromptSubmit lifecycle observations` (status:todo)
+- [x] T12: `Add local Stop and UserPromptSubmit lifecycle observations` (status:done)
   - Task ID: T12
   - Scope: In —
     - Add `ClaudeStop { stop_hook_active?, background_tasks?, session_crons?, permission_mode?, effort_level?, prompt_id? }`, with the complete arrays as JSON values.
@@ -728,7 +728,26 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Dependencies: T02
   - Done when: Each event appends one `local-` row that the reader excludes. Usage capture is unchanged.
   - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_observation`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml local_only_export`
-  - Context synchronization: pending
+  - Completed: 2026-12-10
+  - Files changed:
+    - `cli/src/services/agent_trace_db/mod.rs`
+    - `cli/src/services/agent_trace_export/mod.rs` (tests only)
+    - `cli/src/services/hooks/claude_observation.rs`
+    - `cli/src/services/hooks/claude_observation/tests.rs`
+    - `context/plans/claude-hook-capture-expansion.md`
+  - Result:
+    - `Stop` appends one `claude_stop` observation and `UserPromptSubmit` one `claude_user_prompt_submit` observation, on the already-registered handlers. Neither holds prompt or response text, except what `background_tasks` and `session_crons` carry.
+    - Both variants are local-only: `is_local_only()` gives their rows `local-<uuidv7>` IDs, and `to_remote()` returns `None`.
+    - Usage capture is unchanged.
+  - Deviations:
+    - Every optional field of these two variants, `agent_id` included, is parsed leniently, so an invalid value cannot abort usage capture.
+    - Existing tests that expected no lifecycle row on `Stop` or `UserPromptSubmit` were updated.
+  - Verify results:
+    - `... test ... claude_observation`: passed (38 passed).
+    - `... test ... local_only_export`: passed (10 passed).
+    - Full `test` (995 passed in the main binary), `clippy --all-targets -- -D warnings`, and `fmt --check`: passed. No live Claude Code session was run.
+  - Context impact: localized. `Stop` and `UserPromptSubmit` now append local-only observations. Exported data and schema are unchanged.
+  - Context synchronization: synced
 
 - [ ] T13: `Register and capture additional validated Claude lifecycle hooks` (status:todo)
   - Task ID: T13
