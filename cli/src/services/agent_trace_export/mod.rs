@@ -16,6 +16,8 @@ const PAYLOAD_READ_PAGE_SIZE: usize = 8;
 #[cfg(test)]
 pub(crate) mod control_plane_contract;
 
+pub(crate) mod remote_bounds;
+
 const EXPORT_ROW_WITHHELD_EVENT: &str = "sce.sync.export_row_withheld";
 
 pub const JS_MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
@@ -109,7 +111,7 @@ const SELECT_PARTS_AFTER_SQL: &str =
 FROM parts
 WHERE id > ?1
   AND substr(message_id, 1, length(?3)) <> ?3
-  AND type IN ('text', 'reasoning', 'patch', 'question', 'mcp_tool', 'tool_failure', 'turn_failure')
+  AND type IN ('text', 'reasoning', 'patch', 'question', 'mcp_tool', 'tool_failure', 'turn_failure', 'tool_call', 'tool_result')
 ORDER BY id ASC
 LIMIT ?2";
 
@@ -291,11 +293,16 @@ impl<'a, L: Logger> AgentTraceExportReader<'a, L> {
 }
 
 fn remote_part_row(mut row: AgentTracePartExportRow) -> Option<AgentTracePartExportRow> {
-    let is_tool_call = [PartType::McpTool, PartType::ToolFailure]
-        .iter()
-        .any(|part_type| part_type.to_string() == row.part_type);
-    if is_tool_call {
-        row.text = remote_tool_call_part_text(&row.text)?;
+    let tool_part_type = [
+        PartType::ToolCall,
+        PartType::ToolResult,
+        PartType::McpTool,
+        PartType::ToolFailure,
+    ]
+    .into_iter()
+    .find(|part_type| part_type.to_string() == row.part_type);
+    if let Some(part_type) = tool_part_type {
+        row.text = remote_tool_call_part_text(part_type, &row.text)?;
     }
     Some(row)
 }
@@ -670,7 +677,7 @@ mod local_only_export {
         assert!(json!(response).to_string().len() <= 16 * 1024);
         assert_eq!(exported["truncated"], true);
         assert_eq!(exported["original_bytes"], 4);
-        assert_eq!(exported.get("agent_id"), None);
+        assert_eq!(exported["agent_id"], "secret");
     }
 
     #[tokio::test]
@@ -713,6 +720,54 @@ mod local_only_export {
         let expected = [("cc:localish", "text"), ("m", "text"), ("m6", "kept")]
             .map(|(id, text)| (id.to_string(), text.to_string()));
         assert_eq!(texts, expected);
+    }
+
+    #[tokio::test]
+    async fn tool_call_and_tool_result_parts_export_only_outside_the_local_namespace() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = open(&dir.path().join("agent-trace.db")).await;
+        let requested = tool_part(
+            &json!(1),
+            r#""status":"requested","permission_mode":"default""#,
+        );
+        let delivered = tool_part(
+            &json!(1),
+            r#""status":"delivered","response":"ok","batch_index":0"#,
+        );
+        let success = tool_part(
+            &json!(1),
+            r#""status":"success","response":"ok","agent_id":"a1""#,
+        );
+        for (prefix, text, part_type) in [
+            ("cc:local:attempt:t", &requested, "tool_call"),
+            ("cc:local:batch:t", &delivered, "tool_result"),
+            ("cc:local:result:t", &success, "tool_result"),
+            ("cc:attempt:t", &requested, "tool_call"),
+            ("cc:batch:t", &delivered, "tool_result"),
+            ("cc:result:t", &success, "tool_result"),
+        ] {
+            insert_part(&db, prefix, part_type, text).await;
+        }
+        insert_part(&db, "cc:result:u", "tool_result", &requested).await;
+
+        let rows = AgentTraceExportReader::new(&db, &NoopLogger)
+            .read_parts_after(0, 100)
+            .await
+            .expect("parts");
+
+        let parsed = |text: &str| serde_json::from_str::<Value>(text).expect("part JSON");
+        let exported: Vec<(&str, Value)> = rows
+            .iter()
+            .map(|row| (row.message_id.as_str(), parsed(&row.text)))
+            .collect();
+        assert_eq!(
+            exported,
+            [
+                ("cc:attempt:t", parsed(&requested)),
+                ("cc:batch:t", parsed(&delivered)),
+                ("cc:result:t", parsed(&success)),
+            ]
+        );
     }
 
     #[tokio::test]

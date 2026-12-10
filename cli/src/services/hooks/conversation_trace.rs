@@ -1640,6 +1640,7 @@ mod tests {
 
     mod post_tool_batch {
         use super::*;
+        use crate::services::agent_trace_db::PartType;
         use crate::services::hooks::claude_fixture::claude_fixture;
         use crate::services::hooks::tool_call_part::remote_tool_call_part_text;
 
@@ -1705,7 +1706,10 @@ mod tests {
                 let expected: Vec<_> = (0..count).map(|i| expected_part(event, i)).collect();
                 assert_eq!(parts(&fixture.db).await, expected);
                 for row in rows(&fixture.db, "SELECT text FROM parts").await {
-                    assert_eq!(remote_tool_call_part_text(&row[0]), None);
+                    assert_eq!(
+                        remote_tool_call_part_text(PartType::ToolResult, &row[0]).as_deref(),
+                        Some(row[0].as_str())
+                    );
                 }
             }
         }
