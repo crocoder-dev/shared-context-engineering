@@ -23,6 +23,7 @@ use crate::services::auth;
 use crate::services::config;
 use crate::services::db::encryption_key::CredentialAccess;
 use crate::services::error::{AuthPolicyConfigFile, AuthStorageFailure};
+use crate::services::observability::traits::Logger;
 use crate::services::sync::progress::ProgressReporter;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -132,30 +133,34 @@ impl TraceSyncError {
     }
 }
 
-pub async fn run_current_sync_with_progress_and_clock<S, C>(
+pub async fn run_current_sync_with_progress_and_clock<L, S, C>(
     repo_root: &Path,
+    logger: &L,
     progress: &mut S,
     clock: &C,
 ) -> Result<AgentTraceSyncReport, TraceSyncError>
 where
+    L: Logger,
     S: ProgressReporter<SyncProgressEvent>,
     C: SyncProgressClock,
 {
     progress.report(SyncProgressEvent::Started {
         timestamp: timestamp(clock),
     });
-    let result = run_current_sync_without_progress(repo_root, progress).await;
+    let result = run_current_sync_without_progress(repo_root, logger, progress).await;
     progress.report(SyncProgressEvent::Finished {
         timestamp: timestamp(clock),
     });
     result
 }
 
-async fn run_current_sync_without_progress<S>(
+async fn run_current_sync_without_progress<L, S>(
     repo_root: &Path,
+    logger: &L,
     progress: &mut S,
 ) -> Result<AgentTraceSyncReport, TraceSyncError>
 where
+    L: Logger,
     S: ProgressReporter<SyncProgressEvent>,
 {
     let auth_config = config::resolve_auth_runtime_config(repo_root)
@@ -185,6 +190,7 @@ where
         &storage.metadata.repository_id,
         &storage.metadata.source_instance_id,
         &storage.db,
+        logger,
         &client,
         progress,
     )
@@ -193,29 +199,32 @@ where
     result
 }
 
-async fn run_sync_against_without_progress<S>(
+async fn run_sync_against_without_progress<L, S>(
     repository_id: &str,
     source_instance_id: &str,
     db: &RepositoryAgentTraceDb,
+    logger: &L,
     client: &AuthenticatedControlPlaneClient,
     progress: &mut S,
 ) -> Result<AgentTraceSyncReport, TraceSyncError>
 where
+    L: Logger,
     S: ProgressReporter<SyncProgressEvent>,
 {
-    let reader = AgentTraceExportReader::new(db);
+    let reader = AgentTraceExportReader::new(db, logger);
 
     run_sync_async(repository_id, source_instance_id, &reader, client, progress).await
 }
 
-async fn run_sync_async<'a, S, K>(
+async fn run_sync_async<'a, L, S, K>(
     repository_id: &'a str,
     source_instance_id: &'a str,
-    reader: &'a AgentTraceExportReader<'a>,
+    reader: &'a AgentTraceExportReader<'a, L>,
     client: &'a AuthenticatedControlPlaneClient<K>,
     progress: &'a mut S,
 ) -> Result<AgentTraceSyncReport, TraceSyncError>
 where
+    L: Logger,
     S: ProgressReporter<SyncProgressEvent> + 'a,
     K: CredentialStore,
 {
@@ -1479,6 +1488,7 @@ mod contract_tests {
         AuthenticatedControlPlaneClient, ControlPlaneError, CredentialStore,
     };
     use crate::services::auth::TokenResponse;
+    use crate::services::observability::traits::NoopLogger;
     use crate::services::sync::progress::NoopProgressReporter;
     use crate::services::token_storage::StoredTokens;
 
@@ -1591,7 +1601,7 @@ mod contract_tests {
         db.execute(
             "INSERT INTO agent_observations
              (id, observation_id, session_id, agent_id, harness, observed_at_ms, payload)
-             VALUES (?1, ?2, 'cc_session-a', NULL, 'claude', ?3, '{\"type\":\"claude_session_start\"}')",
+             VALUES (?1, ?2, 'cc_session-a', NULL, 'claude', ?3, '{\"type\":\"claude_session_start\",\"source\":\"startup\"}')",
             (id, format!("obs-{id}"), 1_000 + id),
         )
         .await
@@ -1654,7 +1664,7 @@ mod contract_tests {
 
         let (base_url, requests) = start_control_plane();
         let client = test_client(base_url);
-        let reader = AgentTraceExportReader::new(&db);
+        let reader = AgentTraceExportReader::new(&db, &NoopLogger);
         let mut reporter = NoopProgressReporter;
 
         let report = run_sync_async("repo", "source", &reader, &client, &mut reporter)
@@ -1692,7 +1702,7 @@ mod contract_tests {
             agent_observations: 5,
         });
         let client = test_client(base_url);
-        let reader = AgentTraceExportReader::new(&db);
+        let reader = AgentTraceExportReader::new(&db, &NoopLogger);
         let mut reporter = NoopProgressReporter;
 
         let report = run_sync_async("repo", "source", &reader, &client, &mut reporter)
@@ -1771,7 +1781,7 @@ mod contract_tests {
             ..RemoteCursors::default()
         });
         let client = test_client(base_url);
-        let reader = AgentTraceExportReader::new(&db);
+        let reader = AgentTraceExportReader::new(&db, &NoopLogger);
         let mut reporter = NoopProgressReporter;
 
         let report = run_sync_async("repo", "source", &reader, &client, &mut reporter)
@@ -1804,5 +1814,61 @@ mod contract_tests {
         assert_eq!(report.streams.agent_traces.initial_cursor, 1);
         assert_eq!(report.streams.agent_traces.final_cursor, 3);
         assert_eq!(report.streams.agent_traces.uploaded, 2);
+    }
+
+    #[tokio::test]
+    async fn local_only_export_uploads_only_exportable_rows_and_ends_cursors_on_them() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut db = open(&dir.path().join("agent-trace.db")).await;
+        for id in ["cc:local:a", "m1", "cc:local:b", "m2", "cc:local:c"] {
+            db.insert_conversation_event(message(id), part(id))
+                .await
+                .expect("insert event");
+        }
+        // More withheld rows than one batch, followed by a gap and trailing local-only rows.
+        for id in (3..=120).chain([200, 250]) {
+            insert_observation(&db, id).await;
+        }
+        db.execute(
+            "UPDATE agent_observations SET payload = 'secret' WHERE id BETWEEN 4 AND 120",
+            (),
+        )
+        .await
+        .expect("make unprojectable");
+        db.execute(
+            "UPDATE agent_observations SET observation_id = 'local-250' WHERE id = 250",
+            (),
+        )
+        .await
+        .expect("mark local-only");
+
+        let (base_url, requests) = start_control_plane();
+        let client = test_client(base_url);
+        let reader = AgentTraceExportReader::new(&db, &NoopLogger);
+        let mut reporter = NoopProgressReporter;
+
+        let report = run_sync_async("repo", "source", &reader, &client, &mut reporter)
+            .await
+            .expect("sync converges");
+
+        let requests = requests.lock().expect("requests lock").clone();
+        let uploaded = |stream: &str| -> Vec<i64> {
+            requests
+                .iter()
+                .filter(|(path, body)| path.ends_with("/batch") && body["stream"] == stream)
+                .flat_map(|(_, body)| body["rows"].as_array().cloned().unwrap_or_default())
+                .map(|row| row["sourceRowId"].as_i64().expect("sourceRowId"))
+                .collect()
+        };
+        assert_eq!(uploaded("messages"), [2, 4]);
+        assert_eq!(uploaded("parts"), [2, 4]);
+        assert_eq!(uploaded("agent_observations"), [3, 200]);
+        assert_eq!(report.streams.messages.final_cursor, 4);
+        assert_eq!(report.streams.parts.final_cursor, 4);
+        assert_eq!(report.streams.agent_observations.final_cursor, 200);
+        assert!(requests.iter().all(|(_, body)| {
+            let body = body.to_string();
+            !body.contains("cc:local:") && !body.contains("local-250") && !body.contains("secret")
+        }));
     }
 }

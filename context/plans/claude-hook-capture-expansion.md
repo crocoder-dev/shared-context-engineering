@@ -324,7 +324,7 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Context impact: localized. The change adds test-only fixtures and a helper, with no production behavior change. The plan's Open questions and the T13, T14, and AC16 scope changed.
   - Context synchronization: synced
 
-- [ ] T02: `Make the export boundary fail closed` (status:todo)
+- [x] T02: `Make the export boundary fail closed` (status:done)
   - Task ID: T02
   - Scope: In — In `agent_trace_export/mod.rs`:
     - Add the SQL exclusions `substr(message_id, 1, 9) <> 'cc:local:'` (messages and parts) and `substr(observation_id, 1, 6) <> 'local-'` (observations), with the prefix constants defined next to the writers.
@@ -338,7 +338,32 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Dependencies: none
   - Done when: AC5 and AC6 tests pass. Byte-identity tests cover every existing observation variant and existing `mcp_tool`/`tool_failure` rows written by the current code.
   - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace_export`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml local_only_export`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::sync`
-  - Context synchronization: pending
+  - Completed: 2026-12-10
+  - Files changed:
+    - `cli/Cargo.toml` (enables `serde_json` `float_roundtrip`)
+    - `cli/src/services/agent_trace_db/mod.rs`
+    - `cli/src/services/agent_trace_export/mod.rs`
+    - `cli/src/services/hooks/mod.rs`
+    - `cli/src/services/hooks/tool_call_part.rs`
+    - `cli/src/services/sync/command.rs`
+    - `cli/src/services/sync/sync.rs`
+    - `context/plans/claude-hook-capture-expansion.md`
+  - Result:
+    - The export readers exclude `cc:local:` message IDs and `local-` observation IDs in SQL, and `read_parts_after` reads only allowlisted part types.
+    - `mcp_tool` and `tool_failure` text is re-serialized through `remote_tool_call_part_text` with the 16 KiB bound. Observation payloads are re-serialized through `AgentObservationPayload::to_remote()`.
+    - A row that fails to deserialize or does not round-trip (unknown field) is withheld and logged as `sce.sync.export_row_withheld` with its row ID. The reader pages past it.
+  - Deviations:
+    - `AgentTraceExportReader::new` takes a logger, so `sce sync` now passes its logger through `command.rs` and `sync.rs`. The sync loop is unchanged.
+    - `serde_json` `float_roundtrip` is enabled so re-serialized floats in stored tool payloads stay byte-identical.
+    - AC5 (withhold unknown fields) takes precedence over the Assumptions wording that unknown fields are dropped.
+    - Existing test observation payloads without `source` do not deserialize and are now withheld, so those fixtures gained `source`.
+  - Verify results:
+    - `... test ... agent_trace_export`: passed (8 passed).
+    - `... test ... local_only_export`: passed (6 passed).
+    - `... test ... services::sync`: passed (17 passed).
+    - Full `test`: passed. `clippy --all-targets -- -D warnings` and `fmt --check`: passed.
+  - Context impact: cross-domain. Sync export behavior, the export reader contract, and the local-only ID namespaces changed. The database schema is unchanged.
+  - Context synchronization: synced
 
 - [ ] T03: `Persist ordered Claude conversation events in one transaction` (status:todo)
   - Task ID: T03

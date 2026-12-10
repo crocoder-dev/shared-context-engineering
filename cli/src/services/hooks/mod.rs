@@ -8,7 +8,7 @@ mod commit_hooks;
 mod commit_patch_id;
 mod conversation_trace;
 mod diff_trace;
-mod tool_call_part;
+pub(crate) mod tool_call_part;
 
 mod mutation_scope_lock;
 

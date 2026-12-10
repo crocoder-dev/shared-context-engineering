@@ -23,6 +23,10 @@ mod agent_observation_tests;
 #[cfg(test)]
 pub(crate) mod transaction_tests;
 
+/// Message IDs and observation IDs with these prefixes never leave the machine.
+pub const LOCAL_MESSAGE_ID_PREFIX: &str = "cc:local:";
+pub const LOCAL_OBSERVATION_ID_PREFIX: &str = "local-";
+
 pub const PAYLOAD_TYPE_PATCH: &str = "patch";
 pub const PAYLOAD_TYPE_STRUCTURED: &str = "structured";
 
@@ -240,6 +244,27 @@ pub enum AgentObservationPayload {
         message_id: String,
         invocation_at_ms: i64,
     },
+}
+
+impl AgentObservationPayload {
+    /// The form of this payload that may be uploaded, or `None` for a
+    /// local-only variant.
+    #[allow(clippy::unnecessary_wraps)]
+    pub fn to_remote(&self) -> Option<Self> {
+        match self {
+            Self::ClaudeSessionStart { .. }
+            | Self::ClaudeModelSwitch { .. }
+            | Self::ClaudeSessionEnd { .. }
+            | Self::ClaudePreCompact { .. }
+            | Self::ClaudePostCompact { .. }
+            | Self::ClaudePermissionRequest { .. }
+            | Self::ClaudePermissionDenied { .. }
+            | Self::ClaudeSubagentStart { .. }
+            | Self::ClaudeSubagentStop { .. }
+            | Self::ClaudeModelUsage(_)
+            | Self::ClaudeModelInvocationTime { .. } => Some(self.clone()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]

@@ -1,5 +1,5 @@
 use anyhow::{bail, Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::services::agent_trace_db::{MessageRole, PartType};
@@ -11,7 +11,7 @@ use super::conversation_trace::{
 
 pub(crate) const TOOL_CALL_CAPTURE_BUDGET_BYTES: usize = 16 * 1024;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct ToolCallPart {
     tool_use_id: String,
     tool_name: String,
@@ -24,7 +24,7 @@ struct ToolCallPart {
     original_bytes: usize,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum ToolCallOutcome {
     Success {
@@ -32,7 +32,7 @@ enum ToolCallOutcome {
     },
     Error {
         error: String,
-        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         is_interrupt: bool,
     },
 }
@@ -143,6 +143,34 @@ fn tool_call_event(
         text,
         generated_at_unix_ms,
     ))
+}
+
+/// Re-serializes stored `mcp_tool` or `tool_failure` text for upload, with each
+/// payload bounded to [`TOOL_CALL_CAPTURE_BUDGET_BYTES`]. Returns `None` when
+/// the text is not exactly a [`ToolCallPart`].
+pub(crate) fn remote_tool_call_part_text(stored: &str) -> Option<String> {
+    let stored: Value = serde_json::from_str(stored).ok()?;
+    let mut part = ToolCallPart::deserialize(&stored).ok()?;
+    if serde_json::to_value(&part).ok()? != stored {
+        return None;
+    }
+
+    let input = capture_value(part.input);
+    part.input = input.value;
+    part.input_truncated |= input.truncated;
+    match &mut part.outcome {
+        ToolCallOutcome::Success { response } => {
+            let captured = capture_value(std::mem::take(response));
+            *response = captured.value;
+            part.truncated |= captured.truncated;
+        }
+        ToolCallOutcome::Error { error, .. } => {
+            let captured = capture_text(error);
+            *error = captured.value;
+            part.truncated |= captured.truncated;
+        }
+    }
+    serde_json::to_string(&part).ok()
 }
 
 fn is_mcp_tool_name(tool_name: &str) -> bool {
