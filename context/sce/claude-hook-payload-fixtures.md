@@ -43,7 +43,8 @@ This file describes the committed real Claude Code hook payloads and the hook be
 - The script builds a release `sce` unless `--sce-bin` is given. It runs the sessions in a scratch repository with isolated SCE state, config, and cache directories.
 - A temporary `sce` wrapper logs each hook call. The script compares that log with the Agent Trace DB.
 - It checks completeness, batch order, silent `conversation-trace` stdout, subagent completions, and a p95 hook wall time of at most 250 ms.
-- The ignored test `claude_smoke_database_exports_no_local_only_row` checks that the export reader returns no local-only row.
+- The ignored test `claude_smoke_database_outbound_bodies_conform_to_the_contract` in `services::sync` runs a real sync of the smoke database against an in-process scripted control plane. It writes the outbound rows, batches, and contract violations to a dump file.
+- From that dump, the script checks that the outbound bodies conform to the [vendored Control Plane contract](agent-trace-export-readers.md#remote-contract-conformance-checker-test-only). It also checks that capture writes only remote identities, that the `cc:attempt:`, `cc:result:`, `cc:batch:`, `cc:expansion:`, and `cc:subagent:` identities upload, that every stored part uploads with its message, that every stored observation uploads, and that no local-only row uploads.
 - A scenario that the model does not perform fails the run. The script does not report a vacuous pass.
 
 Claude Code writes a session transcript after the first `UserPromptSubmit` hook starts. Usage capture on that event therefore logs `usage_capture_failed` for a missing file. The script counts these lines and does not fail on them.

@@ -1482,8 +1482,15 @@ mod contract_tests {
     use super::run_sync_async;
     use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
     use crate::services::agent_trace_db::transaction_tests::{message, open, part};
-    use crate::services::agent_trace_db::{AgentTraceInsert, DiffTraceInsert};
-    use crate::services::agent_trace_export::AgentTraceExportReader;
+    use crate::services::agent_trace_db::{
+        AgentTraceInsert, DiffTraceInsert, LOCAL_MESSAGE_ID_PREFIX, LOCAL_OBSERVATION_ID_PREFIX,
+    };
+    use crate::services::agent_trace_export::control_plane_contract::{
+        check_message_row, check_observation_row, check_part_row,
+    };
+    use crate::services::agent_trace_export::{
+        AgentTraceExportReader, AGENT_TRACE_EXPORT_BATCH_SIZE,
+    };
     use crate::services::agent_trace_sync::control_plane::{
         AuthenticatedControlPlaneClient, ControlPlaneError, CredentialStore,
     };
@@ -1869,5 +1876,701 @@ mod contract_tests {
             let body = body.to_string();
             !body.contains("cc:local:") && !body.contains("local-250") && !body.contains("secret")
         }));
+    }
+
+    struct Outbound {
+        messages: Vec<Value>,
+        parts: Vec<Value>,
+        observations: Vec<Value>,
+        batches: Vec<Value>,
+        unpaired_messages: Vec<String>,
+        violations: Vec<String>,
+    }
+
+    const STREAMS: [&str; 4] = ["messages", "parts", "agent_traces", "agent_observations"];
+
+    fn inspect_outbound(requests: &[(String, Value)]) -> Outbound {
+        let mut outbound = Outbound {
+            messages: Vec::new(),
+            parts: Vec::new(),
+            observations: Vec::new(),
+            batches: Vec::new(),
+            unpaired_messages: Vec::new(),
+            violations: Vec::new(),
+        };
+        collect_batches(&mut outbound, requests);
+        check_rows(&mut outbound);
+        check_no_local_only_rows(&mut outbound);
+        outbound
+    }
+
+    fn collect_batches(outbound: &mut Outbound, requests: &[(String, Value)]) {
+        let mut cursors: std::collections::BTreeMap<String, i64> = STREAMS
+            .iter()
+            .map(|stream| ((*stream).to_owned(), 0))
+            .collect();
+        for (path, body) in requests {
+            if !path.ends_with("/agent-trace/ingestion/batch") {
+                if !path.ends_with("/agent-trace/ingestion/state") {
+                    outbound.violations.push(format!("unexpected path {path}"));
+                }
+                continue;
+            }
+            let keys: Vec<&str> = body
+                .as_object()
+                .map(|object| object.keys().map(String::as_str).collect())
+                .unwrap_or_default();
+            if keys
+                != [
+                    "expectedCursor",
+                    "repositoryId",
+                    "rows",
+                    "sourceInstanceId",
+                    "stream",
+                ]
+            {
+                outbound.violations.push(format!("batch keys {keys:?}"));
+            }
+            let stream = body["stream"].as_str().unwrap_or_default().to_owned();
+            let Some(cursor) = cursors.get_mut(&stream) else {
+                outbound
+                    .violations
+                    .push(format!("unknown stream {stream:?}"));
+                continue;
+            };
+            let rows = body["rows"].as_array().cloned().unwrap_or_default();
+            if body["expectedCursor"].as_i64() != Some(*cursor) {
+                outbound.violations.push(format!(
+                    "{stream} expectedCursor {} after cursor {cursor}",
+                    body["expectedCursor"]
+                ));
+            }
+            if rows.is_empty() || rows.len() > AGENT_TRACE_EXPORT_BATCH_SIZE {
+                outbound
+                    .violations
+                    .push(format!("{stream} batch of {} rows", rows.len()));
+            }
+            for row in &rows {
+                let source_row_id = row["sourceRowId"].as_i64().unwrap_or(-1);
+                if source_row_id <= *cursor {
+                    outbound.violations.push(format!(
+                        "{stream} sourceRowId {source_row_id} after cursor {cursor}"
+                    ));
+                }
+                *cursor = source_row_id;
+            }
+            outbound.batches.push(json!({
+                "stream": stream,
+                "expectedCursor": body["expectedCursor"],
+                "rows": rows.len(),
+            }));
+            match stream.as_str() {
+                "messages" => outbound.messages.extend(rows),
+                "parts" => outbound.parts.extend(rows),
+                "agent_observations" => outbound.observations.extend(rows),
+                _ => {}
+            }
+        }
+    }
+
+    fn check_rows(outbound: &mut Outbound) {
+        for part in &outbound.parts {
+            let message_id = part["messageId"].as_str().unwrap_or_default();
+            for violation in check_part_row(part) {
+                outbound
+                    .violations
+                    .push(format!("part {message_id}: {violation:?}"));
+            }
+            let paired: Vec<&Value> = outbound
+                .messages
+                .iter()
+                .filter(|message| {
+                    message["sessionId"] == part["sessionId"]
+                        && message["messageId"] == part["messageId"]
+                })
+                .collect();
+            match paired.as_slice() {
+                [message] => {
+                    for violation in check_message_row(message, part) {
+                        outbound
+                            .violations
+                            .push(format!("message {message_id}: {violation:?}"));
+                    }
+                }
+                _ => outbound.violations.push(format!(
+                    "part {message_id} pairs with {} messages",
+                    paired.len()
+                )),
+            }
+        }
+        for message in &outbound.messages {
+            let paired = outbound
+                .parts
+                .iter()
+                .filter(|part| {
+                    part["sessionId"] == message["sessionId"]
+                        && part["messageId"] == message["messageId"]
+                })
+                .count();
+            if paired == 0 {
+                outbound
+                    .unpaired_messages
+                    .push(message["messageId"].as_str().unwrap_or_default().to_owned());
+            }
+        }
+        for observation in &outbound.observations {
+            for violation in check_observation_row(observation) {
+                outbound.violations.push(format!(
+                    "observation {}: {violation:?}",
+                    observation["observationId"]
+                ));
+            }
+        }
+    }
+
+    fn check_no_local_only_rows(outbound: &mut Outbound) {
+        let local_message = outbound
+            .messages
+            .iter()
+            .chain(&outbound.parts)
+            .filter(|row| {
+                row["messageId"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with(LOCAL_MESSAGE_ID_PREFIX))
+            })
+            .count();
+        let local_observation = outbound
+            .observations
+            .iter()
+            .filter(|row| {
+                row["observationId"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with(LOCAL_OBSERVATION_ID_PREFIX))
+            })
+            .count();
+        if local_message + local_observation > 0 {
+            outbound.violations.push(format!(
+                "{local_message} local-only message rows and {local_observation} local-only observation rows"
+            ));
+        }
+    }
+
+    async fn stored_rows(db: &RepositoryAgentTraceDb) -> (Vec<Value>, Vec<Value>) {
+        let parts = db
+            .query_map(
+                "SELECT id, message_id, type, text FROM parts ORDER BY id",
+                (),
+                |row| {
+                    Ok(json!({
+                        "id": row.get::<i64>(0)?,
+                        "message_id": row.get::<String>(1)?,
+                        "type": row.get::<String>(2)?,
+                        "text": row.get::<String>(3)?,
+                    }))
+                },
+            )
+            .await
+            .expect("stored parts");
+        let observations = db
+            .query_map(
+                "SELECT id, observation_id, agent_id, payload FROM agent_observations ORDER BY id",
+                (),
+                |row| {
+                    Ok(json!({
+                        "id": row.get::<i64>(0)?,
+                        "observation_id": row.get::<String>(1)?,
+                        "agent_id": row.get::<Option<String>>(2)?,
+                        "payload": row.get::<String>(3)?,
+                    }))
+                },
+            )
+            .await
+            .expect("stored observations");
+        (parts, observations)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires SCE_SMOKE_AGENT_TRACE_DB and SCE_SMOKE_DUMP"]
+    async fn claude_smoke_database_outbound_bodies_conform_to_the_contract() {
+        let var = |name| std::env::var(name).unwrap_or_else(|_| panic!("{name} must be set"));
+        let db =
+            RepositoryAgentTraceDb::open_without_migrations_at(var("SCE_SMOKE_AGENT_TRACE_DB"))
+                .await
+                .expect("open smoke database");
+        let (base_url, requests) = start_control_plane();
+        let client = test_client(base_url);
+        let reader = AgentTraceExportReader::new(&db, &NoopLogger);
+        let mut reporter = NoopProgressReporter;
+        run_sync_async("repo", "source", &reader, &client, &mut reporter)
+            .await
+            .expect("sync converges");
+
+        let requests = requests.lock().expect("requests lock").clone();
+        let outbound = inspect_outbound(&requests);
+        let (stored_parts, stored_observations) = stored_rows(&db).await;
+        let dump = json!({
+            "parts": stored_parts,
+            "observations": stored_observations,
+            "exported": {
+                "messages": outbound.messages,
+                "parts": outbound.parts,
+                "observations": outbound.observations,
+            },
+            "batches": outbound.batches,
+            "unpaired_messages": outbound.unpaired_messages,
+            "violations": outbound.violations,
+        });
+        std::fs::write(var("SCE_SMOKE_DUMP"), dump.to_string()).expect("write dump");
+
+        assert_eq!(outbound.violations, Vec::<String>::new());
+    }
+
+    mod outbound_contract {
+        use std::collections::BTreeSet;
+        use std::path::PathBuf;
+
+        use serde_json::{json, Value};
+
+        use super::{
+            inspect_outbound, open, run_sync_async, start_control_plane,
+            start_control_plane_with_cursors, stored_rows, test_client, RemoteCursors,
+        };
+        use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
+        use crate::services::agent_trace_export::{
+            AgentTraceExportReader, AGENT_TRACE_EXPORT_BATCH_SIZE,
+        };
+        use crate::services::hooks::claude_fixture::claude_fixture;
+        use crate::services::hooks::claude_observation::capture_claude_observation_at;
+        use crate::services::hooks::{
+            parse_conversation_trace_request, persist_conversation_trace_request,
+        };
+        use crate::services::observability::traits::NoopLogger;
+        use crate::services::sync::progress::NoopProgressReporter;
+
+        const PAGED_RESULTS: usize = 110;
+        const HISTORICAL_TEXT: &str = "historical-local-only-secret";
+        const OVERSIZED_TOOL_USE_ID_BYTES: usize = 3_100;
+        const OVERSIZED_TASK_ID_BYTES: usize = 4_000;
+        const LARGE_RESPONSE_BYTES: usize = 20_000;
+        const PART_TEXT_MAX_BYTES: usize = 40_960;
+
+        const NEW_OBSERVATION_TYPES: [&str; 9] = [
+            "claude_stop",
+            "claude_user_prompt_submit",
+            "claude_config_change",
+            "claude_cwd_changed",
+            "claude_pre_skill_shell_command",
+            "claude_task_created",
+            "claude_task_completed",
+            "claude_notification",
+            "claude_setup",
+        ];
+
+        struct Capture {
+            dir: tempfile::TempDir,
+            db: RepositoryAgentTraceDb,
+            next_observed_at_ms: i64,
+        }
+
+        impl Capture {
+            async fn new() -> Self {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let db = open(&dir.path().join("agent-trace.db")).await;
+                Self {
+                    dir,
+                    db,
+                    next_observed_at_ms: 1_000,
+                }
+            }
+
+            fn db_path(&self) -> PathBuf {
+                self.dir.path().join("agent-trace.db")
+            }
+
+            fn empty_transcript(&self, name: &str) -> String {
+                let path = self.dir.path().join(format!("{name}.jsonl"));
+                std::fs::write(&path, "").expect("transcript");
+                path.to_string_lossy().into_owned()
+            }
+
+            async fn conversation_trace(&mut self, event: &Value) {
+                let request = parse_conversation_trace_request(&event.to_string())
+                    .expect("conversation-trace request");
+                let stdout =
+                    persist_conversation_trace_request(&mut self.db, &request, Some(&NoopLogger))
+                        .await
+                        .expect("conversation-trace capture");
+                assert_eq!(stdout, "", "{}", event["hook_event_name"]);
+            }
+
+            async fn claude_observation(&mut self, mut event: Value) {
+                event["transcript_path"] = json!(self.empty_transcript("main"));
+                if event.get("agent_transcript_path").is_some() {
+                    let agent_id = event["agent_id"].as_str().expect("agent_id").to_owned();
+                    event["agent_transcript_path"] =
+                        json!(self.empty_transcript(&format!("agent-{agent_id}")));
+                }
+                self.next_observed_at_ms += 1;
+                let stdout = capture_claude_observation_at(
+                    &self.db_path(),
+                    &event,
+                    self.next_observed_at_ms,
+                )
+                .await;
+                assert_eq!(stdout, "", "{}", event["hook_event_name"]);
+            }
+
+            async fn historical(&self, label: &str) {
+                let message_id = format!("cc:local:result:toolu_historical_{label}");
+                self.db
+                    .execute(
+                        "INSERT INTO messages (session_id, message_id, role, generated_at_unix_ms)
+                         VALUES ('cc_historical', ?1, 'assistant', 1)",
+                        [message_id.as_str()],
+                    )
+                    .await
+                    .expect("historical message");
+                self.db
+                    .execute(
+                        "INSERT INTO parts (type, text, message_id, session_id, generated_at_unix_ms)
+                         VALUES ('tool_result', ?1, ?2, 'cc_historical', 1)",
+                        [HISTORICAL_TEXT, message_id.as_str()],
+                    )
+                    .await
+                    .expect("historical part");
+                self.db
+                    .execute(
+                        "INSERT INTO agent_observations
+                         (observation_id, session_id, agent_id, harness, observed_at_ms, payload)
+                         VALUES (?1, 'cc_historical', NULL, 'claude', 1, ?2)",
+                        [
+                            format!("local-historical-{label}"),
+                            format!(r#"{{"type":"claude_stop","secret":"{HISTORICAL_TEXT}"}}"#),
+                        ],
+                    )
+                    .await
+                    .expect("historical observation");
+            }
+        }
+
+        fn tool_result(tool_use_id: &str) -> Value {
+            let mut event = claude_fixture("PostToolUse-Read");
+            event["tool_use_id"] = json!(tool_use_id);
+            event
+        }
+
+        fn oversized_tool_use_id() -> String {
+            format!("toolu_{}", "x".repeat(OVERSIZED_TOOL_USE_ID_BYTES))
+        }
+
+        fn oversized_task_id() -> String {
+            "9".repeat(OVERSIZED_TASK_ID_BYTES)
+        }
+
+        async fn seed() -> Capture {
+            let mut capture = Capture::new().await;
+            capture.historical("first").await;
+
+            for name in [
+                "UserPromptSubmit",
+                "UserPromptExpansion-slash_command",
+                "PreToolUse-Read",
+                "PostToolUse-Read",
+                "PreToolUse-Write",
+                "PostToolUse-Write",
+                "PostToolUseFailure-Bash",
+                "PostToolBatch-parallel",
+            ] {
+                capture.conversation_trace(&claude_fixture(name)).await;
+            }
+            let mut mcp = tool_result("toolu_contract_mcp");
+            mcp["tool_name"] = json!("mcp__docs__search");
+            capture.conversation_trace(&mcp).await;
+            let mut large = tool_result("toolu_contract_large_response");
+            large["tool_response"] = json!("r".repeat(LARGE_RESPONSE_BYTES));
+            capture.conversation_trace(&large).await;
+            capture
+                .conversation_trace(&tool_result(&oversized_tool_use_id()))
+                .await;
+
+            capture.historical("middle").await;
+
+            for name in [
+                "SessionStart-startup",
+                "Stop",
+                "UserPromptSubmit",
+                "ConfigChange-local_settings",
+                "CwdChanged",
+                "PreSkillShellCommand-claude",
+                "TaskCreated",
+                "TaskCompleted",
+                "Notification-idle_prompt",
+                "Setup-init",
+                "SubagentStart",
+                "SubagentStop-resumed-1",
+                "SubagentStop-resumed-2",
+            ] {
+                capture.claude_observation(claude_fixture(name)).await;
+            }
+            let mut oversized_task = claude_fixture("TaskCreated");
+            oversized_task["task_id"] = json!(oversized_task_id());
+            capture.claude_observation(oversized_task).await;
+
+            for index in 0..PAGED_RESULTS {
+                capture
+                    .conversation_trace(&tool_result(&format!("toolu_contract_page_{index:03}")))
+                    .await;
+            }
+            capture.historical("last").await;
+            capture
+        }
+
+        fn is_withheld_part(part: &Value) -> bool {
+            part["message_id"]
+                .as_str()
+                .is_some_and(|id| id.contains(&oversized_tool_use_id()))
+        }
+
+        fn is_withheld_observation(observation: &Value) -> bool {
+            observation["payload"]
+                .as_str()
+                .is_some_and(|payload| payload.contains(&oversized_task_id()))
+        }
+
+        fn expected_ids(
+            rows: &[Value],
+            id_key: &str,
+            local_prefix: &str,
+            withheld: fn(&Value) -> bool,
+        ) -> Vec<i64> {
+            rows.iter()
+                .filter(|row| {
+                    !row[id_key]
+                        .as_str()
+                        .unwrap_or_default()
+                        .starts_with(local_prefix)
+                })
+                .filter(|row| !withheld(row))
+                .map(|row| row["id"].as_i64().expect("id"))
+                .collect()
+        }
+
+        fn source_row_ids(rows: &[Value]) -> Vec<i64> {
+            rows.iter()
+                .map(|row| row["sourceRowId"].as_i64().expect("sourceRowId"))
+                .collect()
+        }
+
+        fn message_kind(message_id: &str) -> &str {
+            match message_id.match_indices(':').nth(1) {
+                Some((index, _)) if message_id.starts_with("cc:") => &message_id[..=index],
+                _ if uuid::Uuid::parse_str(message_id)
+                    .is_ok_and(|uuid| uuid.get_version_num() == 7) =>
+                {
+                    "<uuidv7>"
+                }
+                _ => message_id,
+            }
+        }
+
+        async fn sync(
+            capture: &Capture,
+        ) -> (Vec<(String, Value)>, super::super::AgentTraceSyncReport) {
+            let (base_url, requests) = start_control_plane();
+            let client = test_client(base_url);
+            let reader = AgentTraceExportReader::new(&capture.db, &NoopLogger);
+            let mut reporter = NoopProgressReporter;
+            let report = run_sync_async("repo", "source", &reader, &client, &mut reporter)
+                .await
+                .expect("sync converges");
+            let requests = requests.lock().expect("requests lock").clone();
+            (requests, report)
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn captured_batch_bodies_conform_and_carry_every_new_capture_kind() {
+            let capture = seed().await;
+            let (requests, _) = sync(&capture).await;
+            let outbound = inspect_outbound(&requests);
+
+            assert_eq!(outbound.violations, Vec::<String>::new());
+
+            let kinds: BTreeSet<&str> = outbound
+                .parts
+                .iter()
+                .map(|part| message_kind(part["messageId"].as_str().expect("messageId")))
+                .collect();
+            assert_eq!(
+                kinds,
+                BTreeSet::from([
+                    "<uuidv7>",
+                    "cc:attempt:",
+                    "cc:batch:",
+                    "cc:expansion:",
+                    "cc:mcp:",
+                    "cc:patch:",
+                    "cc:result:",
+                    "cc:subagent:",
+                    "cc:tool:",
+                ])
+            );
+            let subagent_responses = outbound
+                .parts
+                .iter()
+                .filter(|part| {
+                    part["messageId"]
+                        .as_str()
+                        .is_some_and(|id| id.starts_with("cc:subagent:"))
+                })
+                .count();
+            assert_eq!(subagent_responses, 2);
+
+            let observation_types: BTreeSet<String> = outbound
+                .observations
+                .iter()
+                .map(|row| {
+                    let payload: Value =
+                        serde_json::from_str(row["payload"].as_str().expect("payload"))
+                            .expect("payload JSON");
+                    payload["type"].as_str().expect("type").to_owned()
+                })
+                .collect();
+            for observation_type in NEW_OBSERVATION_TYPES.into_iter().chain([
+                "claude_session_start",
+                "claude_subagent_start",
+                "claude_subagent_stop",
+            ]) {
+                assert!(
+                    observation_types.contains(observation_type),
+                    "{observation_type}: {observation_types:?}"
+                );
+            }
+
+            let large = outbound
+                .parts
+                .iter()
+                .find(|part| part["messageId"] == "cc:result:toolu_contract_large_response")
+                .expect("large response part");
+            let large_text = large["text"].as_str().expect("text");
+            let large_part: Value = serde_json::from_str(large_text).expect("part JSON");
+            assert_eq!(large_part["truncated"], true);
+            assert!(
+                large_text.len() <= PART_TEXT_MAX_BYTES,
+                "{}",
+                large_text.len()
+            );
+
+            for (_, body) in &requests {
+                let text = body.to_string();
+                assert!(!text.contains("cc:local:"));
+                assert!(!text.contains(HISTORICAL_TEXT));
+                assert!(!text.contains(&oversized_task_id()));
+                if body["stream"] != "messages" {
+                    assert!(!text.contains(&oversized_tool_use_id()));
+                }
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn batches_page_past_withheld_and_historical_rows_and_cursors_end_on_the_last_upload()
+        {
+            let capture = seed().await;
+            let (requests, report) = sync(&capture).await;
+            let outbound = inspect_outbound(&requests);
+            assert_eq!(outbound.violations, Vec::<String>::new());
+
+            let (stored_parts, stored_observations) = stored_rows(&capture.db).await;
+            assert_eq!(
+                stored_parts
+                    .iter()
+                    .filter(|part| is_withheld_part(part))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                stored_observations
+                    .iter()
+                    .filter(|observation| is_withheld_observation(observation))
+                    .count(),
+                1
+            );
+            let expected_parts =
+                expected_ids(&stored_parts, "message_id", "cc:local:", is_withheld_part);
+            let expected_observations = expected_ids(
+                &stored_observations,
+                "observation_id",
+                "local-",
+                is_withheld_observation,
+            );
+            assert!(expected_parts.len() > AGENT_TRACE_EXPORT_BATCH_SIZE);
+            assert_eq!(source_row_ids(&outbound.parts), expected_parts);
+            assert_eq!(
+                source_row_ids(&outbound.observations),
+                expected_observations
+            );
+            assert_eq!(
+                outbound.unpaired_messages,
+                [format!("cc:result:{}", oversized_tool_use_id())]
+            );
+            assert_eq!(outbound.messages.len(), outbound.parts.len() + 1);
+
+            let part_batches: Vec<u64> = outbound
+                .batches
+                .iter()
+                .filter(|batch| batch["stream"] == "parts")
+                .map(|batch| batch["rows"].as_u64().expect("rows"))
+                .collect();
+            assert_eq!(part_batches[0], AGENT_TRACE_EXPORT_BATCH_SIZE as u64);
+            assert_eq!(
+                part_batches.iter().sum::<u64>(),
+                expected_parts.len() as u64
+            );
+            let streams: BTreeSet<&str> = outbound
+                .batches
+                .iter()
+                .map(|batch| batch["stream"].as_str().expect("stream"))
+                .collect();
+            assert_eq!(
+                streams,
+                BTreeSet::from(["agent_observations", "messages", "parts"])
+            );
+
+            let streams = &report.streams;
+            assert_eq!(
+                streams.parts.final_cursor,
+                *expected_parts.last().expect("parts")
+            );
+            assert_eq!(
+                streams.agent_observations.final_cursor,
+                *expected_observations.last().expect("observations")
+            );
+            assert_eq!(
+                streams.messages.final_cursor,
+                *source_row_ids(&outbound.messages).last().expect("messages")
+            );
+            assert_eq!(streams.parts.uploaded, expected_parts.len());
+            assert_eq!(
+                streams.agent_observations.uploaded,
+                expected_observations.len()
+            );
+
+            let (base_url, repeat) = start_control_plane_with_cursors(RemoteCursors {
+                messages: streams.messages.final_cursor,
+                parts: streams.parts.final_cursor,
+                agent_traces: 0,
+                agent_observations: streams.agent_observations.final_cursor,
+            });
+            let client = test_client(base_url);
+            let reader = AgentTraceExportReader::new(&capture.db, &NoopLogger);
+            let mut reporter = NoopProgressReporter;
+            run_sync_async("repo", "source", &reader, &client, &mut reporter)
+                .await
+                .expect("repeat sync converges");
+            let repeat = repeat.lock().expect("requests lock").clone();
+            assert!(
+                repeat.iter().all(|(path, _)| path.ends_with("/state")),
+                "{repeat:?}"
+            );
+        }
     }
 }
