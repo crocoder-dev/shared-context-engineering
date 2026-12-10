@@ -402,6 +402,7 @@ pub enum PartType {
     TurnFailure,
     ToolResult,
     ToolCall,
+    PromptExpansion,
 }
 
 impl std::fmt::Display for PartType {
@@ -416,6 +417,7 @@ impl std::fmt::Display for PartType {
             Self::TurnFailure => write!(f, "turn_failure"),
             Self::ToolResult => write!(f, "tool_result"),
             Self::ToolCall => write!(f, "tool_call"),
+            Self::PromptExpansion => write!(f, "prompt_expansion"),
         }
     }
 }

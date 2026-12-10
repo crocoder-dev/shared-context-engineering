@@ -107,6 +107,7 @@ pub(crate) fn transform_claude_event(
         ("PostToolUse", Some(tool_name @ ("Write" | "Edit"))) => {
             return write_events(payload, tool_name, enrichment, generated_at_unix_ms);
         }
+        ("UserPromptExpansion", _) => prompt_expansion_event(payload, generated_at_unix_ms),
         ("PostToolBatch", _) => {
             return claude_tool_batch_events(payload, generated_at_unix_ms);
         }
@@ -130,7 +131,7 @@ pub(crate) fn transform_claude_event(
             ))
         }
         _ => bail!(conversation_trace_validation_error(&format!(
-            "unsupported Claude hook event '{event_name}': supported events are 'UserPromptSubmit', 'Stop', 'StopFailure', 'PreToolUse', 'PostToolBatch', 'PostToolUse' and 'PostToolUseFailure'"
+            "unsupported Claude hook event '{event_name}': supported events are 'UserPromptSubmit', 'UserPromptExpansion', 'Stop', 'StopFailure', 'PreToolUse', 'PostToolBatch', 'PostToolUse' and 'PostToolUseFailure'"
         ))),
     }?;
 
@@ -187,6 +188,47 @@ fn turn_failure_event(
         uuid::Uuid::now_v7().to_string(),
         MessageRole::Assistant,
         PartType::TurnFailure,
+        text,
+        generated_at_unix_ms,
+    ))
+}
+
+#[derive(Serialize)]
+struct PromptExpansionPart<'a> {
+    expansion_type: Option<&'a str>,
+    command_name: &'a str,
+    command_args: Option<&'a str>,
+    command_source: Option<&'a str>,
+    prompt: &'a str,
+    prompt_id: Option<&'a str>,
+}
+
+/// `prompt_id` cannot identify the event: several expansions can share one.
+fn prompt_expansion_event(
+    payload: &Map<String, Value>,
+    generated_at_unix_ms: i64,
+) -> Result<ConversationEvent> {
+    let required = |field| {
+        required_non_empty_string_field(payload, field, conversation_trace_validation_error)
+    };
+    let optional = |field| payload.get(field).and_then(Value::as_str);
+    let session_id = required("session_id")?;
+    let command_name = required("command_name")?;
+    let prompt = required("prompt")?;
+    let text = serde_json::to_string(&PromptExpansionPart {
+        expansion_type: optional("expansion_type"),
+        command_name: &command_name,
+        command_args: optional("command_args"),
+        command_source: optional("command_source"),
+        prompt: &prompt,
+        prompt_id: optional("prompt_id"),
+    })?;
+
+    Ok(ConversationEvent::new(
+        &session_id,
+        format!("cc:local:expansion:{}", uuid::Uuid::now_v7()),
+        MessageRole::User,
+        PartType::PromptExpansion,
         text,
         generated_at_unix_ms,
     ))

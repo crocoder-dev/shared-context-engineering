@@ -679,7 +679,8 @@ pub(crate) fn parse_message_part_updated_item(
         | PartType::ToolFailure
         | PartType::TurnFailure
         | PartType::ToolResult
-        | PartType::ToolCall => {
+        | PartType::ToolCall
+        | PartType::PromptExpansion => {
             bail!(conversation_trace_validation_error(&format!(
                 "part_type '{part_type}' is only accepted from Claude hook events"
             )))
@@ -1547,6 +1548,95 @@ mod tests {
             rows(&fixture.db, "SELECT session_id, type FROM parts").await,
             [["oc_s1", "text"]]
         );
+    }
+
+    mod prompt_expansion {
+        use super::*;
+        use crate::services::hooks::claude_fixture::claude_fixture;
+
+        async fn parts(db: &RepositoryAgentTraceDb) -> Vec<Vec<String>> {
+            rows(
+                db,
+                "SELECT p.message_id, m.role, p.type, p.text FROM parts p JOIN messages m \
+                 ON m.session_id = p.session_id AND m.message_id = p.message_id ORDER BY p.id",
+            )
+            .await
+        }
+
+        fn assert_expansion(row: &[String], expected: &Value) {
+            let id = row[0]
+                .strip_prefix("cc:local:expansion:")
+                .expect("local expansion ID");
+            assert_eq!(uuid::Uuid::parse_str(id).unwrap().get_version_num(), 7);
+            assert_eq!(row[1..3], ["user", "prompt_expansion"]);
+            assert_eq!(&serde_json::from_str::<Value>(&row[3]).unwrap(), expected);
+        }
+
+        #[tokio::test]
+        async fn expansions_persist_the_invocation_exactly_as_received() {
+            let mut plan = claude_fixture("UserPromptExpansion-slash_command");
+            plan["command_name"] = "sce-plan".into();
+            plan["command_args"] = " add a cache\n".into();
+            plan["prompt"] = "/sce-plan  add a cache\n".into();
+
+            for event in [
+                claude_fixture("UserPromptExpansion-slash_command"),
+                claude_fixture("UserPromptExpansion-skill"),
+                plan,
+            ] {
+                let mut fixture = Fixture::new().await;
+                let log = hook(&mut fixture.db, &event).await.expect("expansion");
+                assert_eq!(log, ["debug claude_event_persisted prompt_expansion"]);
+
+                let parts = parts(&fixture.db).await;
+                assert_eq!(parts.len(), 1);
+                assert_expansion(
+                    &parts[0],
+                    &json!({
+                        "expansion_type": event["expansion_type"],
+                        "command_name": event["command_name"],
+                        "command_args": event["command_args"],
+                        "command_source": event["command_source"],
+                        "prompt": event["prompt"],
+                        "prompt_id": event["prompt_id"],
+                    }),
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn expansions_sharing_a_prompt_id_stay_separate_from_each_other_and_the_prompt() {
+            let mut fixture = Fixture::new().await;
+            let expansion = claude_fixture("UserPromptExpansion-slash_command");
+            let submit = json!({
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": expansion["session_id"],
+                "prompt_id": expansion["prompt_id"],
+                "prompt": expansion["prompt"],
+            });
+
+            for event in [&expansion, &expansion, &submit] {
+                hook(&mut fixture.db, event).await.expect("persists");
+            }
+
+            let parts = parts(&fixture.db).await;
+            let types: Vec<_> = parts.iter().map(|row| row[2].as_str()).collect();
+            assert_eq!(types, ["prompt_expansion", "prompt_expansion", "text"]);
+            assert_ne!(parts[0][0], parts[1][0]);
+            assert_eq!(row_counts(&fixture.db).await, (3, 3));
+        }
+
+        #[tokio::test]
+        async fn an_expansion_without_a_command_name_or_prompt_writes_nothing() {
+            for field in ["command_name", "prompt"] {
+                let mut fixture = Fixture::new().await;
+                let mut event = claude_fixture("UserPromptExpansion-skill");
+                event.as_object_mut().unwrap().remove(field);
+
+                assert!(hook(&mut fixture.db, &event).await.is_err(), "{field}");
+                assert_eq!(row_counts(&fixture.db).await, (0, 0), "{field}");
+            }
+        }
     }
 
     mod post_tool_batch {

@@ -587,7 +587,7 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Context impact: localized. Model-visible tool results are now captured locally. Exported data and schema are unchanged.
   - Context synchronization: synced
 
-- [ ] T09: `Capture Claude prompt expansions` (status:todo)
+- [x] T09: `Capture Claude prompt expansions` (status:done)
   - Task ID: T09
   - Scope: In —
     - Add `PartType::PromptExpansion` and a `UserPromptExpansion` arm. The arm builds a `user` message and a `prompt_expansion` part with `{ expansion_type, command_name, command_args, command_source, prompt, prompt_id }`.
@@ -598,7 +598,26 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Dependencies: T02, T04
   - Done when: AC9 passes. A test proves that two expansions with the same `prompt_id` both persist.
   - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml prompt_expansion`; `nix run .#pkl-check-generated`
-  - Context synchronization: pending
+  - Completed: 2026-12-10
+  - Files changed:
+    - `.claude/settings.json`
+    - `cli/src/services/agent_trace_db/mod.rs`
+    - `cli/src/services/hooks/claude_transforms.rs`
+    - `cli/src/services/hooks/conversation_trace.rs`
+    - `config/pkl/renderers/claude-content.pkl`
+    - `context/plans/claude-hook-capture-expansion.md`
+  - Result:
+    - `UserPromptExpansion` persists a `user` message and a `prompt_expansion` part with a fresh `cc:local:expansion:<uuidv7>` message ID. The part holds `expansion_type`, `command_name`, `command_args`, `command_source`, `prompt` as received, and `prompt_id`.
+    - The part type is not exportable, and the normalized OpenCode and Pi path rejects it.
+    - A synchronous `conversation-trace` registration on `UserPromptExpansion` (`timeout: 5`) was added.
+  - Deviations:
+    - `command_name` and `prompt` are required, so an event without either writes nothing and fails open. The other part fields are `null` when Claude omits them.
+  - Verify results:
+    - `... test ... prompt_expansion`: passed (3 passed).
+    - `nix run .#pkl-check-generated`: passed, and the generated hooks equal the repository `.claude/settings.json` hooks.
+    - Full `test` (981 passed in the main binary), `clippy --all-targets -- -D warnings`, and `fmt --check`: passed. No live Claude Code session was run.
+  - Context impact: localized. Claude prompt expansions are now captured locally. Exported data and schema are unchanged.
+  - Context synchronization: synced
 
 - [ ] T10: `Persist every subagent final response from SubagentStop` (status:todo)
   - Task ID: T10
