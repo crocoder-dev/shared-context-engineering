@@ -524,7 +524,7 @@ async fn claude_observation_unrecognized_event_does_not_open_database() {
 
     let output = run_claude_observation_from_payload_with(
         dir.path(),
-        &json!({"hook_event_name": "Notification", "session_id": "session-1"}).to_string(),
+        &json!({"hook_event_name": "FutureUnknownEvent", "session_id": "session-1"}).to_string(),
         Some(&logger),
         || Ok(OBSERVED_AT_MS),
         async |_: &Path, _: &'static str| -> Result<RepositoryAgentTraceDb> {
@@ -2097,4 +2097,185 @@ async fn session_start_versions_command_version_is_bounded_and_fails_open() {
         command_version(shell("exec sleep 30"), Duration::from_millis(50)).await,
         None
     );
+}
+
+mod additional_lifecycle {
+    use serde_json::{json, Value};
+
+    use super::{session_fixture, without, Fixture};
+    use crate::services::agent_trace_export::AgentTraceExportReader;
+
+    /// `(fixture name, identifying field, stored payload)`.
+    fn cases() -> Vec<(&'static str, &'static str, Value)> {
+        let shell = |invoked_by: &str, tool_use_id: &str, prompt_id: &str| {
+            json!({
+                "type": "claude_pre_skill_shell_command",
+                "tool_name": "Bash",
+                "tool_use_id": tool_use_id,
+                "tool_input": {"command": "echo SHELL_OK"},
+                "command_name": "shelly",
+                "command_source": "projectSettings",
+                "invoked_by": invoked_by,
+                "permission_mode": "default",
+                "effort_level": "medium",
+                "prompt_id": prompt_id,
+            })
+        };
+        let task = |kind: &str| {
+            json!({
+                "type": kind,
+                "task_id": "1",
+                "task_subject": "demo task",
+                "task_description": "demo task",
+                "prompt_id": "6b1c95d0-e1c5-418c-8411-2d3b44f26000",
+            })
+        };
+        let notification = |kind: &str, message: &str, prompt_id: &str| {
+            json!({
+                "type": "claude_notification",
+                "notification_type": kind,
+                "message": message,
+                "prompt_id": prompt_id,
+            })
+        };
+        vec![
+            (
+                "ConfigChange-local_settings",
+                "source",
+                json!({
+                    "type": "claude_config_change",
+                    "source": "local_settings",
+                    "file_path": "/workspace/repo/.claude/settings.local.json",
+                    "prompt_id": "20184e66-bedd-4866-96b2-3bc5e440b174",
+                }),
+            ),
+            (
+                "CwdChanged",
+                "new_cwd",
+                json!({
+                    "type": "claude_cwd_changed",
+                    "old_cwd": "/workspace/repo",
+                    "new_cwd": "/workspace/repo/sub",
+                    "prompt_id": "6b1c95d0-e1c5-418c-8411-2d3b44f26000",
+                }),
+            ),
+            (
+                "PreSkillShellCommand-claude",
+                "tool_use_id",
+                shell(
+                    "claude",
+                    "toolu_01KxGq52RMiNJXKgTJ7iFKd1:preamble-0",
+                    "78381a2e-78ad-425c-9022-6cf2e42a0866",
+                ),
+            ),
+            (
+                "PreSkillShellCommand-user",
+                "tool_name",
+                shell(
+                    "user",
+                    "9e5a9dd3-adbf-436c-9e48-b52087da5494:inner:preamble-0",
+                    "4fdb436f-7bfb-491d-a39c-f9ca9840baad",
+                ),
+            ),
+            ("TaskCreated", "task_id", task("claude_task_created")),
+            ("TaskCompleted", "task_id", task("claude_task_completed")),
+            (
+                "Notification-idle_prompt",
+                "notification_type",
+                notification(
+                    "idle_prompt",
+                    "Claude is waiting for your input",
+                    "90cca64a-777f-48ec-aac0-24c29f1fd900",
+                ),
+            ),
+            (
+                "Notification-permission_prompt",
+                "notification_type",
+                notification(
+                    "permission_prompt",
+                    "Claude needs your permission",
+                    "3c0748eb-4bcb-45c4-82d0-1fd754c390de",
+                ),
+            ),
+            (
+                "Setup-init",
+                "trigger",
+                json!({"type": "claude_setup", "trigger": "init"}),
+            ),
+        ]
+    }
+
+    async fn stored(fixture: &Fixture) -> Vec<(String, Value)> {
+        fixture
+            .db()
+            .await
+            .query_map(
+                "SELECT observation_id, payload FROM agent_observations ORDER BY id ASC",
+                (),
+                |row| {
+                    Ok((
+                        row.get::<String>(0)?,
+                        serde_json::from_str(&row.get::<String>(1)?)?,
+                    ))
+                },
+            )
+            .await
+            .expect("agent_observations rows")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn real_payloads_append_one_local_row_that_is_never_exported() {
+        for (name, _, expected) in cases() {
+            let fixture = Fixture::new(&[]).await;
+
+            fixture.run(&session_fixture(name)).await;
+
+            let rows = stored(&fixture).await;
+            assert_eq!(rows.len(), 1, "{name}");
+            assert!(rows[0].0.starts_with("local-"), "{name}");
+            assert_eq!(rows[0].1, expected, "{name}");
+            assert_eq!(fixture.model_state_row_count().await, 0, "{name}");
+            let db = fixture.db().await;
+            assert!(AgentTraceExportReader::new(&db, &fixture.logger)
+                .read_agent_observations_after(0, 100)
+                .await
+                .expect("export")
+                .is_empty());
+            assert!(fixture.events().is_empty(), "{:?}", fixture.events());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fail_open_when_an_identifying_field_is_missing() {
+        for (name, field, _) in cases() {
+            let fixture = Fixture::new(&[]).await;
+
+            fixture.run(&without(session_fixture(name), field)).await;
+
+            assert!(stored(&fixture).await.is_empty(), "{name}");
+            assert_eq!(fixture.events(), [super::ERROR_EVENT], "{name}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn invalid_optional_fields_are_omitted() {
+        let fixture = Fixture::new(&[]).await;
+        let mut payload = session_fixture("Notification-idle_prompt");
+        payload["agent_id"] = json!("");
+        payload["message"] = json!(7);
+        payload["title"] = json!("Title");
+        payload["prompt_id"] = Value::Null;
+
+        fixture.run(&payload).await;
+
+        assert_eq!(
+            stored(&fixture).await[0].1,
+            json!({
+                "type": "claude_notification",
+                "notification_type": "idle_prompt",
+                "title": "Title",
+            })
+        );
+        assert!(fixture.events().is_empty(), "{:?}", fixture.events());
+    }
 }

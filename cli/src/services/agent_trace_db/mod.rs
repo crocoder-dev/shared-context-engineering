@@ -282,6 +282,77 @@ pub enum AgentObservationPayload {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         permission_mode: Option<String>,
     },
+    ClaudeConfigChange {
+        source: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_id: Option<String>,
+    },
+    ClaudeCwdChanged {
+        old_cwd: String,
+        new_cwd: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_id: Option<String>,
+    },
+    ClaudePreSkillShellCommand {
+        tool_name: String,
+        tool_use_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_input: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command_source: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        invoked_by: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permission_mode: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort_level: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_id: Option<String>,
+    },
+    ClaudeTaskCreated {
+        task_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_subject: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_description: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        teammate_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        team_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_id: Option<String>,
+    },
+    ClaudeTaskCompleted {
+        task_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_subject: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_description: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        teammate_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        team_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_id: Option<String>,
+    },
+    ClaudeNotification {
+        notification_type: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_id: Option<String>,
+    },
+    ClaudeSetup {
+        trigger: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_id: Option<String>,
+    },
     ClaudeModelUsage(ClaudeModelUsageSnapshot),
     ClaudeModelInvocationTime {
         message_id: String,
@@ -295,7 +366,15 @@ impl AgentObservationPayload {
     pub fn is_local_only(&self) -> bool {
         matches!(
             self,
-            Self::ClaudeStop { .. } | Self::ClaudeUserPromptSubmit { .. }
+            Self::ClaudeStop { .. }
+                | Self::ClaudeUserPromptSubmit { .. }
+                | Self::ClaudeConfigChange { .. }
+                | Self::ClaudeCwdChanged { .. }
+                | Self::ClaudePreSkillShellCommand { .. }
+                | Self::ClaudeTaskCreated { .. }
+                | Self::ClaudeTaskCompleted { .. }
+                | Self::ClaudeNotification { .. }
+                | Self::ClaudeSetup { .. }
         )
     }
 
@@ -336,6 +415,13 @@ impl AgentObservationPayload {
             Self::ClaudeSubagentStop { local, .. } => *local = ClaudeSubagentStopLocal::default(),
             Self::ClaudeStop { .. }
             | Self::ClaudeUserPromptSubmit { .. }
+            | Self::ClaudeConfigChange { .. }
+            | Self::ClaudeCwdChanged { .. }
+            | Self::ClaudePreSkillShellCommand { .. }
+            | Self::ClaudeTaskCreated { .. }
+            | Self::ClaudeTaskCompleted { .. }
+            | Self::ClaudeNotification { .. }
+            | Self::ClaudeSetup { .. }
             | Self::ClaudeModelUsage(_)
             | Self::ClaudeModelInvocationTime { .. } => {}
         }

@@ -35,6 +35,13 @@ const SUBAGENT_STOP_EVENT: &str = "SubagentStop";
 const STOP_EVENT: &str = "Stop";
 const STOP_FAILURE_EVENT: &str = "StopFailure";
 const USER_PROMPT_SUBMIT_EVENT: &str = "UserPromptSubmit";
+const CONFIG_CHANGE_EVENT: &str = "ConfigChange";
+const CWD_CHANGED_EVENT: &str = "CwdChanged";
+const PRE_SKILL_SHELL_COMMAND_EVENT: &str = "PreSkillShellCommand";
+const TASK_CREATED_EVENT: &str = "TaskCreated";
+const TASK_COMPLETED_EVENT: &str = "TaskCompleted";
+const NOTIFICATION_EVENT: &str = "Notification";
+const SETUP_EVENT: &str = "Setup";
 const ERROR_EVENT: &str = "sce.hooks.claude_observation.error";
 const DB_OPEN_FAILED_EVENT: &str = "sce.hooks.claude_observation.agent_trace_db_open_failed";
 const DB_WRITE_FAILED_EVENT: &str = "sce.hooks.claude_observation.agent_trace_db_write_failed";
@@ -534,6 +541,13 @@ async fn model_state_for(
         | AgentObservationPayload::ClaudeSubagentStop { .. }
         | AgentObservationPayload::ClaudeStop { .. }
         | AgentObservationPayload::ClaudeUserPromptSubmit { .. }
+        | AgentObservationPayload::ClaudeConfigChange { .. }
+        | AgentObservationPayload::ClaudeCwdChanged { .. }
+        | AgentObservationPayload::ClaudePreSkillShellCommand { .. }
+        | AgentObservationPayload::ClaudeTaskCreated { .. }
+        | AgentObservationPayload::ClaudeTaskCompleted { .. }
+        | AgentObservationPayload::ClaudeNotification { .. }
+        | AgentObservationPayload::ClaudeSetup { .. }
         | AgentObservationPayload::ClaudeModelUsage(_)
         | AgentObservationPayload::ClaudeModelInvocationTime { .. } => return None,
     };
@@ -667,9 +681,10 @@ fn parse_agent_observation(
                 prompt_id: local_string(payload, "prompt_id"),
             },
         },
-        STOP_EVENT => stop_payload(payload),
-        USER_PROMPT_SUBMIT_EVENT => user_prompt_submit_payload(payload),
-        _ => return Ok(None),
+        _ => match parse_local_only_payload(&event_name, payload)? {
+            Some(observation_payload) => observation_payload,
+            None => return Ok(None),
+        },
     };
 
     let session_id = prefixed_diff_trace_session_id(
@@ -681,12 +696,9 @@ fn parse_agent_observation(
         | AgentObservationPayload::ClaudeSubagentStop { .. } => {
             Some(required_non_empty_string(payload, "agent_id")?)
         }
-        // These events also drive usage capture, which an invalid `agent_id`
-        // must not abort.
-        AgentObservationPayload::ClaudeStop { .. }
-        | AgentObservationPayload::ClaudeUserPromptSubmit { .. } => {
-            local_string(payload, "agent_id")
-        }
+        // `agent_id` is supplementary on local-only events, and an invalid
+        // value must not abort the usage capture some of them drive.
+        _ if observation_payload.is_local_only() => local_string(payload, "agent_id"),
         _ => optional_agent_id(payload)?,
     };
 
@@ -696,6 +708,54 @@ fn parse_agent_observation(
         harness: CLAUDE_TOOL_NAME,
         observed_at_ms,
         payload: observation_payload,
+    }))
+}
+
+fn parse_local_only_payload(
+    event_name: &str,
+    payload: &serde_json::Map<String, Value>,
+) -> Result<Option<AgentObservationPayload>> {
+    Ok(Some(match event_name {
+        STOP_EVENT => stop_payload(payload),
+        USER_PROMPT_SUBMIT_EVENT => user_prompt_submit_payload(payload),
+        CONFIG_CHANGE_EVENT => AgentObservationPayload::ClaudeConfigChange {
+            source: required_non_empty_string(payload, "source")?,
+            file_path: local_string(payload, "file_path"),
+            prompt_id: local_string(payload, "prompt_id"),
+        },
+        CWD_CHANGED_EVENT => AgentObservationPayload::ClaudeCwdChanged {
+            old_cwd: required_non_empty_string(payload, "old_cwd")?,
+            new_cwd: required_non_empty_string(payload, "new_cwd")?,
+            prompt_id: local_string(payload, "prompt_id"),
+        },
+        PRE_SKILL_SHELL_COMMAND_EVENT => pre_skill_shell_command_payload(payload)?,
+        TASK_CREATED_EVENT => AgentObservationPayload::ClaudeTaskCreated {
+            task_id: required_non_empty_string(payload, "task_id")?,
+            task_subject: local_string(payload, "task_subject"),
+            task_description: local_string(payload, "task_description"),
+            teammate_name: local_string(payload, "teammate_name"),
+            team_name: local_string(payload, "team_name"),
+            prompt_id: local_string(payload, "prompt_id"),
+        },
+        TASK_COMPLETED_EVENT => AgentObservationPayload::ClaudeTaskCompleted {
+            task_id: required_non_empty_string(payload, "task_id")?,
+            task_subject: local_string(payload, "task_subject"),
+            task_description: local_string(payload, "task_description"),
+            teammate_name: local_string(payload, "teammate_name"),
+            team_name: local_string(payload, "team_name"),
+            prompt_id: local_string(payload, "prompt_id"),
+        },
+        NOTIFICATION_EVENT => AgentObservationPayload::ClaudeNotification {
+            notification_type: required_non_empty_string(payload, "notification_type")?,
+            message: local_string(payload, "message"),
+            title: local_string(payload, "title"),
+            prompt_id: local_string(payload, "prompt_id"),
+        },
+        SETUP_EVENT => AgentObservationPayload::ClaudeSetup {
+            trigger: required_non_empty_string(payload, "trigger")?,
+            prompt_id: local_string(payload, "prompt_id"),
+        },
+        _ => return Ok(None),
     }))
 }
 
@@ -716,6 +776,22 @@ fn user_prompt_submit_payload(payload: &serde_json::Map<String, Value>) -> Agent
         session_title: local_string(payload, "session_title"),
         permission_mode: local_string(payload, "permission_mode"),
     }
+}
+
+fn pre_skill_shell_command_payload(
+    payload: &serde_json::Map<String, Value>,
+) -> Result<AgentObservationPayload> {
+    Ok(AgentObservationPayload::ClaudePreSkillShellCommand {
+        tool_name: required_non_empty_string(payload, "tool_name")?,
+        tool_use_id: required_non_empty_string(payload, "tool_use_id")?,
+        tool_input: local_json(payload, "tool_input"),
+        command_name: local_string(payload, "command_name"),
+        command_source: local_string(payload, "command_source"),
+        invoked_by: local_string(payload, "invoked_by"),
+        permission_mode: local_string(payload, "permission_mode"),
+        effort_level: local_effort_level(payload),
+        prompt_id: local_string(payload, "prompt_id"),
+    })
 }
 
 fn session_start_local(payload: &serde_json::Map<String, Value>) -> ClaudeSessionStartLocal {
