@@ -19,6 +19,7 @@ use super::runtime::{
     prefixed_conversation_trace_session_id, read_hook_stdin, PayloadValidationError,
     NORMALIZED_CONVERSATION_TRACE_TOOL_NAMES,
 };
+use super::tool_call_part::unidentified_batch_item_count;
 
 const CONVERSATION_TRACE_MESSAGE_UPDATED: &str = "message";
 const CONVERSATION_TRACE_MESSAGE_PART_UPDATED: &str = "message.part";
@@ -175,6 +176,15 @@ async fn persist_claude_conversation_event<L: crate::services::observability::tr
     };
     let events = transform_claude_event(request, enrichment, current_unix_time_ms()?)?;
     if let Some(log) = logger {
+        let skipped = unidentified_batch_item_count(request);
+        if skipped > 0 {
+            log.warn(
+                "sce.hooks.conversation_trace.batch_item_skipped",
+                "Skipped batch items without a tool_use_id or tool_name.",
+                &[("count", skipped.to_string().as_str())],
+                session_id,
+            );
+        }
         if events.iter().any(ConversationEvent::capture_truncated) {
             log.warn(
                 "sce.hooks.conversation_trace.capture_truncated",
@@ -1537,6 +1547,139 @@ mod tests {
             rows(&fixture.db, "SELECT session_id, type FROM parts").await,
             [["oc_s1", "text"]]
         );
+    }
+
+    mod post_tool_batch {
+        use super::*;
+        use crate::services::hooks::claude_fixture::claude_fixture;
+        use crate::services::hooks::tool_call_part::remote_tool_call_part_text;
+
+        async fn parts(db: &RepositoryAgentTraceDb) -> Vec<(String, String, Value)> {
+            rows(db, "SELECT message_id, type, text FROM parts ORDER BY id")
+                .await
+                .into_iter()
+                .map(|row| {
+                    let text = serde_json::from_str(&row[2]).expect("part JSON");
+                    (row[0].clone(), row[1].clone(), text)
+                })
+                .collect()
+        }
+
+        fn expected_part(event: &Value, index: usize) -> (String, String, Value) {
+            let item = &event["tool_calls"][index];
+            let response = &item["tool_response"];
+            let mut part = json!({
+                "tool_use_id": item["tool_use_id"],
+                "tool_name": item["tool_name"],
+                "input": item["tool_input"],
+                "input_truncated": false,
+                "input_original_bytes": item["tool_input"].to_string().len(),
+                "status": "delivered",
+                "response": response,
+                "truncated": false,
+                "original_bytes": response.to_string().len(),
+                "effort_level": event["effort"]["level"],
+                "prompt_id": event["prompt_id"],
+                "batch_index": index,
+            });
+            for key in ["agent_id", "agent_type"] {
+                if let Some(value) = event.get(key) {
+                    part[key] = value.clone();
+                }
+            }
+            let tool_use_id = item["tool_use_id"].as_str().expect("tool_use_id");
+            (
+                format!("cc:local:batch:{tool_use_id}"),
+                String::from("tool_result"),
+                part,
+            )
+        }
+
+        #[tokio::test]
+        async fn each_item_persists_one_local_delivered_part_in_batch_order() {
+            let mut content_blocks = claude_fixture("PostToolBatch-parallel");
+            content_blocks["tool_calls"][0]["tool_response"] =
+                json!([{"type": "text", "text": "alpha"}]);
+            let events = [
+                content_blocks,
+                claude_fixture("PostToolBatch-subagent"),
+                claude_fixture("PostToolBatch-failed_tool"),
+                claude_fixture("PostToolBatch-permission_declined"),
+            ];
+
+            for event in &events {
+                let mut fixture = Fixture::new().await;
+                let log = hook(&mut fixture.db, event).await.expect("batch");
+                assert_eq!(log, ["debug claude_event_persisted tool_result"]);
+
+                let count = event["tool_calls"].as_array().expect("items").len();
+                let expected: Vec<_> = (0..count).map(|i| expected_part(event, i)).collect();
+                assert_eq!(parts(&fixture.db).await, expected);
+                for row in rows(&fixture.db, "SELECT text FROM parts").await {
+                    assert_eq!(remote_tool_call_part_text(&row[0]), None);
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn batch_parts_coexist_with_the_result_part_and_replay_writes_nothing() {
+            let mut fixture = Fixture::new().await;
+            let result = claude_fixture("PostToolUse-Read");
+            let batch = claude_fixture("PostToolBatch-parallel");
+            hook(&mut fixture.db, &result).await.expect("result");
+            let result_part = parts(&fixture.db).await;
+
+            for expected in ["claude_event_persisted", "claude_event_replayed"] {
+                let log = hook(&mut fixture.db, &batch).await.expect(expected);
+                assert_eq!(log, [format!("debug {expected} tool_result")]);
+                assert_eq!(row_counts(&fixture.db).await, (3, 3));
+            }
+
+            let tool_use_id = result["tool_use_id"].as_str().expect("tool_use_id");
+            assert_eq!(
+                parts(&fixture.db).await,
+                [
+                    result_part[0].clone(),
+                    expected_part(&batch, 0),
+                    expected_part(&batch, 1),
+                ]
+            );
+            assert_eq!(result_part[0].0, format!("cc:local:result:{tool_use_id}"));
+            assert_eq!(batch["tool_calls"][0]["tool_use_id"], tool_use_id);
+        }
+
+        #[tokio::test]
+        async fn unidentified_items_are_skipped_and_reported() {
+            let mut fixture = Fixture::new().await;
+            let mut batch = claude_fixture("PostToolBatch-parallel");
+            let identified = batch["tool_calls"][1].clone();
+            let mut without_id = identified.clone();
+            without_id.as_object_mut().unwrap().remove("tool_use_id");
+            let mut without_name = identified.clone();
+            without_name.as_object_mut().unwrap().remove("tool_name");
+            batch["tool_calls"] = json!([without_id, identified, without_name, null]);
+
+            let log = hook(&mut fixture.db, &batch).await.expect("batch");
+
+            assert_eq!(
+                log,
+                [
+                    "warn batch_item_skipped 3",
+                    "debug claude_event_persisted tool_result"
+                ]
+            );
+            assert_eq!(parts(&fixture.db).await, [expected_part(&batch, 1)]);
+        }
+
+        #[tokio::test]
+        async fn a_batch_without_an_item_array_is_rejected() {
+            let mut fixture = Fixture::new().await;
+            let mut batch = claude_fixture("PostToolBatch-parallel");
+            batch["tool_calls"] = json!({});
+
+            assert!(hook(&mut fixture.db, &batch).await.is_err());
+            assert_eq!(row_counts(&fixture.db).await, (0, 0));
+        }
     }
 
     mod silent_claude_stdout {

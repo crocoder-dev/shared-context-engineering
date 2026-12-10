@@ -44,6 +44,8 @@ struct ToolCallMetadata {
     mcp_server: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prompt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    batch_index: Option<usize>,
 }
 
 impl ToolCallMetadata {
@@ -61,6 +63,7 @@ impl ToolCallMetadata {
                 .filter(|server| !server.is_null())
                 .cloned(),
             prompt_id: non_empty_string(payload.get("prompt_id")).map(str::to_owned),
+            batch_index: None,
         }
     }
 }
@@ -81,6 +84,11 @@ enum ToolCallOutcome {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         permission_mode: Option<String>,
     },
+    /// Local-only: the result as the model saw it. Failed and refused calls are
+    /// delivered too, so no success is implied.
+    Delivered {
+        response: Value,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -88,6 +96,7 @@ enum ToolCallPhase {
     Requested,
     Succeeded,
     Failed,
+    Delivered,
 }
 
 impl ToolCallPhase {
@@ -180,8 +189,86 @@ pub(super) fn claude_tool_attempt_event(
     )
 }
 
+/// The `PostToolBatch` items that carry the `tool_use_id` and `tool_name` a
+/// part needs, with their positions in the batch.
+fn identified_batch_items(
+    tool_calls: &[Value],
+) -> impl Iterator<Item = (usize, &Map<String, Value>, &str)> {
+    tool_calls.iter().enumerate().filter_map(|(index, item)| {
+        let item = item.as_object()?;
+        non_empty_string(item.get("tool_use_id"))?;
+        Some((index, item, non_empty_string(item.get("tool_name"))?))
+    })
+}
+
+/// How many `PostToolBatch` items yield no event for lack of identity.
+pub(super) fn unidentified_batch_item_count(payload: &Map<String, Value>) -> usize {
+    payload
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .map_or(0, |tool_calls| {
+            tool_calls.len() - identified_batch_items(tool_calls).count()
+        })
+}
+
+/// Builds one local-only `tool_result` event per identified `PostToolBatch`
+/// item, in batch order, with message ID `cc:local:batch:<tool_use_id>`.
+pub(super) fn claude_tool_batch_events(
+    payload: &Map<String, Value>,
+    generated_at_unix_ms: i64,
+) -> Result<Vec<ConversationEvent>> {
+    let Some(tool_calls) = payload.get("tool_calls").and_then(Value::as_array) else {
+        bail!(conversation_trace_validation_error(
+            "field 'tool_calls' must be an array"
+        ));
+    };
+    identified_batch_items(tool_calls)
+        .map(|(index, item, tool_name)| {
+            let metadata = ToolCallMetadata {
+                batch_index: Some(index),
+                ..ToolCallMetadata::from_payload(payload)
+            };
+            build_tool_call_event(
+                payload,
+                item,
+                metadata,
+                ToolCallPhase::Delivered,
+                tool_name,
+                PartType::ToolResult,
+                "cc:local:batch",
+                generated_at_unix_ms,
+            )
+        })
+        .collect()
+}
+
 fn tool_call_event(
     payload: &Map<String, Value>,
+    phase: ToolCallPhase,
+    tool_name: &str,
+    part_type: PartType,
+    message_id_namespace: &str,
+    generated_at_unix_ms: i64,
+) -> Result<ConversationEvent> {
+    build_tool_call_event(
+        payload,
+        payload,
+        ToolCallMetadata::from_payload(payload),
+        phase,
+        tool_name,
+        part_type,
+        message_id_namespace,
+        generated_at_unix_ms,
+    )
+}
+
+/// `call` holds the tool call's own fields; it is the payload itself except for
+/// a `PostToolBatch` item.
+#[allow(clippy::too_many_arguments)]
+fn build_tool_call_event(
+    payload: &Map<String, Value>,
+    call: &Map<String, Value>,
+    metadata: ToolCallMetadata,
     phase: ToolCallPhase,
     tool_name: &str,
     part_type: PartType,
@@ -193,17 +280,11 @@ fn tool_call_event(
         "session_id",
         conversation_trace_validation_error,
     )?;
-    let tool_use_id = required_non_empty_string_field(
-        payload,
-        "tool_use_id",
-        conversation_trace_validation_error,
-    )?;
+    let tool_use_id =
+        required_non_empty_string_field(call, "tool_use_id", conversation_trace_validation_error)?;
 
     let limit = TOOL_CALL_LOCAL_CAPTURE_LIMIT_BYTES;
-    let input = capture_value(
-        payload.get("tool_input").cloned().unwrap_or_default(),
-        limit,
-    );
+    let input = capture_value(call.get("tool_input").cloned().unwrap_or_default(), limit);
     let (outcome, truncated, original_bytes) = match phase {
         ToolCallPhase::Requested => {
             let outcome = ToolCallOutcome::Requested {
@@ -212,25 +293,31 @@ fn tool_call_event(
             };
             (outcome, false, 0)
         }
-        ToolCallPhase::Succeeded => {
+        ToolCallPhase::Succeeded | ToolCallPhase::Delivered => {
             let response = capture_value(
-                payload.get("tool_response").cloned().unwrap_or_default(),
+                call.get("tool_response").cloned().unwrap_or_default(),
                 limit,
             );
-            let outcome = ToolCallOutcome::Success {
-                response: response.value,
+            let outcome = if matches!(phase, ToolCallPhase::Delivered) {
+                ToolCallOutcome::Delivered {
+                    response: response.value,
+                }
+            } else {
+                ToolCallOutcome::Success {
+                    response: response.value,
+                }
             };
             (outcome, response.truncated, response.original_bytes)
         }
         ToolCallPhase::Failed => {
-            let error = payload
+            let error = call
                 .get("error")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             let error = capture_text(error, limit);
             let outcome = ToolCallOutcome::Error {
                 error: error.value,
-                is_interrupt: payload.get("is_interrupt").and_then(Value::as_bool) == Some(true),
+                is_interrupt: call.get("is_interrupt").and_then(Value::as_bool) == Some(true),
             };
             (outcome, error.truncated, error.original_bytes)
         }
@@ -247,7 +334,7 @@ fn tool_call_event(
         outcome,
         truncated,
         original_bytes,
-        local: ToolCallMetadata::from_payload(payload),
+        local: metadata,
     })
     .with_context(|| format!("Failed to serialize {part_type} part."))?;
 
@@ -293,7 +380,7 @@ pub(crate) fn remote_tool_call_part_text(stored: &str) -> Option<String> {
             *error = captured.value;
             part.truncated |= captured.truncated;
         }
-        ToolCallOutcome::Requested { .. } => return None,
+        ToolCallOutcome::Requested { .. } | ToolCallOutcome::Delivered { .. } => return None,
     }
     serde_json::to_string(&part).ok()
 }
