@@ -9,9 +9,7 @@ use super::conversation_trace::{
     conversation_trace_validation_error, non_empty_string, required_non_empty_string_field,
 };
 
-/// Per-payload bound on uploaded tool-call text.
 pub(crate) const TOOL_CALL_CAPTURE_BUDGET_BYTES: usize = 16 * 1024;
-/// Per-payload bound on locally stored tool-call text.
 pub(crate) const TOOL_CALL_LOCAL_CAPTURE_LIMIT_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -29,7 +27,6 @@ struct ToolCallPart {
     local: ToolCallMetadata,
 }
 
-/// Local-only context of a tool call; never uploaded.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct ToolCallMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -79,13 +76,10 @@ enum ToolCallOutcome {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         is_interrupt: bool,
     },
-    /// Local-only: Claude attempted the call. No completion is implied.
     Requested {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         permission_mode: Option<String>,
     },
-    /// Local-only: the result as the model saw it. Failed and refused calls are
-    /// delivered too, so no success is implied.
     Delivered {
         response: Value,
     },
@@ -155,8 +149,6 @@ pub(super) fn claude_tool_failure_event(
     )
 }
 
-/// Builds the local-only `tool_result` event for a successful non-MCP Claude
-/// tool call, with message ID `cc:local:result:<tool_use_id>`.
 pub(super) fn claude_tool_result_event(
     payload: &Map<String, Value>,
     tool_name: &str,
@@ -172,8 +164,6 @@ pub(super) fn claude_tool_result_event(
     )
 }
 
-/// Builds the local-only `tool_call` event for an attempted Claude tool call of
-/// any name, with message ID `cc:local:attempt:<tool_use_id>`.
 pub(super) fn claude_tool_attempt_event(
     payload: &Map<String, Value>,
     tool_name: &str,
@@ -189,8 +179,6 @@ pub(super) fn claude_tool_attempt_event(
     )
 }
 
-/// The `PostToolBatch` items that carry the `tool_use_id` and `tool_name` a
-/// part needs, with their positions in the batch.
 fn identified_batch_items(
     tool_calls: &[Value],
 ) -> impl Iterator<Item = (usize, &Map<String, Value>, &str)> {
@@ -201,7 +189,6 @@ fn identified_batch_items(
     })
 }
 
-/// How many `PostToolBatch` items yield no event for lack of identity.
 pub(super) fn unidentified_batch_item_count(payload: &Map<String, Value>) -> usize {
     payload
         .get("tool_calls")
@@ -211,8 +198,6 @@ pub(super) fn unidentified_batch_item_count(payload: &Map<String, Value>) -> usi
         })
 }
 
-/// Builds one local-only `tool_result` event per identified `PostToolBatch`
-/// item, in batch order, with message ID `cc:local:batch:<tool_use_id>`.
 pub(super) fn claude_tool_batch_events(
     payload: &Map<String, Value>,
     generated_at_unix_ms: i64,
@@ -262,8 +247,6 @@ fn tool_call_event(
     )
 }
 
-/// `call` holds the tool call's own fields; it is the payload itself except for
-/// a `PostToolBatch` item.
 #[allow(clippy::too_many_arguments)]
 fn build_tool_call_event(
     payload: &Map<String, Value>,
@@ -353,10 +336,6 @@ fn build_tool_call_event(
     })
 }
 
-/// Re-serializes stored `mcp_tool` or `tool_failure` text for upload, with each
-/// payload bounded to [`TOOL_CALL_CAPTURE_BUDGET_BYTES`] and local-only fields
-/// dropped. Returns `None` when
-/// the text is not exactly a [`ToolCallPart`].
 pub(crate) fn remote_tool_call_part_text(stored: &str) -> Option<String> {
     let stored: Value = serde_json::from_str(stored).ok()?;
     let mut part = ToolCallPart::deserialize(&stored).ok()?;

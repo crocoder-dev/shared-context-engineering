@@ -416,8 +416,6 @@ impl RepositoryAgentTraceDb {
         Ok(inserted == [true])
     }
 
-    /// Writes the events in order within one transaction, skipping those whose
-    /// message already exists.
     pub async fn insert_conversation_events(
         &mut self,
         events: Vec<(InsertMessageInsert, InsertPartInsert)>,

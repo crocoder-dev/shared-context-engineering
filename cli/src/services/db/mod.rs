@@ -281,7 +281,6 @@ async fn execute_insert_pair_if_absent_body(
     Ok(true)
 }
 
-/// `first` and `second` run only when `exists` returns no row.
 pub struct InsertPairIfAbsent<'a> {
     pub exists: TransactionStatement<'a>,
     pub first: TransactionStatement<'a>,
@@ -1051,8 +1050,6 @@ impl<M: DbSpec> TursoDb<M> {
         .await
     }
 
-    /// Applies every pair in order within one transaction and reports, per pair,
-    /// whether it was inserted. Any failure rolls back the whole list.
     pub async fn execute_transactional_insert_pairs_if_absent(
         &mut self,
         operation_name: &str,

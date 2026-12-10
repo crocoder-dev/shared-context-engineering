@@ -11,8 +11,6 @@ use crate::services::observability::traits::Logger;
 
 pub const AGENT_TRACE_EXPORT_BATCH_SIZE: usize = 100;
 
-/// Stored parts and observations can hold large local-only payloads, so this
-/// bounds how many of them are in memory before projection.
 const PAYLOAD_READ_PAGE_SIZE: usize = 8;
 
 const EXPORT_ROW_WITHHELD_EVENT: &str = "sce.sync.export_row_withheld";
@@ -256,9 +254,6 @@ impl<'a, L: Logger> AgentTraceExportReader<'a, L> {
         Ok(rows)
     }
 
-    /// Reads pages of at most `page_size` rows, projecting each before reading
-    /// the next, until `limit` rows are exportable or no row remains. Sync
-    /// treats an empty result as the end of the stream.
     async fn read_projected_after<T>(
         &self,
         mut cursor: i64,
@@ -270,7 +265,6 @@ impl<'a, L: Logger> AgentTraceExportReader<'a, L> {
     ) -> Result<Vec<T>> {
         let mut exportable = Vec::new();
         loop {
-            // Never read past the batch, so no projected row is discarded.
             let requested = page_size.min(limit - exportable.len());
             let page = read_page(cursor, requested).await?;
             let page_len = page.len();
@@ -308,7 +302,6 @@ fn remote_observation_row(
 ) -> Option<AgentTraceAgentObservationExportRow> {
     let stored: Value = serde_json::from_str(&row.payload).ok()?;
     let payload = AgentObservationPayload::deserialize(&stored).ok()?;
-    // Deserialization ignores unknown fields; a lossy round trip reveals them.
     if serde_json::to_value(&payload).ok()? != stored {
         return None;
     }
@@ -703,7 +696,6 @@ mod local_only_export {
         let message_ids: Vec<&str> = messages.iter().map(|row| row.message_id.as_str()).collect();
         assert_eq!(message_ids, ["cc:localish", "m"]);
 
-        // A page limit of one forces the reader past every withheld row.
         let mut cursor = 0;
         let mut texts = Vec::new();
         while let Some(row) = reader
@@ -920,7 +912,6 @@ mod local_only_export {
         let reader = AgentTraceExportReader::new(&db, &NoopLogger);
         let requests = RefCell::new(Vec::new());
 
-        // Rows 1..=40, where 9..=24 are withheld.
         let rows = reader
             .read_projected_after(
                 0,
@@ -958,8 +949,6 @@ mod local_only_export {
     async fn parts_batches_fill_across_pages_and_advance_past_withheld_rows() {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = open(&dir.path().join("agent-trace.db")).await;
-        // Exportable: 1..=5, 126..=235. Withheld: 6..=125 (more than one batch)
-        // and 236..=250 (trailing).
         insert_numbered_parts(&db, 1..=5, "text", "kept").await;
         insert_numbered_parts(&db, 6..=125, "mcp_tool", "not json").await;
         insert_numbered_parts(&db, 126..=235, "text", "kept").await;
