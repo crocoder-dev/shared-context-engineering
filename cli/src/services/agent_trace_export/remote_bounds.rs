@@ -3,6 +3,8 @@ use serde_json::Value;
 pub(crate) const ID_BOUND_BYTES: usize = 3_074;
 pub(crate) const LONG_BOUND_BYTES: usize = 16 * 1024;
 pub(crate) const TOOL_PART_TEXT_MAX_BYTES: usize = 40 * 1024;
+pub(crate) const PROMPT_EXPANSION_TEXT_MAX_BYTES: usize = 24 * 1024;
+pub(crate) const EMPTY_JSON_STRING_BYTES: usize = 2;
 
 pub(crate) struct Captured<T> {
     pub(crate) value: T,
@@ -42,6 +44,10 @@ pub(crate) fn capture_text(text: &str, limit: usize) -> Captured<String> {
         truncated: prefix.len() < text.len(),
         original_bytes: json_string_bytes(text),
     }
+}
+
+pub(crate) fn is_remote_id(value: &str) -> bool {
+    !value.is_empty() && json_string_bytes(value) <= ID_BOUND_BYTES
 }
 
 pub(crate) fn json_string_bytes(text: &str) -> usize {

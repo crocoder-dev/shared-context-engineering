@@ -999,7 +999,7 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Context impact: localized to the export boundary. Exported tool part text now carries approved metadata and is bounded by the contract. The reader allowlist gains `tool_call` and `tool_result`. Identities are unchanged. `context/sce/agent-trace-export-readers.md` and the glossary describe the projection and allowlist.
   - Context synchronization: synced
 
-- [ ] T19: `Project prompt expansion and subagent response parts` (status:todo)
+- [x] T19: `Project prompt expansion and subagent response parts` (status:done)
   - Task ID: T19
   - Scope: In —
     - Add a typed `prompt_expansion` projection that reuses `PromptExpansionPart`, with the Long bounds on `prompt` and `command_args`, the 24,576-byte part bound, and ID bounds on the metadata.
@@ -1010,7 +1010,53 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Dependencies: T17, T18
   - Done when: AC20 passes.
   - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml remote_prompt_expansion`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml remote_subagent_response`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace_export`
-  - Context synchronization: pending
+  - Completed: 2026-12-10
+  - Files changed:
+    - `cli/src/services/hooks/claude_transforms.rs`
+    - `cli/src/services/hooks/mod.rs` (`claude_transforms` is now `pub(crate)`)
+    - `cli/src/services/hooks/tool_call_part.rs`
+    - `cli/src/services/agent_trace_export/mod.rs`
+    - `cli/src/services/agent_trace_export/remote_bounds.rs`
+    - `cli/src/services/agent_trace_db/mod.rs`
+    - `context/plans/claude-hook-capture-expansion.md`
+  - Result:
+    - `PromptExpansionPart` is now owned and deserializable. The stored local shape is unchanged: every key is present, absent optionals are `null`, and `prompt` is always a string.
+    - `remote_prompt_expansion_part_text(stored)` does the following:
+      - It withholds a row that does not round-trip, which covers unknown fields and `content_omitted`. It also withholds a row whose `command_name` is empty or over the ID bound.
+      - It omits an optional ID field (`expansion_type`, `command_source`, `prompt_id`) that is empty or over the bound.
+      - It cuts `prompt` and `command_args` to the Long bound at a character boundary.
+      - It omits `null` keys and an empty `prompt`. `command_args: ""` is kept, as the contract allows.
+      - It then shrinks the content until the text fits 24,576 bytes.
+    - `read_parts_after` allows `prompt_expansion` and routes it through the projection. Current rows stay excluded by the `cc:local:` filter until T22.
+    - A `text` part whose message ID starts with the new `SUBAGENT_RESPONSE_MESSAGE_ID_PREFIX` (`cc:subagent:`) is cut to 16,384 JSON-encoded bytes. Other `text` parts and other part types under that prefix export unchanged.
+    - `is_remote_id` and `EMPTY_JSON_STRING_BYTES` moved from `tool_call_part.rs` to `remote_bounds.rs`. `PROMPT_EXPANSION_TEXT_MAX_BYTES` (24,576) was added there.
+    - Tests:
+      - 6 `remote_prompt_expansion` tests:
+        - The real 2.1.337 `skill` and `slash_command` fixtures project to their own fields and pass the T17 checker.
+        - `null` and empty-prompt omission.
+        - The Long bound at the bound and one byte over, with multi-byte and escaped characters at the cut.
+        - The 24,576-byte bound: exactly at the bound, one byte over, and both content fields at the Long bound with ID-bound metadata.
+        - ID bounds that withhold the part or omit the field.
+        - Unprojectable rows are withheld.
+      - 2 `remote_subagent_response` tests:
+        - The real 2.1.337 `SubagentStop` responses export unchanged and conform.
+        - At the bound, one byte over, and an escaped character at the cut. Other `text` parts, a `cc:subagentish` ID, and a `reasoning` part under the prefix export unchanged. `cc:local:subagent:` rows are excluded.
+      - A new `local_only_export` test: `prompt_expansion` exports projected, and only outside `cc:local:`.
+  - Deviation: when the text exceeds 24,576 bytes, SCE splits the remaining content budget between `prompt` and `command_args`. A field below half keeps its size, and otherwise each gets half. The plan assumed it would truncate only the largest field. That approach was rejected because, when both fields sit at the Long bound, it emptied `prompt` and dropped it. Tool parts keep the T18 largest-field approach.
+  - Verify results:
+    - `remote_prompt_expansion`: 6 passed.
+    - `remote_subagent_response`: 2 passed.
+    - `agent_trace_export`: 43 passed, 1 ignored (smoke).
+    - Also run:
+      - `local_only_export`: 12 passed, 1 ignored.
+      - `remote_tool_part`: 7 passed.
+      - `conversation_trace`: 23 passed.
+      - `claude_transforms`: 12 passed.
+      - `control_plane_contract`: 25 passed.
+      - Full suite: 1042 passed, 1 ignored.
+    - `fmt --check` passed. `clippy --all-targets -- -D warnings` passed. `nix flake check`: all checks passed.
+  - Context impact: localized to the export boundary. The reader allowlist gains `prompt_expansion`. Exported prompt expansion text is projected and bounded, and `cc:subagent:` text is bounded. Identities are unchanged. `context/sce/agent-trace-export-readers.md` and the glossary should describe the projection, the bounds, and the allowlist.
+  - Context synchronization: synced
 
 - [ ] T20: `Export approved new fields of existing observation variants` (status:todo)
   - Task ID: T20
