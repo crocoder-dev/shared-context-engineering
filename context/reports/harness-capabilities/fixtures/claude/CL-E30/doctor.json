@@ -1,0 +1,86 @@
+{
+  "agent_trace_db": {
+    "canonical_identity": "example.invalid/sce-research/harness-lab",
+    "configured_remote": "origin",
+    "label": "Agent Trace repository DB",
+    "path": "<SCRATCH>/state/sce/repos/74d883348e6733ef89d04e4fb52e5f64e0279ad025c165bac205e1f346876127/agent-trace.db",
+    "repository_id": "74d883348e6733ef89d04e4fb52e5f64e0279ad025c165bac205e1f346876127",
+    "repository_identity_source": "remote_url",
+    "scope": "repository",
+    "state": "present"
+  },
+  "command": "doctor",
+  "config_paths": [
+    {
+      "label": "Global config",
+      "path": "<HOME>/.config/sce/config.json",
+      "state": "present"
+    },
+    {
+      "label": "Local config",
+      "path": "<LAB>/.sce/config.json",
+      "state": "present"
+    }
+  ],
+  "fix_results": [],
+  "hook_path_source": "default",
+  "hooks": [
+    {
+      "content_state": "current",
+      "executable": true,
+      "exists": true,
+      "name": "pre-commit",
+      "path": "<LAB>/.git/hooks/pre-commit",
+      "state": "ok"
+    },
+    {
+      "content_state": "current",
+      "executable": true,
+      "exists": true,
+      "name": "commit-msg",
+      "path": "<LAB>/.git/hooks/commit-msg",
+      "state": "ok"
+    },
+    {
+      "content_state": "current",
+      "executable": true,
+      "exists": true,
+      "name": "post-commit",
+      "path": "<LAB>/.git/hooks/post-commit",
+      "state": "ok"
+    }
+  ],
+  "hooks_directory": "<LAB>/.git/hooks",
+  "mode": "diagnose",
+  "mutation_scope_health": [
+    {
+      "detail": null,
+      "reason": "No persisted recovery condition blocks mutation-capable admission.",
+      "status": "healthy",
+      "target": "claude"
+    }
+  ],
+  "post_commit_auto_sync": {
+    "config_source": "default_discovered_local",
+    "enabled": false,
+    "source": "config_file",
+    "state": "disabled"
+  },
+  "problems": [],
+  "readiness": "ready",
+  "ref_reconciliation": null,
+  "ref_reconciliation_fix": null,
+  "repository_root": "<LAB>",
+  "sce_login": {
+    "auth_mode": "disabled",
+    "config_source": "default_discovered_local",
+    "source": "config_file",
+    "state": "not_required"
+  },
+  "state_root": {
+    "label": "State root",
+    "path": "<SCRATCH>/state",
+    "state": "present"
+  },
+  "status": "ok"
+}

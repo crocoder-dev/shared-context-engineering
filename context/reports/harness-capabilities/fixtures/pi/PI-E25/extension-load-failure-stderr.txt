@@ -1,0 +1,3 @@
+Error: Failed to load extension "<SCRATCH>/broken-ext.ts": Failed to load extension: ParseError: Unexpected token  
+ <SCRATCH>/broken-ext.ts:2:0
+Hint: Start without extensions using "pi -ne".

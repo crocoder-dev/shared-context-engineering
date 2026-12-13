@@ -1,0 +1,24 @@
+# OpenCode experiment environment
+
+- Date: 2026-12-13. SCE checkout commit 49ca7816 (`research/harness-capability-parity`).
+- Harness: `opencode v2.5.1`, npm package `@opencode/cli` 2.5.1 (Bun single-file executable), at
+  `~/.bun/install/global/node_modules/@opencode/cli/bin/opencode.exe` (`~/.bun/bin/opencode` symlink).
+  Also installed globally: `opencode-ai` 1.18.31 (`node_modules/opencode-ai/bin/opencode.exe`), used only for `OC-E30L`.
+- SCE: `/etc/profiles/per-user/<USER>/bin/sce` 0.4.0-pre-alpha-v18. SCE pins `@opencode-ai/plugin` 1.15.4 (`config/lib/package.json`).
+- OS: Linux 6.18.37 x86_64 (NixOS). Lab MCP server under Nix `bun` 1.3.13.
+- Model: `opencode/deepseek-v4.1-flash-free` (OpenCode Zen free tier, provider `opencode`, no credential needed);
+  `opencode/big-pickle` for model switches. `opencode-go` key from user auth was expired (401) and is unused.
+- Isolation: `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME` and `HOME` all under scratch
+  (verified with `opencode debug paths`); `--standalone` on every run so the user's background service is never used.
+  `HOME` must be faked too: the binary honours `OPENCODE_DISABLE_CLAUDE_CODE*`, i.e. it discovers Claude Code skills/CLAUDE.md from HOME.
+  SCE: `XDG_STATE_HOME=<scratch>/xdg/state` (2.5.1 lab) and `<scratch>/xdg118/state` (1.18.31 lab); lab `.sce/config.json`
+  `{"auth":{"mode":"disabled"},"agent_trace":{"auto_sync":false}}`.
+- Credentials: only the `opencode-go` api-key entry (not OAuth) was copied into scratch, never needed, then deleted.
+  `~/.local/share/opencode/auth.json` sha256 unchanged; no copy-back required.
+- Global state touched: five un-isolated read-only invocations (`--help`, `service status`, `debug paths`) appended
+  "cli starting" lines to `~/.local/share/opencode/log/opencode.log`. Nothing else; no sessions in user DBs.
+- Capture tooling: [`../../tooling/opencode-v2-capture-plugin.ts`](../../tooling/opencode-v2-capture-plugin.ts),
+  driver [`../../tooling/opencode-run-experiment.sh`](../../tooling/opencode-run-experiment.sh) (sources a scratch env file;
+  set XDG_*/HOME/OC/S yourself). Legacy-API capture for 1.18.31 reused
+  `cli/src/services/hooks/opencode_mutation_scope/fixtures/probe-plugins/capture.ts` plus a module-load marker.
+- About 40 model-backed sessions in total.

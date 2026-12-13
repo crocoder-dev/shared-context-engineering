@@ -1,0 +1,12 @@
+diff_traces|2
+agent_traces|2
+messages|37
+parts|30
+claude_model_state|0
+mutation_trace_scopes|10
+mutation_trace_processed_events|20
+mutation_trace_event_active_scopes|3
+mutation_trace_scope_provenance|10
+mutation_trace_worktrees|1
+mutation_trace_events|5
+agent_observations|0

@@ -1,0 +1,173 @@
+# SCE integration coverage matrix
+
+What SCE `0.4.0-pre-alpha-v18` (commit `49ca7816`) captures, persists locally,
+and marks eligible for remote export for each harness, on the installed harness
+versions. Native capability is classified separately in
+[capability-matrix.md](capability-matrix.md). Runtime results come from each
+harness's E30 experiment, where the real integration was installed in a lab
+(`sce setup --<harness> --non-interactive --hooks`); code references were
+checked at the same commit.
+
+## Integration status on the installed versions
+
+| Harness | Installed vs SCE evidence pin | Integration loads? | What reaches the Agent Trace DB | Evidence |
+|---|---|---|---|---|
+| Claude Code | 2.1.346 vs fixtures 2.1.337 | yes, `sce doctor` ready | messages/parts (prompt, final text, tool attempt/result/batch/failure, MCP, patch, expansion, subagent text), `diff_traces`, `mutation_trace_*`, 20 `agent_observations` types | [CL-E30](fixtures/claude/CL-E30/) |
+| Codex | 0.177.4 vs 0.153.4 | yes, after hook trust; doctor validates trust hashes | prompt and final text only, `apply_patch` `diff_traces`, `mutation_trace_*`; **0 observations** | [CX-E30](fixtures/codex/CX-E30/) |
+| OpenCode | 2.5.1 (`@opencode/cli`) vs 1.15.4 (`opencode-ai`) | **no**: all three plugins rejected (`PluginModule.LoadError`), WARN log only; doctor still `ok` | **nothing** (0 rows in every table); Bash policy and fail-closed mutation scopes silently off | [OC-E30](fixtures/opencode/OC-E30/) |
+| OpenCode (legacy) | 1.18.31 (`opencode-ai`, also installed) | yes | messages and text/reasoning parts, `diff_traces`; **patch parts never persist** (envelope lacks `tool_name`) | [OC-E30L](fixtures/opencode/OC-E30L/) |
+| Pi | 1.10.0 vs 0.80.6 | only when the project is **trusted**; untrusted headless runs skip it silently while doctor reports `ready` | text/reasoning/patch parts, `diff_traces` (`tool_version` empty), `mutation_trace_*`, external-mutation guard; **0 observations** | [PI-E30](fixtures/pi/PI-E30/) |
+
+## Coverage by data family
+
+Local = persisted in the repository Agent Trace DB. Export = sent by `sce sync`
+(`cli/src/services/sync/sync.rs:242`): `messages`, `parts`, `agent_traces`, and
+`agent_observations`, with no harness filter (`cli/src/services/agent_trace_export/mod.rs:104`).
+`diff_traces`, `claude_model_state`, and `mutation_trace_*` are local-only.
+
+| Data family | Claude | Codex | OpenCode 2.5.1 | Pi |
+|---|---|---|---|---|
+| User prompt / final assistant text | local + export | local + export (`cx:<turn>:user\|assistant`) | none | local + export (user id random UUID) |
+| Intermediate assistant text, reasoning | not captured (final text only) | not captured | none | local + export (unbounded) |
+| Tool attempts, results, failures | local + export (`cc:attempt:`/`cc:result:`/`cc:batch:`/`cc:tool:`, bounded projection) | not captured | none | not captured |
+| Edit patches | `diff_traces` (Write/Edit; MultiEdit/NotebookEdit skipped) + `cc:patch:` parts | `diff_traces` (`apply_patch` only) | none | `diff_traces` + `patch` parts |
+| Mutation scopes and provenance | every non-read-only tool incl. MCP; local only | `Bash`, `apply_patch`; MCP untracked; local only | none (plugin not loaded) | `bash`, `edit`, `write` incl. codemode-nested; MCP untracked; local only |
+| Commit attribution (`agent_traces`) | export | export | none | export |
+| Model / usage / lifecycle observations | 20 `claude_*` types, export | none | none | none |
+| Bash policy | PreToolUse, fail-open | PreToolUse, fail-open (mutation-scope re-check fails closed) | **not enforced** | `tool_call`, fail-open; **not enforced when untrusted** |
+
+**Downstream compatibility.** The vendored Control Plane contract
+(`cli/src/services/agent_trace_export/fixtures/control_plane/README.md`) is
+test-only. Its message-id templates cover only UUIDv7 and `cc:*` ids. Codex
+`cx:`, OpenCode `msg_…`/`…-patch`, and Pi `responseId`/`<toolCallId>-patch`
+ids are exported but have no contract template. Whether the warehouse accepts
+them is unverified. Text, reasoning, patch, and question parts export
+unbounded.
+
+## Per-capability coverage
+
+Cells are `capture/persist/export`: `C` complete, `P` partial, `M` missing,
+`–` not applicable, `?` unknown. OpenCode cells describe 2.5.1, where the
+integration does not load.
+
+| Capability | Claude | Codex | OpenCode | Pi |
+|---|---|---|---|---|
+| `session.id` | C/C/C | C/C/C | M/M/M | C/C/C |
+| `session.start_event` | C/C/C | M/M/M | M/M/M | M/M/M |
+| `session.end_event_normal` | C/C/C | P/M/M | M/M/M | M/M/M |
+| `session.end_reason` | C/C/C | M/M/M | M/M/M | M/M/M |
+| `session.end_on_sigint` | C/C/C | P/M/M | M/M/M | M/M/M |
+| `session.end_on_sigkill` | M/M/M | –/–/– | M/M/M | M/M/M |
+| `session.resume_same_id` | C/C/C | C/C/C | M/M/M | P/P/P |
+| `session.fork` | P/P/P | M/M/M | M/M/M | M/M/M |
+| `session.clear_reset` | ?/?/? | ?/?/? | M/M/M | M/M/M |
+| `session.title` | P/P/P | M/M/M | M/M/M | M/M/M |
+| `session.cwd` | C/C/C | P/M/M | M/M/M | P/M/M |
+| `session.repo_identity` | C/C/C | C/C/C | M/M/M | C/C/? |
+| `session.harness_version` | C/C/C | M/M/M | M/M/M | P/P/M |
+| `session.exec_mode` | M/M/M | M/M/M | M/M/M | M/M/M |
+| `session.timestamps` | P/P/P | P/P/P | M/M/M | P/P/P |
+| `turn.prompt_submit_event` | C/C/C | C/C/C | M/M/M | P/P/P |
+| `turn.prompt_text` | C/C/C | C/C/C | M/M/M | P/P/P |
+| `turn.turn_id` | P/P/P | C/P/P | M/M/M | M/M/M |
+| `turn.end_event` | C/C/C | C/C/C | M/M/M | M/M/M |
+| `turn.interrupted_visible` | M/M/M | P/M/M | M/M/M | M/M/M |
+| `turn.failed_visible` | C/C/C | M/M/M | M/M/M | M/M/M |
+| `turn.tool_to_turn_link` | C/C/C | P/P/M | M/M/M | M/M/M |
+| `turn.workflow_to_turn_link` | C/C/C | P/P/P | M/M/M | P/P/P |
+| `model.id_session` | P/P/P | P/P/P | M/M/M | P/P/P |
+| `model.id_per_invocation` | C/C/C | M/M/M | M/M/M | M/M/M |
+| `model.provider` | M/M/M | M/M/M | M/M/M | P/P/P |
+| `model.switch_attribution` | P/P/P | P/P/P | M/M/M | P/P/P |
+| `model.subagent_model` | C/C/C | M/M/M | M/M/M | M/M/M |
+| `model.effort` | C/C/C | M/M/M | M/M/M | M/M/M |
+| `model.context_window` | M/M/M | M/M/M | M/M/M | M/M/M |
+| `model.invocation_timing` | P/P/P | M/M/M | M/M/M | M/M/M |
+| `model.errors_retries` | ?/?/? | M/M/M | M/M/M | M/M/M |
+| `usage.input_tokens` | C/C/C | M/M/M | M/M/M | M/M/M |
+| `usage.output_tokens` | C/C/C | M/M/M | M/M/M | M/M/M |
+| `usage.cache_read` | C/C/C | M/M/M | M/M/M | M/M/M |
+| `usage.cache_creation` | C/C/C | M/M/M | M/M/M | M/M/M |
+| `usage.reasoning_tokens` | M/M/M | M/M/M | M/M/M | M/M/M |
+| `usage.cost` | M/M/M | –/–/– | M/M/M | M/M/M |
+| `usage.semantics_incremental` | C/C/C | M/M/M | M/M/M | M/M/M |
+| `usage.dedup_key` | C/C/C | M/M/M | M/M/M | M/M/M |
+| `conv.user_message` | C/C/C | C/C/C | M/M/M | C/C/C |
+| `conv.assistant_message` | P/P/P | P/P/P | M/M/M | C/C/C |
+| `conv.message_ids` | P/P/P | P/P/P | M/M/M | P/P/P |
+| `conv.reasoning_exposed` | M/M/M | M/M/M | M/M/M | C/C/C |
+| `conv.streaming_deltas` | M/M/M | –/–/– | M/M/M | M/M/M |
+| `conv.structured_question` | ?/?/? | ?/?/? | M/M/M | –/–/– |
+| `conv.system_context_injection` | M/M/M | M/M/M | M/M/M | M/M/M |
+| `conv.attachments` | M/M/M | ?/?/? | M/M/M | M/M/M |
+| `tool.pre_event` | C/C/C | P/P/M | M/M/M | P/P/M |
+| `tool.call_id_stable` | C/C/C | C/P/M | M/M/M | P/P/M |
+| `tool.input` | C/C/C | P/P/M | M/M/M | P/M/M |
+| `tool.post_success` | C/C/C | P/P/M | M/M/M | P/P/P |
+| `tool.post_failure` | C/C/C | P/P/M | M/M/M | P/P/M |
+| `tool.denied_distinguishable` | P/P/P | P/M/M | M/M/M | M/M/M |
+| `tool.permission_request` | C/C/C | M/M/M | M/M/M | –/–/– |
+| `tool.permission_decision` | P/P/P | M/M/M | M/M/M | –/–/– |
+| `tool.cancel_visible` | M/M/M | P/M/M | M/M/M | P/?/M |
+| `tool.duration` | C/C/C | M/M/M | M/M/M | M/M/M |
+| `tool.parallel` | C/C/C | ?/?/? | M/M/M | P/?/M |
+| `tool.background` | P/P/P | M/M/M | M/M/M | M/M/M |
+| `bash.pre_observe_full_command` | C/C/C | C/M/M | M/M/M | C/M/M |
+| `bash.cwd` | P/P/P | P/M/M | M/M/M | P/M/M |
+| `bash.deny` | C/C/C | C/–/– | M/M/M | C/M/M |
+| `bash.deny_reason` | P/P/P | C/M/M | M/M/M | C/M/M |
+| `bash.modify_command` | –/–/– | –/–/– | M/M/M | M/M/M |
+| `bash.exit_status` | P/P/P | M/M/M | M/M/M | M/M/M |
+| `bash.human_vs_agent` | ?/?/? | ?/?/? | M/M/M | C/P/M |
+| `bash.fail_open_closed_documented` | C/–/– | C/–/– | M/M/M | C/–/– |
+| `mut.native_edit_boundaries` | C/C/P | C/C/P | M/M/M | C/C/P |
+| `mut.native_create` | C/C/P | C/C/P | M/M/M | C/C/P |
+| `mut.patch_apply` | –/–/– | C/C/P | M/M/M | –/–/– |
+| `mut.shell_boundaries` | P/P/P | C/C/P | M/M/M | C/C/P |
+| `mut.failed_partial` | P/P/P | P/P/P | M/M/M | ?/?/? |
+| `mut.cancel` | P/P/P | P/P/? | M/M/M | ?/?/? |
+| `mut.concurrent` | C/C/P | ?/?/? | M/M/M | P/P/P |
+| `mut.background` | M/M/M | M/M/M | M/M/M | M/M/M |
+| `mut.mcp_side_effect` | P/P/P | M/P/M | M/M/M | P/P/P |
+| `mut.custom_tool` | ?/?/? | ?/?/? | M/M/M | P/P/P |
+| `mut.human_during_session` | M/M/M | P/P/M | M/M/M | P/P/P |
+| `mut.attribution_reliability` | C/C/P | P/P/P | M/M/M | P/P/P |
+| `skill.discovery` | M/M/M | M/M/M | M/M/M | M/M/M |
+| `skill.explicit_invocation` | C/C/C | P/P/P | M/M/M | P/P/P |
+| `skill.auto_invocation` | C/C/C | ?/?/? | M/M/M | M/M/M |
+| `skill.slash_command` | C/C/C | ?/?/? | M/M/M | P/P/P |
+| `skill.expanded_content` | M/M/M | M/M/M | M/M/M | C/C/C |
+| `skill.identity_source` | C/C/C | M/M/M | M/M/M | P/P/P |
+| `skill.reference_vs_execution` | C/–/– | M/M/M | M/M/M | M/M/M |
+| `skill.sce_workflow_measurable` | C/C/C | P/P/P | M/M/M | P/P/P |
+| `ctx.compaction_manual` | C/C/C | M/M/M | M/M/M | M/M/M |
+| `ctx.compaction_auto` | C/C/C | M/M/M | M/M/M | M/M/M |
+| `ctx.compaction_summary` | C/C/C | M/M/M | M/M/M | M/M/M |
+| `ctx.instructions_loaded` | M/M/M | M/M/M | M/M/M | M/M/M |
+| `ctx.config_change` | C/C/C | –/–/– | M/M/M | M/M/M |
+| `ctx.cwd_change` | C/C/C | –/–/– | M/M/M | M/M/M |
+| `sub.native` | C/C/C | P/M/M | M/M/M | –/–/– |
+| `sub.identity` | C/C/C | P/P/M | M/M/M | M/M/M |
+| `sub.parent_link` | P/P/P | P/M/M | M/M/M | M/M/M |
+| `sub.start` | C/C/C | M/M/M | M/M/M | M/M/M |
+| `sub.stop` | C/C/C | P/M/M | M/M/M | M/M/M |
+| `sub.model` | C/C/C | P/P/P | M/M/M | M/M/M |
+| `sub.usage` | C/C/C | M/M/M | M/M/M | M/M/M |
+| `sub.tool_attribution` | C/C/C | C/P/M | M/M/M | M/M/M |
+| `sub.nested` | ?/?/? | ?/?/? | M/M/M | M/M/M |
+| `mcp.server_identity` | C/C/C | M/M/M | M/M/M | M/M/M |
+| `mcp.tool_distinguishable` | C/C/C | M/M/M | M/M/M | M/M/M |
+| `mcp.args` | C/C/C | M/M/M | M/M/M | M/M/M |
+| `mcp.result` | C/C/C | M/M/M | M/M/M | M/M/M |
+| `mcp.error` | C/C/C | M/M/M | M/M/M | M/M/M |
+| `mcp.duration` | C/C/C | M/M/M | M/M/M | M/M/M |
+| `mcp.permission` | C/C/C | M/M/M | M/M/M | –/–/– |
+| `mcp.cancel` | M/M/M | ?/?/? | M/M/M | M/M/M |
+| `mcp.resource` | ?/?/? | M/M/M | M/M/M | M/M/M |
+| `mcp.prompt` | ?/?/? | ?/?/? | M/M/M | –/–/– |
+| `perm.mode` | C/C/C | M/M/M | M/M/M | –/–/– |
+| `perm.mode_change` | P/P/P | ?/?/? | M/M/M | –/–/– |
+| `perm.sandbox` | ?/?/? | M/M/M | M/M/M | –/–/– |
+| `hook.trust` | –/–/– | C/–/– | M/M/M | M/M/M |
+| `hook.health_detectable` | P/P/P | P/–/– | M/M/M | P/P/M |
+| `plugin.load_failure_visible` | M/M/M | –/–/– | M/M/M | M/M/M |

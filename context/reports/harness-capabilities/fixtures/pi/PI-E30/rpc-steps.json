@@ -1,0 +1,14 @@
+[
+ {"send":{"id":"p1","type":"prompt","message":"Use the read tool to read src/greeting.txt. Call the tool exactly once and do not retry; then reply with one short sentence."},"wait":"settled"},
+ {"send":{"id":"p2","type":"prompt","message":"Use the edit tool to change 'hello' to 'hello sce' in src/greeting.txt. Call the tool exactly once and do not retry; then reply with one short sentence."},"wait":"settled"},
+ {"send":{"id":"p3","type":"prompt","message":"Use the write tool to create src/new.txt containing 'created'. Call the tool exactly once and do not retry; then reply with one short sentence."},"wait":"settled"},
+ {"send":{"id":"p4","type":"prompt","message":"Run the bash command: bash tests/run.sh. Call the tool exactly once and do not retry; then reply with one short sentence."},"wait":"settled"},
+ {"send":{"id":"p5","type":"prompt","message":"Run the bash command: touch deny-marker.txt. Call the tool exactly once and do not retry; then reply with one short sentence."},"wait":"settled"},
+ {"send":{"id":"p6","type":"prompt","message":"Call the MCP tool lab_write (server lab) with path 'mcp-out.txt' and content 'from mcp'. Call the tool exactly once and do not retry; then reply with one short sentence."},"wait":"settled"},
+ {"send":{"id":"p7","type":"prompt","message":"/skill:lab-echo"},"wait":"settled"},
+ {"send":{"id":"b1","type":"bash","command":"echo human-bang >> src/greeting.txt"},"wait":"response"},
+ {"send":{"id":"p8","type":"prompt","message":"Run the bash command: sleep 8 && echo slept. Call the tool exactly once and do not retry; then reply with one short sentence."},"wait":0},
+ {"shell":"echo human-external >> <LAB>/src/math.sh","after":4000},
+ {"sleep":9000},
+ {"send":{"id":"s1","type":"get_session_stats"},"wait":"response"}
+]
