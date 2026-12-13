@@ -1,0 +1,7 @@
+{"seq":null,"recv_ts":null,"source":"codex-exec-json(untrusted, no bypass flag)","event":"thread.started","payload":{"type":"thread.started","thread_id":"01a27100-a2b1-7a73-b658-67700cf9075c"}}
+{"seq":null,"recv_ts":null,"source":"codex-exec-json(untrusted, no bypass flag)","event":"item.completed","payload":{"type":"item.completed","item":{"id":"item_0","type":"error","message":"clamping SessionEnd hook timeout to 3s in <LAB>/.codex/hooks.json"}}}
+{"seq":null,"recv_ts":null,"source":"codex-exec-json(untrusted, no bypass flag)","event":"item.completed","payload":{"type":"item.completed","item":{"id":"item_1","type":"error","message":"clamping Interrupt hook timeout to 3s in <LAB>/.codex/hooks.json"}}}
+{"seq":null,"recv_ts":null,"source":"codex-exec-json(untrusted, no bypass flag)","event":"turn.started","payload":{"type":"turn.started"}}
+{"seq":null,"recv_ts":null,"source":"codex-exec-json(untrusted, no bypass flag)","event":"item.completed","payload":{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"pong","phase":"final_answer"}}}
+{"seq":null,"recv_ts":null,"source":"codex-exec-json(untrusted, no bypass flag)","event":"turn.completed","payload":{"type":"turn.completed","usage":{"input_tokens":12084,"cached_input_tokens":9472,"cache_write_input_tokens":0,"output_tokens":5,"reasoning_output_tokens":0}}}
+{"seq":null,"recv_ts":null,"source":"lab-driver","event":"capture_log_absent","payload":{"hooks_jsonl_exists":false}}

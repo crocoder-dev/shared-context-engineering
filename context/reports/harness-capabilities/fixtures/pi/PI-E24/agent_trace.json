@@ -1,0 +1,115 @@
+{
+  "version": "0.1.0",
+  "id": "01a2710e-91f0-7075-a2c1-e7a2620e8bde",
+  "timestamp": "2026-12-13T20:18:30+00:00",
+  "vcs": {
+    "type": "git",
+    "revision": "898ca1e414be84316d351a40c171c16a4fce3bce"
+  },
+  "tool": {
+    "name": "pi"
+  },
+  "metadata": {
+    "sce": {
+      "version": "0.4.0-pre-alpha-v18",
+      "line_changes": {
+        "ai": {
+          "added": 2,
+          "removed": 1
+        },
+        "non_exclusive": {
+          "added": 0,
+          "removed": 0
+        },
+        "unknown": {
+          "added": 2,
+          "removed": 0
+        }
+      }
+    }
+  },
+  "files": [
+    {
+      "path": "mcp-out.txt",
+      "conversations": [
+        {
+          "url": "https://sce.crocoder.dev/conversations/01a2710e-91f0-7075-a2c1-e7a2620e8bde",
+          "contributor": {
+            "type": "unknown"
+          },
+          "ranges": [
+            {
+              "start_line": 1,
+              "end_line": 1,
+              "content_hash": "murmur3:d7593778"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "src/greeting.txt",
+      "conversations": [
+        {
+          "url": "https://sce.crocoder.dev/conversations/01a2710e-91f0-7075-a2c1-e7a2620e8bde",
+          "contributor": {
+            "type": "ai",
+            "model_id": "openai-codex/gpt-5.6-luna"
+          },
+          "ranges": [
+            {
+              "start_line": 1,
+              "end_line": 1,
+              "content_hash": "murmur3:4af254c5"
+            }
+          ],
+          "related": [
+            {
+              "type": "session",
+              "url": "https://sce.crocoder.dev/sessions/pi_01a27108-55a7-7260-a90e-908417dac6c8"
+            }
+          ]
+        },
+        {
+          "url": "https://sce.crocoder.dev/conversations/01a2710e-91f0-7075-a2c1-e7a2620e8bde",
+          "contributor": {
+            "type": "unknown"
+          },
+          "ranges": [
+            {
+              "start_line": 2,
+              "end_line": 2,
+              "content_hash": "murmur3:76f9275d"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "path": "src/new.txt",
+      "conversations": [
+        {
+          "url": "https://sce.crocoder.dev/conversations/01a2710e-91f0-7075-a2c1-e7a2620e8bde",
+          "contributor": {
+            "type": "ai",
+            "model_id": "openai-codex/gpt-5.6-luna"
+          },
+          "ranges": [
+            {
+              "start_line": 1,
+              "end_line": 1,
+              "content_hash": "murmur3:a3491323"
+            }
+          ],
+          "related": [
+            {
+              "type": "session",
+              "url": "https://sce.crocoder.dev/sessions/pi_01a27108-55a7-7260-a90e-908417dac6c8"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
+

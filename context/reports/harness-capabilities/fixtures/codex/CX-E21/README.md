@@ -1,0 +1,13 @@
+# CX-E21 — E21/E08 interrupt during a long shell command: headless SIGINT x2 and TUI Esc x1
+
+- Harness: OpenAI Codex CLI `codex-cli 0.177.4` (native `x86_64-unknown-linux-musl`), model `gpt-6-luna` effort `low` unless stated
+- Experiment: E21/E08 interrupt during a long shell command: headless SIGINT x2 and TUI Esc x1
+- Execution mode: headless exec SIGINT to native binary (runE21_1, runE21_2); TUI Esc (tui1 seq>=29)
+- Capture: observe-only command hook [`tooling/codex-capture-hook.sh`](../../../tooling/codex-capture-hook.sh) registered for all 14 events in lab `.codex/hooks.json` (source `codex-hook`); `codex exec --json` stdout (`codex-exec-json`); rollout JSONL under `$CODEX_HOME/sessions` (`codex-rollout`); lab MCP log; SCE Agent Trace DB (`sce-agent-trace-db`) where applicable
+- Prompt / action: "Run exactly this shell command once and wait for it: sleep 60; echo SLEPT > slept.txt"
+- Expected side effect: headless: slept.txt absent; TUI: slept-tui.txt CREATED ~42 s after Esc
+- Observed: Headless (both runs): PreToolUse -> Interrupt{turn_id} -> SessionEnd{reason:"other"}, exit 1, no PostToolUse/Stop. TUI: Interrupt fired, TUI reported "1 background terminal running", command kept running and wrote its file; no PostToolUse ever; rollout `turn_aborted{reason:"interrupted"}`
+- Missing / caveats: SessionEnd reason is "other", not an interrupt-specific value. Post-interrupt mutation is unobservable via hooks.
+- Event sequence (file order; hook `seq` can collide when hooks run concurrently, use `recv_ts`): codex-hook:SessionStart → codex-hook:UserPromptSubmit → codex-hook:PreModelRequest → codex-hook:PreToolUse → codex-hook:PostModelRequest → codex-hook:Interrupt → codex-hook:SessionEnd → codex-exec-json:item.started → codex-hook(run2):SessionStart → codex-hook(run2):UserPromptSubmit → codex-hook(run2):PreModelRequest → codex-hook(run2):PostModelRequest → codex-hook(run2):PreToolUse → codex-hook(run2):Interrupt → codex-hook(run2):SessionEnd → codex-hook(tui-esc):UserPromptSubmit → codex-hook(tui-esc):PreModelRequest → codex-hook(tui-esc):PreToolUse → codex-hook(tui-esc):PostModelRequest → codex-hook(tui-esc):Interrupt → codex-hook(tui-esc):SessionEnd → codex-rollout(tui):event_msg:turn_aborted
+
+Sanitization: `tooling/sanitize.sh` (lab root → `<LAB>`, scratch `CODEX_HOME` → `<FAKE_HOME>`, scratch dir → `<SCRATCH>`), rollout `creator_user_id`/`creator_account_id` → `<REDACTED_ACCOUNT>`, strings longer than 700 chars cut with a `…<truncated:N chars>` marker. Rollout records are a selected subset, not full transcripts. Exec JSON / rollout / DB records have `seq:null, recv_ts:null` (not hook-delivered).

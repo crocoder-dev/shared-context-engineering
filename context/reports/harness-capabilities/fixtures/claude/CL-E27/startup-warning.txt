@@ -1,0 +1,50 @@
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Settings Warning
+
+  <LAB>/.claude/settings.json
+  └ hooks.FutureUnknownEventXyz: Unknown hook event "FutureUnknownEventXyz" was ignored. Valid events: PreToolUse, PostToolUse, PostToolUseFailure, PostToolBatch, Notification, UserPromptSubmit,
+    UserPromptExpansion, SessionStart, SessionEnd, Stop, StopFailure, Interrupt, SubagentStart, SubagentStop, PreCompact, PostCompact, PreModelSwitch, PostModelSwitch, PermissionRequest,
+    PermissionDenied, Setup, TeammateIdle, TaskCreated, TaskCompleted, Elicitation, ElicitationResult, ConfigChange, WorktreeCreate, WorktreeRemove, InstructionsLoaded, CwdChanged, FileChanged,
+    DirectoryAdded, MessageDisplay, PreSkillShellCommand
+
+  Learn more: https://code.claude.com/docs/en/hooks
+
+  The values listed above were skipped; the rest of the file is in effect.
+
+  ❯ 1. Continue
+    2. Fix with Claude
+    3. Exit and fix manually
+
+  enter to confirm · esc to cancel
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
