@@ -8,4 +8,4 @@ local documents = new Mapping {
 result = if (
   contract.assertContextSyncValidatesTaskRecord.apply(documents)
 ) "negative fixture unexpectedly accepted a context-sync reference validating a persisted handoff instead of the completed task record"
-else throw("sce-next-task context-sync.md must validate the completed task record directly from the plan and must not reference a persisted Context synchronization handoff")
+else throw("sce-next-task context-sync.md must validate the completed task record, reconcile task-owned context requirements for live execution and recovery, and not reference a persisted Context synchronization handoff")
