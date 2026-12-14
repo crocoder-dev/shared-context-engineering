@@ -966,6 +966,7 @@ local forbiddenLegacyTaskRecordTokens = new Listing {
 
 local requiredCompactPlanTemplateTaskTokens = new Listing {
   "Scope: In —"
+  "{Task ID} — {Durable context path and resulting knowledge to record or verify.}"
   "Done when:"
   "Verify:"
   "Context synchronization: pending"
@@ -999,8 +1000,13 @@ local planTemplateOwnedPolicyTokens = new Listing {
   "Number tasks sequentially as `T01..T0N`."
   "Author each executable task as one atomic commit unit by default."
   "Split any candidate task that would require multiple independent commits"
+  "Do not author a documentation-only task to document changes made by other"
+  "Assign each durable context requirement under `Context sync` to the task ID"
+  "Documentation that is itself the requested change can be an executable task."
   "The last task in the stack is an ordinary implementation task."
   "Preserve completed tasks, their `(status:done)` markers"
+  "entries consistent with any renumbering."
+  "Preserve legacy unassigned `Context sync` entries"
 }
 
 local requiredPlanAuthoringTemplateReferences = new Listing {
@@ -1008,6 +1014,7 @@ local requiredPlanAuthoringTemplateReferences = new Listing {
   "`Acceptance criteria rules`"
   "`Task rules` and `No validation task` rules"
   "`Updating an existing plan` rules"
+  "Map any `Documentation` section of the change request to the tasks whose"
 }
 
 hidden assertPlanTemplatePolicyOwnership = (documents: Mapping) ->
@@ -1067,6 +1074,11 @@ local requiredContextSyncTaskRecordTokens = new Listing {
   "`Result`"
   "reported context impact"
   "`Context synchronization blocker`"
+  "Read the resolved plan's `Context sync` section using the completed task ID"
+  "for both live execution and cross-session recovery"
+  "Use legacy unassigned entries only when the evidence shows they apply to this"
+  "Do not document unimplemented behavior or satisfy requirements assigned solely"
+  "Every applicable `Context sync` requirement assigned to the completed task"
 }
 
 hidden assertContextSyncValidatesTaskRecord = (documents: Mapping) ->
@@ -1078,8 +1090,8 @@ hidden assertContextSyncValidatesTaskRecord = (documents: Mapping) ->
         && !text.contains("Context synchronization handoff")
       )
     )
-  ) "sce-next-task context-sync reference: validates the completed task record, not a persisted handoff"
-  else throw("sce-next-task context-sync.md must validate the completed task record directly from the plan and must not reference a persisted Context synchronization handoff")
+  ) "sce-next-task context-sync reference: validates the completed task record and reconciles task-owned context requirements"
+  else throw("sce-next-task context-sync.md must validate the completed task record, reconcile task-owned context requirements for live execution and recovery, and not reference a persisted Context synchronization handoff")
 
 local mandatoryRootContextPaths = new Listing {
   "`context/overview.md`"
