@@ -119,6 +119,13 @@ but `/validate` no longer invokes the plan-level synchronization role.
 verified task with durable context. Declined, blocked, and incomplete executions
 do not enter synchronization.
 
+For live execution and synchronization-debt recovery, the phase reads the plan's
+`Context sync` entries assigned to the completed task ID and reconciles them
+against the implemented behavior. Legacy unassigned entries apply only when
+supported by that task's evidence. Requirements belonging solely to other tasks
+are not synchronized early. This supplements impact discovery and the mandatory
+root pass; planned documentation never overrides code truth.
+
 `/validate` performs final validation only. It writes the Validation Report and
 returns `validated`, `failed`, or `blocked`; it does not invoke plan-level context
 synchronization or persist a plan-sync lifecycle handoff.

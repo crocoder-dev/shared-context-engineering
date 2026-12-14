@@ -40,8 +40,8 @@ context-load phase and continues with the original request in the same session.
 
 - Planning does not implement application or test changes.
 - One invocation authors at most one plan.
-- Every executable task is sliced as one coherent commit unit by default.
-- Durable repository context is read, not synchronized, during planning.
+- Every executable task is sliced as one coherent commit unit by default, including documentation outside `context/` for the change it implements. Documentation is not a deferred task unless it is itself the requested change.
+- Durable repository context is read, not synchronized, during planning. New or revised `Context sync` requirements name the owning task ID; plan revisions preserve completed task IDs and keep ownership references consistent.
 - A ready plan ends with an exact `/next-task {plan-path} {task-id}` handoff; the workflow does not request implementation approval itself.
 
 ## Continuation contract
