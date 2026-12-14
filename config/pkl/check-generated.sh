@@ -159,7 +159,7 @@ expect_pkl_fixture_failure \
   "sce-next-task plan-review.md must recover synchronization debt by reading the completed task record directly from the plan by plan path and task ID, not a persisted Context synchronization handoff"
 expect_pkl_fixture_failure \
   "config/pkl/renderers/fixtures/context-sync-validates-task-record-check.pkl" \
-  "sce-next-task context-sync.md must validate the completed task record directly from the plan and must not reference a persisted Context synchronization handoff"
+  "sce-next-task context-sync.md must validate the completed task record, reconcile task-owned context requirements for live execution and recovery, and not reference a persisted Context synchronization handoff"
 expect_pkl_fixture_failure \
   "config/pkl/renderers/fixtures/sync-debt-recovery-branch-check.pkl" \
   "sce-next-task SKILL.md sync-debt recovery branch must cite references/context-sync.md before invoking the Task context synchronization phase"
