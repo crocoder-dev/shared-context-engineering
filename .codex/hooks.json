@@ -5,6 +5,7 @@
         "hooks": [
           {
             "command": "root=\"$(git rev-parse --show-toplevel 2>/dev/null)\" || exit 0; exec bash \"$root/.codex/hooks/run-sce-or-show-install-guidance.sh\" sce hooks codex-mutation-scope",
+            "statusMessage": "SCE - Finalizing interrupted turn mutation tracking",
             "type": "command"
           }
         ]
@@ -13,6 +14,7 @@
         "hooks": [
           {
             "command": "root=\"$(git rev-parse --show-toplevel 2>/dev/null)\" || exit 0; exec bash \"$root/.codex/hooks/run-sce-or-show-install-guidance.sh\" sce hooks codex",
+            "statusMessage": "SCE - Recording turn interruption",
             "type": "command"
           }
         ]
@@ -23,6 +25,7 @@
         "hooks": [
           {
             "command": "root=\"$(git rev-parse --show-toplevel 2>/dev/null)\" || exit 0; exec bash \"$root/.codex/hooks/run-sce-or-show-install-guidance.sh\" sce hooks codex",
+            "statusMessage": "SCE - Recording model request result",
             "timeout": 5,
             "type": "command"
           }
@@ -34,6 +37,7 @@
         "hooks": [
           {
             "command": "root=\"$(git rev-parse --show-toplevel 2>/dev/null)\" || exit 0; exec bash \"$root/.codex/hooks/run-sce-or-show-install-guidance.sh\" sce hooks codex",
+            "statusMessage": "SCE - Recording applied patch",
             "type": "command"
           }
         ],
@@ -43,6 +47,7 @@
         "hooks": [
           {
             "command": "root=\"$(git rev-parse --show-toplevel 2>/dev/null)\" || exit 0; exec bash \"$root/.codex/hooks/run-sce-or-show-install-guidance.sh\" sce hooks codex-mutation-scope",
+            "statusMessage": "SCE - Recording tool mutations",
             "type": "command"
           }
         ],
@@ -54,6 +59,7 @@
         "hooks": [
           {
             "command": "root=\"$(git rev-parse --show-toplevel 2>/dev/null)\" || exit 0; exec bash \"$root/.codex/hooks/run-sce-or-show-install-guidance.sh\" sce hooks codex",
+            "statusMessage": "SCE - Recording model request start",
             "timeout": 5,
             "type": "command"
           }
@@ -65,6 +71,7 @@
         "hooks": [
           {
             "command": "root=\"$(git rev-parse --show-toplevel 2>/dev/null)\" || exit 0; exec bash \"$root/.codex/hooks/run-sce-or-show-install-guidance.sh\" sce hooks codex",
+            "statusMessage": "SCE - Checking Bash policy",
             "type": "command"
           }
         ],
@@ -74,6 +81,7 @@
         "hooks": [
           {
             "command": "sce_deny(){ printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"SCE could not establish mutation attribution for this tool execution.\"}}'; exit 0; }; root=\"$(git rev-parse --show-toplevel 2>/dev/null)\" || sce_deny; test -r \"$root/.codex/hooks/run-sce-or-show-install-guidance.sh\" || sce_deny; SCE_CODEX_PRE_TOOL_USE_FAIL_CLOSED=1 exec bash \"$root/.codex/hooks/run-sce-or-show-install-guidance.sh\" sce hooks codex-mutation-scope",
+            "statusMessage": "SCE - Tracking tool mutations",
             "type": "command"
           }
         ],
@@ -85,6 +93,7 @@
         "hooks": [
           {
             "command": "root=\"$(git rev-parse --show-toplevel 2>/dev/null)\" || exit 0; exec bash \"$root/.codex/hooks/run-sce-or-show-install-guidance.sh\" sce hooks codex-mutation-scope",
+            "statusMessage": "SCE - Finalizing session mutation tracking",
             "type": "command"
           }
         ]
@@ -95,6 +104,7 @@
         "hooks": [
           {
             "command": "root=\"$(git rev-parse --show-toplevel 2>/dev/null)\" || exit 0; exec bash \"$root/.codex/hooks/run-sce-or-show-install-guidance.sh\" sce hooks codex",
+            "statusMessage": "SCE - Recording turn completion",
             "type": "command"
           }
         ]
@@ -103,6 +113,7 @@
         "hooks": [
           {
             "command": "root=\"$(git rev-parse --show-toplevel 2>/dev/null)\" || exit 0; exec bash \"$root/.codex/hooks/run-sce-or-show-install-guidance.sh\" sce hooks codex-mutation-scope",
+            "statusMessage": "SCE - Finalizing turn mutation tracking",
             "type": "command"
           }
         ]
@@ -113,6 +124,7 @@
         "hooks": [
           {
             "command": "root=\"$(git rev-parse --show-toplevel 2>/dev/null)\" || exit 0; exec bash \"$root/.codex/hooks/run-sce-or-show-install-guidance.sh\" sce hooks codex-mutation-scope",
+            "statusMessage": "SCE - Finalizing subagent mutation tracking",
             "type": "command"
           }
         ]
@@ -123,6 +135,7 @@
         "hooks": [
           {
             "command": "root=\"$(git rev-parse --show-toplevel 2>/dev/null)\" || exit 0; exec bash \"$root/.codex/hooks/run-sce-or-show-install-guidance.sh\" sce hooks codex",
+            "statusMessage": "SCE - Recording user prompt",
             "type": "command"
           }
         ]
