@@ -311,7 +311,12 @@ pub(crate) mod repo_file {
 }
 
 pub(crate) mod opencode_asset {
-    pub const PLUGINS_DIR: &str = "plugins";
+    pub const PLUGINS_DIR: &str = "sce-plugins";
+    pub const RETIRED_PLUGIN_FILES: &[&str] = &[
+        "plugins/sce-bash-policy.ts",
+        "plugins/sce-agent-trace.ts",
+        "plugins/sce-mutation-scope.ts",
+    ];
     pub const LIB_DIR: &str = "lib";
     pub const PRESET_CATALOG: &str = "bash-policy-presets.json";
     pub const OPENCODE_AGENT_DIR: &str = "agent";

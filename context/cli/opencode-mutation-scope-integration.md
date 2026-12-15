@@ -50,6 +50,18 @@ dispatch is a hard no-op for all four broad events — only exact `ToolError`
 (which drives real recovery) and local `SessionDeleted` bookkeeping (clearing
 the model cache) remain.
 
+## OpenCode 2.x transport
+
+The supported OpenCode line is now 2.x (verified on 2.5.1). The 2.x plugin API
+replaced the hooks named below (`tool.execute.before`, `shell.env`,
+`chat.params`, `message.part.updated`) and renamed the `bash` tool to `shell`.
+The Rust adapter contract and the scope model are unchanged; the generated
+plugin maps 2.x hooks onto the same adapter events, and every tracked call now
+receives a terminal `execute.after` (completed → `Close`, error → `ToolError`)
+except after a hard kill or a throw from an earlier plugin. See
+[`opencode-mutation-scope-plugin-transport.md`](opencode-mutation-scope-plugin-transport.md).
+The 1.15.4 evidence below remains the record for the adapter's lifecycle design.
+
 ## Evidence base
 
 - **Bound to OpenCode CLI `opencode-ai@1.15.4` and `@opencode-ai/plugin@1.15.4`**
@@ -213,9 +225,10 @@ recovery**). The generalized rule is also documented in
 
 ## Model and session provenance, generated plugin, and ordering
 
-How the T05 generated plugin observes per-turn model provenance from
-`chat.params`, replaces (never merges into) its per-session model cache, and is
-wired last into OpenCode's sequential plugin ordering is documented in
+How the generated OpenCode 2.x plugin observes per-step model provenance from
+`session.step.started`, replaces (never merges into) its per-session model
+cache, and is wired last into OpenCode's sequential plugin ordering is
+documented in
 [`opencode-mutation-scope-plugin-transport.md`](opencode-mutation-scope-plugin-transport.md).
 
 ## Boundaries and open items

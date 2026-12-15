@@ -1,7 +1,4 @@
 import { spawnSync } from "node:child_process";
-import type { Hooks, Plugin } from "@opencode-ai/plugin";
-
-type OpenCodeEvent = Parameters<NonNullable<Hooks["event"]>>[0]["event"];
 
 const SCE_INSTALL_URL =
 	"https://sce.crocoder.dev/docs/getting-started#install-cli";
@@ -11,8 +8,46 @@ const FAIL_CLOSED_MESSAGE =
 
 const ADAPTER_TIMEOUT_MS = 20_000;
 
+const SHELL_TOOL = "shell";
+const ADAPTER_BASH_TOOL = "bash";
 const WRITE_AHEAD_START_TOOLS = new Set(["write", "edit", "apply_patch"]);
-const CLOSE_TOOLS = new Set(["bash", "write", "edit", "apply_patch"]);
+const TITLE_AGENT = "title";
+
+type ToolHookEvent = {
+	tool: string;
+	sessionID?: string;
+	id?: string;
+};
+
+type ToolExecuteAfterEvent = ToolHookEvent & {
+	status?: string;
+};
+
+type StepStartedEvent = {
+	type: "session.step.started";
+	data?: {
+		sessionID?: string;
+		agent?: string;
+		model?: { id?: string; providerID?: string };
+	};
+};
+
+type BusEvent = StepStartedEvent | { type: string };
+
+type PluginContext = {
+	location?: { directory?: string };
+	event: { subscribe(): AsyncIterable<BusEvent> };
+	tool: {
+		hook(
+			name: "execute.before",
+			handler: (event: ToolHookEvent) => void | Promise<void>,
+		): unknown;
+		hook(
+			name: "execute.after",
+			handler: (event: ToolExecuteAfterEvent) => void | Promise<void>,
+		): unknown;
+	};
+};
 
 type AdapterPayload = {
 	hook_event_name:
@@ -33,6 +68,7 @@ function forwardToAdapter(payload: AdapterPayload): AdapterOutcome {
 	let result: ReturnType<typeof spawnSync>;
 	try {
 		result = spawnSync("sce", ["hooks", "opencode-mutation-scope"], {
+			cwd: payload.cwd,
 			input: JSON.stringify(payload),
 			encoding: "utf8",
 			timeout: ADAPTER_TIMEOUT_MS,
@@ -62,116 +98,117 @@ function forwardBestEffort(payload: AdapterPayload): void {
 	forwardToAdapter(payload);
 }
 
-function toolErrorPart(
-	event: OpenCodeEvent,
-): { sessionID: string; callID: string; tool: string } | undefined {
-	if (event.type !== "message.part.updated") {
-		return undefined;
-	}
-	const part = event.properties.part;
-	if (part.type !== "tool" || part.state.status !== "error") {
-		return undefined;
-	}
-	if (
-		typeof part.sessionID !== "string" ||
-		typeof part.callID !== "string" ||
-		typeof part.tool !== "string" ||
-		part.sessionID.length === 0 ||
-		part.callID.length === 0 ||
-		part.tool.length === 0
-	) {
-		return undefined;
-	}
-	return { sessionID: part.sessionID, callID: part.callID, tool: part.tool };
+function nonEmpty(value: unknown): value is string {
+	return typeof value === "string" && value.length > 0;
 }
 
-export const SceMutationScopePlugin: Plugin = async ({
-	directory,
-	worktree,
-}) => {
-	const repoRoot = worktree ?? directory ?? process.cwd();
-	const observedModelBySessionId: Map<string, string> = new Map();
+// The adapter's tracked-tool vocabulary predates OpenCode 2.x, which renamed
+// the `bash` tool to `shell`.
+function adapterToolName(tool: string): string | undefined {
+	if (tool === SHELL_TOOL) {
+		return ADAPTER_BASH_TOOL;
+	}
+	return WRITE_AHEAD_START_TOOLS.has(tool) ? tool : undefined;
+}
 
+function observedStepModel(
+	event: StepStartedEvent,
+): { sessionID: string; model: string | undefined } | undefined {
+	const data = event.data;
+	if (!data || !nonEmpty(data.sessionID) || data.agent === TITLE_AGENT) {
+		return undefined;
+	}
+	const providerId = data.model?.providerID;
+	const modelId = data.model?.id;
 	return {
-		"chat.params": async (input) => {
-			if (input.agent === "title") {
+		sessionID: data.sessionID,
+		model:
+			nonEmpty(providerId) && nonEmpty(modelId)
+				? `${providerId}/${modelId}`
+				: undefined,
+	};
+}
+
+export default {
+	id: "sce.mutation-scope",
+	setup: async (ctx: PluginContext) => {
+		const repoRoot = ctx.location?.directory ?? process.cwd();
+		const observedModelBySessionId: Map<string, string> = new Map();
+
+		// Every step replaces the session's observation, so a model switch or a
+		// step without model evidence never leaves a stale model in place.
+		const observeEvents = async () => {
+			try {
+				for await (const event of ctx.event.subscribe()) {
+					if (event.type !== "session.step.started") {
+						continue;
+					}
+					const observation = observedStepModel(event as StepStartedEvent);
+					if (observation === undefined) {
+						continue;
+					}
+					if (observation.model === undefined) {
+						observedModelBySessionId.delete(observation.sessionID);
+					} else {
+						observedModelBySessionId.set(
+							observation.sessionID,
+							observation.model,
+						);
+					}
+				}
+			} catch {}
+		};
+		void observeEvents();
+
+		await ctx.tool.hook("execute.before", (event) => {
+			const toolName = adapterToolName(event.tool);
+			if (toolName === undefined) {
 				return;
 			}
-			const providerId = input.model?.providerID;
-			const apiId = input.model?.api?.id;
-			if (
-				typeof providerId === "string" &&
-				providerId.length > 0 &&
-				typeof apiId === "string" &&
-				apiId.length > 0
-			) {
-				observedModelBySessionId.set(input.sessionID, `${providerId}/${apiId}`);
-			} else {
-				observedModelBySessionId.delete(input.sessionID);
-			}
-		},
-
-		"tool.execute.before": async (input) => {
-			if (!WRITE_AHEAD_START_TOOLS.has(input.tool)) {
-				return;
-			}
-			forwardFailClosed({
-				hook_event_name: "ToolExecuteBefore",
-				session_id: input.sessionID,
-				call_id: input.callID,
-				cwd: repoRoot,
-				tool_name: input.tool,
-				model: observedModelBySessionId.get(input.sessionID) ?? null,
-			});
-		},
-
-		"shell.env": async (input) => {
-			if (
-				typeof input.sessionID !== "string" ||
-				typeof input.callID !== "string" ||
-				input.sessionID.length === 0 ||
-				input.callID.length === 0
-			) {
+			if (!nonEmpty(event.sessionID) || !nonEmpty(event.id)) {
 				throw new Error(FAIL_CLOSED_MESSAGE);
 			}
-			forwardFailClosed({
-				hook_event_name: "ShellEnv",
-				session_id: input.sessionID,
-				call_id: input.callID,
-				cwd: repoRoot,
-				model: observedModelBySessionId.get(input.sessionID) ?? null,
-			});
-		},
+			const model = observedModelBySessionId.get(event.sessionID) ?? null;
 
-		"tool.execute.after": async (input) => {
-			if (!CLOSE_TOOLS.has(input.tool)) {
-				return;
-			}
-			forwardBestEffort({
-				hook_event_name: "ToolExecuteAfter",
-				session_id: input.sessionID,
-				call_id: input.callID,
-				cwd: repoRoot,
-				tool_name: input.tool,
-			});
-		},
-
-		event: async ({ event }) => {
-			const errorPart = toolErrorPart(event);
-			if (errorPart !== undefined) {
-				forwardBestEffort({
-					hook_event_name: "ToolError",
-					session_id: errorPart.sessionID,
-					call_id: errorPart.callID,
+			if (toolName === ADAPTER_BASH_TOOL) {
+				forwardFailClosed({
+					hook_event_name: "ShellEnv",
+					session_id: event.sessionID,
+					call_id: event.id,
 					cwd: repoRoot,
-					tool_name: errorPart.tool,
+					model,
 				});
 				return;
 			}
 
-			if (event.type === "session.deleted") {
-				observedModelBySessionId.delete(event.properties.info.id);
+			forwardFailClosed({
+				hook_event_name: "ToolExecuteBefore",
+				session_id: event.sessionID,
+				call_id: event.id,
+				cwd: repoRoot,
+				tool_name: toolName,
+				model,
+			});
+		});
+
+		await ctx.tool.hook("execute.after", (event) => {
+			const toolName = adapterToolName(event.tool);
+			if (
+				toolName === undefined ||
+				!nonEmpty(event.sessionID) ||
+				!nonEmpty(event.id)
+			) {
+				return;
 			}
-		},
-	};
+
+			forwardBestEffort({
+				hook_event_name:
+					event.status === "completed" ? "ToolExecuteAfter" : "ToolError",
+				session_id: event.sessionID,
+				call_id: event.id,
+				cwd: repoRoot,
+				tool_name: toolName,
+			});
+		});
+	},
 };

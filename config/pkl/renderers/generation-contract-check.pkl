@@ -18,9 +18,9 @@ hidden expectedArtifactPaths = new Mapping {
     ["config/.opencode/skills/\(path)"] = true
   }
   ["config/.opencode/lib/bash-policy-presets.json"] = true
-  ["config/.opencode/plugins/sce-bash-policy.ts"] = true
-  ["config/.opencode/plugins/sce-agent-trace.ts"] = true
-  ["config/.opencode/plugins/sce-mutation-scope.ts"] = true
+  ["config/.opencode/sce-plugins/sce-bash-policy/index.ts"] = true
+  ["config/.opencode/sce-plugins/sce-agent-trace/index.ts"] = true
+  ["config/.opencode/sce-plugins/sce-mutation-scope/index.ts"] = true
   ["config/.opencode/opencode.json"] = true
 
   for (slug, _ in claude.commands) {

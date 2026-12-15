@@ -1337,6 +1337,50 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn opencode_setup_installs_directory_plugins_and_removes_retired_file_plugins() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let plugins_dir = root.join(".opencode/plugins");
+        fs::create_dir_all(&plugins_dir).unwrap();
+        for retired in [
+            "sce-bash-policy.ts",
+            "sce-agent-trace.ts",
+            "sce-mutation-scope.ts",
+        ] {
+            fs::write(plugins_dir.join(retired), "export const Legacy = 1").unwrap();
+        }
+        let user_plugin = plugins_dir.join("my-plugin.ts");
+        fs::write(&user_plugin, "user plugin").unwrap();
+
+        install_embedded_setup_assets(root, concrete_targets_for(SetupTarget::OpenCode), &[])
+            .unwrap();
+
+        for name in ["sce-bash-policy", "sce-agent-trace", "sce-mutation-scope"] {
+            assert!(!plugins_dir.join(format!("{name}.ts")).exists());
+            let entry = root.join(format!(".opencode/sce-plugins/{name}/index.ts"));
+            let source = fs::read_to_string(&entry).unwrap();
+            assert!(
+                source.contains("export default {"),
+                "{name} must use the OpenCode 2.x default-export plugin definition"
+            );
+        }
+        assert_eq!(fs::read_to_string(&user_plugin).unwrap(), "user plugin");
+
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join(".opencode/opencode.json")).unwrap())
+                .unwrap();
+        assert!(manifest.get("plugin").is_none());
+        assert_eq!(
+            manifest["plugins"],
+            serde_json::json!([
+                "./sce-plugins/sce-bash-policy",
+                "./sce-plugins/sce-agent-trace",
+                "./sce-plugins/sce-mutation-scope"
+            ])
+        );
+    }
 }
 
 #[cfg(test)]

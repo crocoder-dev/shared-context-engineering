@@ -2,72 +2,65 @@
 
 Detail split out of
 [`opencode-mutation-scope-integration.md`](opencode-mutation-scope-integration.md)
-to keep that file under the repository's per-file line budget: how the T05
-generated plugin observes model provenance and how it is wired into OpenCode's
-plugin ordering.
+to keep that file under the repository's per-file line budget: how the generated
+OpenCode 2.x plugin maps OpenCode hooks onto the unchanged Rust adapter
+(`sce hooks opencode-mutation-scope`), observes model provenance, and is ordered
+against other plugins. Runtime evidence: OpenCode 2.5.1,
+[`../reports/harness-capabilities/opencode.md`](../reports/harness-capabilities/opencode.md).
+
+## Hook mapping
+
+The plugin (`config/lib/mutation-scope-plugin/opencode-sce-mutation-scope-plugin.ts`,
+installed as `.opencode/sce-plugins/sce-mutation-scope/index.ts`) is a pure
+transport adapter — no protocol state, no business logic. It translates the 2.x
+tool vocabulary into the adapter's (`shell` → `bash`):
+
+| OpenCode 2.x | Adapter event | Failure mode |
+|---|---|---|
+| `tool.hook("execute.before")`, tool `write`/`edit`/`apply_patch` | `ToolExecuteBefore` (write-ahead `Start`) | fail-closed (throw) |
+| `tool.hook("execute.before")`, tool `shell` | `ShellEnv` (bash `Start`) | fail-closed (throw) |
+| `tool.hook("execute.after")`, tracked tool, `status: "completed"` | `ToolExecuteAfter` (`Close`) | best-effort |
+| `tool.hook("execute.after")`, tracked tool, any other status | `ToolError` (abandon) | best-effort |
+
+- Identity: `session_id` = hook `sessionID`, `call_id` = hook `id` (the provider
+  call id). A missing/empty id on a tracked `execute.before` throws without
+  spawning the adapter.
+- The bash `Start` is anchored at `execute.before` because 2.x
+  `shell.hook("create.before")` carries no `sessionID`/call id and fires before
+  the permission check anyway. A denied or validation-failed call now receives
+  `execute.after` with `status: "error"` (static deny, `Could not find oldString`,
+  SIGINT interrupt), which the plugin forwards as `ToolError`, so a rejected
+  call's scope is abandoned rather than left without a terminal signal.
+- A shell command with a non-zero exit is a completed tool result and closes
+  normally.
+- `sce` runs synchronously (`spawnSync`, 20 s timeout) with `cwd` = the OpenCode
+  location directory. Any failure to establish a `Start` — non-zero exit, spawn
+  failure, timeout, or a missing `sce` CLI (`ENOENT`, which also logs an install
+  hint) — throws, so OpenCode blocks the tool.
 
 ## Model and session provenance
 
-The construction helper `opencode_scope_provenance` exists as of T03 (see
-[`opencode-mutation-scope-integration.md`](opencode-mutation-scope-integration.md)'s
-**Adapter identity and encoding**); as of T04 the adapter stamps its result onto
-every tracked `Start` ingress boundary. As of T05 the generated plugin supplies
-the observed `model` from its per-session `chat.params` map (`providerID/api.id`,
-ignoring the internal `title` agent); absent evidence forwards `model: null`.
+The plugin reads `session.step.started` from `ctx.event.subscribe()` and keeps a
+per-session model map: `model = providerID + "/" + id` from the step's `model`,
+ignoring the `title` agent. Every step **replaces** the session's observation; a
+step without a valid model **deletes** the entry, so a model switch or missing
+evidence never resurrects a stale model. At `Start` the adapter receives the
+cached model or `null` — never guessed, never copied from another session
+(consistent with [`mutation-scope-provenance.md`](mutation-scope-provenance.md)).
+Each model step is its own assistant message in 2.x, and `step.started` precedes
+the tool calls of that step. Bus delivery is asynchronous, so a missing
+observation yields `model: null` rather than a wrong model.
 
-`chat.params` (`packages/opencode/src/session/llm.ts` L162) fires before every
-LLM call — before that turn's `tool.execute.before` — carrying
-`{ sessionID, agent, model, provider }` with `model.providerID` + `model.api.id`.
-An ephemeral per-`sessionID` model map populated on `chat.params` is always ready
-before that session's next tracked `Start`. Subagents get their own child-session
-`chat.params`. At `Start`: `session_id = oc_<sessionID>`,
-`model_id = normalized(providerID + "/" + api.id)` from the live observation,
-else `NULL` — never guessed, never copied from another session, never backfilled
-(consistent with [`mutation-scope-provenance.md`](mutation-scope-provenance.md)'s
-insert-once semantics). The internal `title` agent's `chat.params` must be
-ignored so it does not pollute the map. Every non-`title` `chat.params` event for
-a session **replaces** that session's cached observation rather than merging
-into it: a valid `providerID` + `api.id` overwrites the previous entry, and an
-invalid/missing model on a later event **deletes** the cached entry rather than
-leaving the prior model in place — a model switch (or a turn with unavailable
-model evidence) can never resurrect a stale observation from an earlier turn.
+## Plugin ordering
 
-## Generated plugin and ordering
-
-The plugin (`config/lib/mutation-scope-plugin/opencode-sce-mutation-scope-plugin.ts`,
-copied verbatim to `config/.opencode/plugins/sce-mutation-scope.ts` by
-`config/pkl/generate.pkl`) is a pure transport adapter — no protocol state, no
-business logic. It observes the model per turn from `chat.params` (see **Model
-and session provenance** above), maps `write`/`edit`/`apply_patch`
-`tool.execute.before` → fail-closed `ToolExecuteBefore`, `shell.env` →
-fail-closed `ShellEnv` bash `Start`, `tool.execute.after` → best-effort
-`ToolExecuteAfter` `Close`, and a tool-part `error` event → best-effort `ToolError`. It calls
-`sce hooks opencode-mutation-scope` synchronously (`spawnSync`, 20s timeout) and
-**throws** on any failure to establish a tracked `Start` — non-zero adapter
-exit, spawn failure, timeout, or the `sce` CLI being absent (`ENOENT`) — so
-OpenCode always blocks the tool when Start cannot be established; `ENOENT`
-additionally logs a one-line installation warning, but still fails closed like
-every other transport failure. The broad asynchronous events `SessionIdle` /
-`SessionError` / `ServerDisposed` are not forwarded at all — T04's adapter
-dispatch is a genuine no-op for them, so the plugin does not spawn the adapter
-process for a signal it knows will do nothing; `session.deleted` only clears the
-plugin's own local per-session model cache (see **Model and session
-provenance** above).
-
-OpenCode runs plugin hooks **sequentially in merged `plugin` config-array order**
-(`packages/opencode/src/plugin/index.ts`): an earlier plugin that throws in
-`tool.execute.before` blocks later plugins and the tool
-(`captures/probeC-order-throw.jsonl`); a failing `shell.env` blocks the spawn
-(`captures/probeB-shellenv-throw.jsonl`). `config/pkl/renderers/common.pkl` lists
-`sce-mutation-scope` last, and the config merge
-(`cli/src/services/setup/config_merge.rs`) appends the SCE entries after every
-surviving user plugin, so the installed order is
-`[<user plugins…>, sce-bash-policy, sce-agent-trace, sce-mutation-scope]` for any
-configuration — mutation-scope stays last, so an earlier policy/user plugin
-rejects a tool before its `Start` is established. `sce doctor`
-(`inspect_opencode_plugin_ordering_health`) flags an installed `opencode.json`
-that lists `./plugins/sce-mutation-scope.ts` anywhere but last. SCE keeps
-explicit array entries because auto-discovered `.opencode/plugin(s)/*` order is
-unsorted glob order; an explicit entry and its auto-discovered file dedupe
-correctly (`captures/dup.jsonl`). See
+A throw in an earlier plugin's `execute.before` skips every later plugin's
+`execute.before` and every `execute.after` for that call. The mutation-scope
+plugin therefore loads last: SCE plugins are configured directory entries in
+`.opencode/sce-plugins/`, which load after all auto-discovered
+`.opencode/plugins/*` user plugins and in `plugins`-array order, with
+`sce-mutation-scope` last after the merge appends SCE entries behind every user
+entry. A rejecting policy or user plugin thus runs before any `Start` is
+established. `sce doctor` (`inspect_opencode_plugin_ordering_health`) flags an
+installed `opencode.json` that lists `./sce-plugins/sce-mutation-scope` anywhere
+but last. See
 [`generated-opencode-plugin-registration.md`](../sce/generated-opencode-plugin-registration.md).

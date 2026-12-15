@@ -1,52 +1,45 @@
-import { spawn } from "node:child_process";
-import type { Hooks, Plugin } from "@opencode-ai/plugin";
-
-type OpenCodeEvent = Parameters<NonNullable<Hooks["event"]>>[0]["event"];
+import { spawn, spawnSync } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { isAbsolute, join, relative, resolve } from "node:path";
 
 const SCE_INSTALL_URL =
 	"https://sce.crocoder.dev/docs/getting-started#install-cli";
 const TOOL_NAME = "opencode" as const;
-
-const REQUIRED_EVENTS: Set<OpenCodeEvent["type"]> = new Set([
-	"message.updated",
-	"message.part.updated",
-	"session.created",
-	"session.updated",
-]);
-
-const ALL_CAPTURED_EVENTS = REQUIRED_EVENTS;
-
-type TraceInput = {
-	event?: OpenCodeEvent;
-};
+const TITLE_AGENT = "title";
+const QUESTION_TOOL = "question";
+const FILE_MUTATION_TOOLS = new Set(["write", "edit", "apply_patch"]);
+const QUESTION_TOOL_ANSWER_SEPARATOR = ", ";
 
 type DiffTracePayload = {
 	sessionID: string;
 	diff: string;
 	time: number;
-	model_id: string;
+	model_id: string | null;
+	tool_name: typeof TOOL_NAME;
+	tool_version: string | null;
 };
 
-type ConversationTraceMessageUpdatedItem = {
+type ConversationTraceMessageItem = {
 	type: "message";
 	session_id: string;
 	message_id: string;
-	role: EventMessageUpdated["properties"]["info"]["role"];
+	role: "user" | "assistant";
 	generated_at_unix_ms: number;
 };
 
-type ConversationTraceMessagePartUpdatedItem = {
+type ConversationTracePartItem = {
 	type: "message.part";
 	session_id: string;
 	message_id: string;
 	part_type: "text" | "reasoning" | "patch" | "question";
-	text: unknown;
+	text: string;
 	generated_at_unix_ms: number;
 };
 
 type ConversationTraceItem =
-	| ConversationTraceMessageUpdatedItem
-	| ConversationTraceMessagePartUpdatedItem;
+	| ConversationTraceMessageItem
+	| ConversationTracePartItem;
 
 type ConversationTracePayload = {
 	tool_name: typeof TOOL_NAME;
@@ -58,363 +51,461 @@ type QuestionToolAnswer = {
 	answer: string;
 };
 
-const QUESTION_TOOL_ANSWER_SEPARATOR = ", ";
+type ToolHookEvent = {
+	tool: string;
+	sessionID?: string;
+	messageID?: string;
+	id?: string;
+	input?: unknown;
+};
 
-type EventMessageUpdated = Extract<
-	NonNullable<TraceInput["event"]>,
-	{ type: "message.updated" }
->;
+type ToolExecuteAfterEvent = ToolHookEvent & {
+	status?: string;
+	result?: { metadata?: unknown };
+};
 
-type EventMessagePartUpdated = Extract<
-	NonNullable<TraceInput["event"]>,
-	{ type: "message.part.updated" }
->;
+type SessionPromptEvent = {
+	sessionID?: string;
+	messageID?: string;
+	prompt?: { text?: unknown };
+};
 
-type EventMessagePart = EventMessagePartUpdated["properties"]["part"];
-type EventMessageToolPart = Extract<EventMessagePart, { type: "tool" }>;
-type EventAllowedPart =
-	| Extract<EventMessagePart, { type: "text" }>
-	| Extract<EventMessagePart, { type: "reasoning" }>;
+type StepStartedData = {
+	sessionID?: string;
+	assistantMessageID?: string;
+	agent?: string;
+	model?: { id?: string; providerID?: string };
+};
 
-function extractDiffEntries(
-	eventInfo: EventMessageUpdated["properties"]["info"],
-) {
-	if (typeof eventInfo.summary === "object") {
-		return eventInfo.summary.diffs;
-	}
-	return undefined;
+type ContentEndedData = {
+	sessionID?: string;
+	assistantMessageID?: string;
+	text?: unknown;
+};
+
+type BusEvent =
+	| { type: "session.step.started"; data?: StepStartedData }
+	| { type: "session.text.ended"; data?: ContentEndedData }
+	| { type: "session.reasoning.ended"; data?: ContentEndedData }
+	| { type: string; data?: unknown };
+
+type PluginContext = {
+	app?: { version?: string };
+	location?: { directory?: string };
+	event: { subscribe(): AsyncIterable<BusEvent> };
+	session: {
+		hook(
+			name: "prompt",
+			handler: (event: SessionPromptEvent) => void | Promise<void>,
+		): unknown;
+	};
+	tool: {
+		hook(
+			name: "execute.before",
+			handler: (event: ToolHookEvent) => void | Promise<void>,
+		): unknown;
+		hook(
+			name: "execute.after",
+			handler: (event: ToolExecuteAfterEvent) => void | Promise<void>,
+		): unknown;
+	};
+};
+
+function nonEmpty(value: unknown): value is string {
+	return typeof value === "string" && value.length > 0;
 }
 
-function extractDiffTracePayload(
-	event: EventMessageUpdated,
-): DiffTracePayload | undefined {
-	const eventInfo = event.properties.info;
-	if (eventInfo.role !== "user") {
-		return undefined;
-	}
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+	return value !== null && typeof value === "object"
+		? (value as Record<string, unknown>)
+		: undefined;
+}
 
-	const diffEntries = extractDiffEntries(eventInfo);
+function runSceHook(
+	repoRoot: string,
+	subcommand: "conversation-trace" | "diff-trace",
+	payload: ConversationTracePayload | DiffTracePayload,
+): Promise<void> {
+	return new Promise<void>((resolveRun) => {
+		const child = spawn("sce", ["hooks", subcommand], {
+			cwd: repoRoot,
+			stdio: ["pipe", "ignore", "ignore"],
+		});
 
-	if (!diffEntries || diffEntries.length === 0) {
-		return undefined;
-	}
+		child.on("error", (err: NodeJS.ErrnoException) => {
+			if (err.code === "ENOENT") {
+				console.warn(`sce CLI not found. Install it from ${SCE_INSTALL_URL}`);
+			}
+			resolveRun();
+		});
+		child.on("close", () => resolveRun());
 
-	const patches: string[] = [];
-	for (const entry of diffEntries) {
-		if ("patch" in entry && typeof entry.patch === "string") {
-			patches.push(entry.patch);
-		}
-	}
+		child.stdin.end(`${JSON.stringify(payload)}\n`);
+	});
+}
 
-	if (patches.length === 0) {
-		return undefined;
-	}
-
+function messageItem(
+	sessionId: string,
+	messageId: string,
+	role: "user" | "assistant",
+): ConversationTraceMessageItem {
 	return {
-		sessionID: eventInfo.sessionID,
-		diff: patches.join("\n"),
-		time: Date.now(),
-		model_id: `${eventInfo.model.providerID}/${eventInfo.model.modelID}`,
+		type: "message",
+		session_id: sessionId,
+		message_id: messageId,
+		role,
+		generated_at_unix_ms: Date.now(),
 	};
 }
 
-function shouldCaptureEvent(eventType: OpenCodeEvent["type"]): boolean {
-	return ALL_CAPTURED_EVENTS.has(eventType);
+function partItem(
+	sessionId: string,
+	messageId: string,
+	partType: ConversationTracePartItem["part_type"],
+	text: string,
+): ConversationTracePartItem {
+	return {
+		type: "message.part",
+		session_id: sessionId,
+		message_id: messageId,
+		part_type: partType,
+		text,
+		generated_at_unix_ms: Date.now(),
+	};
+}
+
+// Parts are always sent with their message row: message inserts are
+// idempotent, and bus events and hooks are not ordered against each other.
+function messageWithParts(
+	sessionId: string,
+	messageId: string,
+	role: "user" | "assistant",
+	parts: ConversationTracePartItem[],
+): ConversationTracePayload {
+	return {
+		tool_name: TOOL_NAME,
+		payloads: [messageItem(sessionId, messageId, role), ...parts],
+	};
 }
 
 function extractQuestionToolAnswers(
-	eventPart: EventMessageToolPart,
+	event: ToolExecuteAfterEvent,
 ): QuestionToolAnswer[] | undefined {
-	const state = eventPart.state;
-
-	if (state.status !== "completed") {
-		return undefined;
-	}
-
-	const questions =
-		"questions" in state.input && Array.isArray(state.input.questions)
-			? state.input.questions
-			: [];
-	const answers =
-		"answers" in state.metadata && Array.isArray(state.metadata.answers)
-			? state.metadata.answers
-			: [];
-
-	if (questions.length === 0 || questions.length !== answers.length) {
+	const questions = asRecord(event.input)?.questions;
+	const answers = asRecord(event.result?.metadata)?.answers;
+	if (
+		!Array.isArray(questions) ||
+		!Array.isArray(answers) ||
+		questions.length === 0 ||
+		questions.length !== answers.length
+	) {
 		return undefined;
 	}
 
 	const result: QuestionToolAnswer[] = [];
-
-	questions.forEach((q, index) => {
-		const question =
-			"question" in q && typeof q.question === "string" ? q.question : "";
-		if (question) {
-			const answer = Array.isArray(answers[index]) ? answers[index] : [];
-			result.push({
-				question,
-				answer: answer.join(QUESTION_TOOL_ANSWER_SEPARATOR),
-			});
+	questions.forEach((entry, index) => {
+		const question = asRecord(entry)?.question;
+		if (!nonEmpty(question)) {
+			return;
 		}
+		const answer = Array.isArray(answers[index])
+			? (answers[index] as unknown[]).map(String)
+			: [];
+		result.push({
+			question,
+			answer: answer.join(QUESTION_TOOL_ANSWER_SEPARATOR),
+		});
 	});
-
 	return result;
 }
 
-function buildConversationTracePayload(
-	event: EventMessageUpdated,
-): ConversationTracePayload {
-	const eventInfo = event.properties.info;
-
-	return {
-		tool_name: TOOL_NAME,
-		payloads: [
-			{
-				type: "message",
-				session_id: eventInfo.sessionID,
-				message_id: eventInfo.id,
-				role: eventInfo.role,
-				generated_at_unix_ms: Date.now(),
-			},
-		],
-	};
+function metadataPatches(event: ToolExecuteAfterEvent): string[] {
+	const files = asRecord(event.result?.metadata)?.files;
+	if (!Array.isArray(files)) {
+		return [];
+	}
+	const patches: string[] = [];
+	for (const file of files) {
+		const patch = asRecord(file)?.patch;
+		if (nonEmpty(patch)) {
+			patches.push(patch);
+		}
+	}
+	return patches;
 }
 
-export function buildMessagePartConversationTracePayload(
-	eventPart: EventAllowedPart,
-): ConversationTracePayload {
-	return {
-		tool_name: TOOL_NAME,
-		payloads: [
-			{
-				type: "message.part",
-				session_id: eventPart.sessionID,
-				message_id: eventPart.messageID,
-				part_type: eventPart.type,
-				text: "text" in eventPart ? eventPart.text : "",
-				generated_at_unix_ms: Date.now(),
-			},
-		],
-	};
-}
-
-function buildQuestionToolConversationTracePayload(
-	eventPart: EventMessageToolPart,
-): ConversationTracePayload | undefined {
-	const pairedAnswers = extractQuestionToolAnswers(eventPart);
-
-	if (pairedAnswers === undefined) {
+function toolInputPath(event: ToolHookEvent, repoRoot: string) {
+	const path = asRecord(event.input)?.path;
+	if (!nonEmpty(path)) {
 		return undefined;
 	}
-
-	return {
-		tool_name: TOOL_NAME,
-		payloads: [
-			{
-				type: "message.part",
-				session_id: eventPart.sessionID,
-				message_id: eventPart.messageID,
-				part_type: "question",
-				text: JSON.stringify(pairedAnswers),
-				generated_at_unix_ms: Date.now(),
-			},
-		],
-	};
+	return isAbsolute(path) ? path : resolve(repoRoot, path);
 }
 
-function buildPatchConversationTracePayload(
-	event: EventMessageUpdated,
-): ConversationTracePayload | undefined {
-	const eventInfo = event.properties.info;
-	const diffEntries = extractDiffEntries(eventInfo);
-
-	if (!diffEntries || diffEntries.length === 0) {
+async function readFileOrUndefined(path: string): Promise<string | undefined> {
+	try {
+		return await readFile(path, "utf8");
+	} catch {
 		return undefined;
 	}
-
-	const patchMessageId = `${eventInfo.id}-patch`;
-	const payloads: ConversationTraceItem[] = [];
-
-	payloads.push({
-		type: "message",
-		session_id: eventInfo.sessionID,
-		message_id: patchMessageId,
-		role: eventInfo.role,
-		generated_at_unix_ms: Date.now(),
-	});
-
-	for (const entry of diffEntries) {
-		if ("patch" in entry && typeof entry.patch === "string") {
-			payloads.push({
-				type: "message.part",
-				session_id: eventInfo.sessionID,
-				message_id: patchMessageId,
-				part_type: "patch",
-				text: entry.patch,
-				generated_at_unix_ms: Date.now(),
-			});
-		}
-	}
-
-	return { payloads };
 }
 
-export async function recordConversationTrace(
-	repoRoot: string,
-	event: EventMessageUpdated | EventMessagePartUpdated,
-): Promise<void> {
-	if (
-		event.type === "message.part.updated" &&
-		event.properties.part.type === "tool" &&
-		event.properties.part.tool === "question"
-	) {
-		const questionToolPayload = buildQuestionToolConversationTracePayload(
-			event.properties.part,
-		);
-		if (questionToolPayload !== undefined) {
-			await runConversationTraceHook(repoRoot, questionToolPayload);
-			return;
+function diffLabelFor(repoRoot: string, absolutePath: string): string {
+	const relPath = relative(repoRoot, absolutePath);
+	return relPath.length > 0 && !relPath.startsWith("..") && !isAbsolute(relPath)
+		? relPath
+		: absolutePath;
+}
+
+function rewriteDiffLabels(
+	diff: string,
+	label: string,
+	isCreate: boolean,
+): string {
+	const lines = diff.split("\n");
+	for (let i = 0; i < lines.length; i++) {
+		const line = lines[i];
+		if (line.startsWith("@@")) {
+			break;
+		}
+		if (line.startsWith("diff --git ")) {
+			lines[i] = `diff --git a/${label} b/${label}`;
+		} else if (line.startsWith("--- ")) {
+			lines[i] = isCreate ? "--- /dev/null" : `--- a/${label}`;
+		} else if (line.startsWith("+++ ")) {
+			lines[i] = `+++ b/${label}`;
 		}
 	}
+	return lines.join("\n");
+}
 
-	if (
-		event.type === "message.part.updated" &&
-		(event.properties.part.type === "reasoning" ||
-			event.properties.part.type === "text") &&
-		event.properties.part.text
-	) {
-		await runConversationTraceHook(
-			repoRoot,
-			buildMessagePartConversationTracePayload(event.properties.part),
+async function buildUnifiedDiff(
+	label: string,
+	before: string | undefined,
+	after: string,
+): Promise<string | undefined> {
+	const tempDir = await mkdtemp(join(tmpdir(), "sce-opencode-diff-"));
+	try {
+		const beforePath = join(tempDir, "before");
+		const afterPath = join(tempDir, "after");
+		await writeFile(beforePath, before ?? "", "utf8");
+		await writeFile(afterPath, after, "utf8");
+
+		const result = spawnSync(
+			"git",
+			["diff", "--no-index", "--no-ext-diff", "--", beforePath, afterPath],
+			{ encoding: "utf8", timeout: 10_000 },
 		);
-		return;
-	}
 
-	if (event.type === "message.updated") {
-		const patchPayload = buildPatchConversationTracePayload(event);
-
-		if (patchPayload !== undefined) {
-			await runConversationTraceHook(repoRoot, patchPayload);
-			return;
+		if (result.error || result.status !== 1 || !result.stdout) {
+			return undefined;
 		}
-
-		await runConversationTraceHook(
-			repoRoot,
-			buildConversationTracePayload(event),
-		);
+		return rewriteDiffLabels(result.stdout, label, before === undefined);
+	} catch {
+		return undefined;
+	} finally {
+		await rm(tempDir, { recursive: true, force: true }).catch(() => {});
 	}
 }
 
-async function buildTrace(
-	repoRoot: string,
-	event: EventMessageUpdated,
-	clientVersion: string | null,
-): Promise<void> {
-	const diffTracePayload = extractDiffTracePayload(event);
+export default {
+	id: "sce.agent-trace",
+	setup: async (ctx: PluginContext) => {
+		const repoRoot = ctx.location?.directory ?? process.cwd();
+		const toolVersion = nonEmpty(ctx.app?.version) ? ctx.app.version : null;
+		const observedModelBySessionId: Map<string, string> = new Map();
+		const contentBeforeByCallId: Map<string, string | undefined> = new Map();
 
-	if (diffTracePayload === undefined) {
-		return;
-	}
-
-	await runDiffTraceHook(repoRoot, {
-		...diffTracePayload,
-		tool_name: TOOL_NAME,
-		tool_version: clientVersion,
-	});
-}
-
-async function runDiffTraceHook(
-	repoRoot: string,
-	payload: DiffTracePayload & {
-		tool_name: string;
-		tool_version: string | null;
-	},
-): Promise<void> {
-	await new Promise<void>((resolve) => {
-		const child = spawn("sce", ["hooks", "diff-trace"], {
-			cwd: repoRoot,
-			stdio: ["pipe", "ignore", "ignore"],
-		});
-
-		child.on("error", (err: NodeJS.ErrnoException) => {
-			if (err.code === "ENOENT") {
-				console.warn(`sce CLI not found. Install it from ${SCE_INSTALL_URL}`);
+		const recordAssistantStep = async (data: StepStartedData | undefined) => {
+			if (
+				!data ||
+				!nonEmpty(data.sessionID) ||
+				!nonEmpty(data.assistantMessageID) ||
+				data.agent === TITLE_AGENT
+			) {
+				return;
 			}
-			resolve();
-		});
-		child.on("close", () => resolve());
-
-		child.stdin.end(`${JSON.stringify(payload)}\n`);
-	});
-}
-
-async function runConversationTraceHook(
-	repoRoot: string,
-	payload: ConversationTracePayload,
-): Promise<void> {
-	await new Promise<void>((resolve) => {
-		const child = spawn("sce", ["hooks", "conversation-trace"], {
-			cwd: repoRoot,
-			stdio: ["pipe", "ignore", "ignore"],
-		});
-
-		child.on("error", (err: NodeJS.ErrnoException) => {
-			if (err.code === "ENOENT") {
-				console.warn(`sce CLI not found. Install it from ${SCE_INSTALL_URL}`);
+			const providerId = data.model?.providerID;
+			const modelId = data.model?.id;
+			if (nonEmpty(providerId) && nonEmpty(modelId)) {
+				observedModelBySessionId.set(
+					data.sessionID,
+					`${providerId}/${modelId}`,
+				);
+			} else {
+				observedModelBySessionId.delete(data.sessionID);
 			}
-			resolve();
+			await runSceHook(
+				repoRoot,
+				"conversation-trace",
+				messageWithParts(
+					data.sessionID,
+					data.assistantMessageID,
+					"assistant",
+					[],
+				),
+			);
+		};
+
+		const recordAssistantContent = async (
+			data: ContentEndedData | undefined,
+			partType: "text" | "reasoning",
+		) => {
+			if (
+				!data ||
+				!nonEmpty(data.sessionID) ||
+				!nonEmpty(data.assistantMessageID) ||
+				!nonEmpty(data.text)
+			) {
+				return;
+			}
+			await runSceHook(
+				repoRoot,
+				"conversation-trace",
+				messageWithParts(data.sessionID, data.assistantMessageID, "assistant", [
+					partItem(
+						data.sessionID,
+						data.assistantMessageID,
+						partType,
+						data.text,
+					),
+				]),
+			);
+		};
+
+		const observeEvents = async () => {
+			try {
+				for await (const event of ctx.event.subscribe()) {
+					if (event.type === "session.step.started") {
+						await recordAssistantStep(event.data as StepStartedData);
+					} else if (event.type === "session.text.ended") {
+						await recordAssistantContent(
+							event.data as ContentEndedData,
+							"text",
+						);
+					} else if (event.type === "session.reasoning.ended") {
+						await recordAssistantContent(
+							event.data as ContentEndedData,
+							"reasoning",
+						);
+					}
+				}
+			} catch {}
+		};
+		void observeEvents();
+
+		await ctx.session.hook("prompt", async (event) => {
+			if (!nonEmpty(event.sessionID) || !nonEmpty(event.messageID)) {
+				return;
+			}
+			const text = event.prompt?.text;
+			const parts = nonEmpty(text)
+				? [partItem(event.sessionID, event.messageID, "text", text)]
+				: [];
+			await runSceHook(
+				repoRoot,
+				"conversation-trace",
+				messageWithParts(event.sessionID, event.messageID, "user", parts),
+			);
 		});
-		child.on("close", () => resolve());
 
-		child.stdin.end(`${JSON.stringify(payload)}\n`);
-	});
-}
+		await ctx.tool.hook("execute.before", async (event) => {
+			if (!FILE_MUTATION_TOOLS.has(event.tool) || !nonEmpty(event.id)) {
+				return;
+			}
+			const path = toolInputPath(event, repoRoot);
+			if (path !== undefined) {
+				contentBeforeByCallId.set(event.id, await readFileOrUndefined(path));
+			}
+		});
 
-export const SceAgentTracePlugin: Plugin = async ({ directory, worktree }) => {
-	const repoRoot = worktree ?? directory ?? process.cwd();
-	const clientVersionsBySessionId: Map<string, string> = new Map();
-	const processedDiffsMessageIds: Set<string> = new Set();
+		const writeFallbackPatch = async (
+			event: ToolExecuteAfterEvent,
+			callId: string,
+		): Promise<string | undefined> => {
+			if (!contentBeforeByCallId.has(callId)) {
+				return undefined;
+			}
+			const before = contentBeforeByCallId.get(callId);
+			const path = toolInputPath(event, repoRoot);
+			if (path === undefined) {
+				return undefined;
+			}
+			const after = await readFileOrUndefined(path);
+			if (after === undefined || after === before) {
+				return undefined;
+			}
+			return buildUnifiedDiff(diffLabelFor(repoRoot, path), before, after);
+		};
 
-	return {
-		event: async (input) => {
-			if (!shouldCaptureEvent(input.event.type)) {
+		await ctx.tool.hook("execute.after", async (event) => {
+			if (
+				!nonEmpty(event.sessionID) ||
+				!nonEmpty(event.messageID) ||
+				!nonEmpty(event.id)
+			) {
+				return;
+			}
+			const { sessionID, messageID, id: callId } = event;
+
+			if (event.tool === QUESTION_TOOL && event.status === "completed") {
+				const answers = extractQuestionToolAnswers(event);
+				if (answers !== undefined) {
+					await runSceHook(
+						repoRoot,
+						"conversation-trace",
+						messageWithParts(sessionID, messageID, "assistant", [
+							partItem(
+								sessionID,
+								messageID,
+								"question",
+								JSON.stringify(answers),
+							),
+						]),
+					);
+				}
 				return;
 			}
 
-			if (
-				input.event.type === "session.created" ||
-				input.event.type === "session.updated"
-			) {
-				clientVersionsBySessionId.set(
-					input.event.properties.info.id,
-					input.event.properties.info.version,
-				);
+			if (!FILE_MUTATION_TOOLS.has(event.tool)) {
+				return;
 			}
-
-			if (input.event.type === "message.updated") {
-				const eventInfo = input.event.properties.info;
-				const diffEntries = extractDiffEntries(eventInfo);
-				const hasDiffs = diffEntries !== undefined && diffEntries.length > 0;
-
-				if (hasDiffs) {
-					const dedupKey = `${eventInfo.sessionID}:${eventInfo.id}`;
-					if (processedDiffsMessageIds.has(dedupKey)) {
-						return;
-					}
-					processedDiffsMessageIds.add(dedupKey);
+			try {
+				if (event.status !== "completed") {
+					return;
+				}
+				let patches = metadataPatches(event);
+				if (patches.length === 0) {
+					const fallback = await writeFallbackPatch(event, callId);
+					patches = fallback === undefined ? [] : [fallback];
+				}
+				if (patches.length === 0) {
+					return;
 				}
 
-				const clientVersion =
-					clientVersionsBySessionId.get(
-						input.event.properties.info.sessionID,
-					) || null;
-				await recordConversationTrace(repoRoot, input.event);
-				await buildTrace(repoRoot, input.event, clientVersion);
+				await runSceHook(
+					repoRoot,
+					"conversation-trace",
+					messageWithParts(
+						sessionID,
+						messageID,
+						"assistant",
+						patches.map((patch) =>
+							partItem(sessionID, messageID, "patch", patch),
+						),
+					),
+				);
+				await runSceHook(repoRoot, "diff-trace", {
+					sessionID,
+					diff: patches.join("\n"),
+					time: Date.now(),
+					model_id: observedModelBySessionId.get(sessionID) ?? null,
+					tool_name: TOOL_NAME,
+					tool_version: toolVersion,
+				});
+			} finally {
+				contentBeforeByCallId.delete(callId);
 			}
-
-			if (input.event.type === "message.part.updated") {
-				await recordConversationTrace(repoRoot, input.event);
-			}
-		},
-	};
+		});
+	},
 };
