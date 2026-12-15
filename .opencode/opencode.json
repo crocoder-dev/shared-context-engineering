@@ -1,8 +1,8 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugin": [
-    "./plugins/sce-bash-policy.ts",
-    "./plugins/sce-agent-trace.ts",
-    "./plugins/sce-mutation-scope.ts"
+  "plugins": [
+    "./sce-plugins/sce-bash-policy",
+    "./sce-plugins/sce-agent-trace",
+    "./sce-plugins/sce-mutation-scope"
   ]
 }

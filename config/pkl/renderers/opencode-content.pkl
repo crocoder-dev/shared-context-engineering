@@ -71,7 +71,7 @@ opencodeConfig = new common.RenderedTextFile {
   rendered = """
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugin": [
+  "plugins": [
     \(generatedOpenCodePluginPathsJson)
   ]
 }

@@ -78,13 +78,13 @@ output {
     ["config/.opencode/lib/bash-policy-presets.json"] {
       text = bashPolicyPresetCatalogSource
     }
-    ["config/.opencode/plugins/sce-bash-policy.ts"] {
+    ["config/.opencode/sce-plugins/sce-bash-policy/index.ts"] {
       text = opencodeBashPolicyPluginSource
     }
-    ["config/.opencode/plugins/sce-agent-trace.ts"] {
+    ["config/.opencode/sce-plugins/sce-agent-trace/index.ts"] {
       text = opencodeAgentTracePluginSource
     }
-    ["config/.opencode/plugins/sce-mutation-scope.ts"] {
+    ["config/.opencode/sce-plugins/sce-mutation-scope/index.ts"] {
       text = opencodeMutationScopePluginSource
     }
     ["config/.opencode/opencode.json"] {

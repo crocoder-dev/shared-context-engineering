@@ -1689,7 +1689,7 @@ fn push_codex_integration_read_fail_problems(
     }
 }
 
-const OPENCODE_MUTATION_SCOPE_PLUGIN_ENTRY: &str = "./plugins/sce-mutation-scope.ts";
+const OPENCODE_MUTATION_SCOPE_PLUGIN_ENTRY: &str = "./sce-plugins/sce-mutation-scope";
 
 fn inspect_opencode_plugin_ordering_health(
     repository_root: &Path,
@@ -1703,7 +1703,10 @@ fn inspect_opencode_plugin_ordering_health(
     let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
         return;
     };
-    let Some(plugins) = manifest.get("plugin").and_then(serde_json::Value::as_array) else {
+    let Some(plugins) = manifest
+        .get("plugins")
+        .and_then(serde_json::Value::as_array)
+    else {
         return;
     };
     let entries: Vec<&str> = plugins
@@ -1732,7 +1735,7 @@ fn inspect_opencode_plugin_ordering_health(
                 manifest_path.display()
             ),
             remediation: format!(
-                "Move '{OPENCODE_MUTATION_SCOPE_PLUGIN_ENTRY}' to the end of the 'plugin' array in '{}', or reinstall OpenCode assets, then rerun 'sce doctor'.",
+                "Move '{OPENCODE_MUTATION_SCOPE_PLUGIN_ENTRY}' to the end of the 'plugins' array in '{}', or reinstall OpenCode assets, then rerun 'sce doctor'.",
                 manifest_path.display()
             ),
             next_action: "manual_steps",

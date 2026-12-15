@@ -4,7 +4,9 @@ use serde_json::Value;
 const CLAUDE_SCE_HOOK_MARKER: &str = "run-sce-or-show-install-guidance.sh";
 const LEGACY_CLAUDE_AGENT_TRACE_PLUGIN: &str = ".claude/plugins/sce-agent-trace.ts";
 
-const OPENCODE_SCE_PLUGIN_PREFIX: &str = "./plugins/sce-";
+const OPENCODE_PLUGINS_KEY: &str = "plugins";
+const OPENCODE_LEGACY_PLUGIN_KEY: &str = "plugin";
+const OPENCODE_SCE_PLUGIN_PREFIXES: &[&str] = &["./sce-plugins/sce-", "./plugins/sce-"];
 
 pub fn merge_or_create_claude_settings(
     existing_bytes: Option<&[u8]>,
@@ -141,34 +143,45 @@ fn merge_opencode_config(existing: &Value, generated: &Value, source_path: &str)
         existing_obj.insert("$schema".to_string(), schema.clone());
     }
 
-    if let Some(generated_plugin) = generated_obj.get("plugin") {
-        let generated_plugin = generated_plugin
+    if let Some(generated_plugins) = generated_obj.get(OPENCODE_PLUGINS_KEY) {
+        let generated_plugins = generated_plugins
             .as_array()
-            .context("Generated OpenCode config 'plugin' must be a JSON array")?;
+            .context("Generated OpenCode config 'plugins' must be a JSON array")?;
 
-        let existing_plugin = match existing_obj.get("plugin") {
-            Some(value) => value.as_array().cloned().with_context(|| {
-                format!("Existing config file '{source_path}' key 'plugin' must be a JSON array.")
-            })?,
-            None => Vec::new(),
-        };
+        // OpenCode 2.x migrates the legacy `plugin` key into `plugins`; folding
+        // it here keeps user entries ahead of the SCE entries in one array.
+        let mut merged_plugins: Vec<Value> = Vec::new();
+        for key in [OPENCODE_LEGACY_PLUGIN_KEY, OPENCODE_PLUGINS_KEY] {
+            if let Some(value) = existing_obj.remove(key) {
+                let entries = value.as_array().cloned().with_context(|| {
+                    format!(
+                        "Existing config file '{source_path}' key '{key}' must be a JSON array."
+                    )
+                })?;
+                merged_plugins.extend(
+                    entries
+                        .into_iter()
+                        .filter(|entry| !plugin_entry_is_sce_owned(entry)),
+                );
+            }
+        }
+        merged_plugins.extend(generated_plugins.iter().cloned());
 
-        let mut merged_plugin: Vec<Value> = existing_plugin
-            .into_iter()
-            .filter(|entry| !plugin_entry_is_sce_owned(entry))
-            .collect();
-        merged_plugin.extend(generated_plugin.iter().cloned());
-
-        existing_obj.insert("plugin".to_string(), Value::Array(merged_plugin));
+        existing_obj.insert(
+            OPENCODE_PLUGINS_KEY.to_string(),
+            Value::Array(merged_plugins),
+        );
     }
 
     Ok(Value::Object(existing_obj))
 }
 
 fn plugin_entry_is_sce_owned(entry: &Value) -> bool {
-    entry
-        .as_str()
-        .is_some_and(|path| path.starts_with(OPENCODE_SCE_PLUGIN_PREFIX))
+    entry.as_str().is_some_and(|path| {
+        OPENCODE_SCE_PLUGIN_PREFIXES
+            .iter()
+            .any(|prefix| path.starts_with(prefix))
+    })
 }
 
 pub(crate) fn claude_settings_fragment_is_current(
@@ -770,10 +783,10 @@ mod tests {
     fn generated_opencode_config() -> Value {
         json!({
             "$schema": "https://opencode.ai/config.json",
-            "plugin": [
-                "./plugins/sce-bash-policy.ts",
-                "./plugins/sce-agent-trace.ts",
-                "./plugins/sce-mutation-scope.ts"
+            "plugins": [
+                "./sce-plugins/sce-bash-policy",
+                "./sce-plugins/sce-agent-trace",
+                "./sce-plugins/sce-mutation-scope"
             ]
         })
     }
@@ -783,7 +796,7 @@ mod tests {
         let existing = json!({
             "model": "anthropic/claude",
             "mcp": {"my-server": {"command": "my-server"}},
-            "plugin": ["./plugins/my-plugin.ts"]
+            "plugins": ["./plugins/my-plugin"]
         });
 
         let merged =
@@ -793,25 +806,53 @@ mod tests {
         assert_eq!(merged["model"], "anthropic/claude");
         assert_eq!(merged["mcp"]["my-server"]["command"], "my-server");
 
-        let plugin = merged["plugin"].as_array().unwrap();
-        assert_eq!(plugin.len(), 4);
-        assert_eq!(plugin[0], "./plugins/my-plugin.ts");
-        assert!(plugin.contains(&json!("./plugins/sce-bash-policy.ts")));
-        assert!(plugin.contains(&json!("./plugins/sce-agent-trace.ts")));
+        let plugins = merged["plugins"].as_array().unwrap();
+        assert_eq!(plugins.len(), 4);
+        assert_eq!(plugins[0], "./plugins/my-plugin");
+        assert!(plugins.contains(&json!("./sce-plugins/sce-bash-policy")));
+        assert!(plugins.contains(&json!("./sce-plugins/sce-agent-trace")));
         assert_eq!(
-            plugin.last().unwrap(),
-            "./plugins/sce-mutation-scope.ts",
+            plugins.last().unwrap(),
+            "./sce-plugins/sce-mutation-scope",
             "the mutation-scope plugin must remain the final plugin after merging user plugins"
+        );
+    }
+
+    #[test]
+    fn opencode_merge_folds_legacy_plugin_key_and_drops_legacy_sce_entries() {
+        let existing = json!({
+            "plugin": [
+                "./plugins/sce-bash-policy.ts",
+                "./plugins/user-legacy",
+                "./plugins/sce-mutation-scope.ts"
+            ],
+            "plugins": ["./plugins/user-current"]
+        });
+
+        let merged =
+            merge_opencode_config(&existing, &generated_opencode_config(), "opencode.json")
+                .unwrap();
+
+        assert!(merged.get("plugin").is_none());
+        assert_eq!(
+            merged["plugins"],
+            json!([
+                "./plugins/user-legacy",
+                "./plugins/user-current",
+                "./sce-plugins/sce-bash-policy",
+                "./sce-plugins/sce-agent-trace",
+                "./sce-plugins/sce-mutation-scope"
+            ])
         );
     }
 
     #[test]
     fn opencode_merge_keeps_mutation_scope_last_after_arbitrary_user_plugins() {
         let existing = json!({
-            "plugin": [
-                "./plugins/user-a.ts",
-                "./plugins/sce-bash-policy.ts",
-                "./plugins/user-b.ts"
+            "plugins": [
+                "./plugins/user-a",
+                "./sce-plugins/sce-bash-policy",
+                {"package": "user-b", "options": {}}
             ]
         });
 
@@ -819,21 +860,21 @@ mod tests {
             merge_opencode_config(&existing, &generated_opencode_config(), "opencode.json")
                 .unwrap();
 
-        let plugin = merged["plugin"].as_array().unwrap();
-        assert_eq!(plugin.last().unwrap(), "./plugins/sce-mutation-scope.ts");
-        let sce_positions: Vec<usize> = plugin
+        let plugins = merged["plugins"].as_array().unwrap();
+        assert_eq!(plugins.last().unwrap(), "./sce-plugins/sce-mutation-scope");
+        let sce_positions: Vec<usize> = plugins
             .iter()
             .enumerate()
             .filter_map(|(index, entry)| {
                 entry
                     .as_str()
-                    .filter(|path| path.starts_with("./plugins/sce-"))
+                    .filter(|path| path.starts_with("./sce-plugins/sce-"))
                     .map(|_| index)
             })
             .collect();
         assert_eq!(
             sce_positions,
-            vec![plugin.len() - 3, plugin.len() - 2, plugin.len() - 1],
+            vec![plugins.len() - 3, plugins.len() - 2, plugins.len() - 1],
             "the three SCE plugins are appended contiguously after every user plugin"
         );
     }
@@ -848,24 +889,24 @@ mod tests {
             merge_opencode_config(&once, &generated_opencode_config(), "opencode.json").unwrap();
 
         assert_eq!(once, twice);
-        assert_eq!(twice["plugin"].as_array().unwrap().len(), 3);
+        assert_eq!(twice["plugins"].as_array().unwrap().len(), 3);
     }
 
     #[test]
     fn opencode_merge_drops_stale_sce_shaped_plugin_path_current_catalog_no_longer_declares() {
         let existing = json!({
-            "plugin": ["./plugins/sce-old-feature.ts", "./plugins/my-plugin.ts"]
+            "plugins": ["./plugins/sce-old-feature.ts", "./plugins/my-plugin"]
         });
 
         let merged =
             merge_opencode_config(&existing, &generated_opencode_config(), "opencode.json")
                 .unwrap();
 
-        let plugin = merged["plugin"].as_array().unwrap();
-        assert!(!plugin.contains(&json!("./plugins/sce-old-feature.ts")));
-        assert!(plugin.contains(&json!("./plugins/my-plugin.ts")));
-        assert!(plugin.contains(&json!("./plugins/sce-bash-policy.ts")));
-        assert!(plugin.contains(&json!("./plugins/sce-agent-trace.ts")));
+        let plugins = merged["plugins"].as_array().unwrap();
+        assert!(!plugins.contains(&json!("./plugins/sce-old-feature.ts")));
+        assert!(plugins.contains(&json!("./plugins/my-plugin")));
+        assert!(plugins.contains(&json!("./sce-plugins/sce-bash-policy")));
+        assert!(plugins.contains(&json!("./sce-plugins/sce-agent-trace")));
     }
 
     #[test]
@@ -897,7 +938,7 @@ mod tests {
             merge_opencode_config(&existing, &generated_opencode_config(), "opencode.json")
                 .unwrap();
 
-        assert_eq!(merged["plugin"].as_array().unwrap().len(), 3);
+        assert_eq!(merged["plugins"].as_array().unwrap().len(), 3);
     }
 
     #[test]
@@ -939,10 +980,10 @@ mod tests {
             merge_or_create_opencode_config(None, &generated_bytes, "opencode.json").unwrap();
         let mut installed: Value = serde_json::from_slice(&installed_bytes).unwrap();
         installed["model"] = json!("anthropic/claude");
-        installed["plugin"]
+        installed["plugins"]
             .as_array_mut()
             .unwrap()
-            .insert(0, json!("./plugins/my-plugin.ts"));
+            .insert(0, json!("./plugins/my-plugin"));
         let existing_bytes = serde_json::to_vec(&installed).unwrap();
 
         assert!(opencode_config_fragment_is_current(&existing_bytes, &generated_bytes).unwrap());

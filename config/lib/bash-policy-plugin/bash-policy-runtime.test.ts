@@ -1,26 +1,29 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { beforeEach, describe, expect, mock, test } from "bun:test";
 
+type SpawnCall = {
+	command: string;
+	args: string[];
+	cwd?: string;
+	input?: string;
+};
+
+let spawnCalls: SpawnCall[] = [];
 let mockSpawnSyncResult: {
 	status: number;
 	stdout: string;
 	error?: Error;
 } | null = null;
 
-const { mock } = await import("bun:test");
 mock.module("node:child_process", () => ({
+	spawn: () => {
+		throw new Error("unexpected asynchronous spawn");
+	},
 	spawnSync: (
 		command: string,
 		args: string[],
-		_options: { input?: string; encoding?: string; timeout?: number },
+		options: { cwd?: string; input?: string },
 	) => {
-		if (command !== "sce" || args[0] !== "policy" || args[1] !== "bash") {
-			return {
-				status: 1,
-				stdout: "",
-				stderr: "command not found",
-				error: new Error("Command not found"),
-			};
-		}
+		spawnCalls.push({ command, args, cwd: options.cwd, input: options.input });
 
 		if (mockSpawnSyncResult === null) {
 			return {
@@ -32,12 +35,11 @@ mock.module("node:child_process", () => ({
 		}
 
 		if (mockSpawnSyncResult.error) {
-			const err = mockSpawnSyncResult.error;
 			return {
-				status: 1,
+				status: null,
 				stdout: "",
 				stderr: "",
-				error: Object.assign(err, { code: "ENOENT" }),
+				error: Object.assign(mockSpawnSyncResult.error, { code: "ENOENT" }),
 			};
 		}
 
@@ -50,205 +52,121 @@ mock.module("node:child_process", () => ({
 	},
 }));
 
-const { SceBashPolicyPlugin } = await import(
-	"./opencode-bash-policy-plugin.ts"
-);
+const { default: plugin } = await import("./opencode-bash-policy-plugin.ts");
+
+type Handler = (event: unknown) => unknown;
+
+async function setupPlugin(directory = "/repo") {
+	const hooks = new Map<string, Handler>();
+	await plugin.setup({
+		location: { directory },
+		tool: {
+			hook: (name: string, handler: Handler) => {
+				hooks.set(name, handler);
+			},
+		},
+	} as never);
+	const before = hooks.get("execute.before");
+	if (before === undefined) {
+		throw new Error("execute.before was not registered");
+	}
+	return before;
+}
+
+function shellEvent(input: unknown) {
+	return { tool: "shell", sessionID: "ses_1", id: "call_1", input };
+}
+
+function policyResult(decision: string, reason: string | null = null) {
+	return JSON.stringify({
+		status: "ok",
+		decision,
+		command: "git push --force",
+		normalized_argv: ["git", "push", "--force"],
+		reason,
+		policy_id: reason === null ? null : "lab-policy",
+	});
+}
 
 beforeEach(() => {
+	spawnCalls = [];
 	mockSpawnSyncResult = null;
 });
 
-afterEach(() => {
-	mockSpawnSyncResult = null;
-});
-
-function makeAllowResult(command: string, normalizedArgv: string[]): string {
-	return JSON.stringify({
-		status: "ok",
-		decision: "allow",
-		command,
-		normalized_argv: normalizedArgv,
-		reason: null,
-		policy_id: null,
+describe("SCE OpenCode bash-policy plugin", () => {
+	test("exports an OpenCode 2.x plugin definition", () => {
+		expect(plugin.id).toBe("sce.bash-policy");
+		expect(typeof plugin.setup).toBe("function");
 	});
-}
 
-function makeDenyResult(
-	command: string,
-	normalizedArgv: string[],
-	policyId: string,
-	message: string,
-): string {
-	return JSON.stringify({
-		status: "ok",
-		decision: "deny",
-		command,
-		normalized_argv: normalizedArgv,
-		reason: `Blocked by SCE bash-tool policy '${policyId}': ${message}`,
-		policy_id: policyId,
+	test("ignores non-shell tools", async () => {
+		const before = await setupPlugin();
+		await before({ tool: "bash", input: { command: "rm -rf /" } });
+		await before({ tool: "read", input: { path: "a.txt" } });
+		expect(spawnCalls).toHaveLength(0);
 	});
-}
 
-describe("SceBashPolicyPlugin", () => {
-	describe("tool.execute.before handler", () => {
-		test("ignores non-bash tool events", async () => {
-			const plugin = await SceBashPolicyPlugin({});
+	test("ignores shell events without a usable command", async () => {
+		const before = await setupPlugin();
+		for (const input of [
+			undefined,
+			null,
+			{},
+			{ command: 42 },
+			{ command: "" },
+		]) {
+			await before(shellEvent(input));
+		}
+		expect(spawnCalls).toHaveLength(0);
+	});
 
-			const result = await plugin["tool.execute.before"](
-				{ tool: "read" },
-				{ args: { command: "git status" } },
-			);
-			expect(result).toBeUndefined();
+	test("allows the command when the policy decision is allow", async () => {
+		mockSpawnSyncResult = { status: 0, stdout: policyResult("allow") };
+		const before = await setupPlugin();
+		await expect(
+			Promise.resolve(before(shellEvent({ command: "git status" }))),
+		).resolves.toBeUndefined();
+		expect(spawnCalls).toHaveLength(1);
+	});
+
+	test("throws the policy reason when the decision is deny", async () => {
+		mockSpawnSyncResult = {
+			status: 0,
+			stdout: policyResult("deny", "Blocked by SCE bash-tool policy"),
+		};
+		const before = await setupPlugin();
+		expect(() => before(shellEvent({ command: "git push --force" }))).toThrow(
+			"Blocked by SCE bash-tool policy",
+		);
+	});
+
+	test("evaluates the policy in the OpenCode location directory", async () => {
+		mockSpawnSyncResult = { status: 0, stdout: policyResult("allow") };
+		const before = await setupPlugin("/work/repo");
+		await before(shellEvent({ command: "git status" }));
+		expect(spawnCalls[0]).toEqual({
+			command: "sce",
+			args: ["policy", "bash", "--input", "normalized", "--output", "json"],
+			cwd: "/work/repo",
+			input: JSON.stringify({ command: "git status" }),
 		});
+	});
 
-		test("ignores events without args", async () => {
-			const plugin = await SceBashPolicyPlugin({});
+	test("fails open when the sce CLI is missing", async () => {
+		mockSpawnSyncResult = { status: 1, stdout: "", error: new Error("ENOENT") };
+		const before = await setupPlugin();
+		expect(() => before(shellEvent({ command: "git status" }))).not.toThrow();
+	});
 
-			const result = await plugin["tool.execute.before"](
-				{ tool: "bash" },
-				undefined,
-			);
-			expect(result).toBeUndefined();
-		});
-
-		test("ignores events with null args", async () => {
-			const plugin = await SceBashPolicyPlugin({});
-
-			const result = await plugin["tool.execute.before"](
-				{ tool: "bash" },
-				null,
-			);
-			expect(result).toBeUndefined();
-		});
-
-		test("ignores events with non-string command", async () => {
-			const plugin = await SceBashPolicyPlugin({});
-
-			const result = await plugin["tool.execute.before"](
-				{ tool: "bash" },
-				{ args: { command: 123 } },
-			);
-			expect(result).toBeUndefined();
-		});
-
-		test("ignores events with empty command", async () => {
-			const plugin = await SceBashPolicyPlugin({});
-
-			const result = await plugin["tool.execute.before"](
-				{ tool: "bash" },
-				{ args: { command: "" } },
-			);
-			expect(result).toBeUndefined();
-		});
-
-		test("allows command when policy decision is allow", async () => {
-			mockSpawnSyncResult = {
-				status: 0,
-				stdout: makeAllowResult("git status", ["git", "status"]),
-			};
-
-			const plugin = await SceBashPolicyPlugin({});
-
-			const result = await plugin["tool.execute.before"](
-				{ tool: "bash" },
-				{ args: { command: "git status" } },
-			);
-			expect(result).toBeUndefined();
-		});
-
-		test("blocks command when policy decision is deny", async () => {
-			mockSpawnSyncResult = {
-				status: 0,
-				stdout: makeDenyResult(
-					"git commit",
-					["git", "commit"],
-					"forbid-git-commit",
-					"This repository blocks direct `git add`, `git commit`, and `git push`.",
-				),
-			};
-
-			const plugin = await SceBashPolicyPlugin({});
-
-			try {
-				await plugin["tool.execute.before"](
-					{ tool: "bash" },
-					{ args: { command: "git commit" } },
-				);
-				expect.unreachable("Expected error to be thrown");
-			} catch (error) {
-				expect(error).toBeInstanceOf(Error);
-				expect((error as Error).message).toBe(
-					"Blocked by SCE bash-tool policy 'forbid-git-commit': This repository blocks direct `git add`, `git commit`, and `git push`.",
-				);
-			}
-		});
-
-		test("allows command when sce is not found (fail-open)", async () => {
-			mockSpawnSyncResult = {
-				status: 1,
-				stdout: "",
-				error: new Error("sce not found"),
-			};
-
-			const plugin = await SceBashPolicyPlugin({});
-
-			const result = await plugin["tool.execute.before"](
-				{ tool: "bash" },
-				{ args: { command: "git status" } },
-			);
-			expect(result).toBeUndefined();
-		});
-
-		test("allows command when sce exits with non-zero (fail-open)", async () => {
-			mockSpawnSyncResult = {
-				status: 1,
-				stdout: "",
-			};
-
-			const plugin = await SceBashPolicyPlugin({});
-
-			const result = await plugin["tool.execute.before"](
-				{ tool: "bash" },
-				{ args: { command: "git status" } },
-			);
-			expect(result).toBeUndefined();
-		});
-
-		test("allows command when sce returns empty stdout (fail-open)", async () => {
-			mockSpawnSyncResult = {
-				status: 0,
-				stdout: "",
-			};
-
-			const plugin = await SceBashPolicyPlugin({});
-
-			const result = await plugin["tool.execute.before"](
-				{ tool: "bash" },
-				{ args: { command: "git status" } },
-			);
-			expect(result).toBeUndefined();
-		});
-
-		test("allows command when sce returns invalid JSON (fail-open)", async () => {
-			mockSpawnSyncResult = {
-				status: 0,
-				stdout: "not valid json",
-			};
-
-			const plugin = await SceBashPolicyPlugin({});
-
-			const result = await plugin["tool.execute.before"](
-				{ tool: "bash" },
-				{ args: { command: "git status" } },
-			);
-			expect(result).toBeUndefined();
-		});
-
-		test("passes normalized input format to sce policy bash", () => {
-			const command = "git status";
-			const request = JSON.stringify({ command });
-			const parsed = JSON.parse(request);
-			expect(parsed).toEqual({ command: "git status" });
-		});
+	test("fails open on a non-zero exit, empty stdout, or invalid JSON", async () => {
+		const before = await setupPlugin();
+		for (const result of [
+			{ status: 2, stdout: policyResult("deny", "nope") },
+			{ status: 0, stdout: "" },
+			{ status: 0, stdout: "not json" },
+		]) {
+			mockSpawnSyncResult = result;
+			expect(() => before(shellEvent({ command: "git status" }))).not.toThrow();
+		}
 	});
 });

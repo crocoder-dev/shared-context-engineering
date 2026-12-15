@@ -133,7 +133,9 @@ mkdir -p \
   "${destination}/config/.opencode/command" \
   "${destination}/config/.opencode/skills" \
   "${destination}/config/.opencode/lib" \
-  "${destination}/config/.opencode/plugins" \
+  "${destination}/config/.opencode/sce-plugins/sce-bash-policy" \
+  "${destination}/config/.opencode/sce-plugins/sce-agent-trace" \
+  "${destination}/config/.opencode/sce-plugins/sce-mutation-scope" \
   "${destination}/config/.claude/commands" \
   "${destination}/config/.claude/skills" \
   "${destination}/config/.claude/hooks" \
@@ -145,9 +147,9 @@ printf 'generated\n' > "${destination}/config/.opencode/agent/agent.md"
 printf 'generated\n' > "${destination}/config/.opencode/command/command.md"
 printf 'generated\n' > "${destination}/config/.opencode/skills/skill.md"
 printf 'generated\n' > "${destination}/config/.opencode/lib/bash-policy-presets.json"
-printf 'generated\n' > "${destination}/config/.opencode/plugins/sce-bash-policy.ts"
-printf 'generated\n' > "${destination}/config/.opencode/plugins/sce-agent-trace.ts"
-printf 'generated\n' > "${destination}/config/.opencode/plugins/sce-mutation-scope.ts"
+printf 'generated\n' > "${destination}/config/.opencode/sce-plugins/sce-bash-policy/index.ts"
+printf 'generated\n' > "${destination}/config/.opencode/sce-plugins/sce-agent-trace/index.ts"
+printf 'generated\n' > "${destination}/config/.opencode/sce-plugins/sce-mutation-scope/index.ts"
 printf 'generated\n' > "${destination}/config/.opencode/opencode.json"
 printf 'generated\n' > "${destination}/config/.claude/commands/command.md"
 printf 'generated\n' > "${destination}/config/.claude/skills/skill.md"

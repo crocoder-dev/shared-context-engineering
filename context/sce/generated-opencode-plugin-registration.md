@@ -1,49 +1,52 @@
 # Generated OpenCode Plugin Registration
 
-The generated-config pipeline now has one canonical Pkl-authored source for OpenCode plugin registration used by SCE-managed plugins.
+The generated-config pipeline has one canonical Pkl-authored source for OpenCode plugin registration used by SCE-managed plugins. The target is the OpenCode 2.x plugin loader (verified against OpenCode 2.5.1); OpenCode 1.x is not supported.
+
+## OpenCode 2.x loading rules (verified)
+
+- A plugin module must `export default { id, setup(ctx) }` (or `{ id, effect }`). A named-export module (the 1.x `Plugin` function shape) is rejected with `Plugin must export a default definition with an id and an effect or setup function`.
+- A path entry in the config `plugins` array must be a **directory**; a file path is skipped with `configured plugin path must be a directory`. A directory without `package.json` loads its `index.ts`.
+- Loose `.ts`/`.js` files and package directories directly under `.opencode/plugins/` are auto-discovered and load in alphabetical order, **before** configured entries. Configured entries load in array order.
+- The legacy `plugin` key is still read and migrated by OpenCode, but `plugins` is the documented key.
+- All load failures are WARN log lines only (no TUI/CLI error, `sce doctor` cannot observe them at runtime).
+- Normal usage runs plugins inside the OpenCode background service (`opencode service status`); plugin changes take effect after `opencode service restart` or with `--standalone`.
 
 ## Source of truth
 
-- `config/pkl/base/opencode.pkl` defines canonical `CanonicalOpenCodePluginRegistration` entries.
-- The current canonical entries are `sce_bash_policy_plugin` (`./plugins/sce-bash-policy.ts`), `sce_agent_trace_plugin` (`./plugins/sce-agent-trace.ts`), and `sce_mutation_scope_plugin` (`./plugins/sce-mutation-scope.ts`).
-- The current registration scope is intentionally limited to SCE-generated OpenCode plugins emitted by this repository.
+- `config/pkl/base/opencode.pkl` defines canonical `CanonicalOpenCodePluginRegistration` entries: `sce_bash_policy_plugin` (`./sce-plugins/sce-bash-policy`), `sce_agent_trace_plugin` (`./sce-plugins/sce-agent-trace`), and `sce_mutation_scope_plugin` (`./sce-plugins/sce-mutation-scope`).
+- The registration scope is limited to SCE-generated OpenCode plugins emitted by this repository.
 
 ## Plugin order is load-bearing
 
-- OpenCode runs plugin hooks sequentially in `plugin`-array order. `sceGeneratedOpenCodePlugins` lists `sce-mutation-scope` **last**, and the OpenCode config merge (`cli/src/services/setup/config_merge.rs`) appends the generated SCE entries after every surviving user plugin, so the installed order is `[<user plugins…>, sce-bash-policy, sce-agent-trace, sce-mutation-scope]`.
-- The mutation-scope plugin must stay last so an earlier policy or user plugin can reject a tool before the mutation-scope `Start` is established. `sce doctor` reports an installed `opencode.json` that lists `./plugins/sce-mutation-scope.ts` anywhere other than last (`inspect_opencode_plugin_ordering_health`). See [../cli/opencode-mutation-scope-integration.md](../cli/opencode-mutation-scope-integration.md).
+- OpenCode runs tool hooks sequentially in plugin load order. A throw in `execute.before` skips every later plugin's `execute.before` **and** every `execute.after` for that call, so a scope Start opened by an earlier plugin would be orphaned by a later rejection.
+- SCE plugins live in `.opencode/sce-plugins/`, outside the auto-discovered `.opencode/plugins/`, so they load as configured entries after every auto-discovered user plugin and in array order. `sceGeneratedOpenCodePlugins` lists `sce-mutation-scope` **last**, and the config merge (`cli/src/services/setup/config_merge.rs`) appends the SCE entries after every surviving user entry, so the installed order is `[<auto-discovered user plugins…>, <configured user plugins…>, sce-bash-policy, sce-agent-trace, sce-mutation-scope]`.
+- `sce doctor` reports an installed `opencode.json` whose `plugins` array lists `./sce-plugins/sce-mutation-scope` anywhere other than last (`inspect_opencode_plugin_ordering_health`). See [../cli/opencode-mutation-scope-integration.md](../cli/opencode-mutation-scope-integration.md).
+
+## Config merge and upgrade
+
+- The merge folds a legacy `plugin` array into `plugins` (user entries first, legacy before current), drops SCE-owned entries (`./sce-plugins/sce-*` and the retired `./plugins/sce-*` file entries), removes the `plugin` key, and appends the generated SCE entries.
+- Setup removes the retired file plugins `.opencode/plugins/sce-{bash-policy,agent-trace,mutation-scope}.ts` (`opencode_asset::RETIRED_PLUGIN_FILES`), which OpenCode 2.x would otherwise keep auto-discovering and rejecting.
 
 ## Renderer handoff
 
-- `config/pkl/renderers/common.pkl` re-exports the canonical plugin list as `sceGeneratedOpenCodePlugins`.
-- The same module also exposes `sceGeneratedOpenCodePluginPathsJson` so OpenCode renderers can serialize the documented `plugin` manifest field without restating path literals.
-- OpenCode renderer code should consume these shared exports instead of hardcoding plugin paths in renderer-local templates.
-
-## OpenCode generated outputs
-
-- `config/pkl/renderers/opencode-content.pkl` renders the `opencodeConfig` artifact with the shared plugin registration.
-- `config/pkl/generate.pkl` writes that artifact to payload-relative `config/.opencode/opencode.json` beneath the selected temporary/`OUT_DIR` root.
-- The generated OpenCode profile serializes `plugin: ["./plugins/sce-bash-policy.ts", "./plugins/sce-agent-trace.ts", "./plugins/sce-mutation-scope.ts"]`.
-- The registered generated plugin files are `config/.opencode/plugins/sce-bash-policy.ts`, `config/.opencode/plugins/sce-agent-trace.ts`, and `config/.opencode/plugins/sce-mutation-scope.ts`, each copied verbatim from its `config/lib/*-plugin/` source by `config/pkl/generate.pkl`. The removed `config/automated/.opencode` profile has no plugin manifest or generated plugin copies.
+- `config/pkl/renderers/common.pkl` re-exports the canonical plugin list as `sceGeneratedOpenCodePlugins` and `sceGeneratedOpenCodePluginPathsJson`; OpenCode renderers consume these instead of hardcoding paths.
+- `config/pkl/renderers/opencode-content.pkl` renders `opencodeConfig` with `plugins: ["./sce-plugins/sce-bash-policy", "./sce-plugins/sce-agent-trace", "./sce-plugins/sce-mutation-scope"]`.
+- `config/pkl/generate.pkl` writes `config/.opencode/opencode.json` and copies each `config/lib/*-plugin/` source verbatim to `config/.opencode/sce-plugins/<name>/index.ts` beneath the temporary/`OUT_DIR` root.
 
 ## Claude boundary
 
-- Claude does not consume the OpenCode `plugin` manifest surface.
-- Claude agent-trace event handling is registered through generated `.claude/settings.json` command hooks that call `.claude/hooks/run-sce-or-show-install-guidance.sh` before invoking `sce hooks`: matched `PostToolUse Write|Edit|MultiEdit|NotebookEdit` → `sce hooks diff-trace`, and supported conversation events → `sce hooks conversation-trace`. `SessionStart` is no longer registered and `sce hooks session-model` is no longer supported.
-- The Rust CLI receives raw Claude hook event JSON on STDIN and handles extraction, validation, and persistence without a TypeScript translation layer.
-- Claude bash-policy enforcement is registered through generated `.claude/settings.json` as a `PreToolUse` `Bash` command hook that calls the same generated helper before running `sce policy bash` and passing raw hook event JSON on STDIN.
-- The Claude helper emits `sce CLI not found. Install it from https://sce.crocoder.dev/docs/getting-started#install-cli` and exits successfully when `sce` is missing, preserving fail-open hook behavior; when `sce` exists it `exec`s the original command arguments.
-- OpenCode bash-policy enforcement delegates to the same Rust `sce policy bash` command through a thin generated plugin wrapper; the former TypeScript runtime (`bash-policy/runtime.ts`) has been removed from generated outputs.
+- Claude does not consume the OpenCode plugin manifest surface. Claude agent-trace and bash-policy enforcement are generated `.claude/settings.json` command hooks that call `.claude/hooks/run-sce-or-show-install-guidance.sh` before `sce hooks` / `sce policy bash`, passing raw hook JSON on STDIN.
+- OpenCode bash-policy enforcement delegates to the same Rust `sce policy bash` command through a thin generated plugin that runs it in the OpenCode location directory.
 
 ## Ownership and edit policy
 
-- Treat the `config/.opencode/opencode.json` and `config/.opencode/plugins/` names as ephemeral payload layouts. The repository must not contain those generated paths.
+- Treat `config/.opencode/opencode.json` and `config/.opencode/sce-plugins/` as ephemeral payload layouts. The repository must not contain those generated paths.
 - When OpenCode plugin registration changes, edit canonical sources under `config/pkl/` and `config/lib/`, then inspect a temporary generation or Cargo `OUT_DIR` rather than patching generated manifests.
 - Do not broaden this contract to third-party or user-supplied plugins without an explicit plan/task that defines new ownership and scope rules.
 
 ## Verification
 
 - Run `nix run .#pkl-check-generated` and inspect an explicit temporary generation root when field-level review is needed.
-- Verify the temporary OpenCode manifest/plugin files and Claude settings/hook helper, while asserting repository `config/.opencode`, `config/.claude`, and `config/.pi` paths remain absent.
+- Runtime evidence for the loading rules: [../reports/harness-capabilities/opencode.md](../reports/harness-capabilities/opencode.md).
 
 See also: [../overview.md](../overview.md), [../architecture.md](../architecture.md), [../glossary.md](../glossary.md)

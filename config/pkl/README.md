@@ -21,7 +21,7 @@ The project-root `.pi/` workflow tree is the accepted behavioral reference used 
 
 | Target | Workflow Markdown | Retained non-Markdown |
 | --- | --- | --- |
-| OpenCode | Four commands, four self-contained workflow skill packages (eight Markdown files), two thin routing agents | `lib/bash-policy-presets.json`, `plugins/{sce-bash-policy,sce-agent-trace}.ts`, `opencode.json` |
+| OpenCode | Four commands, four self-contained workflow skill packages (eight Markdown files), two thin routing agents | `lib/bash-policy-presets.json`, `sce-plugins/{sce-bash-policy,sce-agent-trace,sce-mutation-scope}/index.ts`, `opencode.json` |
 | Claude | Four thin commands and four self-contained workflow skill packages (eight Markdown files); no agents | `hooks/run-sce-or-show-install-guidance.sh`, `settings.json` |
 | Pi | Four prompts and four self-contained workflow skill packages (eight Markdown files); no agent-role prompts | `extensions/sce/index.ts` |
 | SCE config | None | `config/schema/sce-config.schema.json` |

@@ -19,6 +19,12 @@ Current-state evidence for OpenCode as installed on 2026-12-13. Fixtures live in
 **Headline: SCE's OpenCode integration does not load on 2.5.1.** The plugin API, tool names and
 event vocabulary all changed in the 2.x line. Details in §8.
 
+> Follow-up (2026-12-15): the generated plugins were ported to the 2.x API and installed as directory
+> entries under `.opencode/sce-plugins/`; a real 2.5.1 session now persists messages, parts, diff traces,
+> closed mutation scopes with model provenance, and an attributed Agent Trace on commit. The findings
+> below describe the pre-port state. Current contract:
+> [`../../sce/generated-opencode-plugin-registration.md`](../../sce/generated-opencode-plugin-registration.md).
+
 ## 2. Integration interfaces (2.5.1)
 
 - **Server plugins**: `plugins` (legacy `plugin` key auto-migrated) entries in `opencode.json`; a module must

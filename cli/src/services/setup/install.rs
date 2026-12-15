@@ -585,7 +585,32 @@ fn prune_stale_assets_for_concrete_target(
         remove_empty_ancestor_directories(destination_root, &destination);
     }
 
+    for relative_path in retired_assets_for_concrete_target(target) {
+        let destination = destination_root.join(relative_path);
+        if !destination.is_file() {
+            continue;
+        }
+
+        fs::remove_file(&destination).with_context(|| {
+            format!(
+                "Failed to remove retired setup asset '{}'",
+                destination.display()
+            )
+        })?;
+
+        remove_empty_ancestor_directories(destination_root, &destination);
+    }
+
     Ok(())
+}
+
+// Files earlier SCE releases installed that the current asset catalog no
+// longer contains; left in place, OpenCode would still auto-discover them.
+fn retired_assets_for_concrete_target(target: ConcreteSetupTarget) -> &'static [&'static str] {
+    match target {
+        ConcreteSetupTarget::OpenCode => default_paths::opencode_asset::RETIRED_PLUGIN_FILES,
+        _ => &[],
+    }
 }
 
 fn remove_empty_ancestor_directories(destination_root: &Path, removed_file: &Path) {

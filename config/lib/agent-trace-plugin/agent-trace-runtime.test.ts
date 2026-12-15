@@ -1,0 +1,305 @@
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+type HookCall = {
+	subcommand: string;
+	cwd?: string;
+	payload: Record<string, unknown>;
+};
+
+let hookCalls: HookCall[] = [];
+let gitDiffStdout = "";
+
+mock.module("node:child_process", () => ({
+	spawn: (_command: string, args: string[], options: { cwd?: string }) => {
+		const listeners = new Map<string, () => void>();
+		return {
+			on(event: string, listener: () => void) {
+				listeners.set(event, listener);
+			},
+			stdin: {
+				end(data: string) {
+					hookCalls.push({
+						subcommand: args[1],
+						cwd: options.cwd,
+						payload: JSON.parse(data),
+					});
+					queueMicrotask(() => listeners.get("close")?.());
+				},
+			},
+		};
+	},
+	spawnSync: () => ({ status: 1, stdout: gitDiffStdout, stderr: "" }),
+}));
+
+const { default: plugin } = await import(
+	"./opencode-sce-agent-trace-plugin.ts"
+);
+
+type Handler = (event: unknown) => unknown;
+
+function eventStream() {
+	const queue: unknown[] = [];
+	let wake: (() => void) | undefined;
+	return {
+		push(event: unknown) {
+			queue.push(event);
+			wake?.();
+		},
+		async *subscribe() {
+			while (true) {
+				if (queue.length === 0) {
+					await new Promise<void>((resolve) => {
+						wake = resolve;
+					});
+				}
+				yield queue.shift();
+			}
+		},
+	};
+}
+
+const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
+
+async function setupPlugin(directory: string) {
+	const toolHooks = new Map<string, Handler>();
+	const sessionHooks = new Map<string, Handler>();
+	const events = eventStream();
+	await plugin.setup({
+		app: { name: "cli", version: "2.5.1" },
+		location: { directory },
+		event: { subscribe: () => events.subscribe() },
+		session: {
+			hook: (name: string, handler: Handler) => {
+				sessionHooks.set(name, handler);
+			},
+		},
+		tool: {
+			hook: (name: string, handler: Handler) => {
+				toolHooks.set(name, handler);
+			},
+		},
+	} as never);
+	const required = (hooks: Map<string, Handler>, name: string) => {
+		const found = hooks.get(name);
+		if (found === undefined) {
+			throw new Error(`${name} was not registered`);
+		}
+		return found;
+	};
+	return {
+		prompt: required(sessionHooks, "prompt"),
+		before: required(toolHooks, "execute.before"),
+		after: required(toolHooks, "execute.after"),
+		async emit(event: unknown) {
+			events.push(event);
+			await settle();
+		},
+	};
+}
+
+function items(call: HookCall) {
+	return call.payload.payloads as Array<Record<string, unknown>>;
+}
+
+let repo: string;
+
+beforeEach(() => {
+	hookCalls = [];
+	gitDiffStdout = "";
+	repo = mkdtempSync(join(tmpdir(), "sce-opencode-agent-trace-test-"));
+});
+
+afterEach(() => {
+	rmSync(repo, { recursive: true, force: true });
+});
+
+describe("SCE OpenCode agent-trace plugin", () => {
+	test("exports an OpenCode 2.x plugin definition", () => {
+		expect(plugin.id).toBe("sce.agent-trace");
+		expect(typeof plugin.setup).toBe("function");
+	});
+
+	test("records the user prompt as a user message with a text part", async () => {
+		const { prompt } = await setupPlugin(repo);
+
+		await prompt({
+			sessionID: "ses_1",
+			messageID: "msg_user",
+			prompt: { text: "hello" },
+		});
+
+		expect(hookCalls).toHaveLength(1);
+		expect(hookCalls[0].subcommand).toBe("conversation-trace");
+		expect(hookCalls[0].cwd).toBe(repo);
+		expect(hookCalls[0].payload.tool_name).toBe("opencode");
+		expect(items(hookCalls[0])).toMatchObject([
+			{
+				type: "message",
+				session_id: "ses_1",
+				message_id: "msg_user",
+				role: "user",
+			},
+			{
+				type: "message.part",
+				message_id: "msg_user",
+				part_type: "text",
+				text: "hello",
+			},
+		]);
+	});
+
+	test("records assistant steps, text and reasoning from bus events", async () => {
+		const { emit } = await setupPlugin(repo);
+
+		await emit({
+			type: "session.step.started",
+			data: {
+				sessionID: "ses_1",
+				assistantMessageID: "msg_a",
+				agent: "build",
+				model: { providerID: "opencode", id: "big-pickle" },
+			},
+		});
+		await emit({
+			type: "session.reasoning.ended",
+			data: { sessionID: "ses_1", assistantMessageID: "msg_a", text: "think" },
+		});
+		await emit({
+			type: "session.text.ended",
+			data: { sessionID: "ses_1", assistantMessageID: "msg_a", text: "done" },
+		});
+		await emit({
+			type: "session.text.ended",
+			data: { sessionID: "ses_1", assistantMessageID: "msg_a", text: "" },
+		});
+
+		expect(hookCalls.map((call) => items(call))).toMatchObject([
+			[{ type: "message", message_id: "msg_a", role: "assistant" }],
+			[
+				{ type: "message", message_id: "msg_a" },
+				{ part_type: "reasoning", text: "think" },
+			],
+			[
+				{ type: "message", message_id: "msg_a" },
+				{ part_type: "text", text: "done" },
+			],
+		]);
+	});
+
+	test("ignores the title agent's steps", async () => {
+		const { emit } = await setupPlugin(repo);
+
+		await emit({
+			type: "session.step.started",
+			data: { sessionID: "ses_1", assistantMessageID: "msg_t", agent: "title" },
+		});
+
+		expect(hookCalls).toHaveLength(0);
+	});
+
+	test("an edit with a metadata patch records patch parts and a diff trace with model and version", async () => {
+		const { emit, after } = await setupPlugin(repo);
+		await emit({
+			type: "session.step.started",
+			data: {
+				sessionID: "ses_1",
+				assistantMessageID: "msg_a",
+				agent: "build",
+				model: { providerID: "opencode", id: "big-pickle" },
+			},
+		});
+		hookCalls = [];
+		const patch =
+			"Index: a.txt\n===================================================================\n--- a.txt\n+++ a.txt\n@@ -1,1 +1,1 @@\n-hello\n+bye\n";
+
+		await after({
+			tool: "edit",
+			sessionID: "ses_1",
+			messageID: "msg_a",
+			id: "call_1",
+			status: "completed",
+			result: { metadata: { files: [{ file: "a.txt", patch }] } },
+		});
+
+		expect(hookCalls).toHaveLength(2);
+		expect(items(hookCalls[0])).toMatchObject([
+			{ type: "message", message_id: "msg_a", role: "assistant" },
+			{ type: "message.part", part_type: "patch", text: patch },
+		]);
+		expect(hookCalls[1]).toMatchObject({
+			subcommand: "diff-trace",
+			payload: {
+				sessionID: "ses_1",
+				diff: patch,
+				model_id: "opencode/big-pickle",
+				tool_name: "opencode",
+				tool_version: "2.5.1",
+			},
+		});
+	});
+
+	test("a write without a metadata patch falls back to a before/after diff", async () => {
+		const { before, after } = await setupPlugin(repo);
+		gitDiffStdout =
+			"diff --git a/tmp/before b/tmp/after\n--- a/tmp/before\n+++ b/tmp/after\n@@ -0,0 +1 @@\n+created\n";
+		const event = {
+			tool: "write",
+			sessionID: "ses_1",
+			messageID: "msg_a",
+			id: "call_2",
+			input: { path: "new.txt", content: "created\n" },
+		};
+
+		await before(event);
+		writeFileSync(join(repo, "new.txt"), "created\n");
+		await after({ ...event, status: "completed", result: {} });
+
+		const diffTrace = hookCalls.find(
+			(call) => call.subcommand === "diff-trace",
+		);
+		expect(diffTrace?.payload.diff).toBe(
+			"diff --git a/new.txt b/new.txt\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+created\n",
+		);
+		expect(diffTrace?.payload.model_id).toBeNull();
+	});
+
+	test("a failed mutation records nothing", async () => {
+		const { after } = await setupPlugin(repo);
+
+		await after({
+			tool: "edit",
+			sessionID: "ses_1",
+			messageID: "msg_a",
+			id: "call_3",
+			status: "error",
+			error: { message: "Could not find oldString" },
+		});
+
+		expect(hookCalls).toHaveLength(0);
+	});
+
+	test("records question tool answers as a question part", async () => {
+		const { after } = await setupPlugin(repo);
+
+		await after({
+			tool: "question",
+			sessionID: "ses_1",
+			messageID: "msg_a",
+			id: "call_4",
+			status: "completed",
+			input: { questions: [{ question: "Pick?" }] },
+			result: { metadata: { answers: [["a", "b"]] } },
+		});
+
+		expect(items(hookCalls[0])).toMatchObject([
+			{ type: "message", message_id: "msg_a" },
+			{
+				part_type: "question",
+				text: JSON.stringify([{ question: "Pick?", answer: "a, b" }]),
+			},
+		]);
+	});
+});
