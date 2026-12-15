@@ -1,7 +1,8 @@
 # Codex hook runtime (SCE)
 
-Rust-side runtime behind `sce hooks codex`, the dispatcher subcommand the four
-conversation/diff `.codex/hooks.json` registrations route to. Source:
+Rust-side runtime behind `sce hooks codex`, the dispatcher subcommand the seven
+conversation, diff, and execution-capture `.codex/hooks.json` registrations
+route to. Source:
 `cli/src/services/hooks/codex/`. `.codex/hooks.json` also carries six
 mutation-scope registrations routed to the separate
 `sce hooks codex-mutation-scope` command (the generic mutation-scope ingress,
@@ -14,8 +15,10 @@ for how the other three tools intake conversation/diff evidence.
 
 ## Generated hook invocation
 
-The generated `.codex/hooks.json` routes its four conversation/diff
-registrations through `sce hooks codex` and its six mutation-scope registrations
+The generated `.codex/hooks.json` routes its seven conversation, diff, and
+execution-capture registrations (`UserPromptSubmit`, `Stop`, `Interrupt`,
+`PreToolUse(Bash)`, `PostToolUse(apply_patch)`, `PreModelRequest`, and
+`PostModelRequest`) through `sce hooks codex` and its six mutation-scope registrations
 through `sce hooks codex-mutation-scope`. The mutation-scope `PreToolUse` and
 `PostToolUse` groups use matcher `^(Bash|apply_patch)$`; `Stop`, `Interrupt`,
 `SubagentStop`, and `SessionEnd` omit matcher and are unmatched. The existing
@@ -34,12 +37,12 @@ check. See [the ADR](../decisions/2026-08-23-codex-root-aware-hook-invocation.md
 `.codex/hooks.json` is a user-owned document. `sce setup --codex` and
 `--all` merge the generated SCE fragment instead of replacing the whole file.
 The shared `cli/src/services/codex_hook_config.rs` service mirrors current
-Codex deserialization: top-level `description`/`hooks` only, the twelve
+Codex deserialization: top-level `description`/`hooks` only, the fourteen
 supported event names, defaulted matcher groups, and `command`, `mcp_tool`,
 `prompt`, or `agent` handlers with their typed fields. It preserves unrelated
 valid Codex fields, event groups, matcher groups, and handlers. Merge is
 command-aware over two contracts: it replaces stale or duplicate handlers with
-one current handler per required registration — the four `sce hooks codex`
+one current handler per required registration — the seven `sce hooks codex`
 registrations and six `sce hooks codex-mutation-scope` registrations. Within
 the mutation-scope contract, `PreToolUse` and `PostToolUse` use matcher
 `^(Bash|apply_patch)$`, while `Stop`, `Interrupt`, `SubagentStop`, and
@@ -88,10 +91,10 @@ managed/enterprise policy and never attempts to.
 ## Dispatch skeleton
 
 - STDIN carries one raw Codex hook-event JSON payload into a typed
-  `CodexHookEvent` (nine documented fields; only `hook_event_name` is
-  required).
+  `CodexHookEvent` (only `hook_event_name` is required by the parser).
 - `classify_codex_event` matches `(hook_event_name, tool_name)` into one of
-  four dispatch arms — `UserPromptSubmit`, `Stop`, `PreToolUse(Bash)`,
+  seven dispatch arms — `UserPromptSubmit`, `Stop`, `Interrupt`,
+  `PreModelRequest`, `PostModelRequest`, `PreToolUse(Bash)`,
   `PostToolUse(apply_patch)` — with every other combination (`apply_patch`
   under `PreToolUse` — no `sce hooks codex` registration matches it —
   unknown tool, `Bash` under `PostToolUse`, unrecognized `hook_event_name`)
@@ -122,9 +125,12 @@ capture" below for the other two). Both follow the same shape:
 
 - `UserPromptSubmit` requires non-empty `session_id`, `turn_id`, and
   `prompt`. `Stop` requires non-empty `session_id`/`turn_id`; a `null`
-  `last_assistant_message` (upstream types the field `string | null`) is a
-  legitimate no-op — `stop::handle` returns silently before the Agent Trace
-  DB opens, writing no message or part. An explicit empty string is a
+  `last_assistant_message` (upstream types the field `string | null`) writes
+  no message or part and returns success.
+  Each arm opens the Agent Trace DB once and writes its turn observation
+  before the conversation validation runs (see
+  [codex-execution-observations.md](codex-execution-observations.md)), so a
+  missing `prompt` or `last_assistant_message` still records the turn. An explicit empty string is a
   present value and still persists (unlike `null`). `session_id`/`turn_id`
   are trimmed before use, and a timestamp-acquisition failure fails open
   with no write for both arms, matching `PostToolUse(apply_patch)` below.
@@ -193,8 +199,9 @@ structured response from this dispatcher.
 
 ## No remaining stub arms
 
-All four `sce hooks codex` dispatch arms (`UserPromptSubmit`, `Stop`,
-`PreToolUse(Bash)`, `PostToolUse(apply_patch)`) now have real behavior.
+All seven `sce hooks codex` dispatch arms have real behavior. The
+`Interrupt`, `PreModelRequest`, and `PostModelRequest` arms record only
+execution observations.
 `PreToolUse(apply_patch)` is deliberately not a `sce hooks codex` arm (see plan
 `context/plans/codex-cli-integration.md`'s no-snapshot design) and falls
 open as a `NoOp` like any other unsupported combination; the separate
@@ -209,10 +216,11 @@ that command.
   This includes the realistic repository-scoped PostToolUse/post-commit
   regression and the repeated-identical-content ambiguity test.
 - `nix run .#pkl-check-generated` verifies the generated Codex hook
-  registrations (four `sce hooks codex` plus six `sce hooks codex-mutation-scope`)
+  registrations (seven `sce hooks codex` plus six `sce hooks codex-mutation-scope`)
   and root-aware invocation contract.
 - `nix flake check` runs the same tests plus clippy/fmt/generated-asset checks.
 
-See also: [agent-trace-db.md](agent-trace-db.md),
+See also: [codex-execution-observations.md](codex-execution-observations.md),
+[agent-trace-db.md](agent-trace-db.md),
 [agent-trace-hooks-command-routing.md](agent-trace-hooks-command-routing.md),
 [pi-extension-runtime.md](pi-extension-runtime.md)

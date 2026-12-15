@@ -191,7 +191,7 @@ and OpenCode, Codex outcomes unchanged — see
 The hidden command is separate from the existing fail-open `sce hooks codex`
 conversation/diff dispatcher. `sce setup --codex` and `--all` install both
 contracts through the shared `codex_hook_config` merge service. The generated
-`.codex/hooks.json` has four existing `sce hooks codex` registrations and six
+`.codex/hooks.json` has seven `sce hooks codex` registrations and six
 mutation-scope registrations: matched `PreToolUse` and `PostToolUse` groups for
 `^(Bash|apply_patch)$`, plus unmatched `Stop`, `Interrupt`, `SubagentStop`, and
 `SessionEnd` groups. They are appended after existing groups so the event,

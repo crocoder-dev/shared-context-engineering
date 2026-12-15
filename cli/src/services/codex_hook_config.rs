@@ -34,11 +34,14 @@ impl CodexHookCommand {
     }
 }
 
-const REQUIRED_EVENTS: [(CodexHookCommand, &str, Option<&str>); 10] = [
+const REQUIRED_EVENTS: [(CodexHookCommand, &str, Option<&str>); 13] = [
     (CodexHookCommand::Codex, "UserPromptSubmit", None),
     (CodexHookCommand::Codex, "Stop", None),
+    (CodexHookCommand::Codex, "Interrupt", None),
     (CodexHookCommand::Codex, "PreToolUse", Some("Bash")),
     (CodexHookCommand::Codex, "PostToolUse", Some("apply_patch")),
+    (CodexHookCommand::Codex, "PreModelRequest", None),
+    (CodexHookCommand::Codex, "PostModelRequest", None),
     (
         CodexHookCommand::MutationScope,
         "PreToolUse",
@@ -56,7 +59,7 @@ const REQUIRED_EVENTS: [(CodexHookCommand, &str, Option<&str>); 10] = [
 ];
 
 pub(crate) fn required_registrations(
-) -> [(CodexHookCommand, &'static str, Option<&'static str>); 10] {
+) -> [(CodexHookCommand, &'static str, Option<&'static str>); 13] {
     REQUIRED_EVENTS
 }
 
@@ -66,6 +69,8 @@ pub(crate) fn hook_event_key_label(event: &str) -> &'static str {
         "Stop" => "stop",
         "PreToolUse" => "pre_tool_use",
         "PostToolUse" => "post_tool_use",
+        "PreModelRequest" => "pre_model_request",
+        "PostModelRequest" => "post_model_request",
         "Interrupt" => "interrupt",
         "SubagentStop" => "subagent_stop",
         "SessionEnd" => "session_end",
@@ -270,6 +275,10 @@ struct CodexHookEvents {
     permission_request: Vec<CodexMatcherGroup>,
     #[serde(rename = "PostToolUse", default)]
     post_tool_use: Vec<CodexMatcherGroup>,
+    #[serde(rename = "PreModelRequest", default)]
+    pre_model_request: Vec<CodexMatcherGroup>,
+    #[serde(rename = "PostModelRequest", default)]
+    post_model_request: Vec<CodexMatcherGroup>,
     #[serde(rename = "PreCompact", default)]
     pre_compact: Vec<CodexMatcherGroup>,
     #[serde(rename = "PostCompact", default)]
@@ -396,6 +405,8 @@ fn validate_document(document: &Value, source_path: &str) -> Result<()> {
         ("PreToolUse", typed.hooks.pre_tool_use),
         ("PermissionRequest", typed.hooks.permission_request),
         ("PostToolUse", typed.hooks.post_tool_use),
+        ("PreModelRequest", typed.hooks.pre_model_request),
+        ("PostModelRequest", typed.hooks.post_model_request),
         ("PreCompact", typed.hooks.pre_compact),
         ("PostCompact", typed.hooks.post_compact),
         ("SessionStart", typed.hooks.session_start),
@@ -777,4 +788,120 @@ fn command_owning_contract(command: &str) -> Option<CodexHookCommand> {
 fn helper_path_token_is_valid(token: &str) -> bool {
     let token = token.trim_matches(['"', '\'']);
     token == CODEX_HELPER_PATH || token == CODEX_ROOTED_HELPER_PATH
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Value;
+
+    use super::{
+        diagnose_document, merge_or_create, CodexHookCommand, HooksDocumentDiagnosis,
+        RegistrationStructuralState,
+    };
+    use crate::services::setup::{
+        iter_embedded_assets_for_setup_target_with_selection, ConcreteSetupTarget,
+    };
+
+    const NEW_CODEX_EVENTS: [&str; 3] = ["Interrupt", "PreModelRequest", "PostModelRequest"];
+
+    fn generated_hooks_json() -> &'static [u8] {
+        iter_embedded_assets_for_setup_target_with_selection(
+            ConcreteSetupTarget::Codex,
+            &[] as &[&str],
+        )
+        .find(|asset| asset.relative_path == ".codex/hooks.json")
+        .expect("generated Codex hooks.json asset")
+        .bytes
+    }
+
+    fn is_sce_hooks_codex_handler(handler: &Value) -> bool {
+        handler["command"]
+            .as_str()
+            .is_some_and(|command| command.ends_with("sce hooks codex"))
+    }
+
+    fn document_without_execution_registrations() -> Vec<u8> {
+        let mut document: Value = serde_json::from_slice(generated_hooks_json()).unwrap();
+        let hooks = document["hooks"].as_object_mut().unwrap();
+        for event in NEW_CODEX_EVENTS {
+            let groups = hooks[event].as_array_mut().unwrap();
+            groups.retain(|group| {
+                !group["hooks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(is_sce_hooks_codex_handler)
+            });
+            if groups.is_empty() {
+                hooks.remove(event);
+            }
+        }
+        serde_json::to_vec(&document).unwrap()
+    }
+
+    fn states(
+        existing: &[u8],
+    ) -> Vec<(CodexHookCommand, &'static str, RegistrationStructuralState)> {
+        let HooksDocumentDiagnosis::Registrations(diagnoses) =
+            diagnose_document(Some(existing), generated_hooks_json()).unwrap()
+        else {
+            panic!("expected registration diagnoses");
+        };
+        diagnoses
+            .into_iter()
+            .map(|diagnosis| (diagnosis.command, diagnosis.event, diagnosis.state))
+            .collect()
+    }
+
+    #[test]
+    fn generated_document_registers_seven_codex_and_six_mutation_scope_handlers() {
+        let states = states(generated_hooks_json());
+
+        let count = |command| {
+            states
+                .iter()
+                .filter(|(owner, ..)| *owner == command)
+                .count()
+        };
+        assert_eq!(count(CodexHookCommand::Codex), 7);
+        assert_eq!(count(CodexHookCommand::MutationScope), 6);
+        assert!(states
+            .iter()
+            .all(|(.., state)| *state == RegistrationStructuralState::PresentAndCurrent));
+
+        let document: Value = serde_json::from_slice(generated_hooks_json()).unwrap();
+        for event in ["PreModelRequest", "PostModelRequest"] {
+            assert_eq!(
+                document["hooks"][event][0]["hooks"][0]["timeout"], 5,
+                "{event}"
+            );
+        }
+    }
+
+    #[test]
+    fn document_without_execution_registrations_reports_them_missing_until_merged() {
+        let previous = document_without_execution_registrations();
+
+        let missing: Vec<_> = states(&previous)
+            .into_iter()
+            .filter(|(.., state)| *state != RegistrationStructuralState::PresentAndCurrent)
+            .collect();
+        assert_eq!(
+            missing,
+            NEW_CODEX_EVENTS
+                .iter()
+                .map(|event| (
+                    CodexHookCommand::Codex,
+                    *event,
+                    RegistrationStructuralState::Missing
+                ))
+                .collect::<Vec<_>>()
+        );
+
+        let merged =
+            merge_or_create(Some(&previous), generated_hooks_json(), "hooks.json").unwrap();
+        assert!(states(&merged)
+            .iter()
+            .all(|(.., state)| *state == RegistrationStructuralState::PresentAndCurrent));
+    }
 }

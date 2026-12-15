@@ -374,10 +374,6 @@ impl RepositoryAgentTraceDb {
         insert_claude_model_invocation_times_with(self, inputs).await
     }
 
-    #[allow(
-        dead_code,
-        reason = "the Codex hook producer is added by context/plans/codex-execution-observations.md T02"
-    )]
     pub async fn insert_execution_observations(
         &self,
         inputs: Vec<ExecutionObservationInsert>,
