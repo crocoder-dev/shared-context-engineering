@@ -11,11 +11,12 @@ use crate::{
 use super::{
     diff_trace_patches_before_commit_with, insert_agent_observation_with, insert_agent_trace_with,
     insert_claude_model_invocation_times_with, insert_claude_model_usage_snapshots_with,
-    insert_conversation_events_with, insert_diff_trace_with, insert_messages_with,
-    insert_parts_with, recent_diff_trace_patches_with, upsert_claude_model_state_with,
-    AgentObservation, AgentTraceInsert, ClaudeModelInvocationTimeInsert,
-    ClaudeModelStateObservation, ClaudeModelUsageInsert, CommitTimeCutoff, DiffTraceInsert,
-    InsertMessageInsert, InsertPartInsert, ParsedDiffTracePatch,
+    insert_conversation_events_with, insert_diff_trace_with, insert_execution_observations_with,
+    insert_messages_with, insert_parts_with, recent_diff_trace_patches_with,
+    upsert_claude_model_state_with, AgentObservation, AgentTraceInsert,
+    ClaudeModelInvocationTimeInsert, ClaudeModelStateObservation, ClaudeModelUsageInsert,
+    CommitTimeCutoff, DiffTraceInsert, ExecutionObservationInsert, InsertMessageInsert,
+    InsertPartInsert, ParsedDiffTracePatch,
 };
 
 const REPOSITORY_AGENT_TRACE_SCHEMA_SETUP_GUIDANCE: &str = "Run 'sce setup'.";
@@ -371,6 +372,17 @@ impl RepositoryAgentTraceDb {
         inputs: Vec<ClaudeModelInvocationTimeInsert>,
     ) -> Result<u64> {
         insert_claude_model_invocation_times_with(self, inputs).await
+    }
+
+    #[allow(
+        dead_code,
+        reason = "the Codex hook producer is added by context/plans/codex-execution-observations.md T02"
+    )]
+    pub async fn insert_execution_observations(
+        &self,
+        inputs: Vec<ExecutionObservationInsert>,
+    ) -> Result<u64> {
+        insert_execution_observations_with(self, inputs).await
     }
 
     pub async fn claude_model_state_by_session_and_agent(

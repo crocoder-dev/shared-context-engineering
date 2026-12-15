@@ -3,7 +3,7 @@ use serde_json::{Map, Number, Value};
 
 use super::{
     AgentObservationPayload, ClaudeModelSwitchLocal, ClaudePermissionDeniedLocal,
-    ClaudePermissionRequestLocal, ClaudeSessionStartLocal, ClaudeSubagentStopLocal,
+    ClaudePermissionRequestLocal, ClaudeSessionStartLocal, ClaudeSubagentStopLocal, RequestUsage,
 };
 use crate::services::agent_trace_export::remote_bounds::{
     capture_value, json_string_bytes, non_negative_safe_integer, ID_BOUND_BYTES, LONG_BOUND_BYTES,
@@ -93,13 +93,38 @@ impl AgentObservationPayload {
             | Self::ClaudeNotification { .. }
             | Self::ClaudeSetup { .. }
             | Self::ClaudeModelUsage(_)
-            | Self::ClaudeModelInvocationTime { .. } => {}
+            | Self::ClaudeModelInvocationTime { .. }
+            | Self::TurnStarted { .. }
+            | Self::TurnEnded { .. }
+            | Self::RequestStarted { .. }
+            | Self::RequestEnded { .. }
+            | Self::RequestTurnLinked { .. } => {}
         }
     }
 
     #[allow(clippy::too_many_lines)]
     fn project_new_variant(&mut self) -> Option<()> {
+        if let Some(identifiers) = self.execution_identifiers() {
+            for identifier in identifiers {
+                required(identifier, ID_BOUND_BYTES)?;
+            }
+        }
         match self {
+            Self::RequestStarted { model_id, .. } => {
+                *model_id = id_string(model_id.as_ref());
+            }
+            Self::RequestEnded {
+                model_id,
+                response_id,
+                error,
+                usage,
+                ..
+            } => {
+                *model_id = id_string(model_id.as_ref());
+                *response_id = id_string(response_id.as_ref());
+                *error = long_string(error.as_ref());
+                usage.project_remote();
+            }
             Self::ClaudeStop {
                 stop_hook_active: _,
                 background_tasks,
@@ -203,7 +228,10 @@ impl AgentObservationPayload {
             | Self::ClaudeSubagentStart { .. }
             | Self::ClaudeSubagentStop { .. }
             | Self::ClaudeModelUsage(_)
-            | Self::ClaudeModelInvocationTime { .. } => {}
+            | Self::ClaudeModelInvocationTime { .. }
+            | Self::TurnStarted { .. }
+            | Self::TurnEnded { .. }
+            | Self::RequestTurnLinked { .. } => {}
         }
         Some(())
     }
@@ -325,6 +353,24 @@ impl AgentObservationPayload {
                 local.session_crons = None;
             }
             _ => {}
+        }
+    }
+}
+
+impl RequestUsage {
+    fn project_remote(&mut self) {
+        if let Self::Final(counters) | Self::Provisional(counters) = self {
+            for counter in [
+                &mut counters.input_tokens,
+                &mut counters.output_tokens,
+                &mut counters.cache_read_tokens,
+                &mut counters.cache_write_tokens,
+                &mut counters.reasoning_tokens,
+                &mut counters.total_tokens,
+            ] {
+                *counter =
+                    counter.and_then(|value| non_negative_safe_integer(&Number::from(value)));
+            }
         }
     }
 }

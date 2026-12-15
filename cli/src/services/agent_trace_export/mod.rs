@@ -1234,3 +1234,269 @@ mod remote_subagent_response {
         }
     }
 }
+
+#[cfg(test)]
+mod execution_observation_export {
+    use serde_json::{json, Value};
+
+    use super::AgentTraceExportReader;
+    use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
+    use crate::services::agent_trace_db::transaction_tests::open;
+    use crate::services::agent_trace_db::{
+        AgentObservationPayload, ExecutionObservationInsert, RequestKey, RequestOutcome,
+        RequestUsage, TokenCounters, TurnKey, TurnOutcome,
+    };
+    use crate::services::observability::traits::NoopLogger;
+
+    const CODEX_FIXTURE: &str = include_str!("fixtures/execution_observations/codex.jsonl");
+    const ID_MAX_CHARS: usize = 3_072;
+    const LONG_MAX_CHARS: usize = 16_382;
+
+    fn text(value: &str) -> String {
+        value.to_string()
+    }
+
+    fn request(thread_id: &str, request_id: &str, attempt_number: u32) -> RequestKey {
+        RequestKey::Codex {
+            thread_id: text(thread_id),
+            request_id: text(request_id),
+            attempt_number,
+        }
+    }
+
+    fn turn(thread_id: &str, turn_id: &str) -> TurnKey {
+        TurnKey::Codex {
+            thread_id: text(thread_id),
+            turn_id: text(turn_id),
+        }
+    }
+
+    fn insert(
+        thread_id: &str,
+        agent_id: Option<&str>,
+        observed_at_ms: i64,
+        payload: AgentObservationPayload,
+    ) -> ExecutionObservationInsert {
+        ExecutionObservationInsert {
+            session_id: format!("cx_{thread_id}"),
+            agent_id: agent_id.map(text),
+            observed_at_ms,
+            payload,
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn codex_rows() -> Vec<ExecutionObservationInsert> {
+        let root = "01a27a12-49b7-7b02-907f-5969e746c4df";
+        let root_turn = turn(root, "01a27a12-5305-74f1-8a28-4a1e51296e4e");
+        let sampling = request(root, "9dcea7d9-f143-4dcd-ae13-a1a9446f3ed5", 1);
+        let retried = "01a27a14-a7e9-79a2-9e33-9726d39b062a";
+        let interrupted = "01a27a12-b576-78e2-9032-2d1ea3c11bb6";
+        let parent = "01a27a12-b573-7830-9d6b-26d834be3287";
+        let child = "01a27a12-da21-7172-b278-a19320f430d9";
+        vec![
+            insert(
+                root,
+                None,
+                1_797_344_353_056,
+                AgentObservationPayload::TurnStarted {
+                    turn: root_turn.clone(),
+                },
+            ),
+            insert(
+                root,
+                None,
+                1_797_344_353_101,
+                AgentObservationPayload::RequestStarted {
+                    request: sampling.clone(),
+                    kind: text("sampling"),
+                    model_id: Some(text("gpt-6-luna")),
+                },
+            ),
+            insert(
+                root,
+                None,
+                1_797_344_353_102,
+                AgentObservationPayload::RequestTurnLinked {
+                    request: sampling.clone(),
+                    turn: root_turn,
+                },
+            ),
+            insert(
+                root,
+                None,
+                1_797_344_355_412,
+                AgentObservationPayload::RequestEnded {
+                    request: sampling,
+                    kind: text("sampling"),
+                    model_id: Some(text("gpt-6-luna")),
+                    outcome: RequestOutcome::Completed,
+                    response_id: Some(text(
+                        "resp_03265e198db223ac016b214c61689087d29391803e840fc47c",
+                    )),
+                    error: None,
+                    usage: RequestUsage::Final(TokenCounters {
+                        input_tokens: Some(12_010),
+                        output_tokens: Some(82),
+                        cache_read_tokens: Some(9_472),
+                        cache_write_tokens: Some(0),
+                        reasoning_tokens: Some(0),
+                        total_tokens: Some(12_092),
+                    }),
+                },
+            ),
+            insert(
+                root,
+                None,
+                1_797_344_357_020,
+                AgentObservationPayload::RequestStarted {
+                    request: request(root, "3c8f1e52-7a6d-4b19-8e02-d5f4a7c93b61", 1),
+                    kind: text("foreground_compaction"),
+                    model_id: None,
+                },
+            ),
+            insert(
+                retried,
+                None,
+                1_797_344_461_230,
+                AgentObservationPayload::RequestEnded {
+                    request: request(retried, "8dc53416-00cd-4828-9675-26de996089da", 2),
+                    kind: text("sampling"),
+                    model_id: Some(text("gpt-6-luna")),
+                    outcome: RequestOutcome::Failed,
+                    response_id: None,
+                    error: Some(text(
+                        "stream disconnected before completion: idle timeout waiting for SSE",
+                    )),
+                    usage: RequestUsage::Unreported,
+                },
+            ),
+            insert(
+                interrupted,
+                None,
+                1_797_344_370_881,
+                AgentObservationPayload::RequestEnded {
+                    request: request(interrupted, "60912408-3304-47e8-8b42-d4a1491aab64", 1),
+                    kind: text("sampling"),
+                    model_id: Some(text("gpt-6-luna")),
+                    outcome: RequestOutcome::Cancelled,
+                    response_id: None,
+                    error: None,
+                    usage: RequestUsage::Unreported,
+                },
+            ),
+            insert(
+                parent,
+                Some(child),
+                1_797_344_380_540,
+                AgentObservationPayload::RequestTurnLinked {
+                    request: request(child, "59f3e7fb-df15-4216-bcdc-a67f98e0c9f0", 1),
+                    turn: turn(child, "01a27a12-da39-7113-80f0-f36a1f84578a"),
+                },
+            ),
+            insert(
+                interrupted,
+                None,
+                1_797_344_370_902,
+                AgentObservationPayload::TurnEnded {
+                    turn: turn(interrupted, "01a27a12-bc00-76a3-9f30-4eb23c91f1d9"),
+                    outcome: TurnOutcome::Interrupted,
+                },
+            ),
+        ]
+    }
+
+    fn fixture_rows() -> Vec<Value> {
+        CODEX_FIXTURE
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("fixture row"))
+            .collect()
+    }
+
+    async fn exported_rows(db: &RepositoryAgentTraceDb) -> Vec<Value> {
+        AgentTraceExportReader::new(db, &NoopLogger)
+            .read_agent_observations_after(0, 100)
+            .await
+            .expect("observations")
+            .into_iter()
+            .map(|row| serde_json::to_value(row).expect("row JSON"))
+            .collect()
+    }
+
+    async fn insert_raw(db: &RepositoryAgentTraceDb, observation_id: &str, payload: &Value) {
+        db.execute(
+            "INSERT INTO agent_observations (observation_id, session_id, harness, observed_at_ms, payload) VALUES (?1, 'cx_s', 'codex', 1, ?2)",
+            (observation_id, payload.to_string()),
+        )
+        .await
+        .expect("insert raw observation");
+    }
+
+    #[tokio::test]
+    async fn every_execution_type_exports_exactly_the_codex_contract_fixture() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = open(&dir.path().join("agent-trace.db")).await;
+        db.insert_execution_observations(codex_rows())
+            .await
+            .expect("insert execution observations");
+
+        assert_eq!(exported_rows(&db).await, fixture_rows());
+    }
+
+    #[tokio::test]
+    async fn execution_projection_withholds_invalid_identifiers_and_omits_invalid_optional_fields()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = open(&dir.path().join("agent-trace.db")).await;
+        let at_id_bound = "i".repeat(ID_MAX_CHARS);
+        let over_id_bound = "i".repeat(ID_MAX_CHARS + 1);
+        let request = |thread_id: &str, request_id: &str| json!({"harness":"codex","thread_id":thread_id,"request_id":request_id,"attempt_number":1});
+        let turn = |turn_id: &str| json!({"harness":"codex","thread_id":"t","turn_id":turn_id});
+        let usage = |total: u64| json!({"state":"provisional","input_tokens":9_007_199_254_740_991_u64,"total_tokens":total});
+        let withheld = [
+            json!({"type":"turn_started","turn":{"harness":"codex","thread_id":"","turn_id":"u"}}),
+            json!({"type":"turn_ended","turn":turn(&over_id_bound),"outcome":"completed"}),
+            json!({"type":"request_started","request":request("t", ""),"kind":"sampling"}),
+            json!({"type":"request_started","request":request("t", "r"),"kind":""}),
+            json!({"type":"request_ended","request":request("t", "r"),"kind":over_id_bound,"outcome":"failed","usage":{"state":"unreported"}}),
+            json!({"type":"request_turn_linked","request":request(&over_id_bound, "r"),"turn":turn("u")}),
+        ];
+        let at_bound = [
+            json!({"type":"turn_started","turn":turn(&at_id_bound)}),
+            json!({"type":"request_turn_linked","request":request(&at_id_bound, &at_id_bound),"turn":turn(&at_id_bound)}),
+            json!({"type":"request_ended","request":request("t", "r"),"kind":"sampling","model_id":at_id_bound,"outcome":"failed",
+                   "response_id":at_id_bound,"error":"e".repeat(LONG_MAX_CHARS),"usage":usage(0)}),
+        ];
+        let over_optional_bounds = [
+            json!({"type":"request_ended","request":request("t", "r"),"kind":"sampling","model_id":over_id_bound,"outcome":"failed",
+                   "response_id":over_id_bound,"error":"e".repeat(LONG_MAX_CHARS + 1),"usage":usage(9_007_199_254_740_992)}),
+            json!({"type":"request_ended","request":request("t", "r"),"kind":"sampling","outcome":"completed","response_id":"","usage":{"state":"unreported"}}),
+            json!({"type":"request_started","request":request("t", "r"),"kind":"sampling","model_id":over_id_bound}),
+        ];
+        for (index, payload) in withheld
+            .iter()
+            .chain(&at_bound)
+            .chain(&over_optional_bounds)
+            .enumerate()
+        {
+            insert_raw(&db, &format!("o{index}"), payload).await;
+        }
+
+        let exported: Vec<Value> = exported_rows(&db)
+            .await
+            .into_iter()
+            .map(|row| {
+                serde_json::from_str(row["payload"].as_str().expect("payload")).expect("JSON")
+            })
+            .collect();
+
+        let mut expected = at_bound.to_vec();
+        expected.extend([
+            json!({"type":"request_ended","request":request("t", "r"),"kind":"sampling","outcome":"failed",
+                   "usage":{"state":"provisional","input_tokens":9_007_199_254_740_991_u64}}),
+            json!({"type":"request_ended","request":request("t", "r"),"kind":"sampling","outcome":"completed","usage":{"state":"unreported"}}),
+            json!({"type":"request_started","request":request("t", "r"),"kind":"sampling"}),
+        ]);
+        assert_eq!(exported, expected);
+    }
+}

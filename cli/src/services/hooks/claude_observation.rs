@@ -550,7 +550,12 @@ async fn model_state_for(
         | AgentObservationPayload::ClaudeNotification { .. }
         | AgentObservationPayload::ClaudeSetup { .. }
         | AgentObservationPayload::ClaudeModelUsage(_)
-        | AgentObservationPayload::ClaudeModelInvocationTime { .. } => return None,
+        | AgentObservationPayload::ClaudeModelInvocationTime { .. }
+        | AgentObservationPayload::TurnStarted { .. }
+        | AgentObservationPayload::TurnEnded { .. }
+        | AgentObservationPayload::RequestStarted { .. }
+        | AgentObservationPayload::RequestEnded { .. }
+        | AgentObservationPayload::RequestTurnLinked { .. } => return None,
     };
 
     Some(ClaudeModelStateObservation {

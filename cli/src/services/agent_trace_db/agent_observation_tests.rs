@@ -981,3 +981,217 @@ async fn claude_model_invocation_time_leaves_usage_snapshots_and_selection_uncha
         BTreeMap::from([(String::from("msg_a"), 1_000)])
     );
 }
+
+use std::collections::HashSet;
+
+use serde_json::json;
+
+use super::{
+    ExecutionObservationInsert, RequestKey, RequestOutcome, RequestUsage, TokenCounters, TurnKey,
+    TurnOutcome,
+};
+
+const THREAD: &str = "01a27a12-49b7-7b02-907f-5969e746c4df";
+const TURN: &str = "01a27a12-5305-74f1-8a28-4a1e51296e4e";
+const REQUEST: &str = "9dcea7d9-f143-4dcd-ae13-a1a9446f3ed5";
+
+fn request_key(attempt_number: u32) -> RequestKey {
+    RequestKey::Codex {
+        thread_id: THREAD.to_string(),
+        request_id: REQUEST.to_string(),
+        attempt_number,
+    }
+}
+
+fn turn_key() -> TurnKey {
+    TurnKey::Codex {
+        thread_id: THREAD.to_string(),
+        turn_id: TURN.to_string(),
+    }
+}
+
+fn execution_insert(
+    observed_at_ms: i64,
+    payload: AgentObservationPayload,
+) -> ExecutionObservationInsert {
+    ExecutionObservationInsert {
+        session_id: format!("cx_{THREAD}"),
+        agent_id: None,
+        observed_at_ms,
+        payload,
+    }
+}
+
+fn request_ended(response_id: Option<&str>, usage: RequestUsage) -> AgentObservationPayload {
+    AgentObservationPayload::RequestEnded {
+        request: request_key(1),
+        kind: String::from("sampling"),
+        model_id: None,
+        outcome: RequestOutcome::Completed,
+        response_id: response_id.map(str::to_string),
+        error: None,
+        usage,
+    }
+}
+
+async fn execution_rows(db: &RepositoryAgentTraceDb) -> Vec<(String, String, i64, String)> {
+    db.query_map(
+        "SELECT observation_id, harness, observed_at_ms, payload FROM agent_observations ORDER BY id ASC",
+        (),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )
+    .await
+    .expect("agent_observations rows")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn execution_observations_are_content_addressed_and_replay_without_new_rows() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db = usage_db(&dir).await;
+    let link = AgentObservationPayload::RequestTurnLinked {
+        request: request_key(1),
+        turn: turn_key(),
+    };
+    let payloads = [
+        AgentObservationPayload::TurnStarted { turn: turn_key() },
+        AgentObservationPayload::TurnEnded {
+            turn: turn_key(),
+            outcome: TurnOutcome::Interrupted,
+        },
+        AgentObservationPayload::RequestStarted {
+            request: request_key(2),
+            kind: String::from("foreground_compaction"),
+            model_id: None,
+        },
+        request_ended(
+            Some("resp_1"),
+            RequestUsage::Provisional(TokenCounters {
+                output_tokens: Some(5),
+                ..TokenCounters::default()
+            }),
+        ),
+        link.clone(),
+        link,
+    ];
+    let inserts = |observed_at_ms| {
+        payloads
+            .iter()
+            .map(|payload| execution_insert(observed_at_ms, payload.clone()))
+            .collect::<Vec<_>>()
+    };
+
+    let inserted = db
+        .insert_execution_observations(inserts(10))
+        .await
+        .expect("first insert");
+    let replayed = db
+        .insert_execution_observations(inserts(99))
+        .await
+        .expect("replayed insert");
+
+    assert_eq!((inserted, replayed), (5, 0));
+    let rows = execution_rows(&db).await;
+    for ((observation_id, harness, observed_at_ms, stored), payload) in rows.iter().zip(&payloads) {
+        assert_eq!(
+            observation_id,
+            &expected_usage_id(stored).replacen("claude-usage-", "exec-", 1)
+        );
+        assert_eq!((harness.as_str(), *observed_at_ms), ("codex", 10));
+        assert_eq!(
+            &serde_json::from_str::<AgentObservationPayload>(stored).expect("payload"),
+            payload
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn execution_observation_enrichment_keeps_the_request_key_and_changes_the_observation_id() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db = usage_db(&dir).await;
+    let started = |model_id: Option<&str>| AgentObservationPayload::RequestStarted {
+        request: request_key(1),
+        kind: String::from("sampling"),
+        model_id: model_id.map(str::to_string),
+    };
+
+    db.insert_execution_observations(
+        [
+            started(None),
+            started(Some("gpt-6-luna")),
+            request_ended(None, RequestUsage::Unreported),
+            request_ended(Some("resp_1"), RequestUsage::Unreported),
+        ]
+        .into_iter()
+        .map(|payload| execution_insert(1, payload))
+        .collect(),
+    )
+    .await
+    .expect("insert");
+
+    let rows = execution_rows(&db).await;
+    let ids: HashSet<&str> = rows.iter().map(|(id, ..)| id.as_str()).collect();
+    let keys: HashSet<RequestKey> = rows
+        .iter()
+        .map(
+            |(.., stored)| match serde_json::from_str(stored).expect("payload") {
+                AgentObservationPayload::RequestStarted { request, .. }
+                | AgentObservationPayload::RequestEnded { request, .. } => request,
+                other => panic!("unexpected payload {other:?}"),
+            },
+        )
+        .collect();
+    assert_eq!(ids.len(), 4);
+    assert_eq!(keys, HashSet::from([request_key(1)]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn execution_insert_rejects_missing_required_identifiers_but_not_optional_metadata() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db = usage_db(&dir).await;
+    let valid = execution_insert(1, AgentObservationPayload::TurnStarted { turn: turn_key() });
+    let rejected = [
+        AgentObservationPayload::TurnStarted {
+            turn: TurnKey::Codex {
+                thread_id: THREAD.to_string(),
+                turn_id: String::new(),
+            },
+        },
+        AgentObservationPayload::RequestStarted {
+            request: request_key(1),
+            kind: String::new(),
+            model_id: None,
+        },
+        AgentObservationPayload::ClaudeSessionEnd {
+            reason: String::from("exit"),
+            prompt_id: None,
+        },
+    ];
+
+    for payload in rejected {
+        let result = db
+            .insert_execution_observations(vec![valid.clone(), execution_insert(1, payload)])
+            .await;
+        assert!(result.is_err());
+    }
+    assert!(execution_rows(&db).await.is_empty());
+
+    let inserted = db
+        .insert_execution_observations(vec![execution_insert(
+            1,
+            request_ended(Some(""), RequestUsage::Unreported),
+        )])
+        .await
+        .expect("empty optional response ID is accepted");
+    assert_eq!(inserted, 1);
+}
+
+#[test]
+fn request_usage_keeps_absent_counters_absent_and_reported_zero_as_zero() {
+    for stored in [
+        json!({"state":"unreported"}),
+        json!({"state":"final","cache_write_tokens":0}),
+    ] {
+        let usage: RequestUsage = serde_json::from_value(stored.clone()).expect("usage");
+        assert_eq!(serde_json::to_value(&usage).expect("serialize"), stored);
+    }
+}
