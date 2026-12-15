@@ -212,8 +212,13 @@ headless and CI-style runs lose the turn's final answer.
 `execFileSync` per record (9/9) and a synchronous `process.on("exit")` flush of buffered records (8/8)
 persisted everything delivered. Async work on `location.shutdown` never completed, and the awaited
 `experimental.idle` hook runs before the last step's usage arrives. The SCE plugin lost the final text in 6
-of 9 runs; `opencode.db` was complete in all of them. The 20-run counts, SIGINT/SIGKILL and server-mode probes
-were blocked by the Zen free-tier limit.
+of 9 runs; `opencode.db` was complete in all of them.
+
+Round 2 on OpenCode Go (20 runs per cell) extended this:
+- `execFileSync` per record lost nothing in normal completion, group SIGINT, SIGKILL of the plugin host, CLI-only SIGKILL, or a long-lived server.
+- The exit flush lost everything on a host kill.
+- In server mode, the current async pattern lost nothing, and SCE kept the final text 20/20. Standalone, SCE lost it in 13/20.
+- `opencode run` hosts plugins in a child process. A SIGKILL to either process leaves the turn with no `execution.interrupted` and no `idle` row.
 
 The envelope always carries `tool_name`, so the 1.x patch-envelope bug ([OC-E30L](fixtures/opencode/OC-E30L/))
 does not apply. OpenCode 1.x is no longer supported.
