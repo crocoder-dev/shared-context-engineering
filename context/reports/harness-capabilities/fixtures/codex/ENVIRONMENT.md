@@ -68,3 +68,9 @@ About 35 model-backed sessions or turns:
 - 31 `codex exec` runs, including `resume` and `fork`
 - one interactive TUI session with 4 turns plus `/compact`
 - one TUI session used only for trust
+
+## E34–E36 round (2026-12-15)
+
+- Same `codex-cli 0.177.4`; `CODEX_HOME=<scratch>/home` with a copied `auth.json` and a `config.toml` defining the research provider `labretry` (same ChatGPT endpoint and auth, short `stream_idle_timeout_ms`, `request_max_retries = 0`, `stream_max_retries = 2`, `supports_websockets = false`).
+- The original `~/.codex/auth.json` and the scratch copy matched the hash recorded before the runs; nothing was copied back. The copy was deleted.
+- 13 `codex exec` runs (27 request attempts, 17 completed). No global state outside `<scratch>` was written.

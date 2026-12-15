@@ -21,3 +21,9 @@
 - `~/.claude.json`: one `projects["<scratch>/labA"]` entry (trust accepted, last-session metrics) added by the interactive run; left in place (not hand-edited), plus rotating `~/.claude/backups/.claude.json.backup.*` written by Claude Code itself.
 - `~/.claude/settings.json`: interactive `/model sonnet` and `/model haiku` overwrote the user's `"model": "opus"` even though user settings were not a loaded source ("saved as your default for new sessions"); restored to `"opus"` immediately (the restore produced the `ConfigChange` record in CL-E27).
 - The SIGKILL run (CL-E22) orphaned one lab MCP server process; it was killed.
+
+## E31–E36 round (2026-12-15)
+
+- Same Claude Code 2.1.346 and isolation pattern (`--setting-sources project,local`, empty strict MCP config, `--allowedTools`), driven by `tooling/claude-stream-driver.mjs`. SCE `0.4.0-pre-alpha-v19` (installed binary) only in the `labS` runs, with `XDG_STATE_HOME=<scratch>` and lab `.sce/config.json` `auth.mode: disabled`, `agent_trace.auto_sync: false`.
+- Global state touched: `~/.claude/projects/<LAB_ENC>` for `lab` and `labS` (transcripts, `subagents/`), empty `~/.claude/file-history/<session>` directories, and `<CLAUDE_TMP>/<LAB_ENC>` task output: all deleted after the fixtures were cut. No `~/.claude.json` project entry was added; settings were not changed.
+- About 13 headless sessions on `claude-haiku-5-5`.
