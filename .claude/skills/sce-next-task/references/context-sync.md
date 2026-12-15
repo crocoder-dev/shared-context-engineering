@@ -80,6 +80,16 @@ Start with the execution result:
 - Implementation summary.
 - Done-check evidence.
 
+Read the resolved plan's `Context sync` section using the completed task ID,
+for both live execution and cross-session recovery. Reconcile the entries
+assigned to that task against its implementation evidence and current code.
+Use legacy unassigned entries only when the evidence shows they apply to this
+task; a missing section or `None.` does not waive normal impact discovery.
+Do not document unimplemented behavior or satisfy requirements assigned solely
+to other tasks. Shared context files may still be updated for this task's
+actual changes. Planned requirements do not replace evidence or the mandatory
+root pass.
+
 Then inspect existing repository context in this order when present:
 
 1. The context map and its links to affected domain or subsystem context
@@ -266,6 +276,10 @@ concise pointer behind, and link the new file from `context/context-map.md`.
 After edits, verify:
 
 - Every changed context file accurately reflects the completed implementation.
+- Every applicable `Context sync` requirement assigned to the completed task
+  is reconciled with current code and authoritative context, whether already
+  satisfied or updated. If a requirement cannot be reconciled safely, return
+  `blocked` using the existing blocker rules.
 - No edited statement contradicts the code, plan, or execution evidence.
 - Every qualifying decision has one written or reused ADR path in the report, and
   the report states when no decision qualified.

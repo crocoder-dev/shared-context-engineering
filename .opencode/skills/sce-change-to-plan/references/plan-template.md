@@ -39,7 +39,7 @@ which criterion they map to.
 
 ### Context sync
 
-- {Durable context files that must describe the change once implemented.}
+- {Task ID} — {Durable context path and resulting knowledge to record or verify.}
 
 ## Task context synchronization lifecycle
 
@@ -136,7 +136,18 @@ invent one: `None.` is the expected answer for a well-specified change.}
 - Scope every task so one contributor can complete it and land it as one
   coherent commit without bundling unrelated changes.
 - Split any candidate task that would require multiple independent commits, for
-  example a refactor plus a behavior change plus documentation.
+  example an independent refactor plus a behavior change.
+- Do not author a documentation-only task to document changes made by other
+  tasks. Include documentation outside `context/` in the owning task's scope
+  and verification when applicable.
+- Assign each durable context requirement under `Context sync` to the task ID
+  whose change it describes. Use one entry per requirement and owner; a shared
+  file may appear under multiple tasks for different changes. Use `None.` when
+  no explicit context requirements are known. The task context synchronization
+  phase of `/next-task` owns durable context updates, glossary and context-map
+  entries, and qualifying ADRs after execution. Do not make those synchronization
+  writes prerequisites of task execution's done checks.
+- Documentation that is itself the requested change can be an executable task.
 - Keep broad wrappers such as `polish`, `finalize`, or `misc updates` out of
   executable tasks. Convert them into specific outcomes with concrete
   acceptance checks.
@@ -180,6 +191,10 @@ Do not author either while planning.
   evidence verbatim.
 - Preserve the plan's existing structure and terminology.
 - Append new tasks after the existing stack. Renumber only when added work must
-  run earlier, and never renumber a completed task.
+  run earlier, and never renumber a completed task. Keep task IDs in `Context
+  sync` entries consistent with any renumbering.
+- Preserve legacy unassigned `Context sync` entries unless the revision changes
+  those requirements. Assign every newly added or revised requirement to an
+  existing or newly authored task ID.
 - Add acceptance criteria for newly planned outcomes rather than rewriting
   criteria already satisfied.

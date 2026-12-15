@@ -167,6 +167,10 @@ Slice and order the plan-specific work after the acceptance criteria, applying t
 `Task rules` and `No validation task` rules in `references/plan-template.md`.
 Do not restate those generic task rules here.
 
+Map any `Documentation` section of the change request to the tasks whose
+changes it describes. After assigning task IDs, apply the plan template's
+ownership rules to the `Context sync` entries.
+
 A finished stack always leaves at least one incomplete task, so the workflow can
 always hand off to `/next-task`. When the request resolves to a plan but produces
 no incomplete task, because the change is already implemented or already covered
