@@ -222,3 +222,7 @@ fn required_identifier<'a>(
         )),
     }
 }
+
+#[cfg(test)]
+#[path = "execution_replay_tests.rs"]
+mod replay_tests;

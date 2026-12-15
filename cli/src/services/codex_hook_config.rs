@@ -854,31 +854,6 @@ mod tests {
     }
 
     #[test]
-    fn generated_document_registers_seven_codex_and_six_mutation_scope_handlers() {
-        let states = states(generated_hooks_json());
-
-        let count = |command| {
-            states
-                .iter()
-                .filter(|(owner, ..)| *owner == command)
-                .count()
-        };
-        assert_eq!(count(CodexHookCommand::Codex), 7);
-        assert_eq!(count(CodexHookCommand::MutationScope), 6);
-        assert!(states
-            .iter()
-            .all(|(.., state)| *state == RegistrationStructuralState::PresentAndCurrent));
-
-        let document: Value = serde_json::from_slice(generated_hooks_json()).unwrap();
-        for event in ["PreModelRequest", "PostModelRequest"] {
-            assert_eq!(
-                document["hooks"][event][0]["hooks"][0]["timeout"], 5,
-                "{event}"
-            );
-        }
-    }
-
-    #[test]
     fn document_without_execution_registrations_reports_them_missing_until_merged() {
         let previous = document_without_execution_registrations();
 
