@@ -379,15 +379,14 @@
             bun install --frozen-lockfile --no-progress
             # Remove Bun's cache symlinks that point to build directory
             rm -rf node_modules/.cache
-            rm -f node_modules/.bin/download-msgpackr-prebuilds
             mkdir -p $out
             cp -r node_modules $out/
           '';
           outputHashMode = "recursive";
           outputHashAlgo = "sha256";
           outputHash = if pkgs.stdenv.isLinux
-            then "sha256-jQAnW/deCeux0/oxmH27lBXmJoK3RGNJDtIGM+Eepmo="
-            else "sha256-ia8V9TQM4pHR+A7jEjsARGMX1vljmZDp30M87Wi4oWA=";
+            then "sha256-gYLzkqh1VjyAkL/RK3TJ7rvRZrVJdbdvYBJsVMDKf8o="
+            else "sha256-96bXMI0P9bJ6bkCvx8mJNwxD6QHMl0k6HnLJAIAjLqs=";
         };
 
         version = pkgs.lib.strings.trim (builtins.readFile ./.version);

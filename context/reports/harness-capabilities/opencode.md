@@ -9,7 +9,7 @@ Current-state evidence for OpenCode as installed on 2026-12-13. Fixtures live in
 |---|---|
 | Harness | `opencode v2.5.1`, npm package `@opencode/cli` 2.5.1 (Bun single-file executable, `~/.bun/install/global/node_modules/@opencode/cli/bin/opencode.exe`) |
 | Secondary | `opencode-ai` 1.18.31 (also installed globally), used only for [OC-E30L](fixtures/opencode/OC-E30L/) |
-| SCE pins | `@opencode-ai/plugin` 1.15.4 (`config/lib/package.json`); prior evidence pinned CLI `opencode-ai` 1.15.4 |
+| SCE pins | no OpenCode package (the 2.x plugins declare their `ctx` types locally); prior evidence pinned CLI `opencode-ai` and `@opencode-ai/plugin` 1.15.4 |
 | OS / runtime | Linux 6.18.37 x86_64 (NixOS); lab MCP server on Nix bun 1.3.13 |
 | SCE | `sce` 0.4.0-pre-alpha-v18, checkout commit 49ca7816 |
 | Modes | headless `opencode run --standalone --format json`; `opencode serve` + `/api/event` SSE; interactive TUI in tmux |
@@ -226,8 +226,8 @@ does not apply. OpenCode 1.x is no longer supported.
 - **Load failures are still invisible.** OpenCode reports a rejected plugin only as a WARN log line, and
   `sce doctor` checks only manifest ordering (`./sce-plugins/sce-mutation-scope` last), not whether a plugin
   loaded or the installed OpenCode major version.
-- **Stale type pin.** `config/lib/package.json` still pins `@opencode-ai/plugin` 1.15.4; the 2.x plugins use
-  local structural types instead, so the 2.x `ctx` shape is checked only by tests.
+- **No upstream types.** The 2.x plugins use local structural types (`config/lib` carries no OpenCode package), so
+  the 2.x `ctx` shape is checked only by tests.
 
 ## 9. Potential additional capture paths (2.5.1)
 
