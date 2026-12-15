@@ -16,14 +16,12 @@ Current-state evidence for OpenCode as installed on 2026-12-13. Fixtures live in
 | Model / provider | `opencode/deepseek-v4.1-flash-free` (OpenCode Zen, free, no credential); `opencode/big-pickle` for switches |
 | Isolation | XDG_* and `HOME` under scratch, `--standalone`; see [ENVIRONMENT.md](fixtures/opencode/ENVIRONMENT.md) |
 
-**Headline: SCE's OpenCode integration does not load on 2.5.1.** The plugin API, tool names and
+**Headline (2026-12-13): SCE's OpenCode integration did not load on 2.5.1.** The plugin API, tool names and
 event vocabulary all changed in the 2.x line. Details in §8.
 
-> Follow-up (2026-12-15): the generated plugins were ported to the 2.x API and installed as directory
-> entries under `.opencode/sce-plugins/`; a real 2.5.1 session now persists messages, parts, diff traces,
-> closed mutation scopes with model provenance, and an attributed Agent Trace on commit. The findings
-> below describe the pre-port state. Current contract:
-> [`../../sce/generated-opencode-plugin-registration.md`](../../sce/generated-opencode-plugin-registration.md).
+**Update (2026-12-15, commit `1658d8d2`): the integration was ported to the 2.x plugin API and loads.** The
+current coverage, and what is still missing, is in §8a. §2–§7 describe native OpenCode behavior and are
+unaffected by the port; §8 is kept as the pre-port record.
 
 ## 2. Integration interfaces (2.5.1)
 
@@ -104,7 +102,8 @@ event vocabulary all changed in the 2.x line. Details in §8.
 | E28 | `ask` headless auto-rejected (`permission.replied reject`); `--auto` → `once` | [OC-E28](fixtures/opencode/OC-E28/) |
 | E29 | per-step vs cumulative tokens; DB totals include title call | [OC-E29](fixtures/opencode/OC-E29/) |
 | E30 | real `sce setup --opencode --hooks`: all 3 plugins rejected; 0 SCE rows; doctor `ok` | [OC-E30](fixtures/opencode/OC-E30/) |
-| E30L | same SCE plugins on 1.18.31: persist rows; patch envelope rejected (`tool_name`); no part duplicates | [OC-E30L](fixtures/opencode/OC-E30L/) |
+| E30P | rerun on the ported plugins (`1658d8d2`): all 3 load; policy denies `python3`; 4 scopes, 2 diff traces, attributed commit; final text lost with `--standalone`; doctor `ready` | [OC-E30P](fixtures/opencode/OC-E30P/) |
+| E30L | pre-port SCE plugins on 1.18.31: persist rows; patch envelope rejected (`tool_name`); no part duplicates | [OC-E30L](fixtures/opencode/OC-E30L/) |
 
 ## 5. Identifier & timestamp semantics
 
@@ -143,7 +142,7 @@ event vocabulary all changed in the 2.x line. Details in §8.
 - Code Mode: catalog/MCP tools run inside `execute`; consumers must handle nested hook pairs ([E09](fixtures/opencode/OC-E09/), [E10](fixtures/opencode/OC-E10/)).
 - Auto-compaction: unverified (not forced, per bounds).
 
-## 8. Current SCE coverage
+## 8. SCE coverage before the port (commit `49ca7816`)
 
 **On 2.5.1: capture, persistence and export are all missing.** `sce setup --opencode` writes
 `.opencode/opencode.json` `plugin: [sce-bash-policy, sce-agent-trace, sce-mutation-scope]` (`config/pkl/base/opencode.pkl:14-20`).
@@ -173,24 +172,86 @@ mutation scope `healthy` ([doctor.json](fixtures/opencode/OC-E30/doctor.json)). 
 - Export: `messages`, `parts`, `agent_observations` are read for remote export (`cli/src/services/agent_trace_export/mod.rs:106-129`);
   on 2.5.1 nothing reaches those tables.
 
+## 8a. SCE coverage after the 2.x port (commit `1658d8d2`)
+
+`sce setup --opencode` now writes `plugins: ["./sce-plugins/sce-bash-policy", "./sce-plugins/sce-agent-trace",
+"./sce-plugins/sce-mutation-scope"]` to `.opencode/opencode.json`, installs each plugin as a directory with an
+`index.ts` exporting `default { id, setup }`, folds a legacy `plugin` array into `plugins`, and deletes the
+retired `.opencode/plugins/sce-*.ts` files. Current contracts:
+[generated-opencode-plugin-registration.md](../../sce/generated-opencode-plugin-registration.md),
+[opencode-agent-trace-plugin-runtime.md](../../sce/opencode-agent-trace-plugin-runtime.md),
+[opencode-mutation-scope-plugin-transport.md](../../cli/opencode-mutation-scope-plugin-transport.md).
+
+**Evidence level.** E30 was rerun against the ported plugins
+([OC-E30P](fixtures/opencode/OC-E30P/), `sce` built from `1658d8d2`): read, edit, write, two shell calls, a
+policy-denied shell call, MCP, a skill, then a commit. All three SCE plugins loaded with no load warning, and
+`sce doctor` reported `ready`. Rows marked *code* were not exercised by that run and are read from the plugin
+sources. The rest of the E01–E29 catalog was not rerun; native behavior (§2–§7) is unchanged by the port.
+
+| Area | 2.x source used | Persist / export | Level |
+|---|---|---|---|
+| User prompt + text | `session.hook("prompt")`, user `messageID` | `messages`/`parts`, export | runtime |
+| Assistant message per model step | bus `session.step.started` (`agent: "title"` skipped) | `messages`, export (10 steps → 10 messages) | runtime |
+| Assistant text and reasoning, incl. intermediate steps | bus `session.text.ended` / `session.reasoning.ended` | `parts`, export (unbounded) | runtime; **final text lost with `--standalone`** (below) |
+| Question answers | `execute.after` for tool `question` | `question` part, export | code |
+| Edit patches | `execute.after` for `edit`/`write`/`apply_patch`: `metadata.files[].patch`, else a before/after `git diff` | `patch` parts (export) + `diff_traces` (local) with `model_id` = `providerID/id` and `tool_version` = `ctx.app.version` | runtime for `edit` (metadata) and `write` (fallback); `apply_patch` code |
+| Mutation scopes | `execute.before` (fail closed) / `execute.after` for `shell` (sent to the adapter as `bash`), `edit`, `write`, `apply_patch` | `mutation_trace_*`, local only; per-scope model provenance | runtime: 4 closed scopes (edit, write, 2 shell); blocked call opened none |
+| Commit attribution | `diff_traces` + scopes | `agent_traces`, export: `tool {opencode, 2.5.1}`, `contributor {ai, model_id}`, session link | runtime |
+| Bash policy | throw from `execute.before` for tool `shell` | not persisted | runtime: `python3` denied with the policy message, `executed: false`, `error.type: "unknown"`; fail-open path code only |
+
+**Final assistant text is lost in `--standalone` runs.** In OC-E30P the last step's `session.text.ended`
+(`done`) arrived 27 ms before `location.shutdown`, and no text part was stored for that message. A second
+headless run reproduced it ("pong": message row stored, text part missing). The same prompt through a
+long-lived `opencode serve` process stored the text ("kiwi"). The agent-trace plugin hands each record to an
+`sce hooks conversation-trace` child process from its event loop, and the standalone process exits before that
+child finishes. Normal interactive use runs plugins in the background service and is not affected; one-shot
+headless and CI-style runs lose the turn's final answer.
+
+The envelope always carries `tool_name`, so the 1.x patch-envelope bug ([OC-E30L](fixtures/opencode/OC-E30L/))
+does not apply. OpenCode 1.x is no longer supported.
+
+**Still missing on 2.5.1** (native capability exists, SCE does not use it):
+
+- **No `agent_observations`.** `session.step.ended.tokens`, `session.usage.updated`, `session.model.selected`,
+  `session.compaction.*`, `session.execution.*` and `permission.asked/replied` are not read. The model id
+  reaches only `diff_traces`, scopes and `agent_traces`, not messages.
+- **No turn end or session lifecycle.** Assistant messages are not linked to the user `messageID` that
+  started the turn.
+- **No tool lifecycle parts.** Tool attempts, results, `session.tool.failed.error.type` (denied vs. failed)
+  and `shell.exited` exit codes are not recorded, apart from `ToolError` driving scope recovery.
+- **MCP and catalog tools are untracked.** Code Mode inner calls (`<server>_<tool>`) and the outer `execute`
+  are not in the scoped tool set, so their side effects get no scope (same as Codex and Pi).
+- **Skills and subagents.** The `skill` tool is not captured. Child-session steps are recorded under the child
+  `ses_` id with no parent link (*code*: `session.created.parentID` is not read).
+- **Load failures are still invisible.** OpenCode reports a rejected plugin only as a WARN log line, and
+  `sce doctor` checks only manifest ordering (`./sce-plugins/sce-mutation-scope` last), not whether a plugin
+  loaded or the installed OpenCode major version.
+- **Stale type pin.** `config/lib/package.json` still pins `@opencode-ai/plugin` 1.15.4; the 2.x plugins use
+  local structural types instead, so the 2.x `ctx` shape is checked only by tests.
+
 ## 9. Potential additional capture paths (2.5.1)
 
-- A v2 plugin (`export default {id, setup}`) using `tool.hook execute.before` (blocking bash policy on tool `shell`,
-  mutation-scope start), `execute.after` (per-file `metadata.files[].patch` for edit/write — replaces `summary.diffs`),
-  `event.subscribe()` for `session.step.ended` (tokens, model via `step.started`, `files`), `session.usage.updated`,
-  `session.model.selected`, `session.compaction.*`, `session.execution.*`, `permission.asked/replied`,
-  `session.tool.failed` (`error.type` distinguishes permission vs execution vs plugin denial), `shell.exited` (exit code).
-- `session.hook prompt` for prompt text + user message id; `session.text.ended`/`reasoning.ended` for full text.
+The port uses `tool.hook execute.before/after` (bash policy on tool `shell`, scope start and close, per-file
+`metadata.files[].patch`), `session.hook prompt`, and `event.subscribe()` for `session.step.started` and
+`session.text/reasoning.ended`. Still unused:
+
+- `event.subscribe()` for `session.step.ended` (per-step tokens, `files`), `session.usage.updated`,
+  `session.model.selected`, `session.compaction.*`, `session.execution.*` (turn end, interrupt),
+  `permission.asked/replied`, `session.tool.failed` (`error.type` distinguishes permission vs execution vs plugin
+  denial), `shell.exited` (exit code), `session.created.parentID` (subagent parent link).
 - `OPENCODE_SESSION_ID`, `AGENT=1`, `OPENCODE=1` in shell env ([E25](fixtures/opencode/OC-E25/)) for git-hook-side attribution.
 - Post-hoc: `opencode.db` (`session_v2` totals, `session_part` tool data with timings) or `/api/event` SSE.
-- Doctor: detect `.opencode` plugins without a default export / installed major version ≥ 2.
+- Doctor: detect an installed OpenCode major version below 2, or a plugin that never ran (for example, a
+  heartbeat written from `setup`).
 
 ## 10. References
 
-- Fixtures: [`fixtures/opencode/`](fixtures/opencode/) (OC-E01…OC-E30, OC-E30L, [ENVIRONMENT.md](fixtures/opencode/ENVIRONMENT.md)).
+- Fixtures: [`fixtures/opencode/`](fixtures/opencode/) (OC-E01…OC-E30, OC-E30P, OC-E30L, [ENVIRONMENT.md](fixtures/opencode/ENVIRONMENT.md)).
 - Tooling: [`tooling/opencode-v2-capture-plugin.ts`](tooling/opencode-v2-capture-plugin.ts), [`tooling/opencode-run-experiment.sh`](tooling/opencode-run-experiment.sh).
 - Upstream (installed): `@opencode/cli` 2.5.1 binary — plugin loader message `Plugin must export a default definition…`,
   hook names from bundled built-in plugins; `opencode serve` → `/openapi.json` (paths `/api/event`,
   `/api/session/{id}/compact`, `/api/session/{id}/model`); `opencode --help`, `opencode run --help`, `opencode debug paths|config`.
-- Prior SCE evidence (1.15.4, now stale for 2.x): `cli/src/services/hooks/opencode_mutation_scope/fixtures/NOTES.md`,
-  `context/sce/opencode-agent-trace-plugin-runtime.md`, `context/sce/generated-opencode-plugin-registration.md`.
+- Prior SCE evidence (1.15.4; adapter lifecycle design only): `cli/src/services/hooks/opencode_mutation_scope/fixtures/NOTES.md`.
+- Current SCE 2.x contracts: [generated-opencode-plugin-registration.md](../../sce/generated-opencode-plugin-registration.md),
+  [opencode-agent-trace-plugin-runtime.md](../../sce/opencode-agent-trace-plugin-runtime.md),
+  [opencode-mutation-scope-plugin-transport.md](../../cli/opencode-mutation-scope-plugin-transport.md).
