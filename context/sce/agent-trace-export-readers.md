@@ -98,6 +98,7 @@ A `text` part whose message ID starts with `SUBAGENT_RESPONSE_MESSAGE_ID_PREFIX`
   - Its encoding is over 16,384 bytes (`NESTED_BOUND_BYTES`).
   - It is an `mcp_server` that keeps no field.
 - **Payload bound.** The size is measured on the stored form, with `tool_input` counted as its JSON text string. While the size exceeds 65,536 bytes (`OBSERVATION_PAYLOAD_MAX_BYTES`), the new S field with the largest stored size is dropped. Ties are broken by name. Existing fields and M fields are never dropped.
+- **Execution observations.** The `turn_started`, `turn_ended`, `request_started`, `request_ended`, and `request_turn_linked` variants follow their own rules: an empty or over-ID-bound native identifier or `kind` withholds the row, and a valid row is always exported. See [execution observation remote projection](agent-trace-execution-observations.md#remote-projection) and the SCE-proposed contract in `cli/src/services/agent_trace_export/fixtures/execution_observations/`.
 
 For parts and observations, a batch is filled across internal reads: the reader projects each internal page before it reads the next, and continues until it has `limit` exportable rows or reaches the table end. A batch therefore holds fewer rows than `limit` only at the table end, and it is empty only when no exportable row remains, because sync stops on an empty batch. The cursor is the `source_row_id` of the last returned row.
 

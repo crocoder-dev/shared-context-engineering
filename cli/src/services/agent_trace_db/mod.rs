@@ -149,6 +149,8 @@ const CONTENT_ADDRESSED_ROWS_PER_STATEMENT: usize = 150;
 const CLAUDE_MODEL_USAGE_OBSERVATION_ID_PREFIX: &str = "claude-usage-";
 const CLAUDE_MODEL_INVOCATION_TIME_OBSERVATION_ID_PREFIX: &str = "claude-invocation-time-";
 const CLAUDE_HARNESS: &str = "claude";
+const CODEX_HARNESS: &str = "codex";
+const EXECUTION_OBSERVATION_ID_PREFIX: &str = "exec-";
 
 const CONVERSATION_EVENT_OPERATION_NAME: &str = "insert conversation event";
 const CONVERSATION_EVENT_RETRY_HINT: &str = "retry after the database lock clears; if the issue persists, stop other SCE processes using this database and rerun the command";
@@ -360,6 +362,35 @@ pub enum AgentObservationPayload {
         message_id: String,
         invocation_at_ms: i64,
     },
+    TurnStarted {
+        turn: TurnKey,
+    },
+    TurnEnded {
+        turn: TurnKey,
+        outcome: TurnOutcome,
+    },
+    RequestStarted {
+        request: RequestKey,
+        kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_id: Option<String>,
+    },
+    RequestEnded {
+        request: RequestKey,
+        kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_id: Option<String>,
+        outcome: RequestOutcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        response_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        usage: RequestUsage,
+    },
+    RequestTurnLinked {
+        request: RequestKey,
+        turn: TurnKey,
+    },
 }
 
 impl AgentObservationPayload {
@@ -377,6 +408,126 @@ impl AgentObservationPayload {
                 | Self::ClaudeSetup { .. }
         )
     }
+
+    pub fn execution_harness(&self) -> Option<&'static str> {
+        match self {
+            Self::TurnStarted { turn } | Self::TurnEnded { turn, .. } => Some(turn.harness()),
+            Self::RequestStarted { request, .. }
+            | Self::RequestEnded { request, .. }
+            | Self::RequestTurnLinked { request, .. } => Some(request.harness()),
+            _ => None,
+        }
+    }
+
+    fn execution_identifiers(&self) -> Option<Vec<&str>> {
+        let identifiers = match self {
+            Self::TurnStarted { turn } | Self::TurnEnded { turn, .. } => {
+                turn.identifiers().to_vec()
+            }
+            Self::RequestStarted { request, kind, .. }
+            | Self::RequestEnded { request, kind, .. } => {
+                let mut identifiers = request.identifiers().to_vec();
+                identifiers.push(kind);
+                identifiers
+            }
+            Self::RequestTurnLinked { request, turn } => {
+                let mut identifiers = request.identifiers().to_vec();
+                identifiers.extend(turn.identifiers());
+                identifiers
+            }
+            _ => return None,
+        };
+        Some(identifiers)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(tag = "harness", rename_all = "snake_case")]
+pub enum RequestKey {
+    Codex {
+        thread_id: String,
+        request_id: String,
+        attempt_number: u32,
+    },
+}
+
+impl RequestKey {
+    pub fn harness(&self) -> &'static str {
+        match self {
+            Self::Codex { .. } => CODEX_HARNESS,
+        }
+    }
+
+    fn identifiers(&self) -> [&str; 2] {
+        match self {
+            Self::Codex {
+                thread_id,
+                request_id,
+                ..
+            } => [thread_id, request_id],
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(tag = "harness", rename_all = "snake_case")]
+pub enum TurnKey {
+    Codex { thread_id: String, turn_id: String },
+}
+
+impl TurnKey {
+    pub fn harness(&self) -> &'static str {
+        match self {
+            Self::Codex { .. } => CODEX_HARNESS,
+        }
+    }
+
+    fn identifiers(&self) -> [&str; 2] {
+        match self {
+            Self::Codex { thread_id, turn_id } => [thread_id, turn_id],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestOutcome {
+    Completed,
+    Failed,
+    Cancelled,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnOutcome {
+    Completed,
+    Interrupted,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum RequestUsage {
+    Final(TokenCounters),
+    Provisional(TokenCounters),
+    Unreported,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[allow(clippy::struct_field_names)]
+pub struct TokenCounters {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_tokens: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -512,6 +663,14 @@ pub struct ClaudeModelInvocationTimeInsert {
     pub observed_at_ms: i64,
     pub message_id: String,
     pub invocation_at_ms: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExecutionObservationInsert {
+    pub session_id: String,
+    pub agent_id: Option<String>,
+    pub observed_at_ms: i64,
+    pub payload: AgentObservationPayload,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -707,6 +866,7 @@ async fn insert_agent_observation_with<M: DbSpec>(
 
 struct ContentAddressedObservationRow {
     observation_id: String,
+    harness: &'static str,
     session_id: String,
     agent_id: Option<String>,
     observed_at_ms: i64,
@@ -716,6 +876,7 @@ struct ContentAddressedObservationRow {
 impl ContentAddressedObservationRow {
     fn new(
         observation_id_prefix: &str,
+        harness: &'static str,
         session_id: String,
         agent_id: Option<String>,
         observed_at_ms: i64,
@@ -732,6 +893,7 @@ impl ContentAddressedObservationRow {
         );
         Ok(Self {
             observation_id,
+            harness,
             session_id,
             agent_id,
             observed_at_ms,
@@ -749,6 +911,7 @@ async fn insert_claude_model_usage_snapshots_with<M: DbSpec>(
         .map(|input| {
             ContentAddressedObservationRow::new(
                 CLAUDE_MODEL_USAGE_OBSERVATION_ID_PREFIX,
+                CLAUDE_HARNESS,
                 input.session_id,
                 input.agent_id,
                 input.observed_at_ms,
@@ -774,6 +937,7 @@ async fn insert_claude_model_invocation_times_with<M: DbSpec>(
             }
             ContentAddressedObservationRow::new(
                 CLAUDE_MODEL_INVOCATION_TIME_OBSERVATION_ID_PREFIX,
+                CLAUDE_HARNESS,
                 input.session_id,
                 input.agent_id,
                 input.observed_at_ms,
@@ -781,6 +945,35 @@ async fn insert_claude_model_invocation_times_with<M: DbSpec>(
                     message_id: input.message_id,
                     invocation_at_ms: input.invocation_at_ms,
                 },
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    insert_content_addressed_observations_with(db, rows).await
+}
+
+async fn insert_execution_observations_with<M: DbSpec>(
+    db: &TursoDb<M>,
+    inputs: Vec<ExecutionObservationInsert>,
+) -> Result<u64> {
+    let rows = inputs
+        .into_iter()
+        .map(|input| {
+            let (Some(harness), Some(identifiers)) = (
+                input.payload.execution_harness(),
+                input.payload.execution_identifiers(),
+            ) else {
+                bail!("payload is not an execution observation");
+            };
+            if identifiers.iter().any(|identifier| identifier.is_empty()) {
+                bail!("execution observation is missing a required native identifier");
+            }
+            ContentAddressedObservationRow::new(
+                EXECUTION_OBSERVATION_ID_PREFIX,
+                harness,
+                input.session_id,
+                input.agent_id,
+                input.observed_at_ms,
+                &input.payload,
             )
         })
         .collect::<Result<Vec<_>>>()?;
@@ -813,7 +1006,7 @@ async fn insert_content_addressed_observations_with<M: DbSpec>(
             params.push(TursoValue::Text(row.observation_id));
             params.push(TursoValue::Text(row.session_id));
             params.push(row.agent_id.map_or(TursoValue::Null, TursoValue::Text));
-            params.push(TursoValue::Text(String::from(CLAUDE_HARNESS)));
+            params.push(TursoValue::Text(String::from(row.harness)));
             params.push(TursoValue::Integer(row.observed_at_ms));
             params.push(TursoValue::Text(row.payload));
         }
