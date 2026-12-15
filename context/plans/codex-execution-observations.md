@@ -237,13 +237,28 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Context impact: important — new observation variants, a new identity prefix, and remote projection rules; affects `context/sce/agent-trace-db.md`, `context/sce/agent-trace-export-readers.md`, and `context/glossary.md`.
   - Context synchronization: synced
 
-- [ ] T02: `Capture Codex turn and request observations from native hooks` (status:todo)
+- [x] T02: `Capture Codex turn and request observations from native hooks` (status:done)
   - Task ID: T02
   - Scope: In — `CodexHookEvent` request fields; `PreModelRequest`, `PostModelRequest`, and `Interrupt` dispatch arms; direct mapping functions in `hooks/codex/execution.rs`; `turn_started` from `UserPromptSubmit` and `turn_ended` from `Stop`, written first on the arm's single database connection and independently of `prompt` and `last_assistant_message`, with observation insert failures logged and not propagated to the conversation write; `codex_hook_config.rs` required registrations and typed groups; `codex_hook_trust.rs` event handling; the Pkl renderer, its generation contract check, and the regenerated `config/.codex/hooks.json`; one dispatch test per new arm; the AC9 turn-independence tests. Out — fixture replay suites and repository-wide validation (T03), rollout parsing, `SubagentStart`/`SubagentStop` capture.
   - Dependencies: T01
   - Done when: each listed hook writes the observations in the mapping table through `insert_execution_observations`; a payload missing a required identifier writes no observation and follows the existing fail-open logging; a `Stop` with a `null` or missing `last_assistant_message` still writes `turn_ended`; an observation insert failure does not prevent the conversation write; each arm opens the database once; existing Codex message, part, diff-trace, and bash-policy behavior is unchanged; generated config contains seven `sce hooks codex` and six mutation-scope registrations; `sce doctor` reports a document without the new registrations as incomplete.
   - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::hooks::codex`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::codex_hook_config`; `nix run .#pkl-check-generated`.
-  - Context synchronization: pending
+  - Completed: 2026-12-15
+  - Files changed: `cli/src/services/hooks/codex/mod.rs`, `cli/src/services/hooks/codex/execution.rs` (new), `cli/src/services/hooks/codex/tests.rs` (new), `cli/src/services/hooks/codex/user_prompt_submit.rs`, `cli/src/services/hooks/codex/stop.rs`, `cli/src/services/agent_trace_db/repository.rs`, `cli/src/services/codex_hook_config.rs`, `config/pkl/renderers/codex-content.pkl`, `config/pkl/renderers/generation-contract-check.pkl`, `.codex/hooks.json`
+  - Result: `CodexHookEvent` now carries `thread_id`, `agent_id`, `request_id`, `attempt_number`, `kind`, `status`, `error`, `response_id`, and `token_usage`. The dispatcher has `Interrupt`, `PreModelRequest`, and `PostModelRequest` arms. It takes an injected clock and an `AsyncFnOnce` database opener, so each arm can open the database at most once. `hooks/codex/execution.rs` maps payloads directly to observations:
+    - `turn_started` and `turn_ended`: a turn `thread_id` is `agent_id` when present, else `session_id`.
+    - `request_started` and `request_ended`: a missing or unrecognized `status` maps to `unknown`. A `token_usage` object maps to `final` with renamed counters; `null` or an absent value maps to `unreported`.
+    - `request_turn_linked`: written only when `turn_id` is present.
+    - A blank or missing required identifier returns an error before the database opens, so the arm writes nothing and the existing `sce.hooks.codex.error` fail-open log applies.
+    - The `UserPromptSubmit` and `Stop` arms write the turn observation first, on the arm's one connection, then run the existing conversation validation and persistence unchanged. An insert failure is logged as `sce.hooks.codex.observation_write_failed` and is not propagated.
+    - `codex_hook_config.rs` requires 13 registrations, types the `PreModelRequest`/`PostModelRequest` groups, and labels them `pre_model_request`/`post_model_request`.
+    - The renderer adds `sce hooks codex` for `Interrupt`, `PreModelRequest`, and `PostModelRequest`, which makes seven `sce hooks codex` registrations beside the six mutation-scope ones. The two request hooks set `"timeout": 5`. The contract check asserts the new counts and timeouts.
+    - The tracked `.codex/hooks.json` got the same three registrations, in the setup-merge layout.
+  - Deviations: `codex_hook_trust.rs` was not changed. Its hash already handles any event with a key label, and the request hooks use an explicit timeout. The `Stop` and `UserPromptSubmit` arms now open the database before the conversation validation runs. A `Stop` with a `null` message therefore opens the database, which it previously skipped. A missing `last_assistant_message` or `prompt` still returns the same conversation-validation error, after the turn observation is written.
+  - Assumptions: Codex's trust-state key labels for the new events are `pre_model_request`/`post_model_request`. The 5-second request-hook timeout is a local choice; the T03 live run should check latency.
+  - Verify: `test services::hooks::codex` passed (8). `test services::codex_hook_config` passed (2 new tests, run in the `services::codex_hook` filter, 31 passed). `nix run .#pkl-check-generated` passed (181 files). Also passed: `test services::hooks` (269), `test services::doctor` (27), `test services::setup` (93), `clippy --all-targets -- -D warnings`, and `fmt`.
+  - Context impact: important. Adds the Codex hook-to-observation mapping, three new required Codex hook registrations, and the request-hook timeout. Affects `context/sce/codex-integration-runtime.md` and `context/reports/harness-capabilities/sce-coverage-matrix.md`.
+  - Context synchronization: synced
 
 - [ ] T03: `Validate Codex execution capture with fixture replay, a live run, and repository checks` (status:todo)
   - Task ID: T03

@@ -49,6 +49,8 @@ local codexMutationScopePreToolUseCommand = "sce_deny(){ printf '%s' '\(codexPre
 
 local codexMutationScopeToolMatcher = "^(Bash|apply_patch)$"
 
+local codexModelRequestHookTimeoutSeconds = 5
+
 hooksJson = new common.RenderedTextFile {
   slug = "hooks"
   rendered = """
@@ -127,7 +129,37 @@ hooksJson = new common.RenderedTextFile {
         "hooks": [
           {
             "type": "command",
+            "command": "\(codexSceHookCommand)"
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
             "command": "\(codexMutationScopeHookCommand)"
+          }
+        ]
+      }
+    ],
+    "PreModelRequest": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\(codexSceHookCommand)",
+            "timeout": \(codexModelRequestHookTimeoutSeconds)
+          }
+        ]
+      }
+    ],
+    "PostModelRequest": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\(codexSceHookCommand)",
+            "timeout": \(codexModelRequestHookTimeoutSeconds)
           }
         ]
       }

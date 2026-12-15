@@ -91,11 +91,14 @@ local assertCodexHookInvocationContract = (artifacts: Mapping) ->
       && text.split("\"Interrupt\"").length == 2
       && text.split("\"SubagentStop\"").length == 2
       && text.split("\"SessionEnd\"").length == 2
-      && text.split("\"type\": \"command\"").length == 11
+      && text.split("\"PreModelRequest\"").length == 2
+      && text.split("\"PostModelRequest\"").length == 2
+      && text.split("\"type\": \"command\"").length == 14
+      && text.split("\"timeout\": 5").length == 3
       && text.split("\"matcher\": \"Bash\"").length == 2
       && text.split("\"matcher\": \"apply_patch\"").length == 2
       && text.split("\"matcher\": \"^(Bash|apply_patch)$\"").length == 3
-      && text.split("sce hooks codex\"").length == 5
+      && text.split("sce hooks codex\"").length == 8
       && text.split("sce hooks codex-mutation-scope\"").length == 7
       && text.split("SCE_CODEX_PRE_TOOL_USE_FAIL_CLOSED=1").length == 2
       && text.contains("\\\"permissionDecision\\\":\\\"deny\\\"")
@@ -109,8 +112,8 @@ local assertCodexHookInvocationContract = (artifacts: Mapping) ->
       && text.contains("exec bash")
       && text.contains("$root/.codex/hooks/run-sce-or-show-install-guidance.sh")
       && !text.contains("eval")
-    ) "Codex hook invocation: four sce-hooks-codex plus six mutation-scope registrations use safe repository-root resolution, with a tracked-tool matcher and fail-closed PreToolUse bootstrap"
-    else throw("Codex hook invocation must resolve the Git root safely, gate mutation-scope tool hooks on the ^(Bash|apply_patch)$ matcher, fail closed on the tracked PreToolUse bootstrap, and preserve the four sce-hooks-codex plus six mutation-scope registrations")
+    ) "Codex hook invocation: seven sce-hooks-codex (two bounded model-request hooks) plus six mutation-scope registrations use safe repository-root resolution, with a tracked-tool matcher and fail-closed PreToolUse bootstrap"
+    else throw("Codex hook invocation must resolve the Git root safely, gate mutation-scope tool hooks on the ^(Bash|apply_patch)$ matcher, fail closed on the tracked PreToolUse bootstrap, bound the model-request hook timeouts, and preserve the seven sce-hooks-codex plus six mutation-scope registrations")
 
 local assertCodexHelperFailClosedMode = (artifacts: Mapping) ->
   let (text = artifacts["config/.codex/hooks/run-sce-or-show-install-guidance.sh"])

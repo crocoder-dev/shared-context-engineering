@@ -4,15 +4,24 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
-use super::read_hook_stdin;
+use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
+use crate::services::agent_trace_db::TurnOutcome;
+
+use super::{current_unix_time_ms, open_agent_trace_db_for_hook_runtime, read_hook_stdin};
 
 mod apply_patch;
 pub(crate) mod bash_policy;
+mod execution;
 mod stop;
+#[cfg(test)]
+mod tests;
 mod user_prompt_submit;
 
 const CODEX_HOOK_EVENT_USER_PROMPT_SUBMIT: &str = "UserPromptSubmit";
 const CODEX_HOOK_EVENT_STOP: &str = "Stop";
+const CODEX_HOOK_EVENT_INTERRUPT: &str = "Interrupt";
+const CODEX_HOOK_EVENT_PRE_MODEL_REQUEST: &str = "PreModelRequest";
+const CODEX_HOOK_EVENT_POST_MODEL_REQUEST: &str = "PostModelRequest";
 const CODEX_HOOK_EVENT_PRE_TOOL_USE: &str = "PreToolUse";
 const CODEX_HOOK_EVENT_POST_TOOL_USE: &str = "PostToolUse";
 const CODEX_HOOK_TOOL_BASH: &str = "Bash";
@@ -62,12 +71,33 @@ pub(crate) struct CodexHookEvent {
     pub(crate) prompt: Option<String>,
     #[serde(default, deserialize_with = "deserialize_nullable_field")]
     pub(crate) last_assistant_message: NullableField<String>,
+    #[serde(default)]
+    pub(crate) thread_id: Option<String>,
+    #[serde(default)]
+    pub(crate) agent_id: Option<String>,
+    #[serde(default)]
+    pub(crate) request_id: Option<String>,
+    #[serde(default)]
+    pub(crate) attempt_number: Option<u32>,
+    #[serde(default)]
+    pub(crate) kind: Option<String>,
+    #[serde(default)]
+    pub(crate) status: Option<String>,
+    #[serde(default)]
+    pub(crate) error: Option<String>,
+    #[serde(default)]
+    pub(crate) response_id: Option<String>,
+    #[serde(default)]
+    pub(crate) token_usage: Option<Value>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CodexDispatchArm {
     UserPromptSubmit,
     Stop,
+    Interrupt,
+    PreModelRequest,
+    PostModelRequest,
     PreToolUseBash,
     PostToolUseApplyPatch,
     NoOp,
@@ -77,6 +107,9 @@ pub(crate) fn classify_codex_event(event: &CodexHookEvent) -> CodexDispatchArm {
     match (event.hook_event_name.as_str(), event.tool_name.as_deref()) {
         (CODEX_HOOK_EVENT_USER_PROMPT_SUBMIT, _) => CodexDispatchArm::UserPromptSubmit,
         (CODEX_HOOK_EVENT_STOP, _) => CodexDispatchArm::Stop,
+        (CODEX_HOOK_EVENT_INTERRUPT, _) => CodexDispatchArm::Interrupt,
+        (CODEX_HOOK_EVENT_PRE_MODEL_REQUEST, _) => CodexDispatchArm::PreModelRequest,
+        (CODEX_HOOK_EVENT_POST_MODEL_REQUEST, _) => CodexDispatchArm::PostModelRequest,
         (CODEX_HOOK_EVENT_PRE_TOOL_USE, Some(CODEX_HOOK_TOOL_BASH)) => {
             CodexDispatchArm::PreToolUseBash
         }
@@ -107,26 +140,73 @@ async fn run_codex_subcommand_from_payload<L: crate::services::observability::tr
     stdin_payload: &str,
     logger: Option<&L>,
 ) -> Result<String> {
-    run_codex_subcommand_from_payload_with_state_root(repository_root, stdin_payload, logger, None)
-        .await
+    run_codex_subcommand_from_payload_with(
+        repository_root,
+        stdin_payload,
+        logger,
+        None,
+        current_unix_time_ms,
+        open_agent_trace_db_for_hook_runtime,
+    )
+    .await
 }
 
-async fn run_codex_subcommand_from_payload_with_state_root<
+async fn run_codex_subcommand_from_payload_with<
     L: crate::services::observability::traits::Logger,
+    F,
+    O,
 >(
     repository_root: &Path,
     stdin_payload: &str,
     logger: Option<&L>,
     state_root: Option<&Path>,
-) -> Result<String> {
+    now: F,
+    open_db: O,
+) -> Result<String>
+where
+    F: FnOnce() -> Result<i64>,
+    O: std::ops::AsyncFnOnce(&Path, &'static str) -> Result<RepositoryAgentTraceDb>,
+{
     let event: CodexHookEvent = serde_json::from_str(stdin_payload)
         .context("Invalid Codex hook payload from STDIN: expected valid JSON.")?;
 
     Ok(match classify_codex_event(&event) {
         CodexDispatchArm::UserPromptSubmit => {
-            user_prompt_submit::handle(repository_root, &event).await?
+            user_prompt_submit::handle(repository_root, &event, logger, now, open_db).await?
         }
-        CodexDispatchArm::Stop => stop::handle(repository_root, &event).await?,
+        CodexDispatchArm::Stop => {
+            stop::handle(repository_root, &event, logger, now, open_db).await?
+        }
+        CodexDispatchArm::Interrupt => {
+            let observation = execution::turn_ended(&event, TurnOutcome::Interrupted, now()?)?;
+            let db = open_db(
+                repository_root,
+                "Failed to open Agent Trace DB for Codex Interrupt persistence.",
+            )
+            .await?;
+            execution::record(&db, vec![observation], logger).await;
+            String::new()
+        }
+        CodexDispatchArm::PreModelRequest => {
+            let observations = execution::request_started(&event, now()?)?;
+            let db = open_db(
+                repository_root,
+                "Failed to open Agent Trace DB for Codex PreModelRequest persistence.",
+            )
+            .await?;
+            execution::record(&db, observations, logger).await;
+            String::new()
+        }
+        CodexDispatchArm::PostModelRequest => {
+            let observations = execution::request_ended(&event, now()?)?;
+            let db = open_db(
+                repository_root,
+                "Failed to open Agent Trace DB for Codex PostModelRequest persistence.",
+            )
+            .await?;
+            execution::record(&db, observations, logger).await;
+            String::new()
+        }
         CodexDispatchArm::PreToolUseBash => bash_policy::handle(repository_root, &event)?,
         CodexDispatchArm::PostToolUseApplyPatch => match state_root {
             Some(state_root) => {

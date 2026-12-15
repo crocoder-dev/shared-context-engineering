@@ -6,35 +6,35 @@ use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
 use crate::services::agent_trace_db::{
     InsertMessageInsert, InsertPartInsert, MessageRole, PartType,
 };
+use crate::services::observability::traits::Logger;
 
-use super::super::{
-    current_unix_time_ms, open_agent_trace_db_for_hook_runtime,
-    prefixed_conversation_trace_session_id, CODEX_TOOL_NAME,
-};
-use super::CodexHookEvent;
+use super::super::{prefixed_conversation_trace_session_id, CODEX_TOOL_NAME};
+use super::{execution, CodexHookEvent};
 
-pub(super) async fn handle(repository_root: &Path, event: &CodexHookEvent) -> Result<String> {
-    handle_with_clock(repository_root, event, current_unix_time_ms).await
-}
-
-async fn handle_with_clock<F>(
+pub(super) async fn handle<L, F, O>(
     repository_root: &Path,
     event: &CodexHookEvent,
+    logger: Option<&L>,
     now: F,
+    open_db: O,
 ) -> Result<String>
 where
+    L: Logger,
     F: FnOnce() -> Result<i64>,
+    O: std::ops::AsyncFnOnce(&Path, &'static str) -> Result<RepositoryAgentTraceDb>,
 {
-    let validated = validate_user_prompt_submit_event(event)?;
-
     let generated_at_unix_ms = now()?;
+    let observation = execution::turn_started(event, generated_at_unix_ms)?;
 
-    let mut db = open_agent_trace_db_for_hook_runtime(
+    let mut db = open_db(
         repository_root,
         "Failed to open Agent Trace DB for Codex UserPromptSubmit persistence.",
     )
     .await?;
 
+    execution::record(&db, vec![observation], logger).await;
+
+    let validated = validate_user_prompt_submit_event(event)?;
     persist_with(&mut db, &validated, generated_at_unix_ms).await
 }
 

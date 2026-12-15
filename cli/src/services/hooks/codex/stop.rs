@@ -4,40 +4,40 @@ use anyhow::{Context, Result};
 
 use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
 use crate::services::agent_trace_db::{
-    InsertMessageInsert, InsertPartInsert, MessageRole, PartType,
+    InsertMessageInsert, InsertPartInsert, MessageRole, PartType, TurnOutcome,
 };
+use crate::services::observability::traits::Logger;
 
-use super::super::{
-    current_unix_time_ms, open_agent_trace_db_for_hook_runtime,
-    prefixed_conversation_trace_session_id, CODEX_TOOL_NAME,
-};
-use super::{CodexHookEvent, NullableField};
+use super::super::{prefixed_conversation_trace_session_id, CODEX_TOOL_NAME};
+use super::{execution, CodexHookEvent, NullableField};
 
-pub(super) async fn handle(repository_root: &Path, event: &CodexHookEvent) -> Result<String> {
-    handle_with_clock(repository_root, event, current_unix_time_ms).await
-}
-
-async fn handle_with_clock<F>(
+pub(super) async fn handle<L, F, O>(
     repository_root: &Path,
     event: &CodexHookEvent,
+    logger: Option<&L>,
     now: F,
+    open_db: O,
 ) -> Result<String>
 where
+    L: Logger,
     F: FnOnce() -> Result<i64>,
+    O: std::ops::AsyncFnOnce(&Path, &'static str) -> Result<RepositoryAgentTraceDb>,
 {
-    let validated = validate_stop_event(event)?;
-
-    let Some(last_assistant_message) = validated.last_assistant_message else {
-        return Ok(String::new());
-    };
-
     let generated_at_unix_ms = now()?;
+    let observation = execution::turn_ended(event, TurnOutcome::Completed, generated_at_unix_ms)?;
 
-    let mut db = open_agent_trace_db_for_hook_runtime(
+    let mut db = open_db(
         repository_root,
         "Failed to open Agent Trace DB for Codex Stop persistence.",
     )
     .await?;
+
+    execution::record(&db, vec![observation], logger).await;
+
+    let validated = validate_stop_event(event)?;
+    let Some(last_assistant_message) = validated.last_assistant_message else {
+        return Ok(String::new());
+    };
 
     persist_with(
         &mut db,

@@ -21,7 +21,7 @@ built from `1658d8d2`); cells for paths that run did not exercise (`question`,
 | Harness | Installed vs SCE evidence pin | Integration loads? | What reaches the Agent Trace DB | Evidence |
 |---|---|---|---|---|
 | Claude Code | 2.1.346 vs fixtures 2.1.337 | yes, `sce doctor` ready | messages/parts (prompt, final text, tool attempt/result/batch/failure, MCP, patch, expansion, subagent text), `diff_traces`, `mutation_trace_*`, 20 `agent_observations` types | [CL-E30](fixtures/claude/CL-E30/) |
-| Codex | 0.177.4 vs 0.153.4 | yes, after hook trust; doctor validates trust hashes | prompt and final text only, `apply_patch` `diff_traces`, `mutation_trace_*`; **0 observations** | [CX-E30](fixtures/codex/CX-E30/) |
+| Codex | 0.177.4 vs 0.153.4 | yes, after hook trust; doctor validates trust hashes | prompt and final text only, `apply_patch` `diff_traces`, `mutation_trace_*`; **0 observations** in CX-E30. Since the `codex-execution-observations` plan, `sce hooks codex` also writes five execution observation types (turn, request attempt, link) | [CX-E30](fixtures/codex/CX-E30/) |
 | OpenCode, before the port (`49ca7816`) | 2.5.1 (`@opencode/cli`) vs 1.15.4 (`opencode-ai`) | **no**: all three plugins rejected (`PluginModule.LoadError`), WARN log only; doctor still `ok` | **nothing** (0 rows in every table); Bash policy and fail-closed mutation scopes silently off | [OC-E30](fixtures/opencode/OC-E30/) |
 | OpenCode, after the port (`1658d8d2`) | 2.5.1; 1.x no longer supported | yes; a load failure is still only a WARN log line, and doctor checks manifest ordering only | user prompt, assistant text and reasoning per step, question and patch parts, `diff_traces` (model + `tool_version`), `mutation_trace_*` for `shell`/`edit`/`write`/`apply_patch`; final assistant text lost in `--standalone` runs; **0 observations** | [OC-E30P](fixtures/opencode/OC-E30P/) |
 | OpenCode (legacy, pre-port plugins) | 1.18.31 (`opencode-ai`, also installed) | yes | messages and text/reasoning parts, `diff_traces`; **patch parts never persist** (envelope lacks `tool_name`) | [OC-E30L](fixtures/opencode/OC-E30L/) |
@@ -42,7 +42,7 @@ Local = persisted in the repository Agent Trace DB. Export = sent by `sce sync`
 | Edit patches | `diff_traces` (Write/Edit; MultiEdit/NotebookEdit skipped) + `cc:patch:` parts | `diff_traces` (`apply_patch` only) | `diff_traces` + `patch` parts (`edit`, `write`, `apply_patch`) | `diff_traces` + `patch` parts |
 | Mutation scopes and provenance | every non-read-only tool incl. MCP; local only | `Bash`, `apply_patch`; MCP untracked; local only | `shell`, `edit`, `write`, `apply_patch`, fail-closed start; MCP and Code Mode inner tools untracked; local only | `bash`, `edit`, `write` incl. codemode-nested; MCP untracked; local only |
 | Commit attribution (`agent_traces`) | export | export | export | export |
-| Model / usage / lifecycle observations | 20 `claude_*` types, export | none | none | none |
+| Model / usage / lifecycle observations | 20 `claude_*` types, export | 5 execution types (`turn_started`, `turn_ended`, `request_started`, `request_ended`, `request_turn_linked`), export | none | none |
 | Bash policy | PreToolUse, fail-open | PreToolUse, fail-open (mutation-scope re-check fails closed) | `execute.before` throw on `shell`, fail-open (mutation-scope start fails closed) | `tool_call`, fail-open; **not enforced when untrusted** |
 
 **Downstream compatibility.** The vendored Control Plane contract
@@ -58,6 +58,10 @@ unbounded.
 Cells are `capture/persist/export`: `C` complete, `P` partial, `M` missing,
 `–` not applicable, `?` unknown. OpenCode cells describe the ported plugins
 (`1658d8d2`) on 2.5.1; before the port every OpenCode cell was `M/M/M`.
+The Codex turn, model, usage, compaction, and subagent-usage cells describe the
+execution observation capture in
+[codex-execution-observations.md](../../sce/codex-execution-observations.md).
+Dispatcher tests cover that capture, but no live Codex run has confirmed it yet.
 
 | Capability | Claude | Codex | OpenCode | Pi |
 |---|---|---|---|---|
@@ -78,29 +82,29 @@ Cells are `capture/persist/export`: `C` complete, `P` partial, `M` missing,
 | `session.timestamps` | P/P/P | P/P/P | P/P/P | P/P/P |
 | `turn.prompt_submit_event` | C/C/C | C/C/C | C/C/C | P/P/P |
 | `turn.prompt_text` | C/C/C | C/C/C | C/C/C | P/P/P |
-| `turn.turn_id` | P/P/P | C/P/P | P/P/P | M/M/M |
+| `turn.turn_id` | P/P/P | C/C/C | P/P/P | M/M/M |
 | `turn.end_event` | C/C/C | C/C/C | M/M/M | M/M/M |
-| `turn.interrupted_visible` | M/M/M | P/M/M | M/M/M | M/M/M |
+| `turn.interrupted_visible` | M/M/M | C/C/C | M/M/M | M/M/M |
 | `turn.failed_visible` | C/C/C | M/M/M | M/M/M | M/M/M |
 | `turn.tool_to_turn_link` | C/C/C | P/P/M | M/M/M | M/M/M |
 | `turn.workflow_to_turn_link` | C/C/C | P/P/P | ?/?/? | P/P/P |
 | `model.id_session` | P/P/P | P/P/P | P/P/P | P/P/P |
-| `model.id_per_invocation` | C/C/C | M/M/M | M/M/M | M/M/M |
+| `model.id_per_invocation` | C/C/C | C/C/C | M/M/M | M/M/M |
 | `model.provider` | M/M/M | M/M/M | P/P/P | P/P/P |
 | `model.switch_attribution` | P/P/P | P/P/P | P/P/P | P/P/P |
 | `model.subagent_model` | C/C/C | M/M/M | M/M/M | M/M/M |
 | `model.effort` | C/C/C | M/M/M | M/M/M | M/M/M |
 | `model.context_window` | M/M/M | M/M/M | M/M/M | M/M/M |
-| `model.invocation_timing` | P/P/P | M/M/M | M/M/M | M/M/M |
-| `model.errors_retries` | ?/?/? | M/M/M | M/M/M | M/M/M |
-| `usage.input_tokens` | C/C/C | M/M/M | M/M/M | M/M/M |
-| `usage.output_tokens` | C/C/C | M/M/M | M/M/M | M/M/M |
-| `usage.cache_read` | C/C/C | M/M/M | M/M/M | M/M/M |
-| `usage.cache_creation` | C/C/C | M/M/M | M/M/M | M/M/M |
-| `usage.reasoning_tokens` | M/M/M | M/M/M | M/M/M | M/M/M |
+| `model.invocation_timing` | P/P/P | P/P/P | M/M/M | M/M/M |
+| `model.errors_retries` | ?/?/? | C/C/C | M/M/M | M/M/M |
+| `usage.input_tokens` | C/C/C | C/C/C | M/M/M | M/M/M |
+| `usage.output_tokens` | C/C/C | C/C/C | M/M/M | M/M/M |
+| `usage.cache_read` | C/C/C | C/C/C | M/M/M | M/M/M |
+| `usage.cache_creation` | C/C/C | P/P/P | M/M/M | M/M/M |
+| `usage.reasoning_tokens` | M/M/M | C/C/C | M/M/M | M/M/M |
 | `usage.cost` | M/M/M | –/–/– | M/M/M | M/M/M |
-| `usage.semantics_incremental` | C/C/C | M/M/M | M/M/M | M/M/M |
-| `usage.dedup_key` | C/C/C | M/M/M | M/M/M | M/M/M |
+| `usage.semantics_incremental` | C/C/C | C/C/C | M/M/M | M/M/M |
+| `usage.dedup_key` | C/C/C | C/C/C | M/M/M | M/M/M |
 | `conv.user_message` | C/C/C | C/C/C | C/C/C | C/C/C |
 | `conv.assistant_message` | P/P/P | P/P/P | P/P/P | C/C/C |
 | `conv.message_ids` | P/P/P | P/P/P | P/P/P | P/P/P |
@@ -150,7 +154,7 @@ Cells are `capture/persist/export`: `C` complete, `P` partial, `M` missing,
 | `skill.reference_vs_execution` | C/–/– | M/M/M | M/M/M | M/M/M |
 | `skill.sce_workflow_measurable` | C/C/C | P/P/P | M/M/M | P/P/P |
 | `ctx.compaction_manual` | C/C/C | M/M/M | M/M/M | M/M/M |
-| `ctx.compaction_auto` | C/C/C | M/M/M | M/M/M | M/M/M |
+| `ctx.compaction_auto` | C/C/C | P/P/P | M/M/M | M/M/M |
 | `ctx.compaction_summary` | C/C/C | M/M/M | M/M/M | M/M/M |
 | `ctx.instructions_loaded` | M/M/M | M/M/M | M/M/M | M/M/M |
 | `ctx.config_change` | C/C/C | –/–/– | M/M/M | M/M/M |
@@ -161,7 +165,7 @@ Cells are `capture/persist/export`: `C` complete, `P` partial, `M` missing,
 | `sub.start` | C/C/C | M/M/M | M/M/M | M/M/M |
 | `sub.stop` | C/C/C | P/M/M | M/M/M | M/M/M |
 | `sub.model` | C/C/C | P/P/P | M/M/M | M/M/M |
-| `sub.usage` | C/C/C | M/M/M | M/M/M | M/M/M |
+| `sub.usage` | C/C/C | C/C/C | M/M/M | M/M/M |
 | `sub.tool_attribution` | C/C/C | C/P/M | P/P/M | M/M/M |
 | `sub.nested` | ?/?/? | ?/?/? | M/M/M | M/M/M |
 | `mcp.server_identity` | C/C/C | M/M/M | M/M/M | M/M/M |

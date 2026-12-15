@@ -10,7 +10,8 @@ and computes aggregates. See the
 
 The types live in `cli/src/services/agent_trace_db/mod.rs`. The remote
 projection lives in `cli/src/services/agent_trace_db/remote_observation.rs`.
-No hook produces execution observations yet.
+`sce hooks codex` is the only producer; see
+[Codex execution observation capture](codex-execution-observations.md).
 
 ## Keys
 
@@ -107,3 +108,4 @@ equals `codex.jsonl`.
 
 - [Agent Trace DB adapter](agent-trace-db.md)
 - [Agent Trace export readers](agent-trace-export-readers.md)
+- [Codex execution observation capture](codex-execution-observations.md)
