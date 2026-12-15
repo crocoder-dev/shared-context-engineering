@@ -95,7 +95,7 @@ All events below were delivered as command-hook stdin in 0.177.4. Common fields 
 | E26 | A human write is folded into SCE `ineligible_unscoped` at the next boundary | [CX-E26](fixtures/codex/CX-E26/) |
 | E27 | TUI delivers the same events, but SessionEnd fires only when the daemon exits | [CX-E27](fixtures/codex/CX-E27/) |
 | E28 | Escalation: PermissionRequest, then auto-reject in exec. MCP under `never` approval: PermissionRequest, then the call fails | [CX-E28](fixtures/codex/CX-E28/) |
-| E29 | Sum of per-request `token_usage` equals `turn.completed.usage` exactly | [CX-E29](fixtures/codex/CX-E29/) |
+| E29 | Sum of per-request `token_usage` equals `turn.completed.usage` exactly, in the first turn of a new thread only: exec usage is thread-cumulative ([CX-E34](fixtures/codex/CX-E34/)) | [CX-E29](fixtures/codex/CX-E29/) |
 | E30 | SCE setup loads and works on 0.177.4. Doctor validates trust. 0 `agent_observations` | [CX-E30](fixtures/codex/CX-E30/) |
 
 ## 5. Identifier & timestamp semantics
@@ -119,7 +119,9 @@ All events below were delivered as command-hook stdin in 0.177.4. Common fields 
 ## 6. Usage accounting semantics
 
 - `PostModelRequest.token_usage` reports **one model request**. Its fields are `input_tokens`, `cached_input_tokens`, `cache_write_input_tokens`, `output_tokens`, `reasoning_output_tokens` and `total_tokens`.
-  - In runA, six requests summed exactly to exec `turn.completed.usage` ([CX-E29](fixtures/codex/CX-E29/)).
+  - In runA, six requests summed exactly to exec `turn.completed.usage` ([CX-E29](fixtures/codex/CX-E29/)). That holds only because runA was the thread's first turn: **`turn.completed.usage` is thread-cumulative**. It includes earlier turns, resumed history and a fork's parent history, and it excludes compaction requests ([CX-E34](fixtures/codex/CX-E34/) X5a, X5b, X6).
+- Retries keep `request_id` and increment `attempt_number`. Failed attempts emit `PostModelRequest{status: failed, error}` with no usage and no `response_id` ([CX-E34](fixtures/codex/CX-E34/) X7b). A retry that then succeeds was not reproduced.
+- `token_count.total_token_usage` excludes compaction requests; `token_usage_record.thread_token_usage` includes them ([CX-E34](fixtures/codex/CX-E34/) X6).
 - `input_tokens` **includes** `cached_input_tokens`. The TUI exit banner reports input net of cache.
 - Compaction requests also emit PostModelRequest with `kind:"foreground_compaction"`. Subagent requests carry the child `thread_id` and `agent_id`.
 - Rollout fields:

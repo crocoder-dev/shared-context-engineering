@@ -105,7 +105,9 @@ Blocks/modifies per `docs/extensions.md` "Handler Composition"; delivery per fix
 - **Entry ids**: 8-hex `id`/`parentId` per session-file entry; `turn_end.messageEntryId` and
   `toolResultEntryIds` expose them; **`message_end` does not carry the entry id**, and
   `getLeafId()` at user `message_end` still points at the previous entry ([PI-E01](fixtures/pi/PI-E01/)).
-  Forked sessions copy entries under new ids.
+  Forked sessions copy entries with the **same** entry ids, `parentId`s, `responseId`s and timestamps
+  ([PI-E32](fixtures/pi/PI-E32/) P6/P7; the PI-E23 fixture shows the same, contrary to its first README).
+  `get_session_stats` on a fork counts the copied history again ([PI-E35](fixtures/pi/PI-E35/)).
 - **Assistant ids**: `responseId` (`resp_…`, provider id) on assistant messages; reused verbatim
   in forked copies. User, toolResult and system messages have no id.
 - **Tool call id**: `call_<32hex>|fc_<hex>` (provider composite), stable across all tool events;
