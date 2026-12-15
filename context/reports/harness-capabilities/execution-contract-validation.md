@@ -361,7 +361,7 @@ Each disproves a candidate rule of the proposed contract.
 | C11 | missing counter = 0 | OpenCode session totals report 0 for a 429 step whose tokens are `null` | OC-E35 |
 | C12 | a fork adds only new requests | Pi and Claude copy entries with the original ids; Claude and Pi aggregates count them again | PI-E32 P6, CL-E31 E |
 | C13 | events delivered to a plugin are persisted | OpenCode standalone exit loses the final text in SCE (13/20) | OC-E33 |
-| C15 | the native store always records the turn outcome | a SIGKILL of the OpenCode CLI or plugin host leaves no `idle` row and no `execution.interrupted` (25/25) | OC-E33 |
+| C15 | the native store always records the turn outcome | a SIGKILL of the OpenCode CLI or plugin host leaves no `idle` row and no `execution.interrupted` (75/75 kill runs) | OC-E33 |
 | C14 | the subagent request id carries the parent turn | Codex hooks carry only the child turn | CX-E34 X3 |
 
 ## 10. Recommended minimal contract
