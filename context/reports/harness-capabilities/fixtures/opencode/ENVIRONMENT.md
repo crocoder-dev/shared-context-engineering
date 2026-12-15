@@ -22,3 +22,18 @@
   set XDG_*/HOME/OC/S yourself). Legacy-API capture for 1.18.31 reused
   `cli/src/services/hooks/opencode_mutation_scope/fixtures/probe-plugins/capture.ts` plus a module-load marker.
 - About 40 model-backed sessions in total.
+
+## Post-port rerun (OC-E30P, 2026-12-15)
+
+- SCE: `sce` built from checkout commit `1658d8d2` with `nix build .#sce` into a scratch out-link (reports
+  `0.4.0-pre-alpha-v18`), put first on `PATH` so the plugins' `sce` calls use the same build. The installed
+  `/etc/profiles/per-user/<USER>/bin/sce` (built from `49ca7816`) embeds the pre-port plugins and was not used.
+- Harness and model as above: `opencode v2.5.1`, `opencode/deepseek-v4.1-flash-free` (free, no credential).
+  No auth file was copied.
+- Isolation as above: `HOME` and `XDG_*` under a fresh scratch dir, SCE state under `<scratch>/xdg/state`.
+  Two runs used `--standalone`; one used a private `opencode serve --hostname 127.0.0.1` started from the lab
+  with the same isolated environment, stopped after the run. The user's background service was not used.
+- Global state touched: none observed. One stray `sce doctor` ran with the isolated environment from the
+  SCE checkout instead of the lab; it is read-only, wrote only under the scratch state dir, and left the
+  checkout's `git status` unchanged. Its output was discarded.
+- Three model-backed sessions.

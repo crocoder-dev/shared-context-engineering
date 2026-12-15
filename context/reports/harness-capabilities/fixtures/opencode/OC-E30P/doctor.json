@@ -1,0 +1,86 @@
+{
+  "agent_trace_db": {
+    "canonical_identity": "example.invalid/sce-research/harness-lab",
+    "configured_remote": "origin",
+    "label": "Agent Trace repository DB",
+    "path": "<LAB>/xdg/state/sce/repos/74d883348e6733ef89d04e4fb52e5f64e0279ad025c165bac205e1f346876127/agent-trace.db",
+    "repository_id": "74d883348e6733ef89d04e4fb52e5f64e0279ad025c165bac205e1f346876127",
+    "repository_identity_source": "remote_url",
+    "scope": "repository",
+    "state": "present"
+  },
+  "command": "doctor",
+  "config_paths": [
+    {
+      "label": "Global config",
+      "path": "<LAB>/xdg/config/sce/config.json",
+      "state": "expected"
+    },
+    {
+      "label": "Local config",
+      "path": "<LAB>/labP/.sce/config.json",
+      "state": "present"
+    }
+  ],
+  "fix_results": [],
+  "hook_path_source": "default",
+  "hooks": [
+    {
+      "content_state": "current",
+      "executable": true,
+      "exists": true,
+      "name": "pre-commit",
+      "path": "<LAB>/labP/.git/hooks/pre-commit",
+      "state": "ok"
+    },
+    {
+      "content_state": "current",
+      "executable": true,
+      "exists": true,
+      "name": "commit-msg",
+      "path": "<LAB>/labP/.git/hooks/commit-msg",
+      "state": "ok"
+    },
+    {
+      "content_state": "current",
+      "executable": true,
+      "exists": true,
+      "name": "post-commit",
+      "path": "<LAB>/labP/.git/hooks/post-commit",
+      "state": "ok"
+    }
+  ],
+  "hooks_directory": "<LAB>/labP/.git/hooks",
+  "mode": "diagnose",
+  "mutation_scope_health": [
+    {
+      "detail": null,
+      "reason": "No persisted recovery condition blocks mutation-capable admission.",
+      "status": "healthy",
+      "target": "opencode"
+    }
+  ],
+  "post_commit_auto_sync": {
+    "config_source": "default_discovered_local",
+    "enabled": false,
+    "source": "config_file",
+    "state": "disabled"
+  },
+  "problems": [],
+  "readiness": "ready",
+  "ref_reconciliation": null,
+  "ref_reconciliation_fix": null,
+  "repository_root": "<LAB>/labP",
+  "sce_login": {
+    "auth_mode": "disabled",
+    "config_source": "default_discovered_local",
+    "source": "config_file",
+    "state": "not_required"
+  },
+  "state_root": {
+    "label": "State root",
+    "path": "<LAB>/xdg/state",
+    "state": "present"
+  },
+  "status": "ok"
+}

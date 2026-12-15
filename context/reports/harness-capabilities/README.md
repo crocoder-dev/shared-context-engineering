@@ -8,7 +8,7 @@ It is research only: no production behavior depends on it.
 |---|---|---|---|
 | Claude Code | 2.1.346 | 2.1.337 | loads and persists ([report](claude.md)) |
 | Codex | codex-cli 0.177.4 | 0.153.4 | loads after hook trust; no observations ([report](codex.md)) |
-| OpenCode | 2.5.1 (`@opencode/cli`) | 1.15.4 (`opencode-ai`) | **does not load**, silently ([report](opencode.md)) |
+| OpenCode | 2.5.1 (`@opencode/cli`) | 1.15.4 (`opencode-ai`) | **did not load**, silently; loads and persists since the 2.x port in `1658d8d2` ([OC-E30P](fixtures/opencode/OC-E30P/)), no observations ([report](opencode.md#8a-sce-coverage-after-the-2x-port-commit-1658d8d2)) |
 | Pi | 1.10.0 | 0.80.6 | loads only in trusted projects; no observations ([report](pi.md)) |
 
 Experiments ran on 2026-12-13 against SCE `0.4.0-pre-alpha-v18`
@@ -27,7 +27,8 @@ Experiments ran on 2026-12-13 against SCE `0.4.0-pre-alpha-v18`
 - [sce-coverage-matrix.md](sce-coverage-matrix.md): SCE capture, persistence,
   and export per harness.
 - [parity-gaps.md](parity-gaps.md): common-core contract, conditional and
-  unsupported capabilities, which Claude observation types generalize, and
+  unsupported capabilities, SCE parity on the common core, which Claude
+  observation types generalize, and
   prioritized follow-up work.
 - `fixtures/<harness>/<PREFIX>-Exx/`: sanitized real payloads (`events.jsonl`)
   with a `README.md` per experiment; `fixtures/<harness>/ENVIRONMENT.md`
@@ -61,16 +62,23 @@ averaged against unrelated features.
    versions. Claude and Codex drift is additive. OpenCode 2.x changed its
    plugin API, tool names, and event vocabulary, and SCE's three plugins are
    rejected at load with only a WARN log line ([OC-E30](fixtures/opencode/OC-E30/)).
+   Fixed by the 2.x port in `1658d8d2`, verified by the E30 rerun
+   [OC-E30P](fixtures/opencode/OC-E30P/). OpenCode 1.x is no longer
+   supported. One regression remains: `--standalone` runs lose the final
+   assistant text ([parity-gaps.md §5](parity-gaps.md#5-follow-up-implementation-work) #15).
 2. **Inactive integrations look healthy.** OpenCode load failures, untrusted Pi
    projects, and untrusted Codex hooks all disable SCE silently, including the
-   Bash policy. `sce doctor` reports ready for OpenCode and Pi.
+   Bash policy. `sce doctor` reports ready for OpenCode and Pi. The port did
+   not change this: doctor still cannot see whether an OpenCode plugin loaded.
 3. **A real common core exists:** session id, prompt and turn-end events,
    pre/post tool events with stable ids, shell blocking, edit boundaries,
    per-invocation model id and usage with dedup keys, manual compaction, and
    MCP identity ([parity-gaps.md §1](parity-gaps.md#1-common-core-all-four-harnesses-verified)).
 4. **Observations are Claude-only.** Codex, OpenCode, and Pi expose
    per-invocation usage and lifecycle events natively, but SCE writes no
-   `agent_observations` rows for them.
+   `agent_observations` rows for them. After the OpenCode port, all four
+   harnesses have parity on conversation and attribution data, but only
+   Claude has telemetry parity ([parity-gaps.md §1a](parity-gaps.md#1a-sce-parity-on-the-common-core-after-the-opencode-port)).
 5. **Terminal events are unreliable.** No harness reports SIGKILL. Pi reports
    nothing on SIGINT. Claude and Codex emit no terminal tool event for denied
    or invalid calls.

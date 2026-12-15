@@ -2,7 +2,9 @@
 
 The parity analysis drawn from the [native matrix](capability-matrix.md), the
 [SCE coverage matrix](sce-coverage-matrix.md), and the four harness reports.
-It is a proposal only: nothing here is implemented.
+It is a proposal only: the contract itself is not implemented. Since the
+report was written, the OpenCode integration was ported to the 2.x plugin API
+(commit `1658d8d2`); §1a and §5 reflect that.
 
 Mechanism labels: **direct** (a native event or field observed before or at
 the moment it happens), **reconstruction** (deterministic derivation from
@@ -45,6 +47,40 @@ Core caveats that the contract must state rather than hide:
   (`turnIndex` counts model requests). A neutral turn key has to be
   reconstructed (prompt event → turn end), not read.
 
+## 1a. SCE parity on the common core (after the OpenCode port)
+
+§1 says what every harness *exposes*. This table says what SCE *delivers* for
+each common-core item today, from the
+[coverage matrix](sce-coverage-matrix.md). "export" = reaches `sce sync`;
+"local" = Agent Trace DB only; "none" = not captured.
+
+| Common-core item | Claude | Codex | OpenCode 2.5.1 | Pi | Parity? |
+|---|---|---|---|---|---|
+| Session id, stable across resume | export | export | export | export | **yes** |
+| Prompt submitted + text | export | export | export | export | **yes** |
+| Assistant text | export (final only) | export (final only) | export (every step, + reasoning; final text lost in `--standalone` runs) | export (every step, + reasoning) | yes, except OpenCode `--standalone` (#15 in §5); granularity differs |
+| Edit patches + commit attribution (`agent_traces`) | export | export (`apply_patch` only) | export | export | **yes** |
+| Native edit/create mutation scopes | local | local | local | local | **yes** (local-only by design) |
+| Shell mutation scopes | local | local | local | local | **yes** (local-only by design) |
+| Block a shell command with a reason | yes, fail-open | yes, fail-open | yes, fail-open | yes, fail-open; off when untrusted | yes, except untrusted Pi |
+| Turn end | export (`claude_stop`) | none | none | none | **no**: Claude only |
+| Tool call before / after, with id and input | export (attempt/result parts) | local (scopes) | local (scopes, tracked tools only) | local (scopes) | **no**: export is Claude only |
+| Model id per invocation | export (observations) | none per invocation | local per step (diff traces, scopes); export via `agent_traces` | session-level | **no** |
+| Per-invocation usage with dedup key | export | none | none | none | **no**: Claude only |
+| Manual compaction start / end | export | none | none | none | **no**: Claude only |
+| MCP server, tool, args, result | export | none | none | partial | **no** |
+| Skill discovery | none | none | none | none | no one (common gap) |
+
+**Verdict.** With the port, OpenCode reaches the same level as Pi and Codex:
+all four harnesses now have parity on *conversation and attribution* (session,
+prompt, assistant text, patches, mutation scopes, commit attribution, shell
+blocking). Parity on *telemetry* (turn end, per-invocation model and usage,
+compaction, tool lifecycle, MCP) still exists only for Claude, even though
+§1 shows every harness exposes it natively. Closing that is #4, #5 and #9 in §5.
+The OpenCode post-port evidence is the E30 rerun
+[OC-E30P](fixtures/opencode/OC-E30P/) plus code review of the paths it did not
+exercise; the rest of the E01–E29 catalog was not rerun.
+
 ## 2. Conditional or extended capabilities
 
 Represent these where they exist, and never fabricate them elsewhere.
@@ -78,7 +114,7 @@ Represent these where they exist, and never fabricate them elsewhere.
 | Automatic compaction | unverified for Claude, Codex, OpenCode | not forced within token bounds; Pi verified only by lowering `reserveTokens` |
 | Model errors, retries, rate limits | mostly documented-only | no API error occurred; Codex `attempt_number` exists but retries were not observed |
 | MCP cancellation, nested subagents | unknown or unavailable | not observed in any harness |
-| Self-health of the integration | partial | OpenCode load errors, untrusted Codex hooks, and untrusted Pi extensions are all **silent**, and `sce doctor` reports ready for OpenCode and Pi ([OC-E30](fixtures/opencode/OC-E30/), [PI-E30](fixtures/pi/PI-E30/), [CX-E25-untrusted](fixtures/codex/CX-E25-untrusted/)) |
+| Self-health of the integration | partial | OpenCode load errors (still possible after the port, for example on a 1.x install), untrusted Codex hooks, and untrusted Pi extensions are all **silent**, and `sce doctor` reports ready for OpenCode and Pi ([OC-E30](fixtures/opencode/OC-E30/), [PI-E30](fixtures/pi/PI-E30/), [CX-E25-untrusted](fixtures/codex/CX-E25-untrusted/)) |
 
 ## 4. Claude observation types: which generalize
 
@@ -102,20 +138,21 @@ contract, the remote export contract, or the Control Plane.
 
 | # | Gap | Harnesses | Evidence | Source of information | SCE components | Persist | Export | CP | Risks / open assumptions | Priority |
 |---|---|---|---|---|---|---|---|---|---|---|
-| 1 | Integration does not load on 2.x; Bash policy and fail-closed mutation scopes are silently off | OpenCode | [OC-E30](fixtures/opencode/OC-E30/) | v2 plugin API `export default {id, setup}`: `tool.hook`, `shell.hook`, `event.subscribe` | `config/lib/*-plugin`, `config/pkl/renderers`, `opencode_mutation_scope` | no | no | no | no installed docs or types for the v2 API; hook names come from bundled plugins; decide whether 1.x stays supported | P0 |
-| 2 | Inactive integration is invisible: doctor reports ready when the plugin did not load or the project is untrusted | OpenCode, Pi, Codex | [OC-E30](fixtures/opencode/OC-E30/), [PI-E30](fixtures/pi/PI-E30/), [CX-E25-untrusted](fixtures/codex/CX-E25-untrusted/) | installed version, Pi `trust.json`, Codex `trusted_hash`, a heartbeat written by the integration | `sce doctor` | no | no | no | a heartbeat proves a past load only; trust files are harness-internal formats | P0 |
-| 3 | Patch envelope lacks `tool_name`; patch parts never persist | OpenCode 1.x | [OC-E30L](fixtures/opencode/OC-E30L/) | plugin envelope | `opencode-sce-agent-trace-plugin.ts:259` | no | no | no | moot if 1.x support is dropped (#1) | P1 |
+| 1 | **Done in `1658d8d2`.** Integration did not load on 2.x; Bash policy and fail-closed mutation scopes were silently off | OpenCode | [OC-E30](fixtures/opencode/OC-E30/), [opencode.md §8a](opencode.md#8a-sce-coverage-after-the-2x-port-commit-1658d8d2) | v2 plugin API `export default {id, setup}`: `tool.hook`, `shell.hook`, `event.subscribe` | `config/lib/*-plugin`, `config/pkl/renderers`, `opencode_mutation_scope` | no | no | no | resolved: 1.x dropped. Remaining: no installed docs or types for the v2 API, and `config/lib/package.json` still pins `@opencode-ai/plugin` 1.15.4; rerun done ([OC-E30P](fixtures/opencode/OC-E30P/)) | done |
+| 2 | Inactive integration is invisible: doctor reports ready when the plugin did not load or the project is untrusted. After the port, OpenCode doctor checks only that `./sce-plugins/sce-mutation-scope` is last in `plugins` | OpenCode, Pi, Codex | [OC-E30](fixtures/opencode/OC-E30/), [PI-E30](fixtures/pi/PI-E30/), [CX-E25-untrusted](fixtures/codex/CX-E25-untrusted/) | installed version, Pi `trust.json`, Codex `trusted_hash`, a heartbeat written by the integration | `sce doctor` | no | no | no | a heartbeat proves a past load only; trust files are harness-internal formats | P0 |
+| 3 | **Moot after `1658d8d2`** (1.x unsupported; the 2.x envelope always carries `tool_name`). Patch envelope lacks `tool_name`; patch parts never persist | OpenCode 1.x | [OC-E30L](fixtures/opencode/OC-E30L/) | plugin envelope | `opencode-sce-agent-trace-plugin.ts:259` | no | no | no | none | done |
 | 4 | No model/usage observations outside Claude | Codex, OpenCode, Pi | [CX-E29](fixtures/codex/CX-E29/), [OC-E29](fixtures/opencode/OC-E29/), [PI-E29](fixtures/pi/PI-E29/) | §4 equivalents | `AgentObservationPayload`, `remote_observation.rs`, hooks/plugins | yes | yes | yes | counter semantics differ (§1); double counting if session totals are mixed with per-step records | P1 |
 | 5 | Turn and session lifecycle observations outside Claude | Codex, OpenCode, Pi | §1 core table | prompt / turn-end / compaction events | same as #4 | yes | yes | yes | turn key must be reconstructed for OpenCode and Pi | P1 |
 | 6 | Non-Claude message ids have no remote contract template | Codex, OpenCode, Pi | `agent_trace_export/fixtures/control_plane/README.md` | existing ids | export contract fixtures | no | yes | yes | unverified whether the warehouse drops them today | P1 |
 | 7 | Cancelled and rejected attempts are not closed | Claude (`Interrupt` not registered), Codex | [CL-E27](fixtures/claude/CL-E27/), [CX-E21](fixtures/codex/CX-E21/) | Claude `Interrupt{reason}`, Codex `Interrupt` | `claude_mutation_scope`, Claude settings renderer | no | no | no | Codex Esc lets the command keep writing after the scope is abandoned | P1 |
 | 8 | Attribution of concurrent human edits | Pi, all | [PI-E26](fixtures/pi/PI-E26/), [CX-E26](fixtures/codex/CX-E26/) | none direct | mutation protocol | maybe | no | no | needs protocol research and Quint review; no native signal exists | P2 |
-| 9 | Tool lifecycle parts (attempt, result, failure, exit code) outside Claude | Codex, Pi | harness reports §8 | PreToolUse/PostToolUse; `tool_execution_end`, `structuredContent.exit_code` | conversation trace, part types | yes | yes | yes | Codex has no terminal event on failure | P2 |
+| 9 | Tool lifecycle parts (attempt, result, failure, exit code) outside Claude | Codex, OpenCode, Pi | harness reports §8 | PreToolUse/PostToolUse; OpenCode `execute.before/after`, `session.tool.failed.error.type`, `shell.exited`; Pi `tool_execution_end`, `structuredContent.exit_code` | conversation trace, part types | yes | yes | yes | Codex has no terminal event on failure | P2 |
 | 10 | Claude task-notification turns are stored as human prompts | Claude | [CL-E18](fixtures/claude/CL-E18/) | prompt text starts with `<task-notification>` | `claude_transforms.rs` | maybe | maybe | maybe | relies on a textual marker: classify with explicit uncertainty | P2 |
 | 11 | Claude hook fields not kept: `model`/`context_window` on Stop and tool events, `thinking_tokens`, `api-request` start time | Claude | [CL-E29](fixtures/claude/CL-E29/), [CL-E01](fixtures/claude/CL-E01/) | hook payloads, transcript | `claude_observation.rs`, `claude_transcript.rs` | yes | yes | yes | additive fields only | P2 |
-| 12 | Skill and workflow usage not measurable from native evidence outside Claude | Codex, Pi | [CX-E15](fixtures/codex/CX-E15/), [PI-E17](fixtures/pi/PI-E17/) | Codex rollout `<skill>` item (transcript); Pi `input` + `before_agent_start` (direct) | conversation trace | yes | yes | yes | Codex has no direct signal | P2 |
+| 12 | Skill and workflow usage not measurable from native evidence outside Claude | Codex, OpenCode, Pi | [CX-E15](fixtures/codex/CX-E15/), [OC-E15](fixtures/opencode/OC-E15/), [PI-E17](fixtures/pi/PI-E17/) | Codex rollout `<skill>` item (transcript); OpenCode `skill` tool `input.id` (direct); Pi `input` + `before_agent_start` (direct) | conversation trace | yes | yes | yes | Codex has no direct signal | P2 |
 | 13 | `diff_traces.tool_version` empty on Pi 1.10.0 | Pi | [PI-E30](fixtures/pi/PI-E30/) | package `VERSION` export | `sce-pi-extension.ts:221` | no | no | no | cause of the failed `import.meta.resolve` unverified | P3 |
-| 14 | No version-drift canary; all four pins lag the installed versions | all | §1 of each report | this report's tooling | `scripts/`, CI | no | no | no | needs credentials and model spend | P2 |
+| 14 | No version-drift canary; Claude, Codex and Pi pins lag the installed versions, and the OpenCode type pin is still 1.15.4 | all | §1 of each report | this report's tooling | `scripts/`, CI | no | no | no | needs credentials and model spend | P2 |
+| 15 | Final assistant text is lost when a `--standalone` OpenCode process exits right after the turn: `session.text.ended` arrives about 27 ms before `location.shutdown`, and the `sce hooks conversation-trace` child started from the plugin's event loop does not finish | OpenCode | [OC-E30P](fixtures/opencode/OC-E30P/) (reproduced twice; not reproduced through a long-lived `opencode serve`) | bus `session.text.ended`; a hook that OpenCode awaits before exit (for example `session.hook` on turn end, or flushing on `location.shutdown`) | `opencode-sce-agent-trace-plugin.ts` event loop | no | no | no | which 2.x hook, if any, is awaited during shutdown is unverified; affects headless and CI runs, not the background service | P1 |
 
 ## 6. Observation from running the research
 
