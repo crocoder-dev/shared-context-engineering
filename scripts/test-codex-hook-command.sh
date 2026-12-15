@@ -22,7 +22,7 @@ helper="${generated_root}/config/.codex/hooks/run-sce-or-show-install-guidance.s
 [ -f "${hooks_json}" ] || fail "generated hooks.json is missing"
 [ -f "${helper}" ] || fail "generated hook helper is missing"
 
-expected_events='["Interrupt","PostToolUse","PreToolUse","SessionEnd","Stop","SubagentStop","UserPromptSubmit"]'
+expected_events='["Interrupt","PostModelRequest","PostToolUse","PreModelRequest","PreToolUse","SessionEnd","Stop","SubagentStop","UserPromptSubmit"]'
 actual_events="$(jq -c '.hooks | keys | sort' "${hooks_json}")"
 [ "${actual_events}" = "${expected_events}" ] || fail "unexpected Codex hook event registrations: ${actual_events}"
 
@@ -33,14 +33,16 @@ jq -e --arg m "${tracked_matcher}" '
   and ((.hooks.Stop | length == 2) and (.hooks.Stop[0].hooks | length == 1) and (.hooks.Stop[1].hooks | length == 1) and (.hooks.Stop[1] | has("matcher") | not))
   and ((.hooks.PreToolUse | length == 2) and (.hooks.PreToolUse[0].matcher == "Bash") and (.hooks.PreToolUse[0].hooks | length == 1) and (.hooks.PreToolUse[1].matcher == $m) and (.hooks.PreToolUse[1].hooks | length == 1))
   and ((.hooks.PostToolUse | length == 2) and (.hooks.PostToolUse[0].matcher == "apply_patch") and (.hooks.PostToolUse[0].hooks | length == 1) and (.hooks.PostToolUse[1].matcher == $m) and (.hooks.PostToolUse[1].hooks | length == 1))
-  and ((.hooks.Interrupt | length == 1) and (.hooks.Interrupt[0] | has("matcher") | not))
+  and ((.hooks.Interrupt | length == 2) and (.hooks.Interrupt[0].hooks | length == 1) and (.hooks.Interrupt[1].hooks | length == 1) and (.hooks.Interrupt[0] | has("matcher") | not) and (.hooks.Interrupt[1] | has("matcher") | not))
+  and ((.hooks.PreModelRequest | length == 1) and (.hooks.PreModelRequest[0].hooks | length == 1) and (.hooks.PreModelRequest[0] | has("matcher") | not) and (.hooks.PreModelRequest[0].hooks[0].timeout == 5))
+  and ((.hooks.PostModelRequest | length == 1) and (.hooks.PostModelRequest[0].hooks | length == 1) and (.hooks.PostModelRequest[0] | has("matcher") | not) and (.hooks.PostModelRequest[0].hooks[0].timeout == 5))
   and ((.hooks.SubagentStop | length == 1) and (.hooks.SubagentStop[0] | has("matcher") | not))
   and ((.hooks.SessionEnd | length == 1) and (.hooks.SessionEnd[0] | has("matcher") | not))
   and (has("$schema") | not)
-' "${hooks_json}" >/dev/null || fail "Codex hook registrations do not match the expected four-plus-mutation-scope contract"
+' "${hooks_json}" >/dev/null || fail "Codex hook registrations do not match the expected seven-plus-mutation-scope contract"
 
 hook_command="$(jq -r '.hooks.UserPromptSubmit[0].hooks[0].command' "${hooks_json}")"
-for path in '.hooks.UserPromptSubmit[0]' '.hooks.Stop[0]' '.hooks.PreToolUse[0]' '.hooks.PostToolUse[0]'; do
+for path in '.hooks.UserPromptSubmit[0]' '.hooks.Stop[0]' '.hooks.PreToolUse[0]' '.hooks.PostToolUse[0]' '.hooks.Interrupt[0]' '.hooks.PreModelRequest[0]' '.hooks.PostModelRequest[0]'; do
   event_command="$(jq -r "${path}.hooks[0].command" "${hooks_json}")"
   [ "${event_command}" = "${hook_command}" ] || fail "${path} does not use the shared Codex hook command"
 done
@@ -53,7 +55,7 @@ case "${hook_command}" in
 esac
 
 mutation_scope_command="$(jq -r '.hooks.PostToolUse[1].hooks[0].command' "${hooks_json}")"
-for path in '.hooks.PostToolUse[1]' '.hooks.Stop[1]' '.hooks.Interrupt[0]' '.hooks.SubagentStop[0]' '.hooks.SessionEnd[0]'; do
+for path in '.hooks.PostToolUse[1]' '.hooks.Stop[1]' '.hooks.Interrupt[1]' '.hooks.SubagentStop[0]' '.hooks.SessionEnd[0]'; do
   group_command="$(jq -r "${path}.hooks[0].command" "${hooks_json}")"
   [ "${group_command}" = "${mutation_scope_command}" ] || fail "${path} does not route to the shared mutation-scope command"
 done

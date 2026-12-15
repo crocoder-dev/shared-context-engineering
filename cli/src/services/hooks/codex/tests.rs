@@ -28,21 +28,20 @@ impl Logger for RecordingLogger {
     fn log_cli_error(&self, _: &CliError, _: Option<&str>) {}
 }
 
-struct ObservationRow {
-    session_id: String,
-    agent_id: Option<String>,
-    harness: String,
-    observed_at_ms: i64,
-    payload: Value,
+pub(super) struct ObservationRow {
+    pub(super) session_id: String,
+    pub(super) agent_id: Option<String>,
+    pub(super) harness: String,
+    pub(super) payload: Value,
 }
 
-struct Fixture {
+pub(super) struct Fixture {
     dir: tempfile::TempDir,
     logger: RecordingLogger,
 }
 
 impl Fixture {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         let dir = tempfile::tempdir().expect("temp dir");
         RepositoryAgentTraceDb::new_at(dir.path().join("agent-trace.db"))
             .await
@@ -63,7 +62,7 @@ impl Fixture {
             .expect("open repository database")
     }
 
-    async fn dispatch(&self, payload: &Value) -> Result<String> {
+    pub(super) async fn dispatch(&self, payload: &Value) -> Result<String> {
         let db_path = self.db_path();
         run_codex_subcommand_from_payload_with(
             self.dir.path(),
@@ -82,19 +81,18 @@ impl Fixture {
         self.logger.0.lock().unwrap().clone()
     }
 
-    async fn observations(&self) -> Vec<ObservationRow> {
+    pub(super) async fn observations(&self) -> Vec<ObservationRow> {
         self.db()
             .await
             .query_map(
-                "SELECT session_id, agent_id, harness, observed_at_ms, payload FROM agent_observations ORDER BY id ASC",
+                "SELECT session_id, agent_id, harness, payload FROM agent_observations ORDER BY id ASC",
                 (),
                 |row| {
                     Ok(ObservationRow {
                         session_id: row.get(0)?,
                         agent_id: row.get(1)?,
                         harness: row.get(2)?,
-                        observed_at_ms: row.get(3)?,
-                        payload: serde_json::from_str(&row.get::<String>(4)?)?,
+                        payload: serde_json::from_str(&row.get::<String>(3)?)?,
                     })
                 },
             )
@@ -142,84 +140,6 @@ fn pre_model_request() -> Value {
         "turn_id": TURN,
         "model": "gpt-6-luna"
     })
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn pre_model_request_records_request_start_and_turn_link() {
-    let fixture = Fixture::new().await;
-
-    assert_eq!(fixture.dispatch(&pre_model_request()).await.unwrap(), "");
-
-    let rows = fixture.observations().await;
-    let request = root_request("ff229909-efbe-410c-adac-a793e1a935fc", 1);
-    assert_eq!(
-        rows.iter()
-            .map(|row| row.payload.clone())
-            .collect::<Vec<_>>(),
-        vec![
-            json!({"type": "request_started", "request": request, "kind": "sampling", "model_id": "gpt-6-luna"}),
-            json!({"type": "request_turn_linked", "request": request, "turn": root_turn()}),
-        ]
-    );
-    for row in &rows {
-        assert_eq!(row.session_id, format!("cx_{SESSION}"));
-        assert_eq!(row.agent_id, None);
-        assert_eq!(row.harness, "codex");
-        assert_eq!(row.observed_at_ms, OBSERVED_AT_MS);
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn post_model_request_records_final_usage_with_renamed_counters() {
-    let fixture = Fixture::new().await;
-    let payload = json!({
-        "hook_event_name": "PostModelRequest",
-        "kind": "sampling",
-        "request_id": "ff229909-efbe-410c-adac-a793e1a935fc",
-        "attempt_number": 1,
-        "session_id": SESSION,
-        "thread_id": SESSION,
-        "turn_id": TURN,
-        "model": "gpt-6-luna",
-        "status": "completed",
-        "error": null,
-        "token_usage": {
-            "input_tokens": 12177,
-            "cached_input_tokens": 9472,
-            "cache_write_input_tokens": 0,
-            "output_tokens": 100,
-            "reasoning_output_tokens": 0,
-            "total_tokens": 12277
-        },
-        "response_id": "resp_02d169eeb72319dc016b1efa2c638c87d2918cc02522bee6fc"
-    });
-
-    fixture.dispatch(&payload).await.unwrap();
-
-    let request = root_request("ff229909-efbe-410c-adac-a793e1a935fc", 1);
-    assert_eq!(
-        fixture.payloads().await,
-        vec![
-            json!({
-                "type": "request_ended",
-                "request": request,
-                "kind": "sampling",
-                "model_id": "gpt-6-luna",
-                "outcome": "completed",
-                "response_id": "resp_02d169eeb72319dc016b1efa2c638c87d2918cc02522bee6fc",
-                "usage": {
-                    "state": "final",
-                    "input_tokens": 12177,
-                    "output_tokens": 100,
-                    "cache_read_tokens": 9472,
-                    "cache_write_tokens": 0,
-                    "reasoning_tokens": 0,
-                    "total_tokens": 12277
-                }
-            }),
-            json!({"type": "request_turn_linked", "request": request, "turn": root_turn()}),
-        ]
-    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

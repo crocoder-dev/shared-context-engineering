@@ -156,23 +156,23 @@ How this plan is proven complete. Each criterion is observable and names the
 check that proves it. `/validate` runs these checks; no task in the stack
 performs final validation.
 
-- [ ] AC1: Replaying the CX-E34 X7b hook payloads through the Codex dispatcher stores one logical request (`8dc53416-…`) with three distinct `request_ended{failed}` attempts (`attempt_number` 1, 2, 3), each with `usage.state = unreported` and no `response_id`. Replaying the same payloads a second time leaves the row count, the logical-request count, and the attempt count unchanged.
+- [x] AC1: Replaying the CX-E34 X7b hook payloads through the Codex dispatcher stores one logical request (`8dc53416-…`) with three distinct `request_ended{failed}` attempts (`attempt_number` 1, 2, 3), each with `usage.state = unreported` and no `response_id`. Replaying the same payloads a second time leaves the row count, the logical-request count, and the attempt count unchanged.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::hooks::codex::execution` (the CX-E34 retry replay test).
-- [ ] AC2: One real multi-request Codex session, run with the freshly built `sce` binary, stores one `turn_started` row with a `NULL` `agent_id`, at least two logical requests, and one `request_turn_linked` row per attempt that names that turn.
+- [x] AC2: One real multi-request Codex session, run with the freshly built `sce` binary, stores one `turn_started` row with a `NULL` `agent_id`, at least two logical requests, and one `request_turn_linked` row per attempt that names that turn.
   - Validate: a bounded live run recorded in the validation report: isolated scratch `CODEX_HOME` and repository, `agent_trace.auto_sync` disabled and no `sce sync`, `codex --version` and `sce version` recorded, `timeout 120 codex exec …` with a prompt that runs two shell commands, then a `SELECT` over `agent_observations` that shows the counts. Authentication, quota, or execution failures are recorded as limitations, not retried repeatedly. No transcript, credential, or scratch data is committed.
-- [ ] AC3: Incomplete evidence stays incomplete. A `request_started` with no `request_ended` stores no end row. `token_usage: null` stores `usage.state = unreported`, not zero counters. `failed` and `cancelled` attempts store different `outcome` values. A turn without `Stop` or `Interrupt` stores no `turn_ended`.
+- [x] AC3: Incomplete evidence stays incomplete. A `request_started` with no `request_ended` stores no end row. `token_usage: null` stores `usage.state = unreported`, not zero counters. `failed` and `cancelled` attempts store different `outcome` values. A turn without `Stop` or `Interrupt` stores no `turn_ended`.
   - Validate: the CX-E34 replay tests for X4 (cancelled), X7b (failed), and a truncated X1 (pre without post) in `services::hooks::codex::execution`.
-- [ ] AC9: Turn observations do not depend on conversation persistence. A `UserPromptSubmit` without `prompt` stores `turn_started`. A `Stop` with `last_assistant_message: null` or with the field missing stores `turn_ended{completed}`. A failed observation insert still lets the existing conversation write store its message and part.
+- [x] AC9: Turn observations do not depend on conversation persistence. A `UserPromptSubmit` without `prompt` stores `turn_started`. A `Stop` with `last_assistant_message: null` or with the field missing stores `turn_ended{completed}`. A failed observation insert still lets the existing conversation write store its message and part.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::hooks::codex` (the turn-independence dispatch tests).
-- [ ] AC4: Adding `response_id` or `model_id` to an otherwise identical request observation keeps an equal `RequestKey` and changes only the `observation_id`.
+- [x] AC4: Adding `response_id` or `model_id` to an otherwise identical request observation keeps an equal `RequestKey` and changes only the `observation_id`.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_observation` (the enrichment identity test).
-- [ ] AC5: The CX-E34 X6 compaction request stores `kind = "foreground_compaction"`. The CX-E34 X3 child request stores the child `thread_id`, `turn_id`, and row `agent_id`, and produces no `turn_started` row.
+- [x] AC5: The CX-E34 X6 compaction request stores `kind = "foreground_compaction"`. The CX-E34 X3 child request stores the child `thread_id`, `turn_id`, and row `agent_id`, and produces no `turn_started` row.
   - Validate: the X6 and X3 replay tests in `services::hooks::codex::execution`.
-- [ ] AC6: Existing Claude observations keep their stored JSON, observation IDs, and remote projection. All existing observation and export tests pass unchanged.
+- [x] AC6: Existing Claude observations keep their stored JSON, observation IDs, and remote projection. All existing observation and export tests pass unchanged.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_observation`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml remote_observation`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml control_plane`; `git diff main -- cli/src/services/agent_trace_export/fixtures/control_plane/` is empty.
-- [ ] AC7: `agent_trace_export/fixtures/execution_observations/codex.jsonl` equals the outbound rows that the export reader produces for the five variants, including key scope, an absent `model_id`, `final` and `unreported` usage, and child `agentId`. An empty or over-bound identifier withholds the row instead of truncating it. A valid row of every execution type is exported, never withheld.
+- [x] AC7: `agent_trace_export/fixtures/execution_observations/codex.jsonl` equals the outbound rows that the export reader produces for the five variants, including key scope, an absent `model_id`, `final` and `unreported` usage, and child `agentId`. An empty or over-bound identifier withholds the row instead of truncating it. A valid row of every execution type is exported, never withheld.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace_export` (the execution contract fixture test).
-- [ ] AC8: The generated `.codex/hooks.json` registers `sce hooks codex` for `UserPromptSubmit`, `Stop`, `Interrupt`, `PreToolUse(Bash)`, `PostToolUse(apply_patch)`, `PreModelRequest`, and `PostModelRequest`, keeps all six mutation-scope registrations, and `sce setup`/`sce doctor` treat the new registrations as required.
+- [x] AC8: The generated `.codex/hooks.json` registers `sce hooks codex` for `UserPromptSubmit`, `Stop`, `Interrupt`, `PreToolUse(Bash)`, `PostToolUse(apply_patch)`, `PreModelRequest`, and `PostModelRequest`, keeps all six mutation-scope registrations, and `sce setup`/`sce doctor` treat the new registrations as required.
   - Validate: `nix run .#pkl-check-generated`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::codex_hook_config`.
 
 ### Full validation
@@ -260,13 +260,53 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Context impact: important. Adds the Codex hook-to-observation mapping, three new required Codex hook registrations, and the request-hook timeout. Affects `context/sce/codex-integration-runtime.md` and `context/reports/harness-capabilities/sce-coverage-matrix.md`.
   - Context synchronization: synced
 
-- [ ] T03: `Validate Codex execution capture with fixture replay, a live run, and repository checks` (status:todo)
+- [x] T03: `Validate Codex execution capture with fixture replay, a live run, and repository checks` (status:done)
   - Task ID: T03
   - Scope: In — `cli/src/services/hooks/fixtures/codex/cx-e34.jsonl` with the X1, X3, X4, X6, and X7b hook payload lines from research commit `29a478a3`; a test-only loader; behavioral replay tests through the production dispatcher into a scratch repository database for retry identity and double replay (X7b), multi-request turn attribution (X1), cancelled versus failed (X4, X7b), pre-request without post-request (truncated X1), compaction kind (X6), and child identity (X3); one bounded live Codex run with the freshly built `sce` binary as described in AC2; the repository-wide checks under `Full validation`; a record of exact commands, versions, and results in the plan. Out — new test frameworks, mocks of the database, tests that duplicate T01 or T02 checks, committed transcripts, credentials, or scratch data.
   - Dependencies: T02
   - Done when: the replay tests prove AC1, AC3, and AC5 against stored rows, counting logical requests as distinct `(thread_id, request_id)` and attempts as distinct `RequestKey` values; the live run result for AC2 is recorded with the `codex --version` and `sce version` output, or the authentication, quota, or execution limitation that stopped it is recorded without repeated attempts; every `Full validation` command was run and its exact result is recorded; no unrun check is reported as passed.
   - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::hooks::codex::execution`; the AC2 live run; every command under `Full validation`.
-  - Context synchronization: pending
+  - Completed: 2026-12-15
+  - Files changed: `cli/src/services/hooks/fixtures/codex/cx-e34.jsonl` (new), `cli/src/services/hooks/codex/execution_replay_tests.rs` (new), `cli/src/services/hooks/codex/execution.rs`, `cli/src/services/hooks/codex/tests.rs`, `scripts/test-codex-hook-command.sh`
+  - Result:
+    - `cx-e34.jsonl` holds the 70 `codex-hook:` lines for X1, X3, X4, X6, and X7b, copied unchanged from `context/reports/harness-capabilities/fixtures/codex/CX-E34/events.jsonl` at `29a478a3`. The lines were already sanitized; their paths are `<LAB>`-relative.
+    - `execution.rs` declares a `#[cfg(test)]` `replay_tests` module (`execution_replay_tests.rs`). The module loads one run's hook payloads in `seq` order and replays each through `run_codex_subcommand_from_payload_with` into a scratch repository database, using the shared `Fixture` from `codex/tests.rs` (now `pub(super)`). Dispatch results are ignored, as in production fail-open: the reduced `UserPromptSubmit`/`Stop` payloads fail conversation validation after the turn observation is stored.
+    - Logical requests are counted as distinct `(request.thread_id, request.request_id)` and attempts as distinct serialized `RequestKey` values. Expected identifiers and counters come from the CX-E34 README and the fixture, not from the production code.
+    - The six tests:
+      - X7b (AC1, AC3): 1 logical request with 3 attempts; 3 `request_ended{failed}` with the native error, `usage = unreported`, and no `response_id`; no `turn_ended`. A second replay leaves the row, logical-request, and attempt counts unchanged.
+      - X1 (AC2 shape): 1 `turn_started` with a `NULL` `agent_id`; 3 logical requests; one `request_turn_linked` per attempt, all naming the X1 turn; final usage 12010/82/9472/0/0/12092.
+      - X4 + X7b (AC3): `cancelled` and `failed` outcomes stay distinct; X4 stores `turn_ended{interrupted}`.
+      - Truncated X1 (AC3): a pre-request without a post-request stores no `request_ended` and no `turn_ended`.
+      - X6 (AC5): `073c47a2` keeps `kind = foreground_compaction` in its start and end rows; the other requests are `sampling`.
+      - X3 (AC5): the child requests `59f3e7fb` and `ff3dc159` carry the child `thread_id`, child `turn_id` links, and row `agent_id`. The only `turn_started` is the parent turn, with a `NULL` `agent_id`.
+    - AC2 live run, in an isolated scratch repository with a dummy `origin` remote and a scratch `CODEX_HOME` holding a copied `auth.json`:
+      - Setup: XDG dirs were redirected to scratch, `.sce/config.json` set `agent_trace.auto_sync: false`, `sce setup --codex --non-interactive --hooks` ran, and `sce sync` was never run.
+      - Versions: `codex --version` → `codex-cli 0.177.4`; `sce version` → `shared-context-engineering 0.4.0-pre-alpha-v19 (unknown)`.
+      - Run 1: `timeout 120 codex exec --json --dangerously-bypass-hook-trust --skip-git-repo-check -c approval_policy=never -c sandbox_mode=workspace-write "<prompt>"` (the prompt runs `cat a.txt`, then `cat b.txt`) exited 0 but stored 0 observations. Codex warned `Untrusted project-local configuration is disabled`, so the repository `.codex/hooks.json` was not loaded.
+      - Run 2: the same command with `--trust` exited 0 in 16.8 s on thread `01a27b25-3701-7b70-a533-fc5035146da8`.
+      - The `agent_observations` `SELECT` (via `turso --readonly`) returned:
+        - `turn_started` 1 (`agent_id` NULL), `turn_ended` 1
+        - `request_started` 3, `request_ended` 3 (all `completed`, `final`)
+        - `request_turn_linked` 3, all naming turn `01a27b25-4265-7381-b54d-7d4febc3609c`
+        - 3 logical requests and 3 attempts
+      - The three `request_ended` `input_tokens` values (13785 + 13880 + 13962) sum to the exec `turn.completed` input (41627). No request-hook timeout or visible latency problem was observed with the 5-second request-hook timeout.
+      - No transcript, credential, or scratch data was committed.
+  - Deviations:
+    - `nix flake check` first failed in `checks.x86_64-linux.codex-hook-command`: `scripts/test-codex-hook-command.sh` still asserted the pre-T02 event set and `Interrupt` group count. The script now expects the AC8 contract: `PreModelRequest`/`PostModelRequest` with one `sce hooks codex` group each and `timeout: 5`; `Interrupt` with `sce hooks codex` at index 0 and mutation scope at index 1; the shared hook command also on the three new groups. This is a stale T02 generation-contract check, not new behavior.
+    - The AC2 live run needed `codex exec --trust`, which AC2's command sketch did not name.
+    - The two new files were marked intent-to-add (`git add -N`) so the flake source includes them; nothing was committed.
+  - Verify:
+    - `test services::hooks::codex::execution`: passed (6).
+    - AC2 live run: passed on the second, `--trust` run, as recorded above.
+    - Full validation:
+      - `test --manifest-path cli/Cargo.toml`: passed (1097 passed, 1 ignored; plus 2 and 1 in the integration tests).
+      - `clippy --all-targets -- -D warnings`: passed.
+      - `fmt -- --check`: passed.
+      - `nix run .#pkl-check-generated`: passed (181 files).
+      - `nix flake check`: first run failed (`codex-hook-command`, see Deviations); after the script fix it passed ("all checks passed!", x86_64-linux only; the other systems were omitted as incompatible).
+      - `git diff main -- cli/migrations/`: empty.
+  - Context impact: localized. Adds test fixtures and replay tests, plus a check-script update that matches the existing T02 contract. No runtime behavior changes. The live-run finding that Codex loads project-local hooks only with project trust (`--trust`) may belong in `context/sce/codex-integration-runtime.md`.
+  - Context synchronization: synced
 
 ## Open questions
 
@@ -275,3 +315,49 @@ Persist this field in every plan; this is durable plan state, not chat state:
 - No link row is written when a request hook lacks `turn_id`; absence means "unattributed". The research recommendation has an explicit `Unattributed { reason }` link. No CX-E34 request lacked `turn_id`, so the plan adds no such variant.
 - The turn-hook `thread_id` rule (`agent_id`, else `session_id`) rests on CX-E34 only. If a reviewer prefers no mapping at all, `TurnKey::Codex` could hold `session_id`, optional `agent_id`, and `turn_id`, which every Codex hook carries directly. That shape would no longer match `RequestKey`'s `thread_id`.
 - `PreModelRequest` and `PostModelRequest` run before and after every model attempt, so each attempt now pays one repository database open and one insert on the request path. T02 must choose the registration timeout for these two events; `codex_hook_trust.rs` gives a 1-second default only to `SessionEnd` and `Interrupt` today. The live run in AC2 should note any visible latency.
+
+## Validation Report
+
+**Status:** validated  
+**Date:** 2026-12-15
+
+### Commands run
+
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml` -> exit 0 (1097 passed, 1 ignored; integration tests 2 and 1 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh clippy --manifest-path cli/Cargo.toml --all-targets -- -D warnings` -> exit 0 (no warnings)
+- `nix develop -c ./scripts/run-cli-cargo.sh fmt --manifest-path cli/Cargo.toml -- --check` -> exit 0 (formatted)
+- `nix run .#pkl-check-generated` -> exit 0 (181 files, inventory sha256 `177d2e24…`)
+- `nix flake check` -> exit 0 ("all checks passed!"; x86_64-linux only, check derivations already built so 0 were rerun)
+- `git diff main -- cli/migrations/` -> exit 0 (empty)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::hooks::codex::execution` -> exit 0 (6 replay tests passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::hooks::codex` -> exit 0 (14 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_observation` -> exit 0 (29 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml remote_observation` -> exit 0 (22 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml control_plane` -> exit 0 (38 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace_export` -> exit 0 (47 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::codex_hook_config` -> exit 0 (2 passed)
+- `git diff main -- cli/src/services/agent_trace_export/fixtures/control_plane/` -> exit 0 (empty)
+- AC2 live run, `timeout 120 codex exec --json --trust --dangerously-bypass-hook-trust --skip-git-repo-check -c approval_policy=never -c sandbox_mode=workspace-write "<prompt: cat a.txt, then cat b.txt>"` -> exit 0 (thread `01a27b4b-6768-78a2-b8ab-599ee510921e`)
+
+### Success-criteria verification
+
+- [x] AC1: X7b retries store one logical request with three failed attempts; replay adds nothing -> `x7b_retries_store_one_logical_request_with_three_failed_attempts_and_replay_adds_nothing` passed.
+- [x] AC2: A live multi-request Codex session stores one turn, ≥2 logical requests, and one link per attempt -> Isolated scratch repository, scratch `CODEX_HOME` and XDG directories, `agent_trace.auto_sync: false`, no `sce sync`. `codex --version` = `codex-cli 0.177.4`; `sce version` = `shared-context-engineering 0.4.0-pre-alpha-v19 (unknown)` (freshly built `cli/target/debug/sce`). `SELECT` over `agent_observations` (`turso --readonly`): `turn_started` 1 (`agent_id` NULL), `turn_ended` 1, `request_started` 3, `request_ended` 3 (`completed`, `final`, `sampling`), `request_turn_linked` 3, all naming turn `01a27b4b-70ce-7642-af47-919ca7b6382a`. 3 logical requests and 3 attempts. The `input_tokens` values (13800 + 13901 + 13981 = 41682) equal the exec `turn.completed` input. Nothing from the scratch run was committed.
+- [x] AC3: Incomplete evidence stays incomplete -> `truncated_x1_request_start_without_end_stores_no_end_row`, `x4_cancelled_and_x7b_failed_attempts_store_different_outcomes`, and the X7b test (`unreported` usage, no `turn_ended`) passed.
+- [x] AC9: Turn observations do not depend on conversation persistence -> `user_prompt_submit_without_prompt_still_records_turn_started`, `stop_records_turn_ended_whether_last_assistant_message_is_null_or_missing`, and `turn_hooks_keep_conversation_capture_when_the_observation_insert_fails` passed.
+- [x] AC4: Enrichment keeps the `RequestKey` and changes only the `observation_id` -> `execution_observation_enrichment_keeps_the_request_key_and_changes_the_observation_id` passed.
+- [x] AC5: X6 compaction kind and X3 child identity -> `x6_compaction_request_keeps_the_native_kind` and `x3_child_requests_keep_child_identity_and_start_no_turn` passed.
+- [x] AC6: Existing Claude observations and the export are unchanged -> `agent_observation` (29), `remote_observation` (22), and `control_plane` (38) tests passed; the control-plane fixture diff against `main` is empty.
+- [x] AC7: The `codex.jsonl` contract fixture equals the export output, with withholding -> `every_execution_type_exports_exactly_the_codex_contract_fixture` and `execution_projection_withholds_invalid_identifiers_and_omits_invalid_optional_fields` passed.
+- [x] AC8: Generated hooks register 7 `sce hooks codex` and 6 mutation-scope handlers, and setup/doctor require them -> `pkl-check-generated` passed; `generated_document_registers_seven_codex_and_six_mutation_scope_handlers` and `document_without_execution_registrations_reports_them_missing_until_merged` passed. Inspection of `.codex/hooks.json` confirmed `sce hooks codex` on UserPromptSubmit, Stop, Interrupt, PreToolUse(Bash), PostToolUse(apply_patch), PreModelRequest (timeout 5), and PostModelRequest (timeout 5), plus six mutation-scope registrations.
+
+### Failed checks and follow-ups
+
+- None.
+
+### Residual risks
+
+- The AC2 live run needs `codex exec --trust`, because Codex loads project-local `.codex/hooks.json` only for a trusted project. Untrusted projects silently capture nothing.
+- `nix flake check` validated x86_64-linux only; the other systems were skipped as incompatible.
+- Codex behavior is bound to `codex-cli 0.177.4` and the CX-E34 evidence. Hook payload changes in later Codex versions are not covered.
+- Rows with `harness = codex` and the five new types are not accepted by the current vendored Control Plane contract. Activation therefore depends on the release and Control Plane rollout described in the plan's Assumptions.

@@ -99,6 +99,23 @@ attempt. `codex_hook_config.rs` requires all three registrations, so
 `sce setup --codex` merges them. See
 [codex-integration-runtime.md](codex-integration-runtime.md).
 
+## Replay evidence
+
+`cli/src/services/hooks/fixtures/codex/cx-e34.jsonl` holds the sanitized
+CX-E34 hook payloads for runs X1, X3, X4, X6, and X7b, copied unchanged from
+the research record. The `replay_tests` module of `execution.rs` replays one
+run through the production dispatcher into a scratch repository database. It
+asserts stored rows for retry identity and replay idempotence (X7b), turn
+attribution (X1), cancelled versus failed outcomes (X4, X7b), a request start
+without an end, compaction `kind` (X6), and child identity (X3). The reduced
+payloads omit `prompt` and `last_assistant_message`, so the conversation write
+rejects them after the turn observation is stored.
+
+A live `codex exec` run loads the repository `.codex/hooks.json` only when
+Codex trusts the project. An untrusted project runs without any SCE hook and
+stores no observation. `--dangerously-bypass-hook-trust` does not change this;
+`codex exec --trust` does.
+
 ## Related context
 
 - [Agent Trace execution observations](agent-trace-execution-observations.md)

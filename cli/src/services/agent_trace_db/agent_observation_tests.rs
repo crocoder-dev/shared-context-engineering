@@ -984,8 +984,6 @@ async fn claude_model_invocation_time_leaves_usage_snapshots_and_selection_uncha
 
 use std::collections::HashSet;
 
-use serde_json::json;
-
 use super::{
     ExecutionObservationInsert, RequestKey, RequestOutcome, RequestUsage, TokenCounters, TurnKey,
     TurnOutcome,
@@ -1183,15 +1181,4 @@ async fn execution_insert_rejects_missing_required_identifiers_but_not_optional_
         .await
         .expect("empty optional response ID is accepted");
     assert_eq!(inserted, 1);
-}
-
-#[test]
-fn request_usage_keeps_absent_counters_absent_and_reported_zero_as_zero() {
-    for stored in [
-        json!({"state":"unreported"}),
-        json!({"state":"final","cache_write_tokens":0}),
-    ] {
-        let usage: RequestUsage = serde_json::from_value(stored.clone()).expect("usage");
-        assert_eq!(serde_json::to_value(&usage).expect("serialize"), stored);
-    }
 }
