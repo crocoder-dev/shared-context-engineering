@@ -5,11 +5,14 @@
 // reduced to their type/size so logs stay small.
 // Optional fault injection: PI_CAP_FAULT=block|throw applies to tool_call for
 // the tool named by PI_CAP_FAULT_TOOL (default bash).
+// Optional continuation: PI_CAP_CONTINUE_ONCE=<text> makes the first agent_before_settle
+// append a hidden custom_message with that text and request one continuation.
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { appendFileSync } from "node:fs";
 
 const LOG = process.env.PI_CAP_LOG;
 let seq = 0;
+let continued = false;
 
 const EVENTS = [
 	"project_trust", "resources_discover", "session_start", "session_info_changed",
@@ -104,6 +107,18 @@ export default function capture(pi: ExtensionAPI) {
 		pi.on(name as any, (event: any, ctx: any) => {
 			write(name, event, ctx);
 			if (name === "project_trust") return { trusted: "undecided" };
+			if (name === "agent_before_settle" && process.env.PI_CAP_CONTINUE_ONCE && !continued) {
+				continued = true;
+				return {
+					entries: [...(event.entries ?? []), {
+						type: "custom_message",
+						customType: "lab-continue",
+						content: process.env.PI_CAP_CONTINUE_ONCE,
+						display: false,
+					}],
+					continue: true,
+				};
+			}
 			if (name === "tool_call") {
 				const fault = process.env.PI_CAP_FAULT;
 				const target = process.env.PI_CAP_FAULT_TOOL || "bash";
