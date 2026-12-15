@@ -48,3 +48,8 @@
 ## Sessions
 
 About 45 model-backed sessions in total (headless json, RPC, and two interactive TUI sessions).
+
+## E32/E35/E36 round (2026-12-15)
+
+- Pi `1.10.0` with `PI_CODING_AGENT_DIR=<scratch>/agent` holding copies of `auth.json` and `models-store.json`; both originals and copies matched the hashes recorded before the runs, nothing was copied back, and the copies were deleted.
+- About 10 RPC/JSON processes on `openai-codex/gpt-5.6-luna`. No global state outside `<scratch>` was written.

@@ -37,3 +37,9 @@
   SCE checkout instead of the lab; it is read-only, wrote only under the scratch state dir, and left the
   checkout's `git status` unchanged. Its output was discarded.
 - Three model-backed sessions.
+
+## E33/E35/E36 round (2026-12-15)
+
+- `opencode v2.5.1`, `opencode/deepseek-v4.1-flash-free`, no credential; isolated `HOME`/`XDG_*`; installed SCE `0.4.0-pre-alpha-v19` (contains the 2.x-ported plugins) in the SCE lab only.
+- 86 `opencode run --standalone` processes: 41 completed, 45 rejected with `provider.free-limit` (HTTP 429, `retryAfterMs` ≈ 64 min). The remaining E33 runs were not attempted with another provider: the only other OpenCode credential on the machine is an expired OAuth token whose refresh would rotate the user's token.
+- The user's `~/.local/share/opencode/auth.json` hash was unchanged. No global state outside `<scratch>` was written.

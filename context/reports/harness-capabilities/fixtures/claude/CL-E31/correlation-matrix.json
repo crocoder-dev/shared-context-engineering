@@ -1,0 +1,1499 @@
+[
+ {
+  "run": "A",
+  "session_id": "bf9cb259-174f-4970-ba24-7880ff7a0ad2",
+  "prompts": {
+   "c9c65e63-6ce6-49a2-858d-24bb1b5ad121": {
+    "line": 6,
+    "turnOrigin": "sdk",
+    "promptSource": "sdk",
+    "turnPosition": {
+     "promptIndex": 0,
+     "turnIndex": 1
+    },
+    "sessionId": "bf9cb259-174f-4970-ba24-7880ff7a0ad2",
+    "requestSessionId": null,
+    "text": "Use the Read tool on src/greeting.txt. Only after you see it"
+   },
+   "faabc810-5b19-436c-9105-fbaa7f1d9ce0": {
+    "line": 51,
+    "turnOrigin": "sdk",
+    "promptSource": "sdk",
+    "turnPosition": {
+     "promptIndex": 0,
+     "turnIndex": 2
+    },
+    "sessionId": "bf9cb259-174f-4970-ba24-7880ff7a0ad2",
+    "requestSessionId": null,
+    "text": "Reply with exactly: ok"
+   },
+   "4c27b2dc-8dcd-4298-b7e1-902408d6188f": {
+    "line": 60,
+    "turnOrigin": "sdk",
+    "promptSource": "sdk",
+    "turnPosition": {
+     "promptIndex": 0,
+     "turnIndex": 3
+    },
+    "sessionId": "bf9cb259-174f-4970-ba24-7880ff7a0ad2",
+    "requestSessionId": null,
+    "text": "Reply with exactly: ok"
+   },
+   "387f9f8a-d7eb-4c22-b0d2-da3368e0b6a0": {
+    "line": 68,
+    "turnOrigin": "sdk",
+    "promptSource": "sdk",
+    "turnPosition": {
+     "promptIndex": 0,
+     "turnIndex": 4
+    },
+    "sessionId": "bf9cb259-174f-4970-ba24-7880ff7a0ad2",
+    "requestSessionId": null,
+    "text": "In a single response, call the Read tool on src/greeting.txt"
+   },
+   "a3d53c7a-efa7-4eb4-8c3f-6b0858a6e1c9": {
+    "line": 97,
+    "turnOrigin": "sdk",
+    "promptSource": "sdk",
+    "turnPosition": {
+     "promptIndex": 0,
+     "turnIndex": 5
+    },
+    "sessionId": "bf9cb259-174f-4970-ba24-7880ff7a0ad2",
+    "requestSessionId": null,
+    "text": "Reply with exactly: resumed"
+   },
+   "bb9f0abe-973f-473e-8fb3-2ea0220d4ae1": {
+    "line": 136,
+    "turnOrigin": "sdk",
+    "promptSource": "sdk",
+    "turnPosition": {
+     "promptIndex": 0,
+     "turnIndex": 6
+    },
+    "sessionId": "bf9cb259-174f-4970-ba24-7880ff7a0ad2",
+    "requestSessionId": null,
+    "text": "Read src/greeting.txt with the Read tool and reply with its "
+   }
+  },
+  "messages": [
+   {
+    "message_id": "msg_011Ci3dm1MnmPf8N1wAkZera",
+    "requestId": "req_011Ci3dm1G5fn6HRgxUHQwRC",
+    "requestRef": [
+     "b71dae9d-471b-49d9-aa5c-d1d5c6d2fdc8"
+    ],
+    "api_request_ts": [
+     "2026-12-15T14:02:01.992Z"
+    ],
+    "agentId": null,
+    "records": 1,
+    "distinct_sce_snapshots": 1,
+    "stop_reasons": [
+     "tool_use"
+    ],
+    "promptId": "c9c65e63-6ce6-49a2-858d-24bb1b5ad121",
+    "attribution": "attributed",
+    "chain_results": [
+     "c9c65e63-6ce6-49a2-858d-24bb1b5ad121"
+    ],
+    "prompt_origin": "sdk",
+    "prompt_text": "Use the Read tool on src/greeting.txt. Only after you see it",
+    "copied_from_session": null,
+    "mechanism": [
+     "parentUuid->prompt record turnPromptId"
+    ],
+    "nearest_promptId_disagrees": null
+   },
+   {
+    "message_id": "msg_011Ci3dm5cGvXAkiJx1xND9E",
+    "requestId": "req_011Ci3dm5WZvNLpUuWM94Ryt",
+    "requestRef": [
+     "6283e516-9b1f-4083-afcd-bfb0bace1f63"
+    ],
+    "api_request_ts": [
+     "2026-12-15T14:02:03.014Z"
+    ],
+    "agentId": null,
+    "records": 1,
+    "distinct_sce_snapshots": 1,
+    "stop_reasons": [
+     "tool_use"
+    ],
+    "promptId": "c9c65e63-6ce6-49a2-858d-24bb1b5ad121",
+    "attribution": "attributed",
+    "chain_results": [
+     "c9c65e63-6ce6-49a2-858d-24bb1b5ad121"
+    ],
+    "prompt_origin": "sdk",
+    "prompt_text": "Use the Read tool on src/greeting.txt. Only after you see it",
+    "copied_from_session": null,
+    "mechanism": [
+     "parentUuid->prompt record turnPromptId"
+    ],
+    "nearest_promptId_disagrees": null
+   },
+   {
+    "message_id": "msg_011Ci3dm9ecQdg4RFuUSc6kZ",
+    "requestId": "req_011Ci3dm9USsjhMxBn6XtAqs",
+    "requestRef": [
+     "bbd0aec4-460d-4a76-b931-7e9261f67c55"
+    ],
+    "api_request_ts": [
+     "2026-12-15T14:02:03.929Z"
+    ],
+    "agentId": null,
+    "records": 1,
+    "distinct_sce_snapshots": 1,
+    "stop_reasons": [
+     "end_turn"
+    ],
+    "promptId": "c9c65e63-6ce6-49a2-858d-24bb1b5ad121",
+    "attribution": "attributed",
+    "chain_results": [
+     "c9c65e63-6ce6-49a2-858d-24bb1b5ad121"
+    ],
+    "prompt_origin": "sdk",
+    "prompt_text": "Use the Read tool on src/greeting.txt. Only after you see it",
+    "copied_from_session": null,
+    "mechanism": [
+     "parentUuid->prompt record turnPromptId"
+    ],
+    "nearest_promptId_disagrees": null
+   },
+   {
+    "message_id": "msg_011Ci3dmDivyzQ5foJsqCrLn",
+    "requestId": "req_011Ci3dmDcUtXvraefDpbh1n",
+    "requestRef": [
+     "c3722823-85b1-4797-9d12-c4f00b620abc"
+    ],
+    "api_request_ts": [
+     "2026-12-15T14:02:04.896Z"
+    ],
+    "agentId": null,
+    "records": 1,
+    "distinct_sce_snapshots": 1,
+    "stop_reasons": [
+     "end_turn"
+    ],
+    "promptId": "faabc810-5b19-436c-9105-fbaa7f1d9ce0",
+    "attribution": "attributed",
+    "chain_results": [
+     "faabc810-5b19-436c-9105-fbaa7f1d9ce0"
+    ],
+    "prompt_origin": "sdk",
+    "prompt_text": "Reply with exactly: ok",
+    "copied_from_session": null,
+    "mechanism": [
+     "parentUuid->prompt record turnPromptId"
+    ],
+    "nearest_promptId_disagrees": null
+   },
+   {
+    "message_id": "msg_011Ci3dmHB3X8AkyqDHVMq6t",
+    "requestId": "req_011Ci3dmH4bYkDBiM7rzvnRX",
+    "requestRef": [
+     "d9e2549b-f7d8-4d09-91d3-a1f911df34ec"
+    ],
+    "api_request_ts": [
+     "2026-12-15T14:02:05.703Z"
+    ],
+    "agentId": null,
+    "records": 1,
+    "distinct_sce_snapshots": 1,
+    "stop_reasons": [
+     "end_turn"
+    ],
+    "promptId": "4c27b2dc-8dcd-4298-b7e1-902408d6188f",
+    "attribution": "attributed",
+    "chain_results": [
+     "4c27b2dc-8dcd-4298-b7e1-902408d6188f"
+    ],
+    "prompt_origin": "sdk",
+    "prompt_text": "Reply with exactly: ok",
+    "copied_from_session": null,
+    "mechanism": [
+     "parentUuid->prompt record turnPromptId"
+    ],
+    "nearest_promptId_disagrees": null
+   },
+   {
+    "message_id": "msg_011Ci3dmLi7rxZGR8P7vgdtp",
+    "requestId": "req_011Ci3dmLdAAHHF1JtB9Xunz",
+    "requestRef": [
+     "0df495d0-c375-49f2-8c61-ab88a644b445"
+    ],
+    "api_request_ts": [
+     "2026-12-15T14:02:06.547Z"
+    ],
+    "agentId": null,
+    "records": 2,
+    "distinct_sce_snapshots": 1,
+    "stop_reasons": [
+     "tool_use"
+    ],
+    "promptId": "387f9f8a-d7eb-4c22-b0d2-da3368e0b6a0",
+    "attribution": "attributed",
+    "chain_results": [
+     "387f9f8a-d7eb-4c22-b0d2-da3368e0b6a0"
+    ],
+    "prompt_origin": "sdk",
+    "prompt_text": "In a single response, call the Read tool on src/greeting.txt",
+    "copied_from_session": null,
+    "mechanism": [
+     "parentUuid->prompt record turnPromptId"
+    ],
+    "nearest_promptId_disagrees": null
+   },
+   {
+    "message_id": "msg_011Ci3dmS5ae8LstQMBStELN",
+    "requestId": "req_011Ci3dmRz7vV2jDGdAkmWmK",
+    "requestRef": [
+     "e80c6817-1c92-46d0-a9f2-6637ce394a52"
+    ],
+    "api_request_ts": [
+     "2026-12-15T14:02:07.801Z"
+    ],
+    "agentId": null,
+    "records": 1,
+    "distinct_sce_snapshots": 1,
+    "stop_reasons": [
+     "end_turn"
+    ],
+    "promptId": "387f9f8a-d7eb-4c22-b0d2-da3368e0b6a0",
+    "attribution": "attributed",
+    "chain_results": [
+     "387f9f8a-d7eb-4c22-b0d2-da3368e0b6a0"
+    ],
+    "prompt_origin": "sdk",
+    "prompt_text": "In a single response, call the Read tool on src/greeting.txt",
+    "copied_from_session": null,
+    "mechanism": [
+     "parentUuid->prompt record turnPromptId"
+    ],
+    "nearest_promptId_disagrees": null
+   },
+   {
+    "message_id": "msg_011Ci3dsmvbciGFqGMB64DoN",
+    "requestId": "req_011Ci3dsmkgK7BXCKdyVGm5w",
+    "requestRef": [
+     "a9c9cd15-d16b-4883-9223-67a21197b1ed"
+    ],
+    "api_request_ts": [
+     "2026-12-15T14:03:33.796Z"
+    ],
+    "agentId": null,
+    "records": 1,
+    "distinct_sce_snapshots": 1,
+    "stop_reasons": [
+     "end_turn"
+    ],
+    "promptId": "a3d53c7a-efa7-4eb4-8c3f-6b0858a6e1c9",
+    "attribution": "attributed",
+    "chain_results": [
+     "a3d53c7a-efa7-4eb4-8c3f-6b0858a6e1c9"
+    ],
+    "prompt_origin": "sdk",
+    "prompt_text": "Reply with exactly: resumed",
+    "copied_from_session": null,
+    "mechanism": [
+     "parentUuid->prompt record turnPromptId"
+    ],
+    "nearest_promptId_disagrees": null
+   },
+   {
+    "message_id": "msg_011Ci3dtSa3U2Vodjh1UVaNJ",
+    "requestId": "req_011Ci3dtSW5AZiLWxGVDyNim",
+    "requestRef": [
+     "ebe9807c-74a3-419e-82aa-64478ef1551d"
+    ],
+    "api_request_ts": [
+     "2026-12-15T14:03:42.856Z"
+    ],
+    "agentId": null,
+    "records": 1,
+    "distinct_sce_snapshots": 1,
+    "stop_reasons": [
+     "tool_use"
+    ],
+    "promptId": "bb9f0abe-973f-473e-8fb3-2ea0220d4ae1",
+    "attribution": "attributed",
+    "chain_results": [
+     "bb9f0abe-973f-473e-8fb3-2ea0220d4ae1"
+    ],
+    "prompt_origin": "sdk",
+    "prompt_text": "Read src/greeting.txt with the Read tool and reply with its ",
+    "copied_from_session": null,
+    "mechanism": [
+     "parentUuid->prompt record turnPromptId"
+    ],
+    "nearest_promptId_disagrees": null
+   },
+   {
+    "message_id": "msg_011Ci3dtWcNx5PmSuNLWT3Ft",
+    "requestId": "req_011Ci3dtWSi3pww412pzhJqF",
+    "requestRef": [
+     "0d2d6f9a-3ea8-41b4-a054-b066c4d0a255"
+    ],
+    "api_request_ts": [
+     "2026-12-15T14:03:43.801Z"
+    ],
+    "agentId": null,
+    "records": 1,
+    "distinct_sce_snapshots": 1,
+    "stop_reasons": [
+     "end_turn"
+    ],
+    "promptId": "bb9f0abe-973f-473e-8fb3-2ea0220d4ae1",
+    "attribution": "attributed",
+    "chain_results": [
+     "bb9f0abe-973f-473e-8fb3-2ea0220d4ae1"
+    ],
+    "prompt_origin": "sdk",
+    "prompt_text": "Read src/greeting.txt with the Read tool and reply with its ",
+    "copied_from_session": null,
+    "mechanism": [
+     "parentUuid->prompt record turnPromptId"
+    ],
+    "nearest_promptId_disagrees": null
+   }
+  ],
+  "aux_model_calls": [
+   {
+    "file": "bf9cb259-174f-4970-ba24-7880ff7a0ad2/subagents/model-calls/calls.jsonl.record",
+    "source": "compact",
+    "requestId": "req_011Ci3dt4obkYBF1mfw6ZcHd",
+    "usage": {
+     "input_tokens": 1895,
+     "cache_creation_input_tokens": 29,
+     "cache_read_input_tokens": 19867,
+     "output_tokens": 1107,
+     "output_tokens_details": {
+      "thinking_tokens": 0
+     },
+     "server_tool_use": {
+      "web_search_requests": 0,
+      "web_fetch_requests": 0
+     },
+     "service_tier": "standard",
+     "cache_creation": {
+      "ephemeral_1h_input_tokens": 0,
+      "ephemeral_5m_input_tokens": 29
+     },
+     "inference_geo": "global",
+     "iterations": [
+      {
+       "input_tokens": 1895,
+       "output_tokens": 1107,
+       "cache_read_input_tokens": 19867,
+       "cache_creation_input_tokens": 29,
+       "cache_creation": {
+        "ephemeral_5m_input_tokens": 29,
+        "ephemeral_1h_input_tokens": 0
+       },
+       "type": "message"
+      }
+     ],
+     "speed": "standard",
+     "fallback_credit": null
+    },
+    "stop_reason": "end_turn",
+    "isAborted": false
+   }
+  ],
+  "prefix_check": {
+   "cuts": 6,
+   "mismatches": []
+  }
+ },
+ {
+  "run": "B",
+  "session_id": "ab49d647-59df-494a-83d1-6bfb7d0840ca",
+  "prompts": {
+   "ee80230a-4969-4ce0-aa35-f71046ddfe0c": {
+    "line": 6,
+    "turnOrigin": "sdk",
+    "promptSource": "sdk",
+    "turnPosition": {
+     "promptIndex": 0,
+     "turnIndex": 1
+    },
+    "sessionId": "ab49d647-59df-494a-83d1-6bfb7d0840ca",
+    "requestSessionId": null,
+    "text": "Use the Agent tool with subagent_type general-purpose and ru"
+   },
+   "a920dd81-6725-43e8-ba9a-e84820b87f8f": {
+    "line": 52,
+    "turnOrigin": "task_notification",
+    "promptSource": "system",
+    "turnPosition": {
+     "promptIndex": 0,
+     "turnIndex": 2
+    },
+    "sessionId": "ab49d647-59df-494a-83d1-6bfb7d0840ca",
+    "requestSessionId": null,
+    "text": "<task-notification>\n<task-id>a2064ec8d17ac8933</task-id>\n<to"
+   }
+  },
+  "messages": [
+   {
+    "message_id": "msg_011Ci3docSUTFLdh2UHAib6p",
+    "requestId": "req_011Ci3docJHwdDLLp27vyFuf",
+    "requestRef": [
+     "7d9ea7fb-5c65-4ae4-8618-8f91b54515de"
+    ],
+    "api_request_ts": [
+     "2026-12-15T14:02:37.320Z"
+    ],
+    "agentId": null,
+    "records": 1,
+    "distinct_sce_snapshots": 1,
+    "stop_reasons": [
+     "tool_use"
+    ],
+    "promptId": "ee80230a-4969-4ce0-aa35-f71046ddfe0c",
+    "attribution": "attributed",
+    "chain_results": [
+     "ee80230a-4969-4ce0-aa35-f71046ddfe0c"
+    ],
+    "prompt_origin": "sdk",
+    "prompt_text": "Use the Agent tool with subagent_type general-purpose and ru",
+    "copied_from_session": null,
+    "mechanism": [
+     "parentUuid->prompt record turnPromptId"
+    ],
+    "nearest_promptId_disagrees": null
+   },
+   {
+    "message_id": "msg_011Ci3doiNRAt4nJzTrwxAGi",
+    "requestId": "req_011Ci3doiHTPGCjTLsLsccyk",
+    "requestRef": [
+     "3e4a1fde-a004-492c-af7e-5ac5daa55d21"
+    ],
+    "api_request_ts": [
+     "2026-12-15T14:02:38.664Z"
+    ],
+    "agentId": null,
+    "records": 1,
+    "distinct_sce_snapshots": 1,
+    "stop_reasons": [
+     "end_turn"
+    ],
+    "promptId": "ee80230a-4969-4ce0-aa35-f71046ddfe0c",
+    "attribution": "attributed",
+    "chain_results": [
+     "ee80230a-4969-4ce0-aa35-f71046ddfe0c"
+    ],
+    "prompt_origin": "sdk",
+    "prompt_text": "Use the Agent tool with subagent_type general-purpose and ru",
+    "copied_from_session": null,
+    "mechanism": [
+     "parentUuid->prompt record turnPromptId"
+    ],
+    "nearest_promptId_disagrees": null
+   },
+   {
+    "message_id": "msg_011Ci3dosaocCqx9zHi16pHB",
+    "requestId": "req_011Ci3dosUbs4it5qCYVyP2P",
+    "requestRef": [
+     "ec47eba2-f13f-4060-888e-0b3e2b02d9d2"
+    ],
+    "api_request_ts": [
+     "2026-12-15T14:02:40.900Z"
+    ],
+    "agentId": null,
+    "records": 1,
+    "distinct_sce_snapshots": 1,
+    "stop_reasons": [
+     "end_turn"
+    ],
+    "promptId": "a920dd81-6725-43e8-ba9a-e84820b87f8f",
+    "attribution": "attributed",
+    "chain_results": [
+     "a920dd81-6725-43e8-ba9a-e84820b87f8f"
+    ],
+    "prompt_origin": "task_notification",
+    "prompt_text": "<task-notification>\n<task-id>a2064ec8d17ac8933</task-id>\n<to",
+    "copied_from_session": null,
+    "mechanism": [
+     "parentUuid->prompt record turnPromptId"
+    ],
+    "nearest_promptId_disagrees": null
+   },
+   {
+    "message_id": "msg_011Ci3doi4ZeHEf3J6Xr6LJc",
+    "requestId": "req_011Ci3dohzqobWz9Cpeej333",
+    "requestRef": [
+     "06bcd38f-ec6d-4728-b8f2-45d0533c0cbd"
+    ],
+    "api_request_ts": [
+     "2026-12-15T14:02:38.654Z"
+    ],
+    "agentId": [
+     "a2064ec8d17ac8933"
+    ],
+    "records": 1,
+    "distinct_sce_snapshots": 1,
+    "stop_reasons": [
+     "tool_use"
+    ],
+    "promptId": "ee80230a-4969-4ce0-aa35-f71046ddfe0c",
+    "attribution": "attributed",
+    "chain_results": [
+     "ee80230a-4969-4ce0-aa35-f71046ddfe0c"
+    ],
+    "prompt_origin": "sdk",
+    "prompt_text": "Use the Agent tool with subagent_type general-purpose and ru",
+    "copied_from_session": null,
+    "mechanism": [
+     "subagent root user record promptId"
+    ],
+    "nearest_promptId_disagrees": null
+   },
+   {
+    "message_id": "msg_011Ci3dooC8Y3U7NsLSBFMm4",
+    "requestId": "req_011Ci3doo6vokKohtwEnR5Vu",
+    "requestRef": [
+     "5efca32d-1973-433b-83a6-c7c955132e8b"
+    ],
+    "api_request_ts": [
+     "2026-12-15T14:02:39.598Z"
+    ],
+    "agentId": [
+     "a2064ec8d17ac8933"
+    ],
+    "records": 1,
+    "distinct_sce_snapshots": 1,
+    "stop_reasons": [
+     "end_turn"
+    ],
+    "promptId": "ee80230a-4969-4ce0-aa35-f71046ddfe0c",
+    "attribution": "attributed",
+    "chain_results": [
+     "ee80230a-4969-4ce0-aa35-f71046ddfe0c"
+    ],
+    "prompt_origin": "sdk",
+    "prompt_text": "Use the Agent tool with subagent_type general-purpose and ru",
+    "copied_from_session": null,
+    "mechanism": [
+     "subagent root user record promptId"
+    ],
+    "nearest_promptId_disagrees": null
+   }
+  ],
+  "aux_model_calls": [],
+  "prefix_check": {
+   "cuts": 2,
+   "mismatches": []
+  }
+ },
+ {
+  "run": "C",
+  "session_id": "7baf5eca-29fa-499c-b635-7721374b100b",
+  "prompts": {
+   "116d91f8-7102-49d3-aa9a-fb3e6fe439be": {
+    "line": 6,
+    "turnOrigin": "sdk",
+    "promptSource": "sdk",
+    "turnPosition": {
+     "promptIndex": 0,
+     "turnIndex": 1
+    },
+    "sessionId": "7baf5eca-29fa-499c-b635-7721374b100b",
+    "requestSessionId": null,
+    "text": "Run this bash command in the foreground exactly once and wai"
+   },
+   "647429a5-30ab-4cda-a55c-c2d71e34669e": {
+    "line": 44,
+    "turnOrigin": "sdk",
+    "promptSource": "sdk",
+    "turnPosition": {
+     "promptIndex": 0,
+     "turnIndex": 2
+    },
+    "sessionId": "7baf5eca-29fa-499c-b635-7721374b100b",
+    "requestSessionId": null,
+    "text": "Reply with exactly: after"
+   }
+  },
+  "messages": [
+   {
+    "message_id": "msg_011Ci3drPVwe3EKpmgW8ocro",
+    "requestId": "req_011Ci3drPMWefbve5DgwZepL",
+    "requestRef": [
+     "0c0742cd-b2d1-4fd3-98cb-bd3d3474961a"
+    ],
+    "api_request_ts": [
+     "2026-12-15T14:03:14.987Z"
+    ],
+    "agentId": null,
+    "records": 1,
+    "distinct_sce_snapshots": 1,
+    "stop_reasons": [
+     "tool_use"
+    ],
+    "promptId": "116d91f8-7102-49d3-aa9a-fb3e6fe439be",
+    "attribution": "attributed",
+    "chain_results": [
+     "116d91f8-7102-49d3-aa9a-fb3e6fe439be"
+    ],
+    "prompt_origin": "sdk",
+    "prompt_text": "Run this bash command in the foreground exactly once and wai",
+    "copied_from_session": null,
+    "mechanism": [
+     "parentUuid->prompt record turnPromptId"
+    ],
+    "nearest_promptId_disagrees": null
+   },
+   {
+    "message_id": "msg_011Ci3drsAazg3zoZ2tP2Rm1",
+    "requestId": "req_011Ci3drs58ToNdVcdA5CM7K",
+    "requestRef": [
+     "d558446b-bc67-4f8d-b0df-a1c9a9f48401"
+    ],
+    "api_request_ts": [
+     "2026-12-15T14:03:21.499Z"
+    ],
+    "agentId": null,
+    "records": 1,
+    "distinct_sce_snapshots": 1,
+    "stop_reasons": [
+     "end_turn"
+    ],
+    "promptId": "647429a5-30ab-4cda-a55c-c2d71e34669e",
+    "attribution": "attributed",
+    "chain_results": [
+     "647429a5-30ab-4cda-a55c-c2d71e34669e"
+    ],
+    "prompt_origin": "sdk",
+    "prompt_text": "Reply with exactly: after",
+    "copied_from_session": null,
+    "mechanism": [
+     "parentUuid->prompt record turnPromptId"
+    ],
+    "nearest_promptId_disagrees": null
+   }
+  ],
+  "aux_model_calls": [],
+  "prefix_check": {
+   "cuts": 2,
+   "mismatches": []
+  }
+ },
+ {
+  "run": "E",
+  "session_id": "af5f5b50-a931-4d4b-ae62-09dca160ae52",
+  "prompts": {
+   "c9c65e63-6ce6-49a2-858d-24bb1b5ad121": {
+    "line": 9,
+    "turnOrigin": "sdk",
+    "promptSource": "sdk",
+    "turnPosition": {
+     "promptIndex": 0,
+     "turnIndex": 1
+    },
+    "sessionId": "af5f5b50-a931-4d4b-ae62-09dca160ae52",
+    "requestSessionId": null,
+    "text": "Use the Read tool on src/greeting.txt. Only after you see it"
+   },
+   "faabc810-5b19-436c-9105-fbaa7f1d9ce0": {
+    "line": 30,
+    "turnOrigin": "sdk",
+    "promptSource": "sdk",
+    "turnPosition": {
+     "promptIndex": 0,
+     "turnIndex": 2
+    },
+    "sessionId": "af5f5b50-a931-4d4b-ae62-09dca160ae52",
+    "requestSessionId": null,
+    "text": "Reply with exactly: ok"
+   },
+   "4c27b2dc-8dcd-4298-b7e1-902408d6188f": {
+    "line": 34,
+    "turnOrigin": "sdk",
+    "promptSource": "sdk",
+    "turnPosition": {
+     "promptIndex": 0,
+     "turnIndex": 3
+    },
+    "sessionId": "af5f5b50-a931-4d4b-ae62-09dca160ae52",
+    "requestSessionId": null,
+    "text": "Reply with exactly: ok"
+   },
+   "387f9f8a-d7eb-4c22-b0d2-da3368e0b6a0": {
+    "line": 38,
+    "turnOrigin": "sdk",
+    "promptSource": "sdk",
+    "turnPosition": {
+     "promptIndex": 0,
+     "turnIndex": 4
+    },
+    "sessionId": "af5f5b50-a931-4d4b-ae62-09dca160ae52",
+    "requestSessionId": null,
+    "text": "In a single response, call the Read tool on src/greeting.txt"
+   },
+   "a3d53c7a-efa7-4eb4-8c3f-6b0858a6e1c9": {
+    "line": 47,
+    "turnOrigin": "sdk",
+    "promptSource": "sdk",
+    "turnPosition": {
+     "promptIndex": 0,
+     "turnIndex": 5
+    },
+    "sessionId": "af5f5b50-a931-4d4b-ae62-09dca160ae52",
+    "requestSessionId": null,
+    "text": "Reply with exactly: resumed"
+   },
+   "23f0e344-b32b-4a83-b73b-4c486364b3e3": {
+    "line": 51,
+    "turnOrigin": "sdk",
+    "promptSource": "sdk",
+    "turnPosition": {
+     "promptIndex": 0,
+     "turnIndex": 6
+    },
+    "sessionId": "af5f5b50-a931-4d4b-ae62-09dca160ae52",
+    "requestSessionId": null,
+    "text": "Reply with exactly: forked"
+   }
+  },
+  "messages": [
+   {
+    "message_id": "msg_011Ci3dm1MnmPf8N1wAkZera",
+    "requestId": "req_011Ci3dm1G5fn6HRgxUHQwRC",
+    "requestRef": [
+     "b71dae9d-471b-49d9-aa5c-d1d5c6d2fdc8"
+    ],
+    "api_request_ts": [],
+    "agentId": null,
+    "records": 1,
+    "distinct_sce_snapshots": 1,
+    "stop_reasons": [
+     "tool_use"
+    ],
+    "promptId": "c9c65e63-6ce6-49a2-858d-24bb1b5ad121",
+    "attribution": "attributed",
+    "chain_results": [
+     "c9c65e63-6ce6-49a2-858d-24bb1b5ad121"
+    ],
+    "prompt_origin": "sdk",
+    "prompt_text": "Use the Read tool on src/greeting.txt. Only after you see it",
+    "copied_from_session": [
+     "bf9cb259-174f-4970-ba24-7880ff7a0ad2"
+    ],
+    "mechanism": [
+     "parentUuid->prompt record turnPromptId"
+    ],
+    "nearest_promptId_disagrees": [
+     "23f0e344-b32b-4a83-b73b-4c486364b3e3"
+    ]
+   },
+   {
+    "message_id": "msg_011Ci3dm5cGvXAkiJx1xND9E",
+    "requestId": "req_011Ci3dm5WZvNLpUuWM94Ryt",
+    "requestRef": [
+     "6283e516-9b1f-4083-afcd-bfb0bace1f63"
+    ],
+    "api_request_ts": [],
+    "agentId": null,
+    "records": 1,
+    "distinct_sce_snapshots": 1,
+    "stop_reasons": [
+     "tool_use"
+    ],
+    "promptId": "c9c65e63-6ce6-49a2-858d-24bb1b5ad121",
+    "attribution": "attributed",
+    "chain_results": [
+     "c9c65e63-6ce6-49a2-858d-24bb1b5ad121"
+    ],
+    "prompt_origin": "sdk",
+    "prompt_text": "Use the Read tool on src/greeting.txt. Only after you see it",
+    "copied_from_session": [
+     "bf9cb259-174f-4970-ba24-7880ff7a0ad2"
+    ],
+    "mechanism": [
+     "parentUuid->prompt record turnPromptId"
+    ],
+    "nearest_promptId_disagrees": [
+     "23f0e344-b32b-4a83-b73b-4c486364b3e3"
+    ]
+   },
+   {
+    "message_id": "msg_011Ci3dm9ecQdg4RFuUSc6kZ",
+    "requestId": "req_011Ci3dm9USsjhMxBn6XtAqs",
+    "requestRef": [
+     "bbd0aec4-460d-4a76-b931-7e9261f67c55"
+    ],
+    "api_request_ts": [],
+    "agentId": null,
+    "records": 1,
+    "distinct_sce_snapshots": 1,
+    "stop_reasons": [
+     "end_turn"
+    ],
+    "promptId": "c9c65e63-6ce6-49a2-858d-24bb1b5ad121",
+    "attribution": "attributed",
+    "chain_results": [
+     "c9c65e63-6ce6-49a2-858d-24bb1b5ad121"
+    ],
+    "prompt_origin": "sdk",
+    "prompt_text": "Use the Read tool on src/greeting.txt. Only after you see it",
+    "copied_from_session": [
+     "bf9cb259-174f-4970-ba24-7880ff7a0ad2"
+    ],
+    "mechanism": [
+     "parentUuid->prompt record turnPromptId"
+    ],
+    "nearest_promptId_disagrees": [
+     "23f0e344-b32b-4a83-b73b-4c486364b3e3"
+    ]
+   },
+   {
+    "message_id": "msg_011Ci3dmDivyzQ5foJsqCrLn",
+    "requestId": "req_011Ci3dmDcUtXvraefDpbh1n",
+    "requestRef": [
+     "c3722823-85b1-4797-9d12-c4f00b620abc"
+    ],
+    "api_request_ts": [],
+    "agentId": null,
+    "records": 1,
+    "distinct_sce_snapshots": 1,
+    "stop_reasons": [
+     "end_turn"
+    ],
+    "promptId": "faabc810-5b19-436c-9105-fbaa7f1d9ce0",
+    "attribution": "attributed",
+    "chain_results": [
+     "faabc810-5b19-436c-9105-fbaa7f1d9ce0"
+    ],
+    "prompt_origin": "sdk",
+    "prompt_text": "Reply with exactly: ok",
+    "copied_from_session": [
+     "bf9cb259-174f-4970-ba24-7880ff7a0ad2"
+    ],
+    "mechanism": [
+     "parentUuid->prompt record turnPromptId"
+    ],
+    "nearest_promptId_disagrees": [
+     "23f0e344-b32b-4a83-b73b-4c486364b3e3"
+    ]
+   },
+   {
+    "message_id": "msg_011Ci3dmHB3X8AkyqDHVMq6t",
+    "requestId": "req_011Ci3dmH4bYkDBiM7rzvnRX",
+    "requestRef": [
+     "d9e2549b-f7d8-4d09-91d3-a1f911df34ec"
+    ],
+    "api_request_ts": [],
+    "agentId": null,
+    "records": 1,
+    "distinct_sce_snapshots": 1,
+    "stop_reasons": [
+     "end_turn"
+    ],
+    "promptId": "4c27b2dc-8dcd-4298-b7e1-902408d6188f",
+    "attribution": "attributed",
+    "chain_results": [
+     "4c27b2dc-8dcd-4298-b7e1-902408d6188f"
+    ],
+    "prompt_origin": "sdk",
+    "prompt_text": "Reply with exactly: ok",
+    "copied_from_session": [
+     "bf9cb259-174f-4970-ba24-7880ff7a0ad2"
+    ],
+    "mechanism": [
+     "parentUuid->prompt record turnPromptId"
+    ],
+    "nearest_promptId_disagrees": [
+     "23f0e344-b32b-4a83-b73b-4c486364b3e3"
+    ]
+   },
+   {
+    "message_id": "msg_011Ci3dmLi7rxZGR8P7vgdtp",
+    "requestId": "req_011Ci3dmLdAAHHF1JtB9Xunz",
+    "requestRef": [
+     "0df495d0-c375-49f2-8c61-ab88a644b445"
+    ],
+    "api_request_ts": [],
+    "agentId": null,
+    "records": 2,
+    "distinct_sce_snapshots": 1,
+    "stop_reasons": [
+     "tool_use"
+    ],
+    "promptId": "387f9f8a-d7eb-4c22-b0d2-da3368e0b6a0",
+    "attribution": "attributed",
+    "chain_results": [
+     "387f9f8a-d7eb-4c22-b0d2-da3368e0b6a0"
+    ],
+    "prompt_origin": "sdk",
+    "prompt_text": "In a single response, call the Read tool on src/greeting.txt",
+    "copied_from_session": [
+     "bf9cb259-174f-4970-ba24-7880ff7a0ad2"
+    ],
+    "mechanism": [
+     "parentUuid->prompt record turnPromptId"
+    ],
+    "nearest_promptId_disagrees": [
+     "23f0e344-b32b-4a83-b73b-4c486364b3e3"
+    ]
+   },
+   {
+    "message_id": "msg_011Ci3dmS5ae8LstQMBStELN",
+    "requestId": "req_011Ci3dmRz7vV2jDGdAkmWmK",
+    "requestRef": [
+     "e80c6817-1c92-46d0-a9f2-6637ce394a52"
+    ],
+    "api_request_ts": [],
+    "agentId": null,
+    "records": 1,
+    "distinct_sce_snapshots": 1,
+    "stop_reasons": [
+     "end_turn"
+    ],
+    "promptId": "387f9f8a-d7eb-4c22-b0d2-da3368e0b6a0",
+    "attribution": "attributed",
+    "chain_results": [
+     "387f9f8a-d7eb-4c22-b0d2-da3368e0b6a0"
+    ],
+    "prompt_origin": "sdk",
+    "prompt_text": "In a single response, call the Read tool on src/greeting.txt",
+    "copied_from_session": [
+     "bf9cb259-174f-4970-ba24-7880ff7a0ad2"
+    ],
+    "mechanism": [
+     "parentUuid->prompt record turnPromptId"
+    ],
+    "nearest_promptId_disagrees": [
+     "23f0e344-b32b-4a83-b73b-4c486364b3e3"
+    ]
+   },
+   {
+    "message_id": "msg_011Ci3dsmvbciGFqGMB64DoN",
+    "requestId": "req_011Ci3dsmkgK7BXCKdyVGm5w",
+    "requestRef": [
+     "a9c9cd15-d16b-4883-9223-67a21197b1ed"
+    ],
+    "api_request_ts": [],
+    "agentId": null,
+    "records": 1,
+    "distinct_sce_snapshots": 1,
+    "stop_reasons": [
+     "end_turn"
+    ],
+    "promptId": "a3d53c7a-efa7-4eb4-8c3f-6b0858a6e1c9",
+    "attribution": "attributed",
+    "chain_results": [
+     "a3d53c7a-efa7-4eb4-8c3f-6b0858a6e1c9"
+    ],
+    "prompt_origin": "sdk",
+    "prompt_text": "Reply with exactly: resumed",
+    "copied_from_session": [
+     "bf9cb259-174f-4970-ba24-7880ff7a0ad2"
+    ],
+    "mechanism": [
+     "parentUuid->prompt record turnPromptId"
+    ],
+    "nearest_promptId_disagrees": [
+     "23f0e344-b32b-4a83-b73b-4c486364b3e3"
+    ]
+   },
+   {
+    "message_id": "msg_011Ci3dsvRpLCjyA3a7kxxmY",
+    "requestId": "req_011Ci3dsvL7VzL8EQicg4nQY",
+    "requestRef": [
+     "5df3473a-f4d9-43bd-ba2f-c542099f0157"
+    ],
+    "api_request_ts": [
+     "2026-12-15T14:03:35.791Z"
+    ],
+    "agentId": null,
+    "records": 1,
+    "distinct_sce_snapshots": 1,
+    "stop_reasons": [
+     "end_turn"
+    ],
+    "promptId": "23f0e344-b32b-4a83-b73b-4c486364b3e3",
+    "attribution": "attributed",
+    "chain_results": [
+     "23f0e344-b32b-4a83-b73b-4c486364b3e3"
+    ],
+    "prompt_origin": "sdk",
+    "prompt_text": "Reply with exactly: forked",
+    "copied_from_session": null,
+    "mechanism": [
+     "parentUuid->prompt record turnPromptId"
+    ],
+    "nearest_promptId_disagrees": null
+   }
+  ],
+  "aux_model_calls": [],
+  "prefix_check": {
+   "cuts": 6,
+   "mismatches": []
+  }
+ },
+ {
+  "run": "I",
+  "session_id": "f6b45be3-1bd9-46e1-b208-af6517c91df9",
+  "prompts": {
+   "81696cd9-360f-4b71-b6df-32704f45551c": {
+    "line": 6,
+    "turnOrigin": "sdk",
+    "promptSource": "sdk",
+    "turnPosition": {
+     "promptIndex": 0,
+     "turnIndex": 1
+    },
+    "sessionId": "f6b45be3-1bd9-46e1-b208-af6517c91df9",
+    "requestSessionId": null,
+    "text": "Use the Read tool on src/greeting.txt, then use the Read too"
+   }
+  },
+  "messages": [
+   {
+    "message_id": "msg_011Ci3fLB6i9YVkDgkeFbAGb",
+    "requestId": "req_011Ci3fLAkNgwX7xxzLcSGTJ",
+    "requestRef": [
+     "15096477-812f-40bb-a9aa-92ec37fe12bd"
+    ],
+    "api_request_ts": [
+     "2026-12-15T14:22:38.705Z"
+    ],
+    "agentId": null,
+    "records": 1,
+    "distinct_sce_snapshots": 1,
+    "stop_reasons": [
+     "tool_use"
+    ],
+    "promptId": "81696cd9-360f-4b71-b6df-32704f45551c",
+    "attribution": "attributed",
+    "chain_results": [
+     "81696cd9-360f-4b71-b6df-32704f45551c"
+    ],
+    "prompt_origin": "sdk",
+    "prompt_text": "Use the Read tool on src/greeting.txt, then use the Read too",
+    "copied_from_session": null,
+    "mechanism": [
+     "parentUuid->prompt record turnPromptId"
+    ],
+    "nearest_promptId_disagrees": null
+   },
+   {
+    "message_id": "msg_011Ci3fLFNgcXvKYT8guV415",
+    "requestId": "req_011Ci3fLFGVGWd7QQiGWdoNk",
+    "requestRef": [
+     "58f79dfd-b811-43a0-b779-fc743144e578"
+    ],
+    "api_request_ts": [
+     "2026-12-15T14:22:39.795Z"
+    ],
+    "agentId": null,
+    "records": 1,
+    "distinct_sce_snapshots": 1,
+    "stop_reasons": [
+     "tool_use"
+    ],
+    "promptId": "81696cd9-360f-4b71-b6df-32704f45551c",
+    "attribution": "attributed",
+    "chain_results": [
+     "81696cd9-360f-4b71-b6df-32704f45551c"
+    ],
+    "prompt_origin": "sdk",
+    "prompt_text": "Use the Read tool on src/greeting.txt, then use the Read too",
+    "copied_from_session": null,
+    "mechanism": [
+     "parentUuid->prompt record turnPromptId"
+    ],
+    "nearest_promptId_disagrees": null
+   },
+   {
+    "message_id": "msg_011Ci3fLKBPHwHaiQuXtM8Gx",
+    "requestId": "req_011Ci3fLK5S9jkUAjsn9DC8M",
+    "requestRef": [
+     "8926e9c8-ba4e-41a5-896d-5febf10481b6"
+    ],
+    "api_request_ts": [
+     "2026-12-15T14:22:40.687Z"
+    ],
+    "agentId": null,
+    "records": 1,
+    "distinct_sce_snapshots": 1,
+    "stop_reasons": [
+     "end_turn"
+    ],
+    "promptId": "81696cd9-360f-4b71-b6df-32704f45551c",
+    "attribution": "attributed",
+    "chain_results": [
+     "81696cd9-360f-4b71-b6df-32704f45551c"
+    ],
+    "prompt_origin": "sdk",
+    "prompt_text": "Use the Read tool on src/greeting.txt, then use the Read too",
+    "copied_from_session": null,
+    "mechanism": [
+     "parentUuid->prompt record turnPromptId"
+    ],
+    "nearest_promptId_disagrees": null
+   }
+  ],
+  "aux_model_calls": [],
+  "prefix_check": {
+   "cuts": 1,
+   "mismatches": []
+  }
+ },
+ {
+  "run": "S1",
+  "session_id": "6d82e3ff-8abb-427b-a1ed-bc5f7a8d2a69",
+  "prompts": {
+   "609d195a-2df9-4534-920c-077489c06216": {
+    "line": 6,
+    "turnOrigin": "sdk",
+    "promptSource": "sdk",
+    "turnPosition": {
+     "promptIndex": 0,
+     "turnIndex": 1
+    },
+    "sessionId": "6d82e3ff-8abb-427b-a1ed-bc5f7a8d2a69",
+    "requestSessionId": null,
+    "text": "Use the Read tool on src/greeting.txt, then (after seeing it"
+   },
+   "3add47e9-fe6e-4f62-ab37-fe467558665a": {
+    "line": 55,
+    "turnOrigin": "sdk",
+    "promptSource": "sdk",
+    "turnPosition": {
+     "promptIndex": 0,
+     "turnIndex": 2
+    },
+    "sessionId": "6d82e3ff-8abb-427b-a1ed-bc5f7a8d2a69",
+    "requestSessionId": null,
+    "text": "Write a 700-word essay about rivers. Do not use any tools."
+   },
+   "0acdc174-5199-44de-9c42-471c4f33fc8f": {
+    "line": 90,
+    "turnOrigin": "sdk",
+    "promptSource": "sdk",
+    "turnPosition": {
+     "promptIndex": 0,
+     "turnIndex": 3
+    },
+    "sessionId": "6d82e3ff-8abb-427b-a1ed-bc5f7a8d2a69",
+    "requestSessionId": null,
+    "text": "Reply with exactly: post"
+   }
+  },
+  "messages": [
+   {
+    "message_id": "msg_011Ci3e5fWxkWHEbbz7C2enA",
+    "requestId": "req_011Ci3e5fAdS7Yw4L3ceWhd4",
+    "requestRef": [
+     "15a4a0be-0fde-4cca-9558-03c4bacfc547"
+    ],
+    "api_request_ts": [
+     "2026-12-15T14:06:15.028Z"
+    ],
+    "agentId": null,
+    "records": 1,
+    "distinct_sce_snapshots": 1,
+    "stop_reasons": [
+     "tool_use"
+    ],
+    "promptId": "609d195a-2df9-4534-920c-077489c06216",
+    "attribution": "attributed",
+    "chain_results": [
+     "609d195a-2df9-4534-920c-077489c06216"
+    ],
+    "prompt_origin": "sdk",
+    "prompt_text": "Use the Read tool on src/greeting.txt, then (after seeing it",
+    "copied_from_session": null,
+    "mechanism": [
+     "parentUuid->prompt record turnPromptId"
+    ],
+    "nearest_promptId_disagrees": null
+   },
+   {
+    "message_id": "msg_011Ci3e5k7HnTwAVyG4qSYsY",
+    "requestId": "req_011Ci3e5jz6rUkm3GvdpviFv",
+    "requestRef": [
+     "fa0cdc2c-509e-4831-985d-59ba53e25857"
+    ],
+    "api_request_ts": [
+     "2026-12-15T14:06:16.171Z"
+    ],
+    "agentId": null,
+    "records": 1,
+    "distinct_sce_snapshots": 1,
+    "stop_reasons": [
+     "tool_use"
+    ],
+    "promptId": "609d195a-2df9-4534-920c-077489c06216",
+    "attribution": "attributed",
+    "chain_results": [
+     "609d195a-2df9-4534-920c-077489c06216"
+    ],
+    "prompt_origin": "sdk",
+    "prompt_text": "Use the Read tool on src/greeting.txt, then (after seeing it",
+    "copied_from_session": null,
+    "mechanism": [
+     "parentUuid->prompt record turnPromptId"
+    ],
+    "nearest_promptId_disagrees": null
+   },
+   {
+    "message_id": "msg_011Ci3e5pHZif6MU3SmLxug5",
+    "requestId": "req_011Ci3e5pCMNRgESHaFDQ2Jk",
+    "requestRef": [
+     "2e925945-5307-42f8-a7d1-b1888fc3fa12"
+    ],
+    "api_request_ts": [
+     "2026-12-15T14:06:17.186Z"
+    ],
+    "agentId": null,
+    "records": 1,
+    "distinct_sce_snapshots": 1,
+    "stop_reasons": [
+     "end_turn"
+    ],
+    "promptId": "609d195a-2df9-4534-920c-077489c06216",
+    "attribution": "attributed",
+    "chain_results": [
+     "609d195a-2df9-4534-920c-077489c06216"
+    ],
+    "prompt_origin": "sdk",
+    "prompt_text": "Use the Read tool on src/greeting.txt, then (after seeing it",
+    "copied_from_session": null,
+    "mechanism": [
+     "parentUuid->prompt record turnPromptId"
+    ],
+    "nearest_promptId_disagrees": null
+   },
+   {
+    "message_id": "msg_011Ci3e5t2J35jWcWTrFUH19",
+    "requestId": "req_011Ci3e5su6hJ28ZVhVgdifW",
+    "requestRef": [
+     "cb1164e1-a528-42c3-8125-1b5f68203ff6"
+    ],
+    "api_request_ts": [
+     "2026-12-15T14:06:18.051Z"
+    ],
+    "agentId": null,
+    "records": 2,
+    "distinct_sce_snapshots": 1,
+    "stop_reasons": [
+     "None"
+    ],
+    "promptId": "3add47e9-fe6e-4f62-ab37-fe467558665a",
+    "attribution": "attributed",
+    "chain_results": [
+     "3add47e9-fe6e-4f62-ab37-fe467558665a"
+    ],
+    "prompt_origin": "sdk",
+    "prompt_text": "Write a 700-word essay about rivers. Do not use any tools.",
+    "copied_from_session": null,
+    "mechanism": [
+     "parentUuid->prompt record turnPromptId"
+    ],
+    "nearest_promptId_disagrees": null
+   },
+   {
+    "message_id": "msg_011Ci3e6nonerrA25RpZErpS",
+    "requestId": "req_011Ci3e6nf7CJ7Er69UPzU2x",
+    "requestRef": [
+     "98686a9c-d665-4391-bf97-861b9bd1a463"
+    ],
+    "api_request_ts": [
+     "2026-12-15T14:06:30.361Z"
+    ],
+    "agentId": null,
+    "records": 1,
+    "distinct_sce_snapshots": 1,
+    "stop_reasons": [
+     "end_turn"
+    ],
+    "promptId": "0acdc174-5199-44de-9c42-471c4f33fc8f",
+    "attribution": "attributed",
+    "chain_results": [
+     "0acdc174-5199-44de-9c42-471c4f33fc8f"
+    ],
+    "prompt_origin": "sdk",
+    "prompt_text": "Reply with exactly: post",
+    "copied_from_session": null,
+    "mechanism": [
+     "parentUuid->prompt record turnPromptId"
+    ],
+    "nearest_promptId_disagrees": null
+   }
+  ],
+  "aux_model_calls": [
+   {
+    "file": "6d82e3ff-8abb-427b-a1ed-bc5f7a8d2a69/subagents/model-calls/calls.jsonl.record",
+    "source": "compact",
+    "requestId": "req_011Ci3e69wkd1JTxkxKb12F1",
+    "usage": {
+     "input_tokens": 1895,
+     "cache_creation_input_tokens": 390,
+     "cache_read_input_tokens": 18107,
+     "output_tokens": 1775,
+     "output_tokens_details": {
+      "thinking_tokens": 366
+     },
+     "server_tool_use": {
+      "web_search_requests": 0,
+      "web_fetch_requests": 0
+     },
+     "service_tier": "standard",
+     "cache_creation": {
+      "ephemeral_1h_input_tokens": 0,
+      "ephemeral_5m_input_tokens": 390
+     },
+     "inference_geo": "global",
+     "iterations": [
+      {
+       "input_tokens": 1895,
+       "output_tokens": 1775,
+       "cache_read_input_tokens": 18107,
+       "cache_creation_input_tokens": 390,
+       "cache_creation": {
+        "ephemeral_5m_input_tokens": 390,
+        "ephemeral_1h_input_tokens": 0
+       },
+       "type": "message"
+      }
+     ],
+     "speed": "standard",
+     "fallback_credit": null
+    },
+    "stop_reason": "end_turn",
+    "isAborted": false
+   }
+  ],
+  "prefix_check": {
+   "cuts": 3,
+   "mismatches": []
+  }
+ },
+ {
+  "run": "S2",
+  "session_id": "9e9439ec-07f3-444f-9a58-f54b8e911b1d",
+  "prompts": {
+   "0acdc174-5199-44de-9c42-471c4f33fc8f": {
+    "line": 25,
+    "turnOrigin": "sdk",
+    "promptSource": "sdk",
+    "turnPosition": {
+     "promptIndex": 0,
+     "turnIndex": 3
+    },
+    "sessionId": "9e9439ec-07f3-444f-9a58-f54b8e911b1d",
+    "requestSessionId": null,
+    "text": "Reply with exactly: post"
+   },
+   "d09939ff-ad74-4aee-b4cb-7bd758cb2ee0": {
+    "line": 36,
+    "turnOrigin": "sdk",
+    "promptSource": "sdk",
+    "turnPosition": {
+     "promptIndex": 0,
+     "turnIndex": 4
+    },
+    "sessionId": "9e9439ec-07f3-444f-9a58-f54b8e911b1d",
+    "requestSessionId": null,
+    "text": "Reply with exactly: forked"
+   }
+  },
+  "messages": [
+   {
+    "message_id": "msg_011Ci3e5t2J35jWcWTrFUH19",
+    "requestId": "req_011Ci3e5su6hJ28ZVhVgdifW",
+    "requestRef": [
+     "cb1164e1-a528-42c3-8125-1b5f68203ff6"
+    ],
+    "api_request_ts": [],
+    "agentId": null,
+    "records": 2,
+    "distinct_sce_snapshots": 1,
+    "stop_reasons": [
+     "None"
+    ],
+    "promptId": null,
+    "attribution": "unattributed",
+    "chain_results": [
+     "<chain-root>"
+    ],
+    "prompt_origin": null,
+    "prompt_text": null,
+    "copied_from_session": [
+     "6d82e3ff-8abb-427b-a1ed-bc5f7a8d2a69"
+    ],
+    "mechanism": [],
+    "nearest_promptId_disagrees": [
+     "d09939ff-ad74-4aee-b4cb-7bd758cb2ee0"
+    ]
+   },
+   {
+    "message_id": "msg_011Ci3e6nonerrA25RpZErpS",
+    "requestId": "req_011Ci3e6nf7CJ7Er69UPzU2x",
+    "requestRef": [
+     "98686a9c-d665-4391-bf97-861b9bd1a463"
+    ],
+    "api_request_ts": [],
+    "agentId": null,
+    "records": 1,
+    "distinct_sce_snapshots": 1,
+    "stop_reasons": [
+     "end_turn"
+    ],
+    "promptId": "0acdc174-5199-44de-9c42-471c4f33fc8f",
+    "attribution": "attributed",
+    "chain_results": [
+     "0acdc174-5199-44de-9c42-471c4f33fc8f"
+    ],
+    "prompt_origin": "sdk",
+    "prompt_text": "Reply with exactly: post",
+    "copied_from_session": [
+     "6d82e3ff-8abb-427b-a1ed-bc5f7a8d2a69"
+    ],
+    "mechanism": [
+     "parentUuid->prompt record turnPromptId"
+    ],
+    "nearest_promptId_disagrees": [
+     "d09939ff-ad74-4aee-b4cb-7bd758cb2ee0"
+    ]
+   },
+   {
+    "message_id": "msg_011Ci3e6vUey5pZ3bCTMH1Mn",
+    "requestId": "req_011Ci3e6vPhN8XjYYXfXZ4cJ",
+    "requestRef": [
+     "ee9754c6-cabc-4497-ba53-a8f1e621b458"
+    ],
+    "api_request_ts": [
+     "2026-12-15T14:06:32.154Z"
+    ],
+    "agentId": null,
+    "records": 1,
+    "distinct_sce_snapshots": 1,
+    "stop_reasons": [
+     "end_turn"
+    ],
+    "promptId": "d09939ff-ad74-4aee-b4cb-7bd758cb2ee0",
+    "attribution": "attributed",
+    "chain_results": [
+     "d09939ff-ad74-4aee-b4cb-7bd758cb2ee0"
+    ],
+    "prompt_origin": "sdk",
+    "prompt_text": "Reply with exactly: forked",
+    "copied_from_session": null,
+    "mechanism": [
+     "parentUuid->prompt record turnPromptId"
+    ],
+    "nearest_promptId_disagrees": null
+   }
+  ],
+  "aux_model_calls": [],
+  "prefix_check": {
+   "cuts": 2,
+   "mismatches": []
+  }
+ }
+]
