@@ -61,7 +61,8 @@ hooksJson = new common.RenderedTextFile {
         "hooks": [
           {
             "type": "command",
-            "command": "\(codexSceHookCommand)"
+            "command": "\(codexSceHookCommand)",
+            "statusMessage": "SCE - Recording user prompt"
           }
         ]
       }
@@ -71,7 +72,8 @@ hooksJson = new common.RenderedTextFile {
         "hooks": [
           {
             "type": "command",
-            "command": "\(codexSceHookCommand)"
+            "command": "\(codexSceHookCommand)",
+            "statusMessage": "SCE - Recording turn completion"
           }
         ]
       },
@@ -79,7 +81,8 @@ hooksJson = new common.RenderedTextFile {
         "hooks": [
           {
             "type": "command",
-            "command": "\(codexMutationScopeHookCommand)"
+            "command": "\(codexMutationScopeHookCommand)",
+            "statusMessage": "SCE - Finalizing turn mutation tracking"
           }
         ]
       }
@@ -90,7 +93,8 @@ hooksJson = new common.RenderedTextFile {
         "hooks": [
           {
             "type": "command",
-            "command": "\(codexSceHookCommand)"
+            "command": "\(codexSceHookCommand)",
+            "statusMessage": "SCE - Checking Bash policy"
           }
         ]
       },
@@ -99,7 +103,8 @@ hooksJson = new common.RenderedTextFile {
         "hooks": [
           {
             "type": "command",
-            "command": "\(codexMutationScopePreToolUseCommand)"
+            "command": "\(codexMutationScopePreToolUseCommand)",
+            "statusMessage": "SCE - Tracking tool mutations"
           }
         ]
       }
@@ -110,7 +115,8 @@ hooksJson = new common.RenderedTextFile {
         "hooks": [
           {
             "type": "command",
-            "command": "\(codexSceHookCommand)"
+            "command": "\(codexSceHookCommand)",
+            "statusMessage": "SCE - Recording applied patch"
           }
         ]
       },
@@ -119,7 +125,8 @@ hooksJson = new common.RenderedTextFile {
         "hooks": [
           {
             "type": "command",
-            "command": "\(codexMutationScopeHookCommand)"
+            "command": "\(codexMutationScopeHookCommand)",
+            "statusMessage": "SCE - Recording tool mutations"
           }
         ]
       }
@@ -129,7 +136,8 @@ hooksJson = new common.RenderedTextFile {
         "hooks": [
           {
             "type": "command",
-            "command": "\(codexSceHookCommand)"
+            "command": "\(codexSceHookCommand)",
+            "statusMessage": "SCE - Recording turn interruption"
           }
         ]
       },
@@ -137,7 +145,8 @@ hooksJson = new common.RenderedTextFile {
         "hooks": [
           {
             "type": "command",
-            "command": "\(codexMutationScopeHookCommand)"
+            "command": "\(codexMutationScopeHookCommand)",
+            "statusMessage": "SCE - Finalizing interrupted turn mutation tracking"
           }
         ]
       }
@@ -148,6 +157,7 @@ hooksJson = new common.RenderedTextFile {
           {
             "type": "command",
             "command": "\(codexSceHookCommand)",
+            "statusMessage": "SCE - Recording model request start",
             "timeout": \(codexModelRequestHookTimeoutSeconds)
           }
         ]
@@ -159,6 +169,7 @@ hooksJson = new common.RenderedTextFile {
           {
             "type": "command",
             "command": "\(codexSceHookCommand)",
+            "statusMessage": "SCE - Recording model request result",
             "timeout": \(codexModelRequestHookTimeoutSeconds)
           }
         ]
@@ -169,7 +180,8 @@ hooksJson = new common.RenderedTextFile {
         "hooks": [
           {
             "type": "command",
-            "command": "\(codexMutationScopeHookCommand)"
+            "command": "\(codexMutationScopeHookCommand)",
+            "statusMessage": "SCE - Finalizing subagent mutation tracking"
           }
         ]
       }
@@ -179,7 +191,8 @@ hooksJson = new common.RenderedTextFile {
         "hooks": [
           {
             "type": "command",
-            "command": "\(codexMutationScopeHookCommand)"
+            "command": "\(codexMutationScopeHookCommand)",
+            "statusMessage": "SCE - Finalizing session mutation tracking"
           }
         ]
       }
