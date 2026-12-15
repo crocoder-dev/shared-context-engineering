@@ -207,6 +207,14 @@ long-lived `opencode serve` process stored the text ("kiwi"). The agent-trace pl
 child finishes. Normal interactive use runs plugins in the background service and is not affected; one-shot
 headless and CI-style runs lose the turn's final answer.
 
+[OC-E33](fixtures/opencode/OC-E33/) measured the cause. Awaiting an async child or a timer inside the
+`for await` loop stops the loop from pulling later events, so they are never delivered before exit.
+`execFileSync` per record (9/9) and a synchronous `process.on("exit")` flush of buffered records (8/8)
+persisted everything delivered. Async work on `location.shutdown` never completed, and the awaited
+`experimental.idle` hook runs before the last step's usage arrives. The SCE plugin lost the final text in 6
+of 9 runs; `opencode.db` was complete in all of them. The 20-run counts, SIGINT/SIGKILL and server-mode probes
+were blocked by the Zen free-tier limit.
+
 The envelope always carries `tool_name`, so the 1.x patch-envelope bug ([OC-E30L](fixtures/opencode/OC-E30L/))
 does not apply. OpenCode 1.x is no longer supported.
 

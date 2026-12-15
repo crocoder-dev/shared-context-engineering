@@ -11,13 +11,19 @@ It is research only: no production behavior depends on it.
 | OpenCode | 2.5.1 (`@opencode/cli`) | 1.15.4 (`opencode-ai`) | **did not load**, silently; loads and persists since the 2.x port in `1658d8d2` ([OC-E30P](fixtures/opencode/OC-E30P/)), no observations ([report](opencode.md#8a-sce-coverage-after-the-2x-port-commit-1658d8d2)) |
 | Pi | 1.10.0 | 0.80.6 | loads only in trusted projects; no observations ([report](pi.md)) |
 
-Experiments ran on 2026-12-13 against SCE `0.4.0-pre-alpha-v18`
-(commit `49ca7816`), on Linux 6.18.37 (NixOS).
+Experiments E01–E30 ran on 2026-12-13 against SCE `0.4.0-pre-alpha-v18`
+(commit `49ca7816`), on Linux 6.18.37 (NixOS). E31–E36 (turn and request
+semantics) ran on 2026-12-15 on the same harness versions against SCE
+`0.4.0-pre-alpha-v19` ([execution-contract-validation.md](execution-contract-validation.md)).
 
 ## Contents
 
 - [experiment-methodology.md](experiment-methodology.md): isolation, lab
-  repository, experiment catalog E01–E30, fixture format, time semantics.
+  repository, experiment catalog E01–E36, fixture format, time semantics.
+- [execution-contract-validation.md](execution-contract-validation.md): turn
+  and request identity, request-to-turn attribution, token accounting,
+  auxiliary consumption, OpenCode exit durability, and the minimal execution
+  contract the evidence supports (E31–E36).
 - [claude.md](claude.md), [codex.md](codex.md), [opencode.md](opencode.md),
   [pi.md](pi.md): per-harness environment, interfaces, event inventory,
   experiment results, identifier and usage semantics, limitations, SCE
@@ -85,7 +91,16 @@ averaged against unrelated features.
 6. **Usage semantics differ.** Codex `input_tokens` includes cached input.
    Claude's per-message usage is final only in the transcript, while
    stream-json is provisional. Session totals are cumulative across resumes
-   and forks (Claude) and include title-generation calls (OpenCode).
+   and forks (Claude) and include title-generation calls (OpenCode). Codex
+   exec turn usage is thread-cumulative, not per turn, and Pi fork stats
+   count copied history.
+7. **Turns and requests need harness-native keys.** No harness carries one id
+   from turn start through every request to turn end. Inputs can merge into a
+   running turn (Claude, Pi). Codex separates request, attempt and response.
+   Turn ends are missing on interrupts and failures. Claude compaction usage
+   is not captured by SCE, and fork copies of interrupted Claude messages
+   produce a second, zeroed usage row
+   ([execution-contract-validation.md](execution-contract-validation.md)).
 
 ## Reproducing
 

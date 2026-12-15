@@ -129,6 +129,23 @@ experiment is not applicable or was not completed, and why.
 | E28 | Permission request, approval, denial |
 | E29 | Native usage and model reports versus hook-visible usage |
 | E30 | Real SCE integration capture in the lab, inspected in the Agent Trace DB |
+| E31 | Claude request-to-turn correlation (sequential, parallel, subagent, background, interrupt, resume, fork, compaction, queued input) |
+| E32 | Pi turn identity (steering, follow-up, continuation, abort, SIGINT, resume, fork) |
+| E33 | OpenCode observation durability at process exit, per persistence strategy |
+| E34 | Codex request identity and retry semantics |
+| E35 | Token accounting semantics per harness |
+| E36 | Auxiliary and compaction request observability |
+
+E31–E36 are reported in [execution-contract-validation.md](execution-contract-validation.md).
+Their tooling: [`claude-stream-driver.mjs`](tooling/claude-stream-driver.mjs) (one persistent
+stream-json process, SDK interrupts), [`claude-request-attribution.py`](tooling/claude-request-attribution.py)
+(structural request-to-prompt attribution with a prefix-rescan check),
+[`opencode-durability-probe.ts`](tooling/opencode-durability-probe.ts) and
+[`opencode-durability-compare.py`](tooling/opencode-durability-compare.py) (persistence strategies at exit),
+and `PI_CAP_CONTINUE_ONCE` in [`pi-capture.ts`](tooling/pi-capture.ts) (one settle continuation).
+Codex retries are provoked only through documented provider settings
+(`stream_idle_timeout_ms`, `stream_max_retries`), and automatic compaction through
+`model_auto_compact_token_limit`, never by exhausting rate limits or context.
 
 ## Fixtures
 

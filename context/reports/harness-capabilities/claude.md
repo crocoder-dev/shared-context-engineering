@@ -113,6 +113,13 @@ Not run: StopFailure (needs API error), PermissionDenied (auto-mode classifier n
 
 Dedup key: `message.id` (with `requestId`). Double-count risks: summing transcript records instead of distinct `message.id`; summing `total_cost_usd`/`modelUsage` across resumed or forked runs; reading forked transcripts (parent messages copied under the new `sessionId`). Reasoning tokens are reported (`thinking_tokens`) but are a subset of `output_tokens`.
 
+Additions from [CL-E31](fixtures/claude/CL-E31/), [CL-E35](fixtures/claude/CL-E35/) and [CL-E36](fixtures/claude/CL-E36/):
+
+- Each assistant record links to its request: `requestRef` = `api-request.id`. A request links to its turn through the `parentUuid` chain to the nearest user record with `turnPromptId`. Fork copies rewrite `promptId` but keep `turnPromptId`.
+- Compaction requests are written only to `subagents/model-calls/*.record` (`model_call` attachments with `came{requestId, usage}`, no `msg_` id). SCE does not read them.
+- An interrupted streamed message can be persisted with provisional usage (`stop_reason: null`). A fork copies it with every counter set to 0, and SCE stores a second `claude_model_usage` row for the same `message_id`.
+- `result.usage` sums the counters of one invocation's requests, but its `iterations` holds only the last request.
+
 ## 7. Lifecycle and reliability limitations
 
 - Hooks are fail-open except exit 2 / JSON deny. A timed-out `PreToolUse` lets the tool run (stream `informational hook_no_verdict`). A missing `sce` makes the SCE bash policy a no-op ([CL-E25](fixtures/claude/CL-E25/)).
@@ -147,7 +154,7 @@ On 2.1.346 every SCE hook exited 0 and `sce doctor` reported `ready` ([CL-E30 do
 | `claude_stop` | stop_hook_active, background_tasks, crons, permission_mode, effort, prompt_id | hook-derived turn end; **does not keep the new `model`/`context_window`** |
 | `claude_user_prompt_submit` | prompt_id, permission_mode, session_title | hook-derived; also for task-notification turns |
 | `claude_config_change`, `claude_cwd_changed`, `claude_pre_skill_shell_command`, `claude_task_created/completed`, `claude_notification`, `claude_setup` | event fields | hook-derived |
-| `claude_model_usage` | transcript `message.usage` per distinct API message: `message_id`, `request_id`, `model_id`, `stop_reason`, input/output/cache read/creation (+5m/1h), `iterations` (`claude_transcript.rs:264`, `:311`) | **transcript-derived, per-message (not cumulative)**, read at Stop/StopFailure/UserPromptSubmit (main) and SubagentStop (subagent); SessionEnd sweeps subagents (`claude_observation.rs:296`). Id = sha256 of payload (`agent_trace_db/mod.rs:708`), so repeated block records and fork copies dedup. `thinking_tokens` not kept |
+| `claude_model_usage` | transcript `message.usage` per distinct API message: `message_id`, `request_id`, `model_id`, `stop_reason`, input/output/cache read/creation (+5m/1h), `iterations` (`claude_transcript.rs:264`, `:311`) | **transcript-derived, per-message (not cumulative)**, read at Stop/StopFailure/UserPromptSubmit (main) and SubagentStop (subagent); SessionEnd sweeps subagents (`claude_observation.rs:296`). Id = sha256 of payload (`agent_trace_db/mod.rs:708`), so repeated block records and fork copies of completed messages dedup; fork copies of interrupted messages (counters rewritten to 0) and compaction requests are not handled ([CL-E36](fixtures/claude/CL-E36/)). `thinking_tokens` not kept |
 | `claude_model_invocation_time` | earliest transcript record `timestamp` per `message_id` | transcript-derived; record write time, not `api-request` start |
 
 Usage check: 11 distinct messages, output sum 1548 = `result.usage.output_tokens` ([CL-E30](fixtures/claude/CL-E30/)).
