@@ -142,6 +142,7 @@ stream-json process, SDK interrupts), [`claude-request-attribution.py`](tooling/
 (structural request-to-prompt attribution with a prefix-rescan check),
 [`opencode-durability-probe.ts`](tooling/opencode-durability-probe.ts) and
 [`opencode-durability-compare.py`](tooling/opencode-durability-compare.py) (persistence strategies at exit),
+[`opencode-signal-run.sh`](tooling/opencode-signal-run.sh) (SIGINT and SIGKILL during a tool call),
 and `PI_CAP_CONTINUE_ONCE` in [`pi-capture.ts`](tooling/pi-capture.ts) (one settle continuation).
 Codex retries are provoked only through documented provider settings
 (`stream_idle_timeout_ms`, `stream_max_retries`), and automatic compaction through

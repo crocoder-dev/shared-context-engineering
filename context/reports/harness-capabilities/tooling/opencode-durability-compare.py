@@ -2,8 +2,10 @@
 the records the probe managed to persist, the facts recoverable from the native
 opencode.db, and (optionally) what SCE persisted in the Agent Trace DB.
 
-Usage: python3 opencode-durability-compare.py <opencode.db> [--sce <agent-trace.db>] <run-dir>...
-A run dir holds delivered.jsonl / persisted.jsonl from opencode-durability-probe.ts.
+Usage: python3 opencode-durability-compare.py <opencode.db> [--sce <agent-trace.db>] [--server <probe-dir>] <run-dir>...
+A run dir holds delivered.jsonl / persisted.jsonl from opencode-durability-probe.ts, or, with
+--server, only the client's out.jsonl: the probe records of the shared long-lived server are
+then filtered by the client's session id. signal.json (from run-sig.sh) is reported when present.
 """
 import json
 import sqlite3
@@ -23,13 +25,29 @@ def main():
     if args and args[0] == "--sce":
         args.pop(0)
         sce = sqlite3.connect(f"file:{args.pop(0)}?mode=ro", uri=True)
+    server = None
+    if args and args[0] == "--server":
+        args.pop(0)
+        server = Path(args.pop(0))
     for run in args:
-        delivered = jsonl(Path(run) / "delivered.jsonl")
-        persisted = jsonl(Path(run) / "persisted.jsonl")
+        if server is None:
+            delivered = jsonl(Path(run) / "delivered.jsonl")
+            persisted = jsonl(Path(run) / "persisted.jsonl")
+            lifecycle = jsonl(Path(run) / "lifecycle.jsonl")
+        else:
+            own = {o.get("sessionID") for o in jsonl(Path(run) / "out.jsonl") if o.get("sessionID")}
+            delivered = [d for d in jsonl(server / "delivered.jsonl") if d.get("sessionID") in own]
+            persisted = [d for d in jsonl(server / "persisted.jsonl") if d.get("sessionID") in own]
+            lifecycle = []
         sessions = {d["sessionID"] for d in delivered if d.get("sessionID")}
         row = {"run": Path(run).name, "rc": (Path(run) / "rc").read_text().strip() if (Path(run) / "rc").exists() else None}
+        if (Path(run) / "signal.json").exists():
+            row["signal"] = jsonl(Path(run) / "signal.json")
+        if server is None:
+            row["exit_listener_ran"] = any(l.get("what") == "process.exit" for l in lifecycle)
         count = lambda items, t: sum(1 for i in items if i.get("type") == t)
-        row["delivered"] = {t: count(delivered, t) for t in ("session.step.ended", "session.text.ended", "session.execution.succeeded", "location.shutdown")}
+        row["delivered"] = {t: count(delivered, t) for t in ("session.step.ended", "session.text.ended", "session.execution.succeeded", "session.execution.interrupted", "location.shutdown")}
+        row["delivered_total"] = len(delivered)
         row["persisted_ids_missing"] = len({d["id"] for d in delivered} - {p.get("id") for p in persisted}) if persisted or delivered else None
         for sid in sessions:
             msgs = native.execute("select type, data from session_message where session_id=?", (sid,)).fetchall()

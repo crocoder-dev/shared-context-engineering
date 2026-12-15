@@ -53,14 +53,18 @@ runtime evidence.
   correctly. Claude **compaction requests are not captured at all**: they exist
   only in `subagents/model-calls/*.record`, which SCE does not read.
 - **OpenCode durability at exit** ([OC-E33](fixtures/opencode/OC-E33/)).
-  Synchronous persistence (`execFileSync`, or a synchronous
-  `process.on("exit")` flush of buffered records) kept every delivered record:
-  9/9 and 8/8 valid standalone runs. Async children, timers and shutdown
-  handlers lost records. The SCE plugin lost the final assistant text in 6 of 9
-  valid standalone runs. The native `opencode.db` was complete in every valid
-  run. The 20-run counts, the interruption and SIGKILL probes and the
-  long-lived server baseline were **not completed**: the OpenCode Zen free tier
-  returned HTTP 429 after 41 processes.
+  Synchronous persistence per record (`execFileSync`) kept every delivered
+  record in every run across 20 normal completions, 20 group SIGINTs, 20
+  SIGKILLs of the plugin host, 5 SIGKILLs of the CLI only and 20 server runs.
+  A synchronous `process.on("exit")` flush also survived completion and
+  SIGINT, but lost everything when the host was killed, and in server mode it
+  wrote nothing until the server stopped. Async children, timers and shutdown
+  handlers lost records at standalone exit. In server mode, the current SCE
+  pattern lost nothing, and SCE kept the final text in 20/20 runs. Standalone,
+  SCE lost the final text in 13 of 20 runs (6 of 9 in round 1). A host kill
+  leaves even `opencode.db` without the turn's outcome or the in-flight usage.
+  The Zen free tier ran out after round 1; round 2 used the user's OpenCode Go
+  subscription.
 - **Recommended contract** (§10): keep harness-native identities in a typed
   `RequestKey` enum, not a normalized string. Record attempts and
   provisional/final usage explicitly. Record turn start and turn end as
@@ -76,7 +80,7 @@ runtime evidence.
 |---|---|---|
 | Claude Code | 2.1.346 | `claude-haiku-5-5`, claude.ai login, headless stream-json |
 | Codex | codex-cli 0.177.4 | `gpt-6-luna`, ChatGPT auth, `codex exec --json` |
-| OpenCode | v2.5.1 (`@opencode/cli`) | `opencode/deepseek-v4.1-flash-free` (Zen free tier), `opencode run --standalone --format json` |
+| OpenCode | v2.5.1 (`@opencode/cli`) | `opencode/deepseek-v4.1-flash-free` (Zen free tier), then `opencode-go/deepseek-v4.1-flash` (OpenCode Go); `opencode run --standalone --format json` and a private `opencode serve` |
 | Pi | 1.10.0 (`@earendil-works/pi-coding-agent`) | `openai-codex/gpt-5.6-luna`, thinking `low`, RPC and JSON modes |
 | SCE | 0.4.0-pre-alpha-v19 | installed binary; code read at `7bdb445a` |
 | Platform | Linux 6.18.37 (NixOS) | Node 24.16.0, Bun for OpenCode plugins |
@@ -90,10 +94,12 @@ Each harness ran with scratch configuration roots:
 - `CODEX_HOME`, Pi `PI_CODING_AGENT_DIR`, and the OpenCode `HOME` and `XDG_*`
   roots each pointed to a scratch directory.
 
-Credentials were copied into scratch roots only where the harness needs a file
-(Codex `auth.json`, Pi `auth.json` / `models-store.json`). Their sha256 hashes
-were recorded before the runs and matched both the originals and the copies
-afterwards. The copies were deleted. OpenCode used the credential-free Zen tier.
+Credentials were copied into scratch roots only where the harness needs them
+(Codex `auth.json`, Pi `auth.json` / `models-store.json`, and the active
+OpenCode Go API-key row of the `credential` table in `opencode.db`). Their
+sha256 hashes were recorded before the runs and matched the originals
+afterwards. The copies were deleted, and the scratch databases were vacuumed.
+OpenCode round 1 used the credential-free Zen tier.
 
 SCE ran only in the Claude and OpenCode SCE labs, with a scratch `XDG_STATE_HOME`
 and lab config `auth.mode: disabled`, `agent_trace.auto_sync: false`. Nothing was
@@ -119,7 +125,8 @@ the separate SCE classifications. Additions for this round:
 | [`tooling/claude-request-attribution.py`](tooling/claude-request-attribution.py) | Structural request-to-prompt attribution over a session's transcripts, with a prefix-rescan check; no timestamp heuristics |
 | [`tooling/pi-capture.ts`](tooling/pi-capture.ts) | Existing capture extension, plus `PI_CAP_CONTINUE_ONCE` to request one `agent_before_settle` continuation |
 | [`tooling/opencode-durability-probe.ts`](tooling/opencode-durability-probe.ts) | Research plugin that records every delivered bus event and persists it with one of seven strategies |
-| [`tooling/opencode-durability-compare.py`](tooling/opencode-durability-compare.py) | Compares probe records, the native `opencode.db` and the SCE Agent Trace DB per run |
+| [`tooling/opencode-durability-compare.py`](tooling/opencode-durability-compare.py) | Compares probe records, the native `opencode.db` and the SCE Agent Trace DB per run, standalone or per client of a shared server |
+| [`tooling/opencode-signal-run.sh`](tooling/opencode-signal-run.sh) | One standalone turn signalled during a 20 s tool call: SIGINT to the group, SIGKILL to the plugin host, or SIGKILL to the CLI only |
 
 Rules applied:
 - Every request count comes from a per-request record that a harness emitted.
@@ -143,7 +150,7 @@ Approximate consumption (all low-cost models):
 | Claude | 34 distinct API messages plus 2 compaction calls (input 70, cache read 535k, cache write 110k, output 2.3k tokens) |
 | Codex | 27 attempts, 17 completed (input 238k, of which 200k cached; output 813) |
 | Pi | 21 requests (input 7.5k, cache read 21.7k, output 275) |
-| OpenCode | 41 successful processes on the free tier, plus 45 rejected with HTTP 429 |
+| OpenCode | 41 successful processes on the free tier, plus 45 rejected with HTTP 429; then 294 sessions on OpenCode Go (`deepseek-v4.1-flash`; 275 measured runs plus setup checks): input 695k, cache read 1.35M, output 15k, reasoning 7.4k tokens; reported cost 0 (subscription) |
 
 ## 4. Findings
 
@@ -206,33 +213,42 @@ Remaining gaps:
 
 ### E33: OpenCode observation durability ([OC-E33](fixtures/opencode/OC-E33/))
 
-| Candidate | Feasibility | Main round | Verdict |
-|---|---|---|---|
-| async child awaited in the event loop (current SCE pattern) | 0/3 complete | not run | Rejected: the loop stops consuming the subscription, so later events are **never delivered** |
-| awaited timer | 0/3 | not run | Rejected, same cause |
-| `execFileSync` per record | 3/3 | 6/6 | Viable (9/9) |
-| awaited `experimental.idle` hook | hook is awaited | not run | Feasible as a barrier, but it fires before the step's final usage event (next row) |
-| flush on idle | 0/3 | not run | Rejected: misses `step.ended`, final `usage.updated`, `execution.succeeded` |
-| async work on `location.shutdown` | 0/3 | not run | Rejected: never completes |
-| buffer + synchronous `process.on("exit")` flush | 3/3 | 5/5 | Viable (8/8); the exit listener ran in all 86 processes |
-| SCE agent-trace plugin (v19) | final text lost 2/3 | lost 4/6 | Lossy |
-| native `opencode.db` | 24/24 | 17/17 | Complete; usable for recovery keyed by assistant `msg_` |
+Round 1 (free tier, 3 feasibility runs per candidate):
 
-Scope of these results:
-- They show what happened in these runs, not a reliability guarantee.
-- The planned 20 runs per viable candidate were **not reached**: 6 and 5
-  main-round runs completed before the free tier returned HTTP 429.
-  Interruption (SIGINT), forced termination (SIGKILL) and the long-lived
-  server baseline with the probes were blocked for the same reason.
-- Earlier evidence ([OC-E21](fixtures/opencode/OC-E21/),
-  [OC-E22](fixtures/opencode/OC-E22/), [OC-E30P](fixtures/opencode/OC-E30P/))
-  covers those modes without the probes.
+| Candidate | Result | Verdict |
+|---|---|---|
+| async child awaited in the event loop (current SCE pattern) | 0/3 complete | Rejected for standalone: the loop stops consuming the subscription, so later events are **never delivered** |
+| awaited timer | 0/3 | Rejected, same cause |
+| awaited `experimental.idle` hook | hook is awaited | Usable as a barrier, but it runs before the step's final usage event |
+| flush on idle | 0/3 | Rejected: misses `step.ended`, the final `usage.updated` and `execution.succeeded` |
+| async work on `location.shutdown` | 0/3 | Rejected: never completes |
+
+Round 2 (OpenCode Go). Each cell gives the runs with every delivered record persisted:
+
+| Candidate | Normal (20) | SIGINT group (20) | SIGKILL host (20) | SIGKILL CLI (5) | Server (20) |
+|---|---|---|---|---|---|
+| `execFileSync` per record | 20/20 | 20/20 | 20/20 | 5/5 | 20/20 |
+| buffer + sync exit flush | 20/20 | 20/20 | **0/20** | 5/5 | 20/20, written only at server stop |
+| async child (current SCE pattern) | 0/3 (round 1) | – | – | – | 19/19 |
+| SCE plugin: final text kept | 7/20 | n/a (interrupted before text) | n/a | n/a | 20/20 |
+| native `opencode.db` outcome row | 20/20 | 20/20 `interrupted` | **0/20** | **0/5** | 20/20 |
+
+What the runs show:
+- `opencode run` hosts plugins in a child process. Killing only the CLI leaves
+  that child to shut down cleanly: `location.shutdown`, exit code 0, nothing
+  lost. But it never emits `execution.interrupted` and never writes an `idle`
+  row, so the turn has no outcome anywhere.
+- Killing the host leaves the in-flight assistant row without `finish`,
+  `time.completed` or `tokens`.
 
 Classification:
-- "Synchronous persistence on delivery survives normal completion and
-  immediate exit": **Conditional** (standalone completion only).
-- SIGKILL: no in-process strategy can run, so recovery from `opencode.db` is
-  the only option; Unknown for the probes.
+- Synchronous persistence per record survives completion, SIGINT, both kills
+  and server mode: **Verified** for these 20-run sets, not a guarantee. A
+  record in flight at a host kill can still be lost.
+- Exit-flush: **Conditional**. It needs an orderly exit and delays persistence
+  until the process ends.
+- Recovery from `opencode.db`: complete for orderly exits. After a host kill it
+  yields the turn but not its outcome or the in-flight usage.
 
 ### E34: Codex request identity and retries ([CX-E34](fixtures/codex/CX-E34/))
 
@@ -344,7 +360,8 @@ Each disproves a candidate rule of the proposed contract.
 | C10 | Σ request usage = session usage | OpenCode titles and compaction; Codex `thread_token_usage` vs `token_count`; Pi fork stats | OC-E36, CX-E34 X6, PI-E35 |
 | C11 | missing counter = 0 | OpenCode session totals report 0 for a 429 step whose tokens are `null` | OC-E35 |
 | C12 | a fork adds only new requests | Pi and Claude copy entries with the original ids; Claude and Pi aggregates count them again | PI-E32 P6, CL-E31 E |
-| C13 | events delivered to a plugin are persisted | OpenCode standalone exit loses the final text in SCE | OC-E33 |
+| C13 | events delivered to a plugin are persisted | OpenCode standalone exit loses the final text in SCE (13/20) | OC-E33 |
+| C15 | the native store always records the turn outcome | a SIGKILL of the OpenCode CLI or plugin host leaves no `idle` row and no `execution.interrupted` (25/25) | OC-E33 |
 | C14 | the subagent request id carries the parent turn | Codex hooks carry only the child turn | CX-E34 X3 |
 
 ## 10. Recommended minimal contract
@@ -439,7 +456,6 @@ and deriving per-request usage from cumulative counters.
 | Claude retries are invisible in the transcript | Unknown | an API error during a run |
 | Provider bills failed or cancelled attempts | Unknown | provider invoices; not observable locally |
 | OpenCode `delivery: steer` merges prompts into one execution | Documented-only (field observed, merge not exercised) | an `opencode serve` session with a mid-turn prompt |
-| OpenCode synchronous persistence survives SIGINT, SIGKILL and server mode | Unknown (blocked by HTTP 429) | the remaining OC-E33 runs |
 | OpenCode fork copies of assistant rows | Unknown | `session fork` run |
 | Claude automatic compaction is captured like manual compaction | Unknown | not forced within bounds |
 | Claude title generation makes a request | Unknown | none observed in headless runs |
@@ -461,10 +477,11 @@ is implemented here.
    This is local persistence only and keeps the content-addressed rows for
    completed messages. Evidence: CL-E36.
 2. **Make OpenCode capture durable.** Replace the awaited async child in the
-   agent-trace event loop with buffering plus synchronous persistence (per
-   record, or a synchronous exit flush). Add recovery from `opencode.db` keyed
-   by assistant `msg_` for SIGKILL. First complete the OC-E33 runs that were
-   blocked.
+   agent-trace event loop with synchronous persistence per record. An exit
+   flush alone is not enough, because it loses everything on a host kill and
+   delays server-mode writes. Add recovery from `opencode.db`, keyed by
+   assistant `msg_`, for turns left without an outcome. That covers a host
+   kill and a CLI-only kill.
 3. **Add `RequestKey`, `TurnKey`, `RequestObserved` and `RequestTurnLinked`** to
    `AgentObservationPayload`, Codex first: all ids are inline in hook payloads,
    so it needs no rescan.
