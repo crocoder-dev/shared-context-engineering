@@ -157,3 +157,5 @@ Usage capture logs `usage_capture_failed` for a missing transcript on the first 
 |---|---|
 | `transcript-CL-E36-original.jsonl` | CL-E36 S1 (`transcript:S1`): sequential Reads, an interrupted streamed request (`msg_…t2J3`, output 2, no `stop_reason`), `/compact`, and a completed reply. |
 | `transcript-CL-E36-fork.jsonl` | CL-E36 S2 (`transcript:S2 fork`, `--resume S1 --fork-session`): the interrupted message copied with zero counters, a completed copy, and one new fork message. Copies carry `requestSessionId` (S1) and `sessionId` (S2). |
+| `transcript-CL-E36-model-calls.jsonl` | CL-E36 S1 (`transcript:S1 model-calls`): the `/compact` request from `<session>/subagents/model-calls/*.record`. It contains an `attachment{model_call, sent{model}}`, the `user` prompt linked by `parentUuid`, and an `attachment{model_call, came{requestId, isAborted, stop_reason, usage}}`. It has no `msg_…` id. |
+| `transcript-CL-E31-model-calls.jsonl` | CL-E31 (`transcript:A model-calls` in `transcripts.jsonl`, session `bf9cb259…`): the same `sent` → `user` → `came` compaction request shape with different counters. |

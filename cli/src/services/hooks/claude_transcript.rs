@@ -289,20 +289,7 @@ fn usage_snapshot(
         return None;
     }
 
-    let iterations = usage
-        .get("iterations")
-        .and_then(Value::as_array)
-        .map(|iterations| {
-            iterations
-                .iter()
-                .map(|iteration| {
-                    iteration
-                        .as_object()
-                        .map(usage_counters)
-                        .unwrap_or_default()
-                })
-                .collect()
-        });
+    let iterations = usage_iterations(&usage);
     let agent_id = match kind {
         ClaudeTranscriptKind::Main => None,
         ClaudeTranscriptKind::Subagent => non_empty(record.agent_id),
@@ -350,6 +337,209 @@ fn usage_counters(usage: &serde_json::Map<String, Value>) -> ClaudeModelUsageCou
         cache_creation_input_tokens: counter("cache_creation_input_tokens"),
         cache_creation_5m_input_tokens: cache_creation_counter("ephemeral_5m_input_tokens"),
         cache_creation_1h_input_tokens: cache_creation_counter("ephemeral_1h_input_tokens"),
+    }
+}
+
+fn usage_iterations(
+    usage: &serde_json::Map<String, Value>,
+) -> Option<Vec<ClaudeModelUsageCounters>> {
+    usage
+        .get("iterations")
+        .and_then(Value::as_array)
+        .map(|iterations| {
+            iterations
+                .iter()
+                .map(|iteration| {
+                    iteration
+                        .as_object()
+                        .map(usage_counters)
+                        .unwrap_or_default()
+                })
+                .collect()
+        })
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "no hook captures compaction usage yet, so the model_call reader has no production caller"
+    )
+)]
+pub mod model_call {
+    use std::collections::{HashMap, HashSet};
+    use std::fs::File;
+    use std::io::{BufReader, Read};
+    use std::path::Path;
+
+    use serde::Deserialize;
+    use serde_json::Value;
+
+    use super::{
+        non_empty, normalize_claude_model_id, read_capped_record, usage_counters, usage_iterations,
+        ClaudeModelUsageCounters, ClaudeTranscriptReadError, RecordRead,
+    };
+
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub enum ClaudeModelCallSource {
+        Compact,
+        Other(String),
+    }
+
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct ClaudeModelCallFact {
+        pub source: Option<ClaudeModelCallSource>,
+        pub request_id: Option<String>,
+        pub is_aborted: Option<bool>,
+        pub stop_reason: Option<String>,
+        pub model_id: Option<String>,
+        pub counters: ClaudeModelUsageCounters,
+        pub iterations: Option<Vec<ClaudeModelUsageCounters>>,
+    }
+
+    #[derive(Deserialize)]
+    struct ModelCallTranscriptRecord {
+        #[serde(rename = "type")]
+        record_type: Option<String>,
+        uuid: Option<String>,
+        #[serde(rename = "parentUuid")]
+        parent_uuid: Option<String>,
+        attachment: Option<Value>,
+    }
+
+    #[derive(Deserialize)]
+    struct ModelCallAttachment {
+        source: Option<String>,
+        sent: Option<ModelCallSent>,
+        came: Option<ModelCallCame>,
+    }
+
+    #[derive(Deserialize)]
+    struct ModelCallSent {
+        model: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    struct ModelCallCame {
+        #[serde(rename = "requestId")]
+        request_id: Option<String>,
+        #[serde(rename = "isAborted")]
+        is_aborted: Option<bool>,
+        stop_reason: Option<String>,
+        usage: Option<serde_json::Map<String, Value>>,
+    }
+
+    pub fn read_claude_model_call_records(
+        record_path: &Path,
+    ) -> Result<Vec<ClaudeModelCallFact>, ClaudeTranscriptReadError> {
+        let file = File::open(record_path).map_err(|source| ClaudeTranscriptReadError::Open {
+            path: record_path.to_path_buf(),
+            source,
+        })?;
+        read_model_call_records_from(file)
+    }
+
+    pub(crate) fn read_model_call_records_from<R: Read>(
+        source: R,
+    ) -> Result<Vec<ClaudeModelCallFact>, ClaudeTranscriptReadError> {
+        let mut reader = BufReader::new(source);
+        let mut record = Vec::new();
+        let mut parents: HashMap<String, Option<String>> = HashMap::new();
+        let mut sent_models: HashMap<String, Option<String>> = HashMap::new();
+        let mut came_uuids = HashSet::new();
+        let mut answered: Vec<(Option<String>, ClaudeModelCallFact)> = Vec::new();
+
+        while let Some(outcome) =
+            read_capped_record(&mut reader, &mut record).map_err(ClaudeTranscriptReadError::Read)?
+        {
+            if outcome != RecordRead::Complete {
+                continue;
+            }
+            let Ok(parsed) = serde_json::from_slice::<ModelCallTranscriptRecord>(&record) else {
+                continue;
+            };
+            let uuid = non_empty(parsed.uuid);
+            let parent_uuid = non_empty(parsed.parent_uuid);
+            if let Some(uuid) = &uuid {
+                parents.insert(uuid.clone(), parent_uuid.clone());
+            }
+            let Some(attachment) =
+                model_call_attachment(parsed.record_type.as_deref(), parsed.attachment)
+            else {
+                continue;
+            };
+            if let (Some(uuid), Some(sent)) = (&uuid, attachment.sent) {
+                sent_models.insert(
+                    uuid.clone(),
+                    non_empty(sent.model)
+                        .as_deref()
+                        .and_then(normalize_claude_model_id),
+                );
+            }
+            let Some(came) = attachment.came else {
+                continue;
+            };
+            if let Some(uuid) = uuid {
+                came_uuids.insert(uuid);
+            }
+            let usage = came.usage.unwrap_or_default();
+            answered.push((
+                parent_uuid,
+                ClaudeModelCallFact {
+                    source: non_empty(attachment.source).map(|source| match source.as_str() {
+                        "compact" => ClaudeModelCallSource::Compact,
+                        _ => ClaudeModelCallSource::Other(source),
+                    }),
+                    request_id: non_empty(came.request_id),
+                    is_aborted: came.is_aborted,
+                    stop_reason: non_empty(came.stop_reason),
+                    model_id: None,
+                    counters: usage_counters(&usage),
+                    iterations: usage_iterations(&usage),
+                },
+            ));
+        }
+
+        Ok(answered
+            .into_iter()
+            .map(|(parent_uuid, mut fact)| {
+                fact.model_id = linked_sent_model(parent_uuid, &parents, &sent_models, &came_uuids);
+                fact
+            })
+            .collect())
+    }
+
+    fn model_call_attachment(
+        record_type: Option<&str>,
+        attachment: Option<Value>,
+    ) -> Option<ModelCallAttachment> {
+        if record_type != Some("attachment") {
+            return None;
+        }
+        let attachment = attachment?;
+        if attachment.get("type").and_then(Value::as_str) != Some("model_call") {
+            return None;
+        }
+        serde_json::from_value(attachment).ok()
+    }
+
+    fn linked_sent_model(
+        mut cursor: Option<String>,
+        parents: &HashMap<String, Option<String>>,
+        sent_models: &HashMap<String, Option<String>>,
+        came_uuids: &HashSet<String>,
+    ) -> Option<String> {
+        let mut visited = HashSet::new();
+        while let Some(uuid) = cursor {
+            if let Some(model) = sent_models.get(&uuid) {
+                return model.clone();
+            }
+            if came_uuids.contains(&uuid) || !visited.insert(uuid.clone()) {
+                return None;
+            }
+            cursor = parents.get(&uuid).cloned().flatten();
+        }
+        None
     }
 }
 

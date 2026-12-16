@@ -6,9 +6,10 @@ use anyhow::Result;
 use serde_json::{json, Value};
 
 use super::{
-    command_version, parse_agent_observation, run_claude_observation_from_payload_with,
-    AGENT_OBSERVATION_WRITE_FAILED_EVENT, DB_WRITE_FAILED_EVENT, ERROR_EVENT,
-    SUBAGENT_RESPONSE_WRITE_FAILED_EVENT, USAGE_CAPTURE_FAILED_EVENT,
+    command_version, model_call_records_in, parse_agent_observation,
+    run_claude_observation_from_payload_with, AGENT_OBSERVATION_WRITE_FAILED_EVENT,
+    DB_WRITE_FAILED_EVENT, ERROR_EVENT, SUBAGENT_RESPONSE_WRITE_FAILED_EVENT,
+    USAGE_CAPTURE_FAILED_EVENT,
 };
 use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
 use crate::services::agent_trace_db::{
@@ -2770,4 +2771,56 @@ mod fork_copy_usage {
         assert_eq!(transcript_rows(&fixture).await, first_scan);
         assert!(fixture.events().is_empty(), "{:?}", fixture.events());
     }
+}
+
+#[test]
+fn claude_model_call_discovery_lists_only_record_files_in_sorted_order() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let subagents_dir = dir.path().join("subagents");
+    let model_calls_dir = subagents_dir.join("model-calls");
+    std::fs::create_dir_all(model_calls_dir.join("nested.record")).expect("model-calls dir");
+    for name in [
+        "b.jsonl.record",
+        "a.record",
+        ".record",
+        "notes.txt",
+        "a.record.bak",
+        "agent-x.jsonl",
+    ] {
+        std::fs::write(model_calls_dir.join(name), "").expect("model-calls file");
+    }
+    std::fs::write(subagents_dir.join("stray.record"), "").expect("subagents file");
+
+    assert_eq!(
+        model_call_records_in(&subagents_dir).expect("discovery"),
+        vec![
+            model_calls_dir.join("a.record"),
+            model_calls_dir.join("b.jsonl.record"),
+        ]
+    );
+}
+
+#[test]
+fn claude_model_call_discovery_without_directory_is_empty() {
+    let dir = tempfile::tempdir().expect("temp dir");
+
+    assert_eq!(
+        model_call_records_in(&dir.path().join("subagents")).expect("discovery"),
+        Vec::<PathBuf>::new()
+    );
+    std::fs::create_dir_all(dir.path().join("subagents")).expect("subagents dir");
+    assert_eq!(
+        model_call_records_in(&dir.path().join("subagents")).expect("discovery"),
+        Vec::<PathBuf>::new()
+    );
+}
+
+#[test]
+fn claude_model_call_discovery_unlistable_directory_is_an_error() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let subagents_dir = dir.path().join("subagents");
+    std::fs::create_dir_all(&subagents_dir).expect("subagents dir");
+    std::fs::write(subagents_dir.join("model-calls"), "not a directory").expect("file");
+
+    assert!(model_call_records_in(&subagents_dir).is_err());
 }

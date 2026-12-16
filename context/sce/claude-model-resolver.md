@@ -143,6 +143,30 @@ Its generic core `read_usage_from<R: Read>` serves fixture tests.
 The usage snapshot and invocation time payloads and their storage are described in
 [agent-trace-db.md](./agent-trace-db.md).
 
+## Model-call record reader
+
+`claude_transcript::model_call::read_claude_model_call_records(path)` reads one
+`model_call` record file and returns one `ClaudeModelCallFact` per `came`
+attachment, in file order. Claude Code 2.1.346 writes compaction requests only
+to these files (CL-E31, CL-E36). Its generic core
+`read_model_call_records_from<R: Read>` serves fixture tests.
+
+- It uses the same 1 MiB record cap. It skips an oversized record, a malformed
+  record, an unterminated last line, and every record that is not a
+  `type: "attachment"` record with `attachment.type: "model_call"`.
+- A fact carries `source` (`Compact` for `compact`, otherwise
+  `Other(source)`), `request_id`, `is_aborted`, `stop_reason`, the counters and
+  `iterations` of `came.usage`, and `model_id`. A missing value stays absent.
+  Claude assigns these requests no message id, so a fact has none.
+- `model_id` is the `sent.model` of the nearest `sent` attachment reached
+  through `parentUuid` links in the same file, normalized with the `claude/`
+  prefix. The walk ends without a model at an earlier `came` attachment, a
+  cycle, or a missing parent. A call therefore never takes the model of an
+  earlier call.
+- It reports an open or read failure as `ClaudeTranscriptReadError`.
+- No hook path calls it yet. The module carries
+  `cfg_attr(not(test), expect(dead_code))` until its first caller exists.
+
 ## Patch-part attribution
 
 `resolve_claude_patch_attribution(evidence, event_agent_type)` builds the

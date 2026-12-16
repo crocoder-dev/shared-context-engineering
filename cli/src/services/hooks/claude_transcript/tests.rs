@@ -2,6 +2,10 @@ use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
 use serde_json::{json, Value};
 
+use super::model_call::{
+    read_claude_model_call_records, read_model_call_records_from, ClaudeModelCallFact,
+    ClaudeModelCallSource,
+};
 use super::{
     find_claude_transcript_tool_use_model, find_tool_use_model_in, read_claude_subagent_meta,
     read_claude_transcript_usage, read_subagent_meta_from, read_usage_from, ClaudeSubagentMeta,
@@ -1375,5 +1379,297 @@ fn claude_model_usage_fork_copy_records_yield_no_invocation_time_even_when_earli
     assert_eq!(
         invocation_times(jsonl(&[copy, native]), ClaudeTranscriptKind::Main),
         vec![main_time("msg_b", T0_MS + 5_000)]
+    );
+}
+
+fn model_call_facts(transcript: Vec<u8>) -> Vec<ClaudeModelCallFact> {
+    read_model_call_records_from(Cursor::new(transcript)).expect("model_call records")
+}
+
+fn sent_record(uuid: &str, parent_uuid: Option<&str>, model: &str) -> Value {
+    json!({
+        "type": "attachment",
+        "uuid": uuid,
+        "parentUuid": parent_uuid,
+        "attachment": {"type": "model_call", "source": "compact", "sent": {"model": model}}
+    })
+}
+
+fn prompt_record(uuid: &str, parent_uuid: &str) -> Value {
+    json!({
+        "type": "user",
+        "uuid": uuid,
+        "parentUuid": parent_uuid,
+        "message": {"content": "summarize"}
+    })
+}
+
+fn came_record(uuid: &str, parent_uuid: &str, came: &Value) -> Value {
+    json!({
+        "type": "attachment",
+        "uuid": uuid,
+        "parentUuid": parent_uuid,
+        "attachment": {"type": "model_call", "source": "compact", "came": came}
+    })
+}
+
+fn answered(request_id: &str, output: u64) -> Value {
+    json!({
+        "requestId": request_id,
+        "isAborted": false,
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 10, "output_tokens": output}
+    })
+}
+
+fn compaction_fact(
+    request_id: Option<&str>,
+    model_id: Option<&str>,
+    counters: ClaudeModelUsageCounters,
+) -> ClaudeModelCallFact {
+    ClaudeModelCallFact {
+        source: Some(ClaudeModelCallSource::Compact),
+        request_id: request_id.map(str::to_string),
+        is_aborted: Some(false),
+        stop_reason: Some(String::from("end_turn")),
+        model_id: model_id.map(str::to_string),
+        counters,
+        iterations: None,
+    }
+}
+
+fn input_output(input: u64, output: u64) -> ClaudeModelUsageCounters {
+    ClaudeModelUsageCounters {
+        input_tokens: Some(input),
+        output_tokens: Some(output),
+        ..ClaudeModelUsageCounters::default()
+    }
+}
+
+const HAIKU: &str = "claude/claude-haiku-5-5";
+const OPUS: &str = "claude/claude-opus-5-5";
+
+#[test]
+fn claude_model_call_cl_e36_and_cl_e31_compaction_records_yield_one_fact_per_came() {
+    for (fixture, request_id, usage) in [
+        (
+            "CL-E36-model-calls",
+            "req_011Ci3e69wkd1JTxkxKb12F1",
+            counters(1895, 1775, 18107, 390, 390, 0),
+        ),
+        (
+            "CL-E31-model-calls",
+            "req_011Ci3dt4obkYBF1mfw6ZcHd",
+            counters(1895, 1107, 19867, 29, 29, 0),
+        ),
+    ] {
+        assert_eq!(
+            model_call_facts(claude_transcript_fixture(fixture)),
+            vec![ClaudeModelCallFact {
+                source: Some(ClaudeModelCallSource::Compact),
+                request_id: Some(request_id.to_string()),
+                is_aborted: Some(false),
+                stop_reason: Some(String::from("end_turn")),
+                model_id: Some(HAIKU.to_string()),
+                counters: usage.clone(),
+                iterations: Some(vec![usage]),
+            }],
+            "fixture {fixture}"
+        );
+    }
+}
+
+#[test]
+fn claude_model_call_without_reachable_sent_record_keeps_model_absent() {
+    let facts = model_call_facts(jsonl(&[
+        prompt_record("u1", "missing-sent"),
+        came_record("c1", "u1", &answered("req_1", 3)),
+    ]));
+
+    assert_eq!(
+        facts,
+        vec![compaction_fact(Some("req_1"), None, input_output(10, 3))]
+    );
+}
+
+#[test]
+fn claude_model_call_with_missing_sent_record_does_not_borrow_the_previous_call_model() {
+    let facts = model_call_facts(jsonl(&[
+        sent_record("s1", None, "claude-haiku-5-5"),
+        prompt_record("u1", "s1"),
+        came_record("c1", "u1", &answered("req_1", 3)),
+        prompt_record("u2", "c1"),
+        came_record("c2", "u2", &answered("req_2", 4)),
+    ]));
+
+    assert_eq!(
+        facts,
+        vec![
+            compaction_fact(Some("req_1"), Some(HAIKU), input_output(10, 3)),
+            compaction_fact(Some("req_2"), None, input_output(10, 4)),
+        ]
+    );
+}
+
+#[test]
+fn claude_model_call_follows_the_nearest_sent_record_per_call() {
+    let facts = model_call_facts(jsonl(&[
+        sent_record("s1", None, "claude-haiku-5-5"),
+        prompt_record("u1", "s1"),
+        came_record("c1", "u1", &answered("req_1", 3)),
+        sent_record("s2", Some("c1"), "claude-opus-5-5"),
+        prompt_record("u2", "s2"),
+        came_record("c2", "u2", &answered("req_2", 4)),
+    ]));
+
+    assert_eq!(
+        facts,
+        vec![
+            compaction_fact(Some("req_1"), Some(HAIKU), input_output(10, 3)),
+            compaction_fact(Some("req_2"), Some(OPUS), input_output(10, 4)),
+        ]
+    );
+}
+
+#[test]
+fn claude_model_call_parent_cycle_ends_without_a_model() {
+    let facts = model_call_facts(jsonl(&[
+        prompt_record("u1", "u2"),
+        prompt_record("u2", "u1"),
+        came_record("c1", "u1", &answered("req_1", 3)),
+    ]));
+
+    assert_eq!(
+        facts,
+        vec![compaction_fact(Some("req_1"), None, input_output(10, 3))]
+    );
+}
+
+#[test]
+fn claude_model_call_missing_request_id_outcome_and_counters_stay_absent() {
+    let facts = model_call_facts(jsonl(&[
+        sent_record("s1", None, "claude-haiku-5-5"),
+        came_record(
+            "c1",
+            "s1",
+            &json!({"usage": {"output_tokens": 7, "cache_creation": {"ephemeral_1h_input_tokens": 4}}}),
+        ),
+        came_record("c2", "s1", &json!({"requestId": "  ", "isAborted": true})),
+    ]));
+
+    assert_eq!(
+        facts,
+        vec![
+            ClaudeModelCallFact {
+                source: Some(ClaudeModelCallSource::Compact),
+                request_id: None,
+                is_aborted: None,
+                stop_reason: None,
+                model_id: Some(HAIKU.to_string()),
+                counters: ClaudeModelUsageCounters {
+                    output_tokens: Some(7),
+                    cache_creation_1h_input_tokens: Some(4),
+                    ..ClaudeModelUsageCounters::default()
+                },
+                iterations: None,
+            },
+            ClaudeModelCallFact {
+                source: Some(ClaudeModelCallSource::Compact),
+                request_id: None,
+                is_aborted: Some(true),
+                stop_reason: None,
+                model_id: Some(HAIKU.to_string()),
+                counters: ClaudeModelUsageCounters::default(),
+                iterations: None,
+            },
+        ]
+    );
+}
+
+#[test]
+fn claude_model_call_source_other_than_compact_is_kept_and_missing_source_stays_absent() {
+    let mut other = came_record("c1", "none", &answered("req_1", 3));
+    other["attachment"]["source"] = json!("title");
+    let mut unsourced = came_record("c2", "none", &answered("req_2", 4));
+    unsourced["attachment"]
+        .as_object_mut()
+        .expect("attachment")
+        .remove("source");
+
+    let sources: Vec<_> = model_call_facts(jsonl(&[other, unsourced]))
+        .into_iter()
+        .map(|fact| fact.source)
+        .collect();
+
+    assert_eq!(
+        sources,
+        vec![
+            Some(ClaudeModelCallSource::Other(String::from("title"))),
+            None
+        ]
+    );
+}
+
+fn padded_came_record(uuid: &str, request_id: &str, length: usize) -> String {
+    let mut record = came_record(uuid, "none", &answered(request_id, 1));
+    record["pad"] = json!("");
+    let empty = record.to_string();
+    record["pad"] = json!("x".repeat(length - empty.len()));
+    let record = record.to_string();
+    assert_eq!(record.len(), length);
+    record
+}
+
+#[test]
+fn claude_model_call_skips_unreadable_and_foreign_records_and_keeps_reading() {
+    let mut not_an_attachment = came_record("c0", "none", &answered("req_assistant", 1));
+    not_an_attachment["type"] = json!("assistant");
+    let mut queued_command = came_record("q1", "none", &answered("req_queued", 1));
+    queued_command["attachment"]["type"] = json!("queued_command");
+    let lines = [
+        String::from("{not json"),
+        padded_came_record("c_over", "req_over", CLAUDE_TRANSCRIPT_MAX_RECORD_BYTES + 1),
+        padded_came_record("c_cap", "req_cap", CLAUDE_TRANSCRIPT_MAX_RECORD_BYTES),
+        not_an_attachment.to_string(),
+        queued_command.to_string(),
+        json!({"type": "attachment", "uuid": "bad", "attachment": {"type": "model_call", "came": "not an object"}})
+            .to_string(),
+        came_record("c1", "none", &answered("req_1", 3)).to_string(),
+    ];
+    let mut transcript = lines.join("\n").into_bytes();
+    transcript.push(b'\n');
+    transcript.extend_from_slice(
+        came_record("c_partial", "none", &answered("req_partial", 1))
+            .to_string()
+            .as_bytes(),
+    );
+
+    let request_ids: Vec<_> = model_call_facts(transcript)
+        .into_iter()
+        .map(|fact| fact.request_id)
+        .collect();
+
+    assert_eq!(
+        request_ids,
+        vec![Some(String::from("req_cap")), Some(String::from("req_1"))]
+    );
+}
+
+#[test]
+fn claude_model_call_open_and_read_failures_are_typed_errors() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let missing = dir.path().join("calls.jsonl.record");
+    let open_error =
+        read_claude_model_call_records(&missing).expect_err("missing file must surface an error");
+    assert!(
+        matches!(&open_error, ClaudeTranscriptReadError::Open { path, .. } if *path == missing),
+        "unexpected error: {open_error:?}"
+    );
+
+    let read_error = read_model_call_records_from(FailingReader)
+        .expect_err("failing reader must surface an error");
+    assert!(
+        matches!(read_error, ClaudeTranscriptReadError::Read(_)),
+        "unexpected error: {read_error:?}"
     );
 }
