@@ -12,10 +12,16 @@ use super::{current_unix_time_ms, open_agent_trace_db_for_hook_runtime, read_hoo
 mod apply_patch;
 pub(crate) mod bash_policy;
 mod execution;
+mod lifecycle;
+#[cfg(test)]
+#[path = "lifecycle_replay_tests.rs"]
+mod lifecycle_replay;
 mod stop;
 #[cfg(test)]
 mod tests;
 mod user_prompt_submit;
+
+use lifecycle::LifecycleHook;
 
 const CODEX_HOOK_EVENT_USER_PROMPT_SUBMIT: &str = "UserPromptSubmit";
 const CODEX_HOOK_EVENT_STOP: &str = "Stop";
@@ -24,6 +30,13 @@ const CODEX_HOOK_EVENT_PRE_MODEL_REQUEST: &str = "PreModelRequest";
 const CODEX_HOOK_EVENT_POST_MODEL_REQUEST: &str = "PostModelRequest";
 const CODEX_HOOK_EVENT_PRE_TOOL_USE: &str = "PreToolUse";
 const CODEX_HOOK_EVENT_POST_TOOL_USE: &str = "PostToolUse";
+const CODEX_HOOK_EVENT_SESSION_START: &str = "SessionStart";
+const CODEX_HOOK_EVENT_SESSION_END: &str = "SessionEnd";
+const CODEX_HOOK_EVENT_SUBAGENT_START: &str = "SubagentStart";
+const CODEX_HOOK_EVENT_SUBAGENT_STOP: &str = "SubagentStop";
+const CODEX_HOOK_EVENT_PRE_COMPACT: &str = "PreCompact";
+const CODEX_HOOK_EVENT_POST_COMPACT: &str = "PostCompact";
+const CODEX_HOOK_EVENT_PERMISSION_REQUEST: &str = "PermissionRequest";
 const CODEX_HOOK_TOOL_BASH: &str = "Bash";
 const CODEX_HOOK_TOOL_APPLY_PATCH: &str = "apply_patch";
 
@@ -89,6 +102,16 @@ pub(crate) struct CodexHookEvent {
     pub(crate) response_id: Option<String>,
     #[serde(default)]
     pub(crate) token_usage: Option<Value>,
+    #[serde(default)]
+    pub(crate) source: Option<String>,
+    #[serde(default)]
+    pub(crate) reason: Option<String>,
+    #[serde(default)]
+    pub(crate) agent_type: Option<String>,
+    #[serde(default)]
+    pub(crate) trigger: Option<String>,
+    #[serde(default)]
+    pub(crate) permission_mode: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -100,6 +123,7 @@ pub(crate) enum CodexDispatchArm {
     PostModelRequest,
     PreToolUseBash,
     PostToolUseApplyPatch,
+    Lifecycle(LifecycleHook),
     NoOp,
 }
 
@@ -115,6 +139,23 @@ pub(crate) fn classify_codex_event(event: &CodexHookEvent) -> CodexDispatchArm {
         }
         (CODEX_HOOK_EVENT_POST_TOOL_USE, Some(CODEX_HOOK_TOOL_APPLY_PATCH)) => {
             CodexDispatchArm::PostToolUseApplyPatch
+        }
+        (CODEX_HOOK_EVENT_SESSION_START, _) => {
+            CodexDispatchArm::Lifecycle(LifecycleHook::SessionStart)
+        }
+        (CODEX_HOOK_EVENT_SESSION_END, _) => CodexDispatchArm::Lifecycle(LifecycleHook::SessionEnd),
+        (CODEX_HOOK_EVENT_SUBAGENT_START, _) => {
+            CodexDispatchArm::Lifecycle(LifecycleHook::SubagentStart)
+        }
+        (CODEX_HOOK_EVENT_SUBAGENT_STOP, _) => {
+            CodexDispatchArm::Lifecycle(LifecycleHook::SubagentStop)
+        }
+        (CODEX_HOOK_EVENT_PRE_COMPACT, _) => CodexDispatchArm::Lifecycle(LifecycleHook::PreCompact),
+        (CODEX_HOOK_EVENT_POST_COMPACT, _) => {
+            CodexDispatchArm::Lifecycle(LifecycleHook::PostCompact)
+        }
+        (CODEX_HOOK_EVENT_PERMISSION_REQUEST, _) => {
+            CodexDispatchArm::Lifecycle(LifecycleHook::PermissionRequest)
         }
         _ => CodexDispatchArm::NoOp,
     }
@@ -220,6 +261,12 @@ where
             }
             None => apply_patch::handle(repository_root, &event, logger).await?,
         },
+        CodexDispatchArm::Lifecycle(hook) => {
+            let observation = lifecycle::observation(&event, hook, now()?)?;
+            let db = open_db(repository_root, hook.open_db_context()).await?;
+            lifecycle::record(&db, observation, logger).await;
+            String::new()
+        }
         CodexDispatchArm::NoOp => String::new(),
     })
 }

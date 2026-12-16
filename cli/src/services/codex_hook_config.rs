@@ -34,7 +34,7 @@ impl CodexHookCommand {
     }
 }
 
-const REQUIRED_EVENTS: [(CodexHookCommand, &str, Option<&str>); 13] = [
+const REQUIRED_EVENTS: [(CodexHookCommand, &str, Option<&str>); 20] = [
     (CodexHookCommand::Codex, "UserPromptSubmit", None),
     (CodexHookCommand::Codex, "Stop", None),
     (CodexHookCommand::Codex, "Interrupt", None),
@@ -42,6 +42,13 @@ const REQUIRED_EVENTS: [(CodexHookCommand, &str, Option<&str>); 13] = [
     (CodexHookCommand::Codex, "PostToolUse", Some("apply_patch")),
     (CodexHookCommand::Codex, "PreModelRequest", None),
     (CodexHookCommand::Codex, "PostModelRequest", None),
+    (CodexHookCommand::Codex, "SessionStart", None),
+    (CodexHookCommand::Codex, "SessionEnd", None),
+    (CodexHookCommand::Codex, "SubagentStart", None),
+    (CodexHookCommand::Codex, "SubagentStop", None),
+    (CodexHookCommand::Codex, "PreCompact", None),
+    (CodexHookCommand::Codex, "PostCompact", None),
+    (CodexHookCommand::Codex, "PermissionRequest", None),
     (
         CodexHookCommand::MutationScope,
         "PreToolUse",
@@ -59,7 +66,7 @@ const REQUIRED_EVENTS: [(CodexHookCommand, &str, Option<&str>); 13] = [
 ];
 
 pub(crate) fn required_registrations(
-) -> [(CodexHookCommand, &'static str, Option<&'static str>); 13] {
+) -> [(CodexHookCommand, &'static str, Option<&'static str>); 20] {
     REQUIRED_EVENTS
 }
 
@@ -74,6 +81,11 @@ pub(crate) fn hook_event_key_label(event: &str) -> &'static str {
         "Interrupt" => "interrupt",
         "SubagentStop" => "subagent_stop",
         "SessionEnd" => "session_end",
+        "SessionStart" => "session_start",
+        "SubagentStart" => "subagent_start",
+        "PreCompact" => "pre_compact",
+        "PostCompact" => "post_compact",
+        "PermissionRequest" => "permission_request",
         other => unreachable!("unexpected Codex hook event name '{other}'"),
     }
 }
@@ -802,7 +814,17 @@ mod tests {
         iter_embedded_assets_for_setup_target_with_selection, ConcreteSetupTarget,
     };
 
-    const NEW_CODEX_EVENTS: [&str; 3] = ["Interrupt", "PreModelRequest", "PostModelRequest"];
+    const EXECUTION_EVENTS: [&str; 3] = ["Interrupt", "PreModelRequest", "PostModelRequest"];
+
+    const LIFECYCLE_EVENTS: [&str; 7] = [
+        "SessionStart",
+        "SessionEnd",
+        "SubagentStart",
+        "SubagentStop",
+        "PreCompact",
+        "PostCompact",
+        "PermissionRequest",
+    ];
 
     fn generated_hooks_json() -> &'static [u8] {
         iter_embedded_assets_for_setup_target_with_selection(
@@ -820,11 +842,11 @@ mod tests {
             .is_some_and(|command| command.ends_with("sce hooks codex"))
     }
 
-    fn document_without_execution_registrations() -> Vec<u8> {
+    fn document_without_codex_registrations(events: &[&str]) -> Vec<u8> {
         let mut document: Value = serde_json::from_slice(generated_hooks_json()).unwrap();
         let hooks = document["hooks"].as_object_mut().unwrap();
-        for event in NEW_CODEX_EVENTS {
-            let groups = hooks[event].as_array_mut().unwrap();
+        for event in events {
+            let groups = hooks[*event].as_array_mut().unwrap();
             groups.retain(|group| {
                 !group["hooks"]
                     .as_array()
@@ -833,7 +855,7 @@ mod tests {
                     .any(is_sce_hooks_codex_handler)
             });
             if groups.is_empty() {
-                hooks.remove(event);
+                hooks.remove(*event);
             }
         }
         serde_json::to_vec(&document).unwrap()
@@ -853,9 +875,8 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn document_without_execution_registrations_reports_them_missing_until_merged() {
-        let previous = document_without_execution_registrations();
+    fn assert_missing_until_merged(events: &[&str]) {
+        let previous = document_without_codex_registrations(events);
 
         let missing: Vec<_> = states(&previous)
             .into_iter()
@@ -863,7 +884,7 @@ mod tests {
             .collect();
         assert_eq!(
             missing,
-            NEW_CODEX_EVENTS
+            events
                 .iter()
                 .map(|event| (
                     CodexHookCommand::Codex,
@@ -878,5 +899,33 @@ mod tests {
         assert!(states(&merged)
             .iter()
             .all(|(.., state)| *state == RegistrationStructuralState::PresentAndCurrent));
+    }
+
+    #[test]
+    fn document_without_execution_registrations_reports_them_missing_until_merged() {
+        assert_missing_until_merged(&EXECUTION_EVENTS);
+    }
+
+    #[test]
+    fn document_without_lifecycle_registrations_reports_them_missing_until_merged() {
+        assert_missing_until_merged(&LIFECYCLE_EVENTS);
+    }
+
+    #[test]
+    fn lifecycle_registrations_keep_codex_hook_timeouts_within_the_lifecycle_clamp() {
+        let document: Value = serde_json::from_slice(generated_hooks_json()).unwrap();
+        for event in LIFECYCLE_EVENTS {
+            let handlers: Vec<&Value> = document["hooks"][event]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|group| group["hooks"].as_array().unwrap())
+                .filter(|handler| is_sce_hooks_codex_handler(handler))
+                .collect();
+            assert_eq!(handlers.len(), 1, "{event}");
+            let timeout = handlers[0]["timeout"].as_u64().unwrap();
+            let ceiling = if event == "SessionEnd" { 3 } else { 5 };
+            assert!((1..=ceiling).contains(&timeout), "{event}: {timeout}");
+        }
     }
 }

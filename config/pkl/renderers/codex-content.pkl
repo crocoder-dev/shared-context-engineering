@@ -51,6 +51,10 @@ local codexMutationScopeToolMatcher = "^(Bash|apply_patch)$"
 
 local codexModelRequestHookTimeoutSeconds = 5
 
+local codexLifecycleHookTimeoutSeconds = 5
+
+local codexSessionEndHookTimeoutSeconds = 3
+
 hooksJson = new common.RenderedTextFile {
   slug = "hooks"
   rendered = """
@@ -175,7 +179,41 @@ hooksJson = new common.RenderedTextFile {
         ]
       }
     ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\(codexSceHookCommand)",
+            "statusMessage": "SCE - Recording session start",
+            "timeout": \(codexLifecycleHookTimeoutSeconds)
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\(codexSceHookCommand)",
+            "statusMessage": "SCE - Recording subagent start",
+            "timeout": \(codexLifecycleHookTimeoutSeconds)
+          }
+        ]
+      }
+    ],
     "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\(codexSceHookCommand)",
+            "statusMessage": "SCE - Recording subagent completion",
+            "timeout": \(codexLifecycleHookTimeoutSeconds)
+          }
+        ]
+      },
       {
         "hooks": [
           {
@@ -191,8 +229,54 @@ hooksJson = new common.RenderedTextFile {
         "hooks": [
           {
             "type": "command",
+            "command": "\(codexSceHookCommand)",
+            "statusMessage": "SCE - Recording session end",
+            "timeout": \(codexSessionEndHookTimeoutSeconds)
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
             "command": "\(codexMutationScopeHookCommand)",
             "statusMessage": "SCE - Finalizing session mutation tracking"
+          }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\(codexSceHookCommand)",
+            "statusMessage": "SCE - Recording compaction start",
+            "timeout": \(codexLifecycleHookTimeoutSeconds)
+          }
+        ]
+      }
+    ],
+    "PostCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\(codexSceHookCommand)",
+            "statusMessage": "SCE - Recording compaction end",
+            "timeout": \(codexLifecycleHookTimeoutSeconds)
+          }
+        ]
+      }
+    ],
+    "PermissionRequest": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\(codexSceHookCommand)",
+            "statusMessage": "SCE - Recording permission request",
+            "timeout": \(codexLifecycleHookTimeoutSeconds)
           }
         ]
       }

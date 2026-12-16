@@ -9,7 +9,8 @@ See the
 
 The types live in `cli/src/services/agent_trace_db/mod.rs`. The remote
 projection lives in `cli/src/services/agent_trace_db/remote_observation.rs`.
-No producer writes these variants yet. The legacy Claude lifecycle variants in
+`sce hooks codex` is the only producer today. It writes seven of the ten variants;
+see [Codex lifecycle observations](codex-lifecycle-observations.md). The legacy Claude lifecycle variants in
 [Agent Trace DB adapter](agent-trace-db.md) stay native and unchanged.
 
 ## Payload variants
@@ -96,3 +97,4 @@ flowchart TD
 - [Agent Trace DB adapter](agent-trace-db.md)
 - [Agent Trace execution observations](agent-trace-execution-observations.md)
 - [Agent Trace export readers](agent-trace-export-readers.md)
+- [Codex lifecycle observations](codex-lifecycle-observations.md)

@@ -56,7 +56,7 @@ impl Fixture {
         self.dir.path().join("agent-trace.db")
     }
 
-    async fn db(&self) -> RepositoryAgentTraceDb {
+    pub(super) async fn db(&self) -> RepositoryAgentTraceDb {
         RepositoryAgentTraceDb::open_for_hooks_without_migrations_at(self.db_path())
             .await
             .expect("open repository database")
@@ -77,7 +77,33 @@ impl Fixture {
         .await
     }
 
-    fn events(&self) -> Vec<String> {
+    pub(super) async fn dispatch_with_unavailable_db(&self, payload: &Value) -> Result<String> {
+        run_codex_subcommand_from_payload_with(
+            self.dir.path(),
+            &payload.to_string(),
+            Some(&self.logger),
+            None,
+            || Ok(OBSERVED_AT_MS),
+            async |_: &Path, _: &'static str| -> Result<RepositoryAgentTraceDb> {
+                anyhow::bail!("the Agent Trace DB was opened")
+            },
+        )
+        .await
+    }
+
+    pub(super) async fn observation_ids(&self) -> Vec<String> {
+        self.db()
+            .await
+            .query_map(
+                "SELECT observation_id FROM agent_observations ORDER BY id ASC",
+                (),
+                |row| Ok(row.get(0)?),
+            )
+            .await
+            .expect("agent_observations ids")
+    }
+
+    pub(super) fn events(&self) -> Vec<String> {
         self.logger.0.lock().unwrap().clone()
     }
 
