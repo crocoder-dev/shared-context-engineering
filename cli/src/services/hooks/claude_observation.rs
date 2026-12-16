@@ -494,6 +494,46 @@ fn subagent_transcripts_in(subagents_dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(transcripts)
 }
 
+const CLAUDE_MODEL_CALLS_DIR: &str = "model-calls";
+const CLAUDE_MODEL_CALL_RECORD_SUFFIX: &str = ".record";
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "no hook captures compaction usage yet, so the model_call reader has no production caller"
+    )
+)]
+fn model_call_records_in(subagents_dir: &Path) -> Result<Vec<PathBuf>> {
+    let model_calls_dir = subagents_dir.join(CLAUDE_MODEL_CALLS_DIR);
+    let list_failed = || {
+        format!(
+            "Failed to list Claude model-call records in '{}'.",
+            model_calls_dir.display()
+        )
+    };
+    let entries = match std::fs::read_dir(&model_calls_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).with_context(list_failed),
+    };
+
+    let mut records = Vec::new();
+    for entry in entries {
+        let path = entry.with_context(list_failed)?.path();
+        let is_model_call_record = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(CLAUDE_MODEL_CALL_RECORD_SUFFIX))
+            .is_some_and(|stem| !stem.is_empty());
+        if is_model_call_record && path.is_file() {
+            records.push(path);
+        }
+    }
+    records.sort();
+    Ok(records)
+}
+
 fn prefixed_session_id(parsed: &Value) -> Result<String> {
     let payload = parsed.as_object().ok_or_else(|| {
         anyhow!("Invalid Claude observation payload from STDIN: expected a JSON object.")
