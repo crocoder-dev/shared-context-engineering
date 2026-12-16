@@ -35,6 +35,18 @@ pub(super) struct ObservationRow {
     pub(super) payload: Value,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct PartRow {
+    pub(super) session_id: String,
+    pub(super) message_id: String,
+    pub(super) role: String,
+    pub(super) part_type: String,
+    pub(super) text: String,
+    pub(super) tool_call_id: Option<String>,
+    pub(super) agent_id: Option<String>,
+    pub(super) agent_type: Option<String>,
+}
+
 pub(super) struct Fixture {
     dir: tempfile::TempDir,
     logger: RecordingLogger,
@@ -124,6 +136,45 @@ impl Fixture {
             )
             .await
             .expect("agent_observations rows")
+    }
+
+    pub(super) async fn subagent_message_count(&self) -> usize {
+        self.db()
+            .await
+            .query_map(
+                "SELECT COUNT(*) FROM messages WHERE message_id LIKE 'cx:subagent:%'",
+                (),
+                |row| Ok(row.get::<i64>(0)?),
+            )
+            .await
+            .expect("subagent message count")[0]
+            .try_into()
+            .expect("non-negative count")
+    }
+
+    pub(super) async fn subagent_parts(&self) -> Vec<PartRow> {
+        self.db()
+            .await
+            .query_map(
+                "SELECT p.session_id, p.message_id, m.role, p.type, p.text, p.tool_call_id, p.agent_id, p.agent_type \
+                 FROM parts p JOIN messages m ON m.session_id = p.session_id AND m.message_id = p.message_id \
+                 WHERE p.message_id LIKE 'cx:subagent:%' ORDER BY p.id ASC",
+                (),
+                |row| {
+                    Ok(PartRow {
+                        session_id: row.get(0)?,
+                        message_id: row.get(1)?,
+                        role: row.get(2)?,
+                        part_type: row.get(3)?,
+                        text: row.get(4)?,
+                        tool_call_id: row.get(5)?,
+                        agent_id: row.get(6)?,
+                        agent_type: row.get(7)?,
+                    })
+                },
+            )
+            .await
+            .expect("subagent part rows")
     }
 
     async fn payloads(&self) -> Vec<Value> {

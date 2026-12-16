@@ -4,7 +4,8 @@ use std::path::PathBuf;
 use serde_json::{json, Value};
 
 use super::execution::OBSERVATION_WRITE_FAILED_EVENT;
-use super::tests::{Fixture, ObservationRow};
+use super::lifecycle::SUBAGENT_RESPONSE_WRITE_FAILED_EVENT;
+use super::tests::{Fixture, ObservationRow, PartRow};
 
 const E18_SESSION: &str = "01a27106-c3c2-7b30-9715-0707d1a4e2f3";
 const E18_CHILD_AGENT: &str = "01a27106-de2b-75a3-8133-ca4b71cc8f9f";
@@ -148,6 +149,164 @@ async fn cx_e18_replay_stores_each_subagent_fact_and_execution_observation_once(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn cx_e18_replay_stores_each_subagent_response_message_and_part_once() {
+    let fixture = Fixture::new().await;
+    let payloads = hook_payloads("cx-e18");
+
+    replay(&fixture, &payloads).await;
+    let first = (
+        fixture.subagent_message_count().await,
+        fixture.subagent_parts().await.len(),
+    );
+    replay(&fixture, &payloads).await;
+    let second = (
+        fixture.subagent_message_count().await,
+        fixture.subagent_parts().await.len(),
+    );
+
+    assert_eq!(first, (1, 1));
+    assert_eq!(second, first);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cx_e18_subagent_stop_stores_one_text_response_with_native_agent_metadata() {
+    let fixture = Fixture::new().await;
+
+    replay(&fixture, &hook_payloads("cx-e18")).await;
+
+    assert_eq!(
+        fixture.subagent_parts().await,
+        vec![PartRow {
+            session_id: format!("cx_{E18_SESSION}"),
+            message_id: format!("cx:subagent:{E18_CHILD_AGENT}:{E18_CHILD_TURN}"),
+            role: "assistant".to_owned(),
+            part_type: "text".to_owned(),
+            text: "hello".to_owned(),
+            tool_call_id: None,
+            agent_id: Some(E18_CHILD_AGENT.to_owned()),
+            agent_type: Some("default".to_owned()),
+        }]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn subagent_stop_without_a_response_stores_the_observation_and_no_part() {
+    let messages = [
+        None,
+        Some(Value::Null),
+        Some(json!("")),
+        Some(json!(" \n\t")),
+    ];
+    for message in messages {
+        let fixture = Fixture::new().await;
+        let mut payload = hook_payload("cx-e18", "SubagentStop");
+        match &message {
+            None => {
+                payload
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("last_assistant_message");
+            }
+            Some(message) => payload["last_assistant_message"] = message.clone(),
+        }
+
+        assert_eq!(fixture.dispatch(&payload).await.unwrap(), "", "{message:?}");
+
+        assert_eq!(
+            fixture
+                .observations()
+                .await
+                .iter()
+                .map(summary)
+                .collect::<Vec<_>>(),
+            vec![(
+                format!("cx_{E18_SESSION}"),
+                Some(E18_CHILD_AGENT.to_owned()),
+                "codex".to_owned(),
+                json!({"type": "subagent_ended", "agent_type": "default", "turn": child_turn()})
+            )],
+            "{message:?}"
+        );
+        assert_eq!(fixture.subagent_message_count().await, 0, "{message:?}");
+        assert!(fixture.subagent_parts().await.is_empty(), "{message:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn subagent_stop_without_a_turn_id_stores_the_observation_and_no_part() {
+    for turn_id in [None, Some(""), Some("   ")] {
+        let fixture = Fixture::new().await;
+        let mut payload = hook_payload("cx-e18", "SubagentStop");
+        match turn_id {
+            None => {
+                payload.as_object_mut().unwrap().remove("turn_id");
+            }
+            Some(turn_id) => payload["turn_id"] = json!(turn_id),
+        }
+
+        assert_eq!(fixture.dispatch(&payload).await.unwrap(), "", "{turn_id:?}");
+
+        assert_eq!(
+            fixture
+                .observations()
+                .await
+                .into_iter()
+                .map(|row| row.payload)
+                .collect::<Vec<_>>(),
+            vec![json!({"type": "subagent_ended", "agent_type": "default"})],
+            "{turn_id:?}"
+        );
+        assert_eq!(fixture.subagent_message_count().await, 0, "{turn_id:?}");
+        assert!(fixture.subagent_parts().await.is_empty(), "{turn_id:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn subagent_response_without_agent_type_stores_no_agent_type_metadata() {
+    let fixture = Fixture::new().await;
+    let mut payload = hook_payload("cx-e18", "SubagentStop");
+    payload.as_object_mut().unwrap().remove("agent_type");
+
+    fixture.dispatch(&payload).await.unwrap();
+
+    let parts = fixture.subagent_parts().await;
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0].agent_id.as_deref(), Some(E18_CHILD_AGENT));
+    assert_eq!(parts[0].agent_type, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_subagent_response_insert_is_logged_and_keeps_the_observation() {
+    let fixture = Fixture::new().await;
+    fixture
+        .db()
+        .await
+        .execute("DROP TABLE parts", ())
+        .await
+        .expect("drop parts");
+
+    assert_eq!(
+        fixture
+            .dispatch(&hook_payload("cx-e18", "SubagentStop"))
+            .await
+            .unwrap(),
+        ""
+    );
+
+    assert_eq!(fixture.events(), vec![SUBAGENT_RESPONSE_WRITE_FAILED_EVENT]);
+    assert_eq!(fixture.subagent_message_count().await, 0);
+    assert_eq!(
+        fixture
+            .observations()
+            .await
+            .into_iter()
+            .map(|row| row.payload["type"].clone())
+            .collect::<Vec<_>>(),
+        vec![json!("subagent_ended")]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn cx_e20_stores_compaction_bounds_on_the_root_turn_and_the_compact_session_start() {
     let fixture = Fixture::new().await;
 
@@ -256,6 +415,11 @@ async fn subagent_hook_without_valid_agent_id_fails_before_the_database_opens() 
             fixture.dispatch(&payload).await.unwrap_err();
             assert!(
                 fixture.observations().await.is_empty(),
+                "{hook} {agent_id:?}"
+            );
+            assert_eq!(
+                fixture.subagent_message_count().await,
+                0,
                 "{hook} {agent_id:?}"
             );
         }

@@ -1,10 +1,21 @@
 use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
-use crate::services::agent_trace_db::{AgentObservation, AgentObservationPayload, TurnKey};
+use crate::services::agent_trace_db::{
+    AgentObservation, AgentObservationPayload, InsertMessageInsert, InsertPartInsert, MessageRole,
+    PartType, TurnKey,
+};
 use crate::services::observability::traits::Logger;
 
 use super::super::{prefixed_conversation_trace_session_id, CODEX_TOOL_NAME};
 use super::execution::OBSERVATION_WRITE_FAILED_EVENT;
-use super::CodexHookEvent;
+use super::{CodexHookEvent, NullableField};
+
+pub(super) const SUBAGENT_RESPONSE_WRITE_FAILED_EVENT: &str =
+    "sce.hooks.codex.subagent_response_write_failed";
+
+pub(super) struct SubagentResponse {
+    message: InsertMessageInsert,
+    part: InsertPartInsert,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum LifecycleHook {
@@ -133,6 +144,65 @@ pub(super) async fn record<L: Logger>(
         if let Some(log) = logger {
             log.error(
                 OBSERVATION_WRITE_FAILED_EVENT,
+                &format!("{error:#}"),
+                &[],
+                Some(&session_id),
+            );
+        }
+    }
+}
+
+pub(super) fn subagent_response(
+    event: &CodexHookEvent,
+    hook: LifecycleHook,
+    generated_at_unix_ms: i64,
+) -> Option<SubagentResponse> {
+    if hook != LifecycleHook::SubagentStop {
+        return None;
+    }
+    let session_id = non_blank(event.session_id.as_deref())?;
+    let agent_id = non_blank(event.agent_id.as_deref())?;
+    let turn_id = non_blank(event.turn_id.as_deref())?;
+    let NullableField::Value(text) = &event.last_assistant_message else {
+        return None;
+    };
+    non_blank(Some(text))?;
+
+    let session_id = prefixed_conversation_trace_session_id(CODEX_TOOL_NAME, session_id);
+    let message_id = format!("cx:subagent:{agent_id}:{turn_id}");
+    Some(SubagentResponse {
+        message: InsertMessageInsert {
+            session_id: session_id.clone(),
+            message_id: message_id.clone(),
+            role: MessageRole::Assistant,
+            generated_at_unix_ms,
+        },
+        part: InsertPartInsert {
+            part_type: PartType::Text,
+            text: text.clone(),
+            session_id,
+            message_id,
+            generated_at_unix_ms,
+            tool_call_id: None,
+            agent_id: Some(agent_id.to_string()),
+            agent_type: non_blank(event.agent_type.as_deref()).map(str::to_string),
+        },
+    })
+}
+
+pub(super) async fn record_subagent_response<L: Logger>(
+    db: &mut RepositoryAgentTraceDb,
+    response: SubagentResponse,
+    logger: Option<&L>,
+) {
+    let session_id = response.message.session_id.clone();
+    if let Err(error) = db
+        .insert_conversation_event(response.message, response.part)
+        .await
+    {
+        if let Some(log) = logger {
+            log.error(
+                SUBAGENT_RESPONSE_WRITE_FAILED_EVENT,
                 &format!("{error:#}"),
                 &[],
                 Some(&session_id),
