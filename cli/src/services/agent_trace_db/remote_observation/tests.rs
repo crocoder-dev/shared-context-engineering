@@ -835,3 +835,142 @@ fn remote_observation_payload_bound_never_drops_existing_or_metadata_fields() {
         })
     );
 }
+
+fn shared_turn(turn_id: &str) -> Value {
+    json!({"harness": "codex", "thread_id": "child-thread", "turn_id": turn_id})
+}
+
+#[test]
+fn shared_lifecycle_remote_projection_keeps_bounded_fields_and_drops_denial_reason() {
+    let cases = [
+        (
+            json!({"type": "session_started", "source": "startup", "model_id": "gpt-6-luna"}),
+            json!({"type": "session_started", "source": "startup", "model_id": "gpt-6-luna"}),
+        ),
+        (
+            json!({"type": "session_ended", "reason": "logout"}),
+            json!({"type": "session_ended", "reason": "logout"}),
+        ),
+        (
+            json!({"type": "model_changed", "from_model": "a", "to_model": "b", "source": "user"}),
+            json!({"type": "model_changed", "from_model": "a", "to_model": "b", "source": "user"}),
+        ),
+        (
+            json!({"type": "subagent_started", "agent_type": "explorer", "turn": shared_turn("t1")}),
+            json!({"type": "subagent_started", "agent_type": "explorer", "turn": shared_turn("t1")}),
+        ),
+        (
+            json!({"type": "subagent_ended", "agent_type": "explorer", "turn": shared_turn("t1")}),
+            json!({"type": "subagent_ended", "agent_type": "explorer", "turn": shared_turn("t1")}),
+        ),
+        (
+            json!({"type": "compaction_started", "trigger": "auto", "turn": shared_turn("t1")}),
+            json!({"type": "compaction_started", "trigger": "auto", "turn": shared_turn("t1")}),
+        ),
+        (
+            json!({"type": "compaction_ended", "trigger": "auto"}),
+            json!({"type": "compaction_ended", "trigger": "auto"}),
+        ),
+        (
+            json!({"type": "permission_requested", "tool_name": "Bash", "tool_call_id": "call_1", "permission_mode": "default"}),
+            json!({"type": "permission_requested", "tool_name": "Bash", "tool_call_id": "call_1", "permission_mode": "default"}),
+        ),
+        (
+            json!({"type": "permission_denied", "tool_name": "Bash", "tool_call_id": "call_1", "reason": "secret path", "permission_mode": "auto"}),
+            json!({"type": "permission_denied", "tool_name": "Bash", "tool_call_id": "call_1", "permission_mode": "auto"}),
+        ),
+        (
+            json!({"type": "working_directory_changed", "old_cwd": "/a", "new_cwd": "/b"}),
+            json!({"type": "working_directory_changed", "old_cwd": "/a", "new_cwd": "/b"}),
+        ),
+    ];
+
+    for (stored, expected) in cases {
+        assert_eq!(remote(&stored), Some(expected), "{stored}");
+    }
+}
+
+#[test]
+fn shared_lifecycle_remote_projection_exports_variants_with_every_optional_field_absent() {
+    let types = [
+        "session_started",
+        "session_ended",
+        "model_changed",
+        "subagent_started",
+        "subagent_ended",
+        "compaction_started",
+        "compaction_ended",
+        "working_directory_changed",
+    ];
+    for type_name in types {
+        let stored = json!({"type": type_name});
+        assert_eq!(remote(&stored), Some(stored.clone()), "{type_name}");
+    }
+    for type_name in ["permission_requested", "permission_denied"] {
+        let stored = json!({"type": type_name, "tool_name": "Bash"});
+        assert_eq!(remote(&stored), Some(stored.clone()), "{type_name}");
+    }
+}
+
+#[test]
+fn shared_lifecycle_remote_projection_withholds_rows_with_invalid_required_identity() {
+    for type_name in ["permission_requested", "permission_denied"] {
+        let at_bound = json!({"type": type_name, "tool_name": sized(ID_BOUND)});
+        assert_eq!(remote(&at_bound), Some(at_bound.clone()), "{type_name}");
+        for tool_name in [String::new(), sized(ID_BOUND + 1)] {
+            let stored = json!({"type": type_name, "tool_name": tool_name});
+            assert_eq!(remote(&stored), None, "{type_name}");
+        }
+    }
+    for type_name in ["subagent_started", "compaction_ended"] {
+        for turn_id in [String::new(), sized(ID_BOUND + 1)] {
+            let stored = json!({"type": type_name, "turn": shared_turn(&turn_id)});
+            assert_eq!(remote(&stored), None, "{type_name}");
+        }
+    }
+}
+
+#[test]
+fn shared_lifecycle_remote_projection_omits_empty_or_over_bound_optional_strings() {
+    let id_cases = [
+        ("session_started", "source"),
+        ("session_started", "model_id"),
+        ("session_ended", "reason"),
+        ("model_changed", "to_model"),
+        ("subagent_ended", "agent_type"),
+        ("compaction_started", "trigger"),
+        ("permission_requested", "tool_call_id"),
+        ("permission_denied", "permission_mode"),
+    ];
+    for (type_name, field) in id_cases {
+        let base = minimal_shared(type_name);
+        let at_bound = with(base.clone(), field, Value::from(sized(ID_BOUND)));
+        assert_eq!(
+            remote(&at_bound),
+            Some(at_bound.clone()),
+            "{type_name}.{field}"
+        );
+        for value in [String::new(), sized(ID_BOUND + 1)] {
+            let stored = with(base.clone(), field, Value::from(value));
+            assert_eq!(remote(&stored), Some(base.clone()), "{type_name}.{field}");
+        }
+    }
+    for field in ["old_cwd", "new_cwd"] {
+        let base = json!({"type": "working_directory_changed"});
+        let at_bound = with(base.clone(), field, Value::from(sized(LONG_BOUND)));
+        assert_eq!(remote(&at_bound), Some(at_bound.clone()), "{field}");
+        for value in [String::new(), sized(LONG_BOUND + 1)] {
+            let stored = with(base.clone(), field, Value::from(value));
+            assert_eq!(remote(&stored), Some(base.clone()), "{field}");
+        }
+    }
+}
+
+fn minimal_shared(type_name: &str) -> Value {
+    match type_name {
+        "permission_requested" | "permission_denied" => {
+            json!({"type": type_name, "tool_name": "Bash"})
+        }
+        _ => json!({"type": type_name}),
+    }
+}

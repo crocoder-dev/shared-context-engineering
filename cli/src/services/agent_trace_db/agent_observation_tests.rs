@@ -1182,3 +1182,322 @@ async fn execution_insert_rejects_missing_required_identifiers_but_not_optional_
         .expect("empty optional response ID is accepted");
     assert_eq!(inserted, 1);
 }
+
+use super::SubagentIdentityError;
+
+const CHILD_THREAD: &str = "01a27a12-6000-7000-8000-00000000c41d";
+const CHILD_TURN: &str = "01a27a12-6000-7000-8000-0000000071e2";
+
+fn child_turn() -> TurnKey {
+    TurnKey::Codex {
+        thread_id: CHILD_THREAD.to_string(),
+        turn_id: CHILD_TURN.to_string(),
+    }
+}
+
+fn shared_lifecycle_cases() -> Vec<(&'static str, AgentObservationPayload, serde_json::Value)> {
+    use serde_json::json;
+    let turn_json = json!({"harness": "codex", "thread_id": CHILD_THREAD, "turn_id": CHILD_TURN});
+    vec![
+        (
+            "session_started",
+            AgentObservationPayload::SessionStarted {
+                source: Some(String::from("resume")),
+                model_id: Some(String::from("gpt-6-luna")),
+            },
+            json!({"type": "session_started", "source": "resume", "model_id": "gpt-6-luna"}),
+        ),
+        (
+            "session_ended",
+            AgentObservationPayload::SessionEnded {
+                reason: Some(String::from("logout")),
+            },
+            json!({"type": "session_ended", "reason": "logout"}),
+        ),
+        (
+            "model_changed",
+            AgentObservationPayload::ModelChanged {
+                from_model: Some(String::from("a")),
+                to_model: Some(String::from("b")),
+                source: Some(String::from("user")),
+            },
+            json!({"type": "model_changed", "from_model": "a", "to_model": "b", "source": "user"}),
+        ),
+        (
+            "subagent_started",
+            AgentObservationPayload::SubagentStarted {
+                agent_type: Some(String::from("explorer")),
+                turn: Some(child_turn()),
+            },
+            json!({"type": "subagent_started", "agent_type": "explorer", "turn": turn_json}),
+        ),
+        (
+            "subagent_ended",
+            AgentObservationPayload::SubagentEnded {
+                agent_type: Some(String::from("explorer")),
+                turn: Some(child_turn()),
+            },
+            json!({"type": "subagent_ended", "agent_type": "explorer", "turn": turn_json}),
+        ),
+        (
+            "compaction_started",
+            AgentObservationPayload::CompactionStarted {
+                trigger: Some(String::from("auto")),
+                turn: Some(child_turn()),
+            },
+            json!({"type": "compaction_started", "trigger": "auto", "turn": turn_json}),
+        ),
+        (
+            "compaction_ended",
+            AgentObservationPayload::CompactionEnded {
+                trigger: Some(String::from("manual")),
+                turn: Some(child_turn()),
+            },
+            json!({"type": "compaction_ended", "trigger": "manual", "turn": turn_json}),
+        ),
+        (
+            "permission_requested",
+            AgentObservationPayload::PermissionRequested {
+                tool_name: String::from("Bash"),
+                tool_call_id: Some(String::from("call_1")),
+                permission_mode: Some(String::from("default")),
+            },
+            json!({"type": "permission_requested", "tool_name": "Bash", "tool_call_id": "call_1", "permission_mode": "default"}),
+        ),
+        (
+            "permission_denied",
+            AgentObservationPayload::PermissionDenied {
+                tool_name: String::from("Bash"),
+                tool_call_id: Some(String::from("call_1")),
+                reason: Some(String::from("blocked by policy")),
+                permission_mode: Some(String::from("auto")),
+            },
+            json!({"type": "permission_denied", "tool_name": "Bash", "tool_call_id": "call_1", "reason": "blocked by policy", "permission_mode": "auto"}),
+        ),
+        (
+            "working_directory_changed",
+            AgentObservationPayload::WorkingDirectoryChanged {
+                old_cwd: Some(String::from("/a")),
+                new_cwd: Some(String::from("/b")),
+            },
+            json!({"type": "working_directory_changed", "old_cwd": "/a", "new_cwd": "/b"}),
+        ),
+    ]
+}
+
+fn minimal_shared_lifecycle_json(type_name: &str) -> serde_json::Value {
+    match type_name {
+        "permission_requested" | "permission_denied" => {
+            serde_json::json!({"type": type_name, "tool_name": "Bash"})
+        }
+        _ => serde_json::json!({"type": type_name}),
+    }
+}
+
+#[test]
+fn shared_lifecycle_variants_round_trip_with_snake_case_type() {
+    let cases = shared_lifecycle_cases();
+    assert_eq!(cases.len(), 10);
+
+    for (type_name, payload, expected) in cases {
+        let serialized = serde_json::to_value(&payload).expect("serialize");
+        assert_eq!(serialized, expected, "{type_name}");
+        let parsed: AgentObservationPayload =
+            serde_json::from_value(expected).expect("deserialize");
+        assert_eq!(parsed, payload, "{type_name}");
+
+        let minimal = minimal_shared_lifecycle_json(type_name);
+        let parsed: AgentObservationPayload =
+            serde_json::from_value(minimal.clone()).expect("minimal deserialize");
+        assert_eq!(
+            serde_json::to_value(&parsed).expect("minimal serialize"),
+            minimal,
+            "{type_name}"
+        );
+    }
+}
+
+#[test]
+fn shared_lifecycle_permission_variants_require_tool_name() {
+    for type_name in ["permission_requested", "permission_denied"] {
+        let result = serde_json::from_value::<AgentObservationPayload>(
+            serde_json::json!({"type": type_name}),
+        );
+        assert!(result.is_err(), "{type_name}");
+    }
+}
+
+fn shared_observation(
+    agent_id: Option<&str>,
+    payload: AgentObservationPayload,
+) -> AgentObservation {
+    AgentObservation {
+        session_id: format!("cx_{THREAD}"),
+        agent_id: agent_id.map(str::to_string),
+        harness: "codex",
+        observed_at_ms: 10,
+        payload,
+    }
+}
+
+fn is_uuid_v7(observation_id: &str) -> bool {
+    uuid::Uuid::parse_str(observation_id).is_ok_and(|id| id.get_version_num() == 7)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_lifecycle_subagent_facts_with_turn_are_content_addressed() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db = usage_db(&dir).await;
+    let started = AgentObservationPayload::SubagentStarted {
+        agent_type: Some(String::from("explorer")),
+        turn: Some(child_turn()),
+    };
+    let ended = AgentObservationPayload::SubagentEnded {
+        agent_type: Some(String::from("explorer")),
+        turn: Some(child_turn()),
+    };
+
+    let mut inserted = Vec::new();
+    for _ in 0..2 {
+        for payload in [&started, &ended] {
+            inserted.push(
+                db.insert_agent_observation(shared_observation(
+                    Some(CHILD_THREAD),
+                    payload.clone(),
+                ))
+                .await
+                .expect("insert"),
+            );
+        }
+    }
+
+    assert_eq!(inserted, [1, 1, 0, 0]);
+    let rows = stored_rows(&db).await;
+    assert_eq!(rows.len(), 2);
+    for (observation_id, _, agent_id, _, payload) in &rows {
+        assert_eq!(
+            observation_id,
+            &expected_usage_id(payload).replacen("claude-usage-", "life-", 1)
+        );
+        assert_eq!(agent_id.as_deref(), Some(CHILD_THREAD));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_lifecycle_observations_without_native_identity_get_uuid_v7_per_delivery() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db = usage_db(&dir).await;
+    let payloads = [
+        (
+            None,
+            AgentObservationPayload::SessionStarted {
+                source: Some(String::from("startup")),
+                model_id: None,
+            },
+        ),
+        (
+            Some(CHILD_THREAD),
+            AgentObservationPayload::SubagentStarted {
+                agent_type: None,
+                turn: None,
+            },
+        ),
+        (
+            None,
+            AgentObservationPayload::CompactionStarted {
+                trigger: Some(String::from("auto")),
+                turn: Some(child_turn()),
+            },
+        ),
+        (
+            None,
+            AgentObservationPayload::PermissionDenied {
+                tool_name: String::from("Bash"),
+                tool_call_id: None,
+                reason: Some(String::from("no")),
+                permission_mode: None,
+            },
+        ),
+    ];
+
+    for _ in 0..2 {
+        for (agent_id, payload) in &payloads {
+            let inserted = db
+                .insert_agent_observation(shared_observation(*agent_id, payload.clone()))
+                .await
+                .expect("insert");
+            assert_eq!(inserted, 1);
+        }
+    }
+
+    let rows = stored_rows(&db).await;
+    assert_eq!(rows.len(), payloads.len() * 2);
+    let ids: HashSet<&str> = rows.iter().map(|(id, ..)| id.as_str()).collect();
+    assert_eq!(ids.len(), rows.len());
+    assert!(ids.iter().all(|id| is_uuid_v7(id)), "{ids:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_lifecycle_subagent_fact_without_valid_native_identity_is_rejected_before_write() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db = usage_db(&dir).await;
+    let started = |turn| AgentObservationPayload::SubagentStarted {
+        agent_type: Some(String::from("explorer")),
+        turn,
+    };
+    let ended = |turn| AgentObservationPayload::SubagentEnded {
+        agent_type: None,
+        turn,
+    };
+    let mismatch = SubagentIdentityError::TurnThreadMismatch {
+        agent_id: String::from("other-agent"),
+        thread_id: CHILD_THREAD.to_string(),
+    };
+    let cases = [
+        (
+            None,
+            started(Some(child_turn())),
+            SubagentIdentityError::MissingAgentId,
+        ),
+        (
+            Some(""),
+            started(None),
+            SubagentIdentityError::MissingAgentId,
+        ),
+        (
+            Some("  \t"),
+            ended(Some(child_turn())),
+            SubagentIdentityError::MissingAgentId,
+        ),
+        (None, ended(None), SubagentIdentityError::MissingAgentId),
+        (
+            Some("other-agent"),
+            started(Some(child_turn())),
+            mismatch.clone(),
+        ),
+        (Some("other-agent"), ended(Some(child_turn())), mismatch),
+    ];
+
+    for (agent_id, payload, expected) in cases {
+        let error = db
+            .insert_agent_observation(shared_observation(agent_id, payload))
+            .await
+            .expect_err("subagent fact should be rejected");
+        assert_eq!(
+            error.downcast_ref::<SubagentIdentityError>(),
+            Some(&expected),
+            "{agent_id:?}"
+        );
+    }
+    assert!(stored_rows(&db).await.is_empty());
+
+    db.insert_agent_observation(shared_observation(
+        None,
+        AgentObservationPayload::CompactionEnded {
+            trigger: None,
+            turn: Some(child_turn()),
+        },
+    ))
+    .await
+    .expect("non-subagent turn needs no agent identity");
+}

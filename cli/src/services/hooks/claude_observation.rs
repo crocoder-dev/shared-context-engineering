@@ -555,7 +555,17 @@ async fn model_state_for(
         | AgentObservationPayload::TurnEnded { .. }
         | AgentObservationPayload::RequestStarted { .. }
         | AgentObservationPayload::RequestEnded { .. }
-        | AgentObservationPayload::RequestTurnLinked { .. } => return None,
+        | AgentObservationPayload::RequestTurnLinked { .. }
+        | AgentObservationPayload::SessionStarted { .. }
+        | AgentObservationPayload::SessionEnded { .. }
+        | AgentObservationPayload::ModelChanged { .. }
+        | AgentObservationPayload::SubagentStarted { .. }
+        | AgentObservationPayload::SubagentEnded { .. }
+        | AgentObservationPayload::CompactionStarted { .. }
+        | AgentObservationPayload::CompactionEnded { .. }
+        | AgentObservationPayload::PermissionRequested { .. }
+        | AgentObservationPayload::PermissionDenied { .. }
+        | AgentObservationPayload::WorkingDirectoryChanged { .. } => return None,
     };
 
     Some(ClaudeModelStateObservation {
