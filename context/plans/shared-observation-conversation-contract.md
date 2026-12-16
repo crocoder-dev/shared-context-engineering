@@ -1,0 +1,181 @@
+# Plan: shared-observation-conversation-contract
+
+## Change summary
+
+This plan generalizes the Claude-specific observation and conversation contracts so that every harness adapter can persist and export equivalent evidence through shared types. Harness adapters interpret native events. Shared code owns representation, persistence, correlation, and export. The plan extends the existing architecture: `AgentObservationPayload`, the `agent_observations`/`messages`/`parts` tables, the `to_remote()` and part projections, and the `sce hooks codex` dispatcher. It adds one additive migration, because plain-text parts have no place to carry typed agent and tool metadata.
+
+The plan reuses the SCE-208 execution contract (`TurnKey`, `RequestKey`, `ExecutionObservationInsert`, the five turn and request variants, and the `exec-<sha256>` identity) without change. Codex is the only harness whose producer changes, and only for events with verified native evidence in `context/reports/harness-capabilities/fixtures/codex/` (Codex `0.177.4`). Claude legacy variants and writers stay as they are, except that Claude tool and subagent response parts start to fill the new typed metadata columns. SCE-209 owns the Claude adapter migration. SCE-210 and SCE-211 own OpenCode and Pi. SCE-212 owns Control Plane ingestion; this plan only produces versioned contract fixtures for it.
+
+## Proposed contract
+
+This section is the reviewable contract. T01 to T05 implement it.
+
+### Shared lifecycle variants (in `AgentObservationPayload`)
+
+The row `harness`, `session_id`, and `agent_id` stay in the observation envelope. No payload repeats the harness. Every field except the ones marked required is `Option` with `#[serde(default, skip_serializing_if = "Option::is_none")]`.
+
+| `type` | Fields | Required |
+|---|---|---|
+| `session_started` | `source?` (native string, for example `startup`, `resume`, `fork`, `compact`), `model_id?` | none |
+| `session_ended` | `reason?` (native string) | none |
+| `model_changed` | `from_model?`, `to_model?`, `source?` | none |
+| `subagent_started` | `agent_type?`, `turn?` (`TurnKey` of the child turn) | row `agent_id` |
+| `subagent_ended` | `agent_type?`, `turn?` (`TurnKey` of the child turn) | row `agent_id` |
+| `compaction_started` | `trigger?` (native string), `turn?` (`TurnKey`) | none |
+| `compaction_ended` | `trigger?`, `turn?` (`TurnKey`) | none |
+| `permission_requested` | `tool_name`, `tool_call_id?`, `permission_mode?` | `tool_name` |
+| `permission_denied` | `tool_name`, `tool_call_id?`, `reason?`, `permission_mode?` | `tool_name` |
+| `working_directory_changed` | `old_cwd?`, `new_cwd?` | none |
+
+- A shared variant stores only fields the native event delivered. An adapter must not fill an absent field from another event, from timestamps, from ordering, or from model names.
+- `turn` reuses the SCE-208 `TurnKey`. No new turn, request, or attempt type exists.
+- A subagent lifecycle fact requires valid native subagent identity: a non-empty, trimmed row `agent_id`. When `turn` is present, its `thread_id` must equal that `agent_id`. The insert rejects a subagent fact that fails either rule, and SCE writes no substitute identity.
+- `subagent_started` and `subagent_ended` get the content-addressed identity `life-<sha256 of payload>` when `turn` is present, because a child `TurnKey` identifies one native fact. Every other shared lifecycle observation gets a UUIDv7 identity through the existing lifecycle insert, because no native per-delivery identity exists and equal payloads can be distinct legitimate events. A replayed delivery of such an observation stores a new row. SCE adds no other deduplication mechanism.
+- `observed_at_ms` is SCE capture time. No shared lifecycle variant holds a native timestamp.
+- The shared variants carry no tool input, no prompt text, and no free-form metadata bag.
+
+### Shared conversation metadata (migration `010_part_metadata`)
+
+| Column on `parts` | Type | Meaning |
+|---|---|---|
+| `tool_call_id` | `TEXT NULL` | Shared tool-call identity. Several parts with distinct `message_id` values may share one value. |
+| `agent_id` | `TEXT NULL` | Native agent identity of the producing subagent. `NULL` for the main agent. |
+| `agent_type` | `TEXT NULL` | Native agent type, when delivered. |
+
+- The migration adds nullable columns only. It does not backfill, drop, or change an index, trigger, or uniqueness constraint.
+- `message_id` and `session_id` stay opaque. New shared consumers must not parse a `cc:*` or `cx:*` prefix.
+- Text stays plain text. No part gains a JSON envelope.
+- Parent agent identity and parent tool-call identity get no column. No verified native evidence for either exists in Claude or Codex hook payloads. A later ticket adds them when an adapter has verified evidence.
+- A typed `ToolCallId` newtype converts a native `tool_use_id` at the adapter boundary.
+
+### Export and rollout
+
+- The part export row gains `toolCallId`, `agentId`, and `agentType`. Each key is omitted when its value is `NULL`, empty, or over the existing ID bound (3,074 bytes). An omitted key never withholds the row. A historical row exports byte-identical.
+- A `text` part counts as a subagent response when its `agent_id` is set, or when its message ID has the legacy `cc:subagent:` prefix. Both get the existing 16,384-byte cut.
+- The shared observation variants export through `to_remote()` with the existing ID, Long, nested, and payload bounds. An empty or over-bound required `tool_name` withholds the row. An empty or over-bound optional string is omitted.
+- `permission_denied.reason` is stored locally and is never exported. `to_remote()` drops it, which preserves the existing Control Plane privacy contract for denial reasons.
+- Activation follows the existing execution-observation decision (`context/decisions/2026-12-15-typed-execution-observations-with-content-addressed-identity.md`): valid rows are never withheld, filtered, or prefixed to defer them, because the sync cursor would advance past them. No feature flag is added.
+- The SCE release that contains this plan must not ship before SCE-212 is deployed to the Control Plane. This is a release prerequisite, not a runtime check.
+
+## Acceptance criteria
+
+How this plan is proven complete. Each criterion is observable and names the check that proves it. `/validate` runs these checks; no task in the stack performs final validation.
+
+- [ ] AC1: Each of the ten shared lifecycle variants serializes with its snake_case `type`, deserializes back to an equal value, and round-trips with every optional field absent.
+  - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml shared_lifecycle` passes, and the test is table-driven over all ten variants.
+- [ ] AC2: Every stored legacy Claude observation payload and every stored legacy part still deserializes, and its remote form is byte-identical to the form before this plan.
+  - Validate: the existing `agent_observation_tests`, `remote_observation` tests, the vendored `control_plane` contract tests, and the `outbound_contract` sync tests pass without fixture edits.
+- [ ] AC3: A shared observation or part written through the repository DB and read through `AgentTraceExportReader` produces the expected outbound row, and local-only observations and messages stay excluded.
+  - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml shared_contract_export` passes.
+- [ ] AC4: A subagent text response with an arbitrary opaque message ID and `agent_id`/`agent_type` metadata persists, exports with `agentId`/`agentType`, and gets the subagent text cut.
+  - Validate: the subagent case in `shared_contract_export` passes with a message ID that has no `cc:` or `cx:` prefix.
+- [ ] AC5: A `tool_call/requested` part, a `tool_result/success` or `tool_failure/error` part, and a `tool_result/delivered` part for one tool call persist as distinct messages that share one `tool_call_id`, and their part text keeps the existing truncation, byte counts, and MCP metadata.
+  - Validate: the multi-stage tool case in `shared_contract_export` passes, and the existing `tool_call_part` tests pass unchanged.
+- [ ] AC6: Replaying the Codex native fixtures twice through the production dispatcher writes each observation with a deterministic identity (`exec-<sha256>` execution observations and `life-<sha256>` subagent observations) once, and writes each subagent response message and its part once. A lifecycle observation without native event identity keeps its UUIDv7 identity, so each replayed delivery stores one new row. The replay writes no lifecycle observation for an event the fixtures do not contain.
+  - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml codex::lifecycle_replay` passes. It asserts equal counts of `exec-` and `life-` observations and of subagent response messages and parts after the first and the second replay. It asserts no count for UUIDv7 lifecycle observations.
+- [ ] AC7: Codex `SessionStart`, `SessionEnd`, `SubagentStart`, `SubagentStop`, `PreCompact`, `PostCompact`, and `PermissionRequest` produce the mapped shared observations. `PermissionRequest` stores its native `permission_mode` when present. `SubagentStop.last_assistant_message` produces one subagent text part with `agent_id` and `agent_type` metadata and the deterministic message ID `cx:subagent:<agent_id>:<turn_id>` in session `cx_<session_id>`. A subagent hook without a valid `agent_id` stores no subagent observation and no response part.
+  - Validate: `codex::lifecycle_replay` asserts stored rows from the CX-E18, CX-E20, CX-E23, and CX-E28 payloads, plus a CX-E18 `SubagentStop` variant with a blank `agent_id`.
+- [ ] AC8: `sce setup --codex` registers the seven lifecycle events for `sce hooks codex`, and `sce doctor` reports a hooks document without them as missing registrations.
+  - Validate: the `codex_hook_config` tests and `nix run .#pkl-check-generated` pass.
+- [ ] AC9: Migration `010_part_metadata` applies on a database created at migration `009`, keeps existing rows unchanged, and leaves the new columns `NULL` for them.
+  - Validate: the migration upgrade test in `agent_trace_db` passes.
+- [ ] AC10: Versioned SCE-proposed contract fixtures exist for SCE-212 and equal the export reader output for every listed case.
+  - Validate: `shared_contract_export` compares reader output with `cli/src/services/agent_trace_export/fixtures/shared_contract_v1/*.jsonl`, and the README lists session, model change, subagent, compaction, permission, working directory, subagent text, multi-stage tool, missing optional metadata, content omitted, and legacy Claude cases.
+- [ ] AC11: The remote form of `permission_denied` never contains `reason`. `toolCallId`, `agentId`, and `agentType` are omitted from an exported part when they are empty or over the ID bound, and the part still exports.
+  - Validate: the table-driven `remote_observation` tests and the part export tests in `agent_trace_export` pass, including the over-bound metadata cases.
+
+### Full validation
+
+Repository-wide checks `/validate` runs after the last task, regardless of which criterion they map to.
+
+- `nix flake check`
+- `nix develop -c ./scripts/run-cli-cargo.sh clippy --manifest-path cli/Cargo.toml --all-targets -- -D warnings`
+- `nix run .#pkl-check-generated`
+
+### Context sync
+
+- T01 — `context/sce/agent-trace-db.md`: shared lifecycle variants, partial-evidence rules, identity rules (UUIDv7 versus `life-<sha256>`), and the legacy Claude variants that stay native.
+- T01 — `context/sce/agent-trace-export-readers.md`: remote projection rules of the shared lifecycle variants, including the local-only `permission_denied.reason`.
+- T02 — `context/sce/agent-trace-db-schema.md`: migration `010_part_metadata` and the three nullable `parts` columns.
+- T02 — `context/sce/agent-trace-export-readers.md`: optional `toolCallId`/`agentId`/`agentType` part keys and the metadata-based subagent text rule.
+- T03 — `context/sce/agent-trace-db.md`: shared conversation metadata, tool-call correlation across tool and patch stages, and the `ToolCallId` adapter conversion.
+- T04 — `context/sce/codex-execution-observations.md` (or `codex-integration-runtime.md`): Codex lifecycle mapping table with native source, shared observation, identity source, metadata, timestamp semantics, and replay behavior; unsupported Codex events.
+- T05 — `context/sce/codex-integration-runtime.md`: Codex subagent text response capture and its deterministic message identity.
+- T06 — `context/sce/agent-trace-db.md`: concise harness mapping table for SCE-209, SCE-210, SCE-211, and SCE-212, and the export rollout dependency on SCE-212.
+
+## Task context synchronization lifecycle
+
+- **Task context synchronization:** every task carries `pending | synced | blocked`. A completed task must be `synced` before another task can start or the plan can finish.
+- For `blocked`, record **Blocker**, **Required action**, and **Retry condition** beside the status. Never infer `synced` from conversation history; write every lifecycle transition to the plan file.
+
+## Constraints and non-goals
+
+- **In scope:** `cli/src/services/agent_trace_db/` (`mod.rs`, `remote_observation.rs`, tests), `cli/migrations/agent-trace-repository/010_part_metadata.sql`, `cli/src/services/agent_trace_export/` (part row, subagent rule, `fixtures/shared_contract_v1/`), `cli/src/services/hooks/tool_call_part.rs`, the patch part writer in `hooks/claude_transforms.rs`, the subagent response writer in `hooks/claude_observation.rs`, `cli/src/services/hooks/codex/`, `cli/src/services/codex_hook_config.rs`, the Pkl source of the generated `.codex/hooks.json`, and the Codex hook fixtures under `cli/src/services/hooks/fixtures/codex/`.
+- **Out of scope:** Claude event extraction and adapter migration (SCE-209); OpenCode (SCE-210) and Pi (SCE-211) adapters; Control Plane ingestion, validation, and ClickHouse schema (SCE-212); usage resolution and cost (SCE-213); session API and frontend (SCE-214); any change under `control-plane/`; any change to the vendored `fixtures/control_plane/` files; parent agent and parent tool-call columns (deferred to a later ticket); Codex tool-call capture (deferred to a later ticket).
+- **Constraints:** Keep `ClaudeConfigChange`, `ClaudePreSkillShellCommand`, `ClaudeTaskCreated`, `ClaudeTaskCompleted`, `ClaudeNotification`, and `ClaudeSetup` native. Keep every existing Claude observation identity and historical row. Do not emit a legacy and a shared observation for one logical fact. Do not change message deduplication on `(session_id, message_id)`. Keep message and part writes atomic. Use typed errors, static dispatch, and exhaustive matches; no `dyn`, no new `anyhow` surface, no new dependency, no new abstraction beyond the `ToolCallId` newtype, and no Rust comments except useful rustdoc.
+- **Release prerequisite:** The SCE release that contains this plan must not ship before SCE-212 is deployed to the Control Plane.
+- **Non-goal:** A generic event bus, plugin registry, universal observation resolver, key-value metadata framework, or parallel persistence pipeline. A redesign of SCE-208 execution observations.
+
+## Assumptions
+
+- Plain-text parts cannot carry typed metadata without a JSON envelope, which the request forbids, so one additive migration is necessary. The columns go on `parts`, because the part export reader does not join `messages` and the subagent text rule is a part rule.
+- Codex `SubagentStart` and `SubagentStop` carry the child `turn_id` and `agent_id` (CX-E18 fixture: the turn ID differs from the parent `UserPromptSubmit` turn and equals the child model-request turn). The child `TurnKey` therefore uses `thread_id = agent_id`, as in the SCE-208 turn-hook rule.
+- Codex has no native event for model change (CX-E19), permission denial, or working-directory change. Those shared variants get no Codex producer.
+- Codex `PermissionRequest` carries no `tool_use_id` (CX-E28), so `tool_call_id` stays absent. It carries `permission_mode`, which is stored when present. Its `tool_input` is not stored, because the shared variant carries no tool input.
+- The Codex subagent response message ID is `cx:subagent:<agent_id>:<turn_id>`, written in session `cx_<session_id>`. The native session, agent, and child turn identity make it deterministic, so a replayed `SubagentStop` writes no second message or part under the existing `(session_id, message_id)` deduplication. A `SubagentStop` without a valid `agent_id` or a non-empty `turn_id` writes no response part. Consumers treat the ID as opaque.
+- A Claude patch part with a native `tool_use_id` gets `tool_call_id`. A patch part whose message ID uses the UUID fallback has no native tool identity and gets no `tool_call_id`.
+- The contract fixture directory is versioned by name (`shared_contract_v1/`), following the SCE-proposed `execution_observations/` pattern.
+
+## Task stack
+
+- [ ] T01: `Add shared lifecycle observation variants with remote projection` (status:todo)
+  - Task ID: T01
+  - Scope: In — the ten shared variants in `AgentObservationPayload`; the shared lifecycle insert that uses UUIDv7 identity, or `life-<sha256>` for `subagent_started`/`subagent_ended` with a `turn`, through the existing insert paths; rejection of a subagent fact without a valid native `agent_id`, or with a `turn` whose `thread_id` differs from it; `to_remote()` rules for the shared variants with existing bounds, including the removal of `permission_denied.reason`; table-driven serde, missing-field, and remote-projection tests. Out — any producer; part metadata; Claude writer changes.
+  - Dependencies: none
+  - Done when: all ten variants round-trip; a variant with every optional field absent round-trips and exports; an empty or over-bound `tool_name` withholds the row; the remote `permission_denied` form has no `reason`; a subagent fact with a blank `agent_id` or a mismatched `turn` is rejected before any write; existing Claude and execution variant tests pass unchanged.
+  - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace_db`.
+  - Context synchronization: pending
+
+- [ ] T02: `Add nullable part metadata columns and export them` (status:todo)
+  - Task ID: T02
+  - Scope: In — migration `010_part_metadata`; `tool_call_id`, `agent_id`, and `agent_type` on `InsertPartInsert` and the atomic conversation-event insert; the `ToolCallId` newtype; optional part export keys with the existing remote ID bound; the metadata-based subagent text cut; a migration upgrade test from a `009` database. Out — any writer that fills the columns.
+  - Dependencies: none
+  - Done when: an upgraded database keeps existing rows with `NULL` metadata; a part written with metadata exports the three keys; a key that is empty or over the ID bound is omitted and the part still exports; a part without metadata exports byte-identical; a `text` part with `agent_id` and an opaque message ID gets the subagent cut.
+  - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace_db`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace_export`.
+  - Context synchronization: pending
+
+- [ ] T03: `Fill shared tool and agent metadata in Claude conversation parts` (status:todo)
+  - Task ID: T03
+  - Scope: In — `tool_call_part.rs` sets `tool_call_id` from the native `tool_use_id` through `ToolCallId`, and sets `agent_id`/`agent_type` from the parsed metadata, for every tool stage; the patch part writer in `claude_transforms.rs` sets `tool_call_id` from the native `tool_use_id` through `ToolCallId`, and sets `agent_id`/`agent_type` when the payload carries them; the Claude subagent response writer sets `agent_id`/`agent_type`. Out — part text shape, message IDs, Claude observation extraction, usage resolution.
+  - Dependencies: T02
+  - Done when: requested, success, error, delivered, MCP, and patch parts of one tool call store distinct messages that share one `tool_call_id`; a patch part with the UUID fallback message ID has no `tool_call_id`; part text, truncation flags, byte counts, and MCP metadata are unchanged; the vendored contract and `outbound_contract` tests pass without fixture edits.
+  - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::hooks`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml outbound_contract`.
+  - Context synchronization: pending
+
+- [ ] T04: `Map Codex lifecycle hooks to shared observations` (status:todo)
+  - Task ID: T04
+  - Scope: In — `CodexHookEvent` fields `source`, `reason`, `agent_type`, `trigger`, and `permission_mode`; dispatch arms for `SessionStart`, `SessionEnd`, `SubagentStart`, `SubagentStop`, `PreCompact`, `PostCompact`, and `PermissionRequest`, with `permission_mode` mapped into `permission_requested` when present; subagent arms that write nothing and return an error before the database opens when `agent_id` is missing or blank; the required registrations in `codex_hook_config.rs` and the Pkl source of `.codex/hooks.json`, with timeouts that respect the 3 s Codex clamp on `SessionEnd`; sanitized CX-E18, CX-E20, CX-E23, and CX-E28 payloads in `hooks/fixtures/codex/`; a `lifecycle_replay` test through the production dispatcher. Out — model change, permission denial, and working-directory producers; rollout reading; Codex tool-call capture.
+  - Dependencies: T01
+  - Done when: each mapped hook stores the shared observation with `harness = codex`, `session_id = cx_<session_id>`, and the native `agent_id` for child events; the CX-E28 `PermissionRequest` rows store their native `permission_mode`; a replay stores `subagent_started`/`subagent_ended` once; a subagent hook with a blank `agent_id` stores no observation; a missing optional field stays absent; a failed insert is logged and fails open; `sce doctor` and `sce setup --codex` agree on the new registrations.
+  - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::hooks::codex`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::codex_hook_config`; `nix run .#pkl-check-generated`.
+  - Context synchronization: pending
+
+- [ ] T05: `Capture Codex subagent text responses with agent metadata` (status:todo)
+  - Task ID: T05
+  - Scope: In — the `SubagentStop` arm writes one assistant `text` part from a non-blank `last_assistant_message`, with the deterministic message ID `cx:subagent:<agent_id>:<turn_id>` in session `cx_<session_id>` and `agent_id`/`agent_type` metadata, after the `subagent_ended` observation; extension of the `lifecycle_replay` test to replay the fixtures twice and compare the counts of `exec-` and `life-` observations and of subagent response messages and parts. The test uses the existing content addressing and `(session_id, message_id)` deduplication only, and adds no deduplication mechanism. Out — the child rollout; parent tool-call linking.
+  - Dependencies: T02, T04
+  - Done when: the CX-E18 `SubagentStop` payload stores one subagent text part with metadata; a second replay stores no additional `exec-` or `life-` observation and no additional subagent response message or part; a blank or null message stores no part and still stores the observation; a blank `agent_id` or `turn_id` stores no part.
+  - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::hooks::codex`.
+  - Context synchronization: pending
+
+- [ ] T06: `Publish versioned shared contract fixtures for SCE-212` (status:todo)
+  - Task ID: T06
+  - Scope: In — `cli/src/services/agent_trace_export/fixtures/shared_contract_v1/` with a README (field tables, identity rules, the SCE-212 release prerequisite, unsupported native evidence) and `observations.jsonl`, `messages.jsonl`, and `parts.jsonl`; a `shared_contract_export` test that seeds the repository DB through production write paths and compares reader output with the fixtures; local-only exclusion, content-omitted, and denial-reason exclusion cases. Out — the vendored `control_plane/` fixtures and any Control Plane change.
+  - Dependencies: T01, T03, T05
+  - Done when: the fixtures cover every case listed in AC10; reader output equals the fixtures; `cc:local:` and `local-` rows are absent from the output; no fixture row contains a permission denial `reason`.
+  - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml shared_contract_export`.
+  - Context synchronization: pending
+
+## Open questions
+
+None. The revision resolved all three earlier questions: parent relationship columns and Codex tool-call capture are deferred, and SCE-212 deployment is a release prerequisite.
