@@ -151,6 +151,7 @@ const CLAUDE_MODEL_INVOCATION_TIME_OBSERVATION_ID_PREFIX: &str = "claude-invocat
 const CLAUDE_HARNESS: &str = "claude";
 const CODEX_HARNESS: &str = "codex";
 const EXECUTION_OBSERVATION_ID_PREFIX: &str = "exec-";
+const LIFECYCLE_OBSERVATION_ID_PREFIX: &str = "life-";
 
 const CONVERSATION_EVENT_OPERATION_NAME: &str = "insert conversation event";
 const CONVERSATION_EVENT_RETRY_HINT: &str = "retry after the database lock clears; if the issue persists, stop other SCE processes using this database and rerun the command";
@@ -391,7 +392,97 @@ pub enum AgentObservationPayload {
         request: RequestKey,
         turn: TurnKey,
     },
+    SessionStarted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_id: Option<String>,
+    },
+    SessionEnded {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    ModelChanged {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
+    },
+    SubagentStarted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<TurnKey>,
+    },
+    SubagentEnded {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<TurnKey>,
+    },
+    CompactionStarted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trigger: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<TurnKey>,
+    },
+    CompactionEnded {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trigger: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<TurnKey>,
+    },
+    PermissionRequested {
+        tool_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_call_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permission_mode: Option<String>,
+    },
+    PermissionDenied {
+        tool_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_call_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permission_mode: Option<String>,
+    },
+    WorkingDirectoryChanged {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        old_cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        new_cwd: Option<String>,
+    },
 }
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SubagentIdentityError {
+    MissingAgentId,
+    TurnThreadMismatch { agent_id: String, thread_id: String },
+}
+
+impl std::fmt::Display for SubagentIdentityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingAgentId => write!(
+                f,
+                "subagent lifecycle observation requires a non-empty native agent_id"
+            ),
+            Self::TurnThreadMismatch {
+                agent_id,
+                thread_id,
+            } => write!(
+                f,
+                "subagent lifecycle observation turn thread_id {thread_id} does not equal agent_id {agent_id}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SubagentIdentityError {}
 
 impl AgentObservationPayload {
     pub fn is_extended_lifecycle_event(&self) -> bool {
@@ -416,6 +507,41 @@ impl AgentObservationPayload {
             | Self::RequestEnded { request, .. }
             | Self::RequestTurnLinked { request, .. } => Some(request.harness()),
             _ => None,
+        }
+    }
+
+    fn is_subagent_lifecycle_event(&self) -> bool {
+        matches!(
+            self,
+            Self::SubagentStarted { .. } | Self::SubagentEnded { .. }
+        )
+    }
+
+    fn subagent_turn(&self) -> Option<&TurnKey> {
+        match self {
+            Self::SubagentStarted { turn, .. } | Self::SubagentEnded { turn, .. } => turn.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub fn validate_subagent_identity(
+        &self,
+        agent_id: Option<&str>,
+    ) -> std::result::Result<(), SubagentIdentityError> {
+        if !self.is_subagent_lifecycle_event() {
+            return Ok(());
+        }
+        let agent_id = agent_id
+            .filter(|agent_id| !agent_id.trim().is_empty())
+            .ok_or(SubagentIdentityError::MissingAgentId)?;
+        match self.subagent_turn() {
+            Some(turn) if turn.thread_id() != agent_id => {
+                Err(SubagentIdentityError::TurnThreadMismatch {
+                    agent_id: agent_id.to_string(),
+                    thread_id: turn.thread_id().to_string(),
+                })
+            }
+            _ => Ok(()),
         }
     }
 
@@ -485,6 +611,12 @@ impl TurnKey {
     fn identifiers(&self) -> [&str; 2] {
         match self {
             Self::Codex { thread_id, turn_id } => [thread_id, turn_id],
+        }
+    }
+
+    fn thread_id(&self) -> &str {
+        match self {
+            Self::Codex { thread_id, .. } => thread_id,
         }
     }
 }
@@ -848,6 +980,20 @@ async fn insert_agent_observation_with<M: DbSpec>(
     db: &TursoDb<M>,
     input: AgentObservation,
 ) -> Result<u64> {
+    input
+        .payload
+        .validate_subagent_identity(input.agent_id.as_deref())?;
+    if input.payload.subagent_turn().is_some() {
+        let row = ContentAddressedObservationRow::new(
+            LIFECYCLE_OBSERVATION_ID_PREFIX,
+            input.harness,
+            input.session_id,
+            input.agent_id,
+            input.observed_at_ms,
+            &input.payload,
+        )?;
+        return insert_content_addressed_observations_with(db, vec![row]).await;
+    }
     let payload = serde_json::to_string(&input.payload)
         .context("failed to serialize agent observation payload")?;
     db.execute(

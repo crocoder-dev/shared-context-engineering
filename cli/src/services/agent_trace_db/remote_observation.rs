@@ -4,6 +4,7 @@ use serde_json::{Map, Number, Value};
 use super::{
     AgentObservationPayload, ClaudeModelSwitchLocal, ClaudePermissionDeniedLocal,
     ClaudePermissionRequestLocal, ClaudeSessionStartLocal, ClaudeSubagentStopLocal, RequestUsage,
+    TurnKey,
 };
 use crate::services::agent_trace_export::remote_bounds::{
     capture_value, json_string_bytes, non_negative_safe_integer, ID_BOUND_BYTES, LONG_BOUND_BYTES,
@@ -98,7 +99,17 @@ impl AgentObservationPayload {
             | Self::TurnEnded { .. }
             | Self::RequestStarted { .. }
             | Self::RequestEnded { .. }
-            | Self::RequestTurnLinked { .. } => {}
+            | Self::RequestTurnLinked { .. }
+            | Self::SessionStarted { .. }
+            | Self::SessionEnded { .. }
+            | Self::ModelChanged { .. }
+            | Self::SubagentStarted { .. }
+            | Self::SubagentEnded { .. }
+            | Self::CompactionStarted { .. }
+            | Self::CompactionEnded { .. }
+            | Self::PermissionRequested { .. }
+            | Self::PermissionDenied { .. }
+            | Self::WorkingDirectoryChanged { .. } => {}
         }
     }
 
@@ -216,6 +227,53 @@ impl AgentObservationPayload {
             Self::ClaudeSetup { trigger, prompt_id } => {
                 required(trigger, ID_BOUND_BYTES)?;
                 *prompt_id = id_string(prompt_id.as_ref());
+            }
+            Self::SessionStarted { source, model_id } => {
+                *source = id_string(source.as_ref());
+                *model_id = id_string(model_id.as_ref());
+            }
+            Self::SessionEnded { reason } => *reason = id_string(reason.as_ref()),
+            Self::ModelChanged {
+                from_model,
+                to_model,
+                source,
+            } => {
+                *from_model = id_string(from_model.as_ref());
+                *to_model = id_string(to_model.as_ref());
+                *source = id_string(source.as_ref());
+            }
+            Self::SubagentStarted { agent_type, turn }
+            | Self::SubagentEnded { agent_type, turn } => {
+                required_turn(turn.as_ref())?;
+                *agent_type = id_string(agent_type.as_ref());
+            }
+            Self::CompactionStarted { trigger, turn } | Self::CompactionEnded { trigger, turn } => {
+                required_turn(turn.as_ref())?;
+                *trigger = id_string(trigger.as_ref());
+            }
+            Self::PermissionRequested {
+                tool_name,
+                tool_call_id,
+                permission_mode,
+            } => {
+                required(tool_name, ID_BOUND_BYTES)?;
+                *tool_call_id = id_string(tool_call_id.as_ref());
+                *permission_mode = id_string(permission_mode.as_ref());
+            }
+            Self::PermissionDenied {
+                tool_name,
+                tool_call_id,
+                reason,
+                permission_mode,
+            } => {
+                required(tool_name, ID_BOUND_BYTES)?;
+                *tool_call_id = id_string(tool_call_id.as_ref());
+                *reason = None;
+                *permission_mode = id_string(permission_mode.as_ref());
+            }
+            Self::WorkingDirectoryChanged { old_cwd, new_cwd } => {
+                *old_cwd = long_string(old_cwd.as_ref());
+                *new_cwd = long_string(new_cwd.as_ref());
             }
             Self::ClaudeCwdChanged { .. }
             | Self::ClaudeSessionStart { .. }
@@ -602,6 +660,14 @@ impl RemotePermissionRule {
 
 fn required(value: &str, bound: usize) -> Option<()> {
     (!value.is_empty() && json_string_bytes(value) <= bound).then_some(())
+}
+
+fn required_turn(turn: Option<&TurnKey>) -> Option<()> {
+    turn.map_or(Some(()), |turn| {
+        turn.identifiers()
+            .into_iter()
+            .try_for_each(|identifier| required(identifier, ID_BOUND_BYTES))
+    })
 }
 
 fn bounded_str(value: Option<&str>, bound: usize) -> Option<String> {

@@ -1,0 +1,98 @@
+# Agent Trace Shared Lifecycle Observations
+
+Shared lifecycle observations record harness-neutral lifecycle facts in the
+repository Agent Trace DB `agent_observations` table. Every harness adapter maps
+its native lifecycle events onto the same ten variants. Harness adapters
+interpret native events; shared code owns representation, identity, and export.
+See the
+[shared lifecycle observation decision](../decisions/2026-12-16-shared-lifecycle-observations-with-native-evidence-identity.md).
+
+The types live in `cli/src/services/agent_trace_db/mod.rs`. The remote
+projection lives in `cli/src/services/agent_trace_db/remote_observation.rs`.
+No producer writes these variants yet. The legacy Claude lifecycle variants in
+[Agent Trace DB adapter](agent-trace-db.md) stay native and unchanged.
+
+## Payload variants
+
+| `type` | Fields | Required |
+|---|---|---|
+| `session_started` | `source?`, `model_id?` | none |
+| `session_ended` | `reason?` | none |
+| `model_changed` | `from_model?`, `to_model?`, `source?` | none |
+| `subagent_started` | `agent_type?`, `turn?` (child `TurnKey`) | row `agent_id` |
+| `subagent_ended` | `agent_type?`, `turn?` (child `TurnKey`) | row `agent_id` |
+| `compaction_started` | `trigger?`, `turn?` | none |
+| `compaction_ended` | `trigger?`, `turn?` | none |
+| `permission_requested` | `tool_name`, `tool_call_id?`, `permission_mode?` | `tool_name` |
+| `permission_denied` | `tool_name`, `tool_call_id?`, `reason?`, `permission_mode?` | `tool_name` |
+| `working_directory_changed` | `old_cwd?`, `new_cwd?` | none |
+
+- A field marked `?` is omitted from the stored JSON when it is absent.
+- String values such as `source`, `reason`, and `trigger` are native strings.
+  SCE stores them unchanged and does not enumerate them.
+- `turn` reuses the [execution observation](agent-trace-execution-observations.md)
+  `TurnKey`. No new turn or request type exists.
+- Harness, session, and agent identity stay in the row envelope. No payload
+  repeats the harness.
+- A variant stores only fields that the native event delivered. An adapter must
+  not fill an absent field from another event, timestamps, ordering, or model
+  names.
+- The variants carry no tool input, prompt text, or free-form metadata bag.
+- `observed_at_ms` is SCE capture time. No variant holds a native timestamp.
+
+## Storage and identity
+
+`RepositoryAgentTraceDb::insert_agent_observation(AgentObservation)` is the
+write path.
+
+```mermaid
+flowchart TD
+    A[insert_agent_observation] --> B{subagent_started or subagent_ended?}
+    B -- no --> U[UUIDv7 ID, plain INSERT]
+    B -- yes --> C{agent_id blank?}
+    C -- yes --> R1[reject: MissingAgentId]
+    C -- no --> D{turn present?}
+    D -- no --> U
+    D -- yes --> E{turn.thread_id == agent_id?}
+    E -- no --> R2[reject: TurnThreadMismatch]
+    E -- yes --> L["life-&lt;sha256&gt; ID, ON CONFLICT DO NOTHING"]
+```
+
+- A subagent fact requires a row `agent_id` that is non-empty after trimming.
+  When `turn` is present, its `thread_id` must equal that `agent_id`. The insert
+  rejects a failing fact before any write with the typed
+  `SubagentIdentityError` (`MissingAgentId` or `TurnThreadMismatch`). SCE writes
+  no substitute identity.
+- `subagent_started` and `subagent_ended` with a `turn` get the ID `life-` plus
+  the lowercase SHA-256 hex digest of the serialized payload. They use the
+  content-addressed insert shared with execution observations, so a replayed
+  fact writes no row.
+- Every other shared lifecycle observation, including a subagent fact without a
+  `turn`, gets a UUIDv7 ID. No native per-delivery identity exists for these
+  events, and equal payloads can be distinct legitimate events. A replayed
+  delivery therefore stores a new row. SCE adds no other deduplication.
+
+## Remote projection
+
+`AgentObservationPayload::to_remote()` handles the shared variants as follows:
+
+- An empty or over-ID-bound `tool_name` withholds the row.
+- An empty or over-ID-bound identifier in `turn` withholds the row, as for
+  execution keys.
+- `source`, `model_id`, `reason`, `from_model`, `to_model`, `agent_type`,
+  `trigger`, `tool_call_id`, and `permission_mode` are omitted when they are
+  empty or over the ID bound. `old_cwd` and `new_cwd` are omitted when they are
+  empty or over the Long bound. An omitted optional field never withholds the
+  row.
+- `permission_denied.reason` is stored locally and is never exported.
+- A variant with every optional field absent exports unchanged.
+- A valid row is always exported. No flag, SQL filter, or prefix defers it,
+  because the sync cursor would advance past it. The SCE release that ships
+  these variants must not ship before SCE-212 is deployed to the Control Plane.
+- The vendored Control Plane contract checker does not know these types yet.
+
+## Related context
+
+- [Agent Trace DB adapter](agent-trace-db.md)
+- [Agent Trace execution observations](agent-trace-execution-observations.md)
+- [Agent Trace export readers](agent-trace-export-readers.md)

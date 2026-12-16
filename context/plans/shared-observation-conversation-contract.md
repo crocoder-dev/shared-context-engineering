@@ -128,13 +128,19 @@ Repository-wide checks `/validate` runs after the last task, regardless of which
 
 ## Task stack
 
-- [ ] T01: `Add shared lifecycle observation variants with remote projection` (status:todo)
+- [x] T01: `Add shared lifecycle observation variants with remote projection` (status:done)
   - Task ID: T01
   - Scope: In — the ten shared variants in `AgentObservationPayload`; the shared lifecycle insert that uses UUIDv7 identity, or `life-<sha256>` for `subagent_started`/`subagent_ended` with a `turn`, through the existing insert paths; rejection of a subagent fact without a valid native `agent_id`, or with a `turn` whose `thread_id` differs from it; `to_remote()` rules for the shared variants with existing bounds, including the removal of `permission_denied.reason`; table-driven serde, missing-field, and remote-projection tests. Out — any producer; part metadata; Claude writer changes.
   - Dependencies: none
   - Done when: all ten variants round-trip; a variant with every optional field absent round-trips and exports; an empty or over-bound `tool_name` withholds the row; the remote `permission_denied` form has no `reason`; a subagent fact with a blank `agent_id` or a mismatched `turn` is rejected before any write; existing Claude and execution variant tests pass unchanged.
   - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace_db`.
-  - Context synchronization: pending
+  - Completed: 2026-12-16
+  - Files changed: `cli/src/services/agent_trace_db/mod.rs`, `cli/src/services/agent_trace_db/remote_observation.rs`, `cli/src/services/agent_trace_db/agent_observation_tests.rs`, `cli/src/services/agent_trace_db/remote_observation/tests.rs`, `cli/src/services/hooks/claude_observation.rs`
+  - Result: Added the ten shared lifecycle variants to `AgentObservationPayload` (all optional fields except `tool_name`; `turn` reuses `TurnKey`). Added the typed `SubagentIdentityError` (`MissingAgentId`, `TurnThreadMismatch`) and `AgentObservationPayload::validate_subagent_identity`. `insert_agent_observation` validates subagent identity before any write, routes `subagent_started`/`subagent_ended` with a `turn` through the existing content-addressed insert with the `life-` prefix, and keeps UUIDv7 for every other shared lifecycle observation. `to_remote()` bounds ID-class optionals with the ID bound and cwd paths with the Long bound, withholds a row with an empty or over-bound `tool_name` or `turn` identifier, and drops `permission_denied.reason`. `claude_observation.rs` only gained exhaustive-match arms.
+  - Verify outcome: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace_db` passed (62 passed, including 9 `shared_lifecycle` tests). Additional: full `cargo test` passed (1102 passed, 1 ignored); `clippy --all-targets -- -D warnings` passed.
+  - Deviations/assumptions: The shared lifecycle insert is the existing `insert_agent_observation` path (no new public insert method). A subagent or compaction `turn` with an empty or over-bound identifier withholds the row from export, matching the execution-key rule. A blank agent ID is one that is empty after trimming. New remote tests assert expected JSON directly, because the vendored Control Plane checker does not know the new types until SCE-212.
+  - Context impact: localized — `context/sce/agent-trace-db.md` (shared variants, partial-evidence and identity rules, subagent identity rejection) and `context/sce/agent-trace-export-readers.md` (remote projection rules, local-only `permission_denied.reason`).
+  - Context synchronization: synced
 
 - [ ] T02: `Add nullable part metadata columns and export them` (status:todo)
   - Task ID: T02
