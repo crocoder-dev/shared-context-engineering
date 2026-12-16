@@ -121,6 +121,16 @@ The `#[cfg(test)]` module `agent_trace_export::control_plane_contract` checks on
 
 The `outbound_contract` tests in `services::sync` apply the checker to the real `POST /agent-trace/ingestion/batch` bodies. They seed a database through the production Claude capture paths from the 2.1.337 fixtures, add historical local-only rows and over-bound payloads, and run the `sce sync` stream loop (`run_sync_async`) against a scripted control plane. The tests check the SCE-proposed part metadata of each part, row conformance, part-to-message pairing, batch keys, stream names, the batch size, cursor chaining, and the exclusion of historical and withheld rows. The [Claude capture smoke script](claude-hook-payload-fixtures.md#runtime-validation) runs the same checks against real Claude Code captures.
 
+## Shared contract fixtures (SCE-proposed)
+
+`cli/src/services/agent_trace_export/fixtures/shared_contract_v1/` holds the SCE-proposed outbound contract that SCE-212 implements. It is not vendored and no production code reads it. The directory name carries the contract version.
+
+- `observations.jsonl`, `messages.jsonl`, and `parts.jsonl` hold the exact reader output for the listed cases. The cases are session, model change, subagent, compaction, permission, working directory, all optional fields absent, subagent text, multi-stage tool, legacy Claude, content omitted, local-only, and denial reason.
+- The README holds the field tables, identity rules, projection rules, the SCE-212 release prerequisite, and the unsupported native evidence.
+- UUIDv7 observation IDs and the UUIDv7 suffix of a legacy `cc:subagent:` message ID are not deterministic. The files hold documented example values in their place.
+
+The `#[cfg(test)]` module `services::hooks::codex::shared_contract_export` seeds a repository DB through production write paths: the Codex dispatcher with the CX-E18, CX-E20, and CX-E28 hooks, the Claude conversation transform and observation capture with the 2.1.337 fixtures, and `insert_agent_observation`. It compares the reader output with the three files. A change to any shared projection must update these files in the same change.
+
 ## What does not exist
 
 This reader introduces no local sync state and no outbound transport:

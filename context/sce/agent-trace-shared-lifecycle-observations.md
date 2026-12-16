@@ -92,6 +92,21 @@ flowchart TD
   these variants must not ship before SCE-212 is deployed to the Control Plane.
 - The vendored Control Plane contract checker does not know these types yet.
 
+## Harness mapping and rollout
+
+| Owner | Shared contract scope | State |
+|---|---|---|
+| Codex (`sce hooks codex`) | Seven lifecycle variants and the `SubagentStop` subagent text part | Implemented. Codex has no native event for `model_changed`, `permission_denied`, or `working_directory_changed`. |
+| Claude (SCE-209) | Lifecycle variants | Not migrated. The legacy Claude variants stay native. Claude tool, patch, and subagent response parts already fill the `tool_call_id`, `agent_id`, and `agent_type` part columns. |
+| OpenCode (SCE-210) | Lifecycle variants and part metadata | No producer. |
+| Pi (SCE-211) | Lifecycle variants and part metadata | No producer. |
+| Control Plane (SCE-212) | Ingestion of the shared observation types and part metadata keys | Consumes the SCE-proposed contract in `cli/src/services/agent_trace_export/fixtures/shared_contract_v1/`. |
+
+SCE exports valid shared rows as soon as they are written. The SCE release
+that contains this contract therefore must not ship before SCE-212 is deployed
+to the Control Plane. This is a release prerequisite, not a runtime check.
+See [shared contract fixtures](agent-trace-export-readers.md#shared-contract-fixtures-sce-proposed).
+
 ## Related context
 
 - [Agent Trace DB adapter](agent-trace-db.md)

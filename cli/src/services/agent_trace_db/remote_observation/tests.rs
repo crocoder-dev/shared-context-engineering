@@ -842,74 +842,39 @@ fn shared_turn(turn_id: &str) -> Value {
 
 #[test]
 fn shared_lifecycle_remote_projection_keeps_bounded_fields_and_drops_denial_reason() {
-    let cases = [
-        (
-            json!({"type": "session_started", "source": "startup", "model_id": "gpt-6-luna"}),
-            json!({"type": "session_started", "source": "startup", "model_id": "gpt-6-luna"}),
-        ),
-        (
-            json!({"type": "session_ended", "reason": "logout"}),
-            json!({"type": "session_ended", "reason": "logout"}),
-        ),
-        (
-            json!({"type": "model_changed", "from_model": "a", "to_model": "b", "source": "user"}),
-            json!({"type": "model_changed", "from_model": "a", "to_model": "b", "source": "user"}),
-        ),
-        (
-            json!({"type": "subagent_started", "agent_type": "explorer", "turn": shared_turn("t1")}),
-            json!({"type": "subagent_started", "agent_type": "explorer", "turn": shared_turn("t1")}),
-        ),
-        (
-            json!({"type": "subagent_ended", "agent_type": "explorer", "turn": shared_turn("t1")}),
-            json!({"type": "subagent_ended", "agent_type": "explorer", "turn": shared_turn("t1")}),
-        ),
-        (
-            json!({"type": "compaction_started", "trigger": "auto", "turn": shared_turn("t1")}),
-            json!({"type": "compaction_started", "trigger": "auto", "turn": shared_turn("t1")}),
-        ),
-        (
-            json!({"type": "compaction_ended", "trigger": "auto"}),
-            json!({"type": "compaction_ended", "trigger": "auto"}),
-        ),
-        (
-            json!({"type": "permission_requested", "tool_name": "Bash", "tool_call_id": "call_1", "permission_mode": "default"}),
-            json!({"type": "permission_requested", "tool_name": "Bash", "tool_call_id": "call_1", "permission_mode": "default"}),
-        ),
-        (
-            json!({"type": "permission_denied", "tool_name": "Bash", "tool_call_id": "call_1", "reason": "secret path", "permission_mode": "auto"}),
-            json!({"type": "permission_denied", "tool_name": "Bash", "tool_call_id": "call_1", "permission_mode": "auto"}),
-        ),
-        (
-            json!({"type": "working_directory_changed", "old_cwd": "/a", "new_cwd": "/b"}),
-            json!({"type": "working_directory_changed", "old_cwd": "/a", "new_cwd": "/b"}),
-        ),
+    let unchanged = [
+        json!({"type": "session_started", "source": "startup", "model_id": "gpt-6-luna"}),
+        json!({"type": "session_ended", "reason": "logout"}),
+        json!({"type": "model_changed", "from_model": "a", "to_model": "b", "source": "user"}),
+        json!({"type": "subagent_started", "agent_type": "explorer", "turn": shared_turn("t1")}),
+        json!({"type": "subagent_ended", "agent_type": "explorer", "turn": shared_turn("t1")}),
+        json!({"type": "compaction_started", "trigger": "auto", "turn": shared_turn("t1")}),
+        json!({"type": "compaction_ended", "trigger": "auto"}),
+        json!({"type": "permission_requested", "tool_name": "Bash", "tool_call_id": "call_1", "permission_mode": "default"}),
+        json!({"type": "working_directory_changed", "old_cwd": "/a", "new_cwd": "/b"}),
+        json!({"type": "session_started"}),
+        json!({"type": "session_ended"}),
+        json!({"type": "model_changed"}),
+        json!({"type": "subagent_started"}),
+        json!({"type": "subagent_ended"}),
+        json!({"type": "compaction_started"}),
+        json!({"type": "compaction_ended"}),
+        json!({"type": "permission_requested", "tool_name": "Bash"}),
+        json!({"type": "permission_denied", "tool_name": "Bash"}),
+        json!({"type": "working_directory_changed"}),
     ];
+    for stored in unchanged {
+        assert_eq!(remote(&stored), Some(stored.clone()), "{stored}");
+    }
 
-    for (stored, expected) in cases {
-        assert_eq!(remote(&stored), Some(expected), "{stored}");
-    }
-}
-
-#[test]
-fn shared_lifecycle_remote_projection_exports_variants_with_every_optional_field_absent() {
-    let types = [
-        "session_started",
-        "session_ended",
-        "model_changed",
-        "subagent_started",
-        "subagent_ended",
-        "compaction_started",
-        "compaction_ended",
-        "working_directory_changed",
-    ];
-    for type_name in types {
-        let stored = json!({"type": type_name});
-        assert_eq!(remote(&stored), Some(stored.clone()), "{type_name}");
-    }
-    for type_name in ["permission_requested", "permission_denied"] {
-        let stored = json!({"type": type_name, "tool_name": "Bash"});
-        assert_eq!(remote(&stored), Some(stored.clone()), "{type_name}");
-    }
+    assert_eq!(
+        remote(
+            &json!({"type": "permission_denied", "tool_name": "Bash", "tool_call_id": "call_1", "reason": "secret path", "permission_mode": "auto"})
+        ),
+        Some(
+            json!({"type": "permission_denied", "tool_name": "Bash", "tool_call_id": "call_1", "permission_mode": "auto"})
+        )
+    );
 }
 
 #[test]

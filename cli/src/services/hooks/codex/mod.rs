@@ -16,6 +16,9 @@ mod lifecycle;
 #[cfg(test)]
 #[path = "lifecycle_replay_tests.rs"]
 mod lifecycle_replay;
+#[cfg(test)]
+#[path = "shared_contract_export_tests.rs"]
+mod shared_contract_export;
 mod stop;
 #[cfg(test)]
 mod tests;

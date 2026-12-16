@@ -875,40 +875,33 @@ mod tests {
             .collect()
     }
 
-    fn assert_missing_until_merged(events: &[&str]) {
-        let previous = document_without_codex_registrations(events);
+    #[test]
+    fn document_without_execution_or_lifecycle_registrations_reports_them_missing_until_merged() {
+        for events in [&EXECUTION_EVENTS[..], &LIFECYCLE_EVENTS[..]] {
+            let previous = document_without_codex_registrations(events);
 
-        let missing: Vec<_> = states(&previous)
-            .into_iter()
-            .filter(|(.., state)| *state != RegistrationStructuralState::PresentAndCurrent)
-            .collect();
-        assert_eq!(
-            missing,
-            events
+            let missing: Vec<_> = states(&previous)
+                .into_iter()
+                .filter(|(.., state)| *state != RegistrationStructuralState::PresentAndCurrent)
+                .collect();
+            assert_eq!(
+                missing,
+                events
+                    .iter()
+                    .map(|event| (
+                        CodexHookCommand::Codex,
+                        *event,
+                        RegistrationStructuralState::Missing
+                    ))
+                    .collect::<Vec<_>>()
+            );
+
+            let merged =
+                merge_or_create(Some(&previous), generated_hooks_json(), "hooks.json").unwrap();
+            assert!(states(&merged)
                 .iter()
-                .map(|event| (
-                    CodexHookCommand::Codex,
-                    *event,
-                    RegistrationStructuralState::Missing
-                ))
-                .collect::<Vec<_>>()
-        );
-
-        let merged =
-            merge_or_create(Some(&previous), generated_hooks_json(), "hooks.json").unwrap();
-        assert!(states(&merged)
-            .iter()
-            .all(|(.., state)| *state == RegistrationStructuralState::PresentAndCurrent));
-    }
-
-    #[test]
-    fn document_without_execution_registrations_reports_them_missing_until_merged() {
-        assert_missing_until_merged(&EXECUTION_EVENTS);
-    }
-
-    #[test]
-    fn document_without_lifecycle_registrations_reports_them_missing_until_merged() {
-        assert_missing_until_merged(&LIFECYCLE_EVENTS);
+                .all(|(.., state)| *state == RegistrationStructuralState::PresentAndCurrent));
+        }
     }
 
     #[test]

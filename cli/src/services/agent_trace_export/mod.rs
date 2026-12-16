@@ -1532,24 +1532,14 @@ mod part_metadata_export {
     const LONG: usize = 16_384;
     const ID_BOUND: usize = 3_074;
 
-    struct Metadata<'a> {
-        tool_call_id: Option<&'a str>,
-        agent_id: Option<&'a str>,
-        agent_type: Option<&'a str>,
-    }
-
-    const NO_METADATA: Metadata<'static> = Metadata {
-        tool_call_id: None,
-        agent_id: None,
-        agent_type: None,
-    };
+    type Metadata<'a> = (Option<&'a str>, Option<&'a str>, Option<&'a str>);
 
     async fn write_part(
         db: &mut RepositoryAgentTraceDb,
         message_id: &str,
         part_type: PartType,
         text: &str,
-        metadata: Metadata<'_>,
+        (tool_call_id, agent_id, agent_type): Metadata<'_>,
     ) {
         let inserted = db
             .insert_conversation_event(
@@ -1565,9 +1555,9 @@ mod part_metadata_export {
                     session_id: String::from("session"),
                     message_id: message_id.to_owned(),
                     generated_at_unix_ms: 7,
-                    tool_call_id: metadata.tool_call_id.map(ToolCallId::new),
-                    agent_id: metadata.agent_id.map(str::to_owned),
-                    agent_type: metadata.agent_type.map(str::to_owned),
+                    tool_call_id: tool_call_id.map(ToolCallId::new),
+                    agent_id: agent_id.map(str::to_owned),
+                    agent_type: agent_type.map(str::to_owned),
                 },
             )
             .await
@@ -1590,65 +1580,7 @@ mod part_metadata_export {
     }
 
     #[tokio::test]
-    async fn part_without_metadata_exports_the_legacy_key_set_byte_identical() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mut db = open(&dir.path().join("agent-trace.db")).await;
-        write_part(&mut db, "m-plain", PartType::Text, "hello", NO_METADATA).await;
-
-        assert_eq!(
-            exported_json(&db).await,
-            [
-                r#"{"sourceRowId":1,"sessionId":"session","messageId":"m-plain","type":"text","text":"hello","generatedAtUnixMs":7}"#
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn part_metadata_exports_as_optional_camel_case_keys() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mut db = open(&dir.path().join("agent-trace.db")).await;
-        write_part(
-            &mut db,
-            "m-all",
-            PartType::Reasoning,
-            "thinking",
-            Metadata {
-                tool_call_id: Some("toolu_01"),
-                agent_id: Some("agent-7"),
-                agent_type: Some("Explore"),
-            },
-        )
-        .await;
-        write_part(
-            &mut db,
-            "m-tool-only",
-            PartType::Reasoning,
-            "main agent",
-            Metadata {
-                tool_call_id: Some("toolu_02"),
-                ..NO_METADATA
-            },
-        )
-        .await;
-
-        let exported: Vec<Value> = exported_json(&db)
-            .await
-            .iter()
-            .map(|row| serde_json::from_str(row).expect("JSON"))
-            .collect();
-        assert_eq!(
-            exported,
-            [
-                json!({"sourceRowId":1,"sessionId":"session","messageId":"m-all","type":"reasoning","text":"thinking","generatedAtUnixMs":7,
-                       "toolCallId":"toolu_01","agentId":"agent-7","agentType":"Explore"}),
-                json!({"sourceRowId":2,"sessionId":"session","messageId":"m-tool-only","type":"reasoning","text":"main agent","generatedAtUnixMs":7,
-                       "toolCallId":"toolu_02"}),
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn empty_or_over_bound_metadata_is_omitted_and_the_part_still_exports() {
+    async fn part_metadata_exports_as_optional_keys_omitted_when_absent_empty_or_over_bound() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut db = open(&dir.path().join("agent-trace.db")).await;
         let at_bound = "i".repeat(ID_BOUND - 2);
@@ -1656,55 +1588,63 @@ mod part_metadata_export {
         let over_bound = format!("{at_bound}i");
         let escaped_over_bound = "\"".repeat((ID_BOUND - 2) / 2 + 1);
         assert!(escaped_over_bound.len() < ID_BOUND && encoded(&escaped_over_bound) > ID_BOUND);
+        let parts: [(&str, PartType, &str, Metadata); 6] = [
+            ("m-plain", PartType::Text, "hello", (None, None, None)),
+            (
+                "m-all",
+                PartType::Reasoning,
+                "thinking",
+                (Some("toolu_01"), Some("agent-7"), Some("Explore")),
+            ),
+            (
+                "m-tool-only",
+                PartType::Reasoning,
+                "main agent",
+                (Some("toolu_02"), None, None),
+            ),
+            (
+                "m-empty",
+                PartType::Reasoning,
+                "a",
+                (Some(""), None, Some("")),
+            ),
+            (
+                "m-over",
+                PartType::Reasoning,
+                "b",
+                (Some(&over_bound), None, Some(&escaped_over_bound)),
+            ),
+            (
+                "m-at-bound",
+                PartType::Reasoning,
+                "c",
+                (Some(&at_bound), None, Some("Plan")),
+            ),
+        ];
+        for (message_id, part_type, text, metadata) in parts {
+            write_part(&mut db, message_id, part_type, text, metadata).await;
+        }
 
-        write_part(
-            &mut db,
-            "m-empty",
-            PartType::Reasoning,
-            "a",
-            Metadata {
-                tool_call_id: Some(""),
-                agent_id: None,
-                agent_type: Some(""),
-            },
-        )
-        .await;
-        write_part(
-            &mut db,
-            "m-over",
-            PartType::Reasoning,
-            "b",
-            Metadata {
-                tool_call_id: Some(&over_bound),
-                agent_id: None,
-                agent_type: Some(&escaped_over_bound),
-            },
-        )
-        .await;
-        write_part(
-            &mut db,
-            "m-at-bound",
-            PartType::Reasoning,
-            "c",
-            Metadata {
-                tool_call_id: Some(&at_bound),
-                agent_id: None,
-                agent_type: Some("Plan"),
-            },
-        )
-        .await;
+        let exported = exported_json(&db).await;
 
-        let exported: Vec<Value> = exported_json(&db)
-            .await
+        assert_eq!(
+            exported[0],
+            r#"{"sourceRowId":1,"sessionId":"session","messageId":"m-plain","type":"text","text":"hello","generatedAtUnixMs":7}"#
+        );
+        let exported: Vec<Value> = exported[1..]
             .iter()
             .map(|row| serde_json::from_str(row).expect("JSON"))
             .collect();
         assert_eq!(
             exported,
             [
-                json!({"sourceRowId":1,"sessionId":"session","messageId":"m-empty","type":"reasoning","text":"a","generatedAtUnixMs":7}),
-                json!({"sourceRowId":2,"sessionId":"session","messageId":"m-over","type":"reasoning","text":"b","generatedAtUnixMs":7}),
-                json!({"sourceRowId":3,"sessionId":"session","messageId":"m-at-bound","type":"reasoning","text":"c","generatedAtUnixMs":7,
+                json!({"sourceRowId":2,"sessionId":"session","messageId":"m-all","type":"reasoning","text":"thinking","generatedAtUnixMs":7,
+                       "toolCallId":"toolu_01","agentId":"agent-7","agentType":"Explore"}),
+                json!({"sourceRowId":3,"sessionId":"session","messageId":"m-tool-only","type":"reasoning","text":"main agent","generatedAtUnixMs":7,
+                       "toolCallId":"toolu_02"}),
+                json!({"sourceRowId":4,"sessionId":"session","messageId":"m-empty","type":"reasoning","text":"a","generatedAtUnixMs":7}),
+                json!({"sourceRowId":5,"sessionId":"session","messageId":"m-over","type":"reasoning","text":"b","generatedAtUnixMs":7}),
+                json!({"sourceRowId":6,"sessionId":"session","messageId":"m-at-bound","type":"reasoning","text":"c","generatedAtUnixMs":7,
                        "toolCallId":at_bound,"agentType":"Plan"}),
             ]
         );
@@ -1718,54 +1658,32 @@ mod part_metadata_export {
         let cut = "a".repeat(LONG - 2);
         assert_eq!(encoded(&cut), LONG);
         let over_bound_agent = "g".repeat(ID_BOUND);
-
-        write_part(
-            &mut db,
-            "opaque-1",
-            PartType::Text,
-            &long_text,
-            Metadata {
-                agent_id: Some("agent-7"),
-                agent_type: Some("Explore"),
-                ..NO_METADATA
-            },
-        )
-        .await;
-        write_part(
-            &mut db,
-            "opaque-2",
-            PartType::Text,
-            &long_text,
-            Metadata {
-                agent_id: Some(&over_bound_agent),
-                ..NO_METADATA
-            },
-        )
-        .await;
-        write_part(
-            &mut db,
-            "opaque-3",
-            PartType::Text,
-            &long_text,
-            Metadata {
-                agent_id: Some(""),
-                agent_type: Some("Explore"),
-                ..NO_METADATA
-            },
-        )
-        .await;
-        write_part(&mut db, "opaque-4", PartType::Text, &long_text, NO_METADATA).await;
-        write_part(
-            &mut db,
-            "opaque-5",
-            PartType::Reasoning,
-            &long_text,
-            Metadata {
-                agent_id: Some("agent-7"),
-                ..NO_METADATA
-            },
-        )
-        .await;
+        let parts: [(&str, PartType, Metadata); 5] = [
+            (
+                "opaque-1",
+                PartType::Text,
+                (None, Some("agent-7"), Some("Explore")),
+            ),
+            (
+                "opaque-2",
+                PartType::Text,
+                (None, Some(&over_bound_agent), None),
+            ),
+            (
+                "opaque-3",
+                PartType::Text,
+                (None, Some(""), Some("Explore")),
+            ),
+            ("opaque-4", PartType::Text, (None, None, None)),
+            (
+                "opaque-5",
+                PartType::Reasoning,
+                (None, Some("agent-7"), None),
+            ),
+        ];
+        for (message_id, part_type, metadata) in parts {
+            write_part(&mut db, message_id, part_type, &long_text, metadata).await;
+        }
 
         let exported: Vec<(String, usize, Option<String>)> =
             AgentTraceExportReader::new(&db, &NoopLogger)
