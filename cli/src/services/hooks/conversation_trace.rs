@@ -1781,7 +1781,7 @@ mod tests {
             InsertMessageInsert, InsertPartInsert, MessageRole, PartType,
         };
         use crate::services::agent_trace_export::control_plane_contract::{
-            check_message_row, check_part_row,
+            check_message_row, check_part_row, take_proposed_part_metadata,
         };
         use crate::services::agent_trace_export::AgentTraceExportReader;
         use crate::services::hooks::claude_fixture::claude_fixture;
@@ -1937,8 +1937,22 @@ mod tests {
             );
             assert_eq!(row_counts(&fixture.db).await, (9, 9));
 
-            for part in &parts {
-                let part_row = serde_json::to_value(part).expect("part row");
+            let tool_call = |id: &str| [Some(id.to_owned()), None, None];
+            let expected_metadata = [
+                tool_call(READ_TOOL_USE),
+                tool_call(READ_TOOL_USE),
+                tool_call(READ_TOOL_USE),
+                tool_call(BATCH_TOOL_USE),
+                [None, None, None],
+            ];
+            for (part, expected_metadata) in parts.iter().zip(expected_metadata) {
+                let mut part_row = serde_json::to_value(part).expect("part row");
+                assert_eq!(
+                    take_proposed_part_metadata(&mut part_row),
+                    expected_metadata,
+                    "{}",
+                    part.message_id
+                );
                 assert_eq!(check_part_row(&part_row), [], "{}", part.message_id);
                 let paired: Vec<_> = messages
                     .iter()
