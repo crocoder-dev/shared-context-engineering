@@ -107,7 +107,9 @@ the research record. The `replay_tests` module of `execution.rs` replays one
 run through the production dispatcher into a scratch repository database. It
 asserts stored rows for retry identity and replay idempotence (X7b), turn
 attribution (X1), cancelled versus failed outcomes (X4, X7b), a request start
-without an end, compaction `kind` (X6), and child identity (X3). The reduced
+without an end, compaction `kind` (X6), and child identity (X3). These runs also contain
+lifecycle hooks, so the X3 and X7b assertions count only the five execution
+observation types. The reduced
 payloads omit `prompt` and `last_assistant_message`, so the conversation write
 rejects them after the turn observation is stored.
 
@@ -119,5 +121,6 @@ stores no observation. `--dangerously-bypass-hook-trust` does not change this;
 ## Related context
 
 - [Agent Trace execution observations](agent-trace-execution-observations.md)
+- [Codex lifecycle observations](codex-lifecycle-observations.md)
 - [Codex hook runtime](codex-integration-runtime.md)
 - [Codex harness capabilities report](../reports/harness-capabilities/codex.md)

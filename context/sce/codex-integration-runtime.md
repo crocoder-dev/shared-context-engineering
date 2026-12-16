@@ -1,8 +1,8 @@
 # Codex hook runtime (SCE)
 
-Rust-side runtime behind `sce hooks codex`, the dispatcher subcommand the seven
-conversation, diff, and execution-capture `.codex/hooks.json` registrations
-route to. Source:
+Rust-side runtime behind `sce hooks codex`, the dispatcher subcommand the fourteen
+conversation, diff, execution-capture, and lifecycle-capture `.codex/hooks.json`
+registrations route to. Source:
 `cli/src/services/hooks/codex/`. `.codex/hooks.json` also carries six
 mutation-scope registrations routed to the separate
 `sce hooks codex-mutation-scope` command (the generic mutation-scope ingress,
@@ -15,10 +15,12 @@ for how the other three tools intake conversation/diff evidence.
 
 ## Generated hook invocation
 
-The generated `.codex/hooks.json` routes its seven conversation, diff, and
-execution-capture registrations (`UserPromptSubmit`, `Stop`, `Interrupt`,
-`PreToolUse(Bash)`, `PostToolUse(apply_patch)`, `PreModelRequest`, and
-`PostModelRequest`) through `sce hooks codex` and its six mutation-scope registrations
+The generated `.codex/hooks.json` routes its fourteen conversation, diff,
+execution-capture, and lifecycle-capture registrations (`UserPromptSubmit`,
+`Stop`, `Interrupt`, `PreToolUse(Bash)`, `PostToolUse(apply_patch)`,
+`PreModelRequest`, `PostModelRequest`, `SessionStart`, `SessionEnd`,
+`SubagentStart`, `SubagentStop`, `PreCompact`, `PostCompact`, and
+`PermissionRequest`) through `sce hooks codex` and its six mutation-scope registrations
 through `sce hooks codex-mutation-scope`. The mutation-scope `PreToolUse` and
 `PostToolUse` groups use matcher `^(Bash|apply_patch)$`; `Stop`, `Interrupt`,
 `SubagentStop`, and `SessionEnd` omit matcher and are unmatched. The existing
@@ -42,7 +44,7 @@ supported event names, defaulted matcher groups, and `command`, `mcp_tool`,
 `prompt`, or `agent` handlers with their typed fields. It preserves unrelated
 valid Codex fields, event groups, matcher groups, and handlers. Merge is
 command-aware over two contracts: it replaces stale or duplicate handlers with
-one current handler per required registration — the seven `sce hooks codex`
+one current handler per required registration — the fourteen `sce hooks codex`
 registrations and six `sce hooks codex-mutation-scope` registrations. Within
 the mutation-scope contract, `PreToolUse` and `PostToolUse` use matcher
 `^(Bash|apply_patch)$`, while `Stop`, `Interrupt`, `SubagentStop`, and
@@ -93,9 +95,10 @@ managed/enterprise policy and never attempts to.
 - STDIN carries one raw Codex hook-event JSON payload into a typed
   `CodexHookEvent` (only `hook_event_name` is required by the parser).
 - `classify_codex_event` matches `(hook_event_name, tool_name)` into one of
-  seven dispatch arms — `UserPromptSubmit`, `Stop`, `Interrupt`,
+  eight dispatch arms — `UserPromptSubmit`, `Stop`, `Interrupt`,
   `PreModelRequest`, `PostModelRequest`, `PreToolUse(Bash)`,
-  `PostToolUse(apply_patch)` — with every other combination (`apply_patch`
+  `PostToolUse(apply_patch)`, and `Lifecycle(LifecycleHook)` for the seven
+  lifecycle hooks — with every other combination (`apply_patch`
   under `PreToolUse` — no `sce hooks codex` registration matches it —
   unknown tool, `Bash` under `PostToolUse`, unrecognized `hook_event_name`)
   falling through to a deterministic `NoOp` success with empty stdout.
@@ -199,9 +202,11 @@ structured response from this dispatcher.
 
 ## No remaining stub arms
 
-All seven `sce hooks codex` dispatch arms have real behavior. The
+All eight `sce hooks codex` dispatch arms have real behavior. The
 `Interrupt`, `PreModelRequest`, and `PostModelRequest` arms record only
-execution observations.
+execution observations. The `Lifecycle` arm records only shared lifecycle
+observations; see
+[codex-lifecycle-observations.md](codex-lifecycle-observations.md).
 `PreToolUse(apply_patch)` is deliberately not a `sce hooks codex` arm (see plan
 `context/plans/codex-cli-integration.md`'s no-snapshot design) and falls
 open as a `NoOp` like any other unsupported combination; the separate
@@ -216,11 +221,12 @@ that command.
   This includes the realistic repository-scoped PostToolUse/post-commit
   regression and the repeated-identical-content ambiguity test.
 - `nix run .#pkl-check-generated` verifies the generated Codex hook
-  registrations (seven `sce hooks codex` plus six `sce hooks codex-mutation-scope`)
+  registrations (fourteen `sce hooks codex` plus six `sce hooks codex-mutation-scope`)
   and root-aware invocation contract.
 - `nix flake check` runs the same tests plus clippy/fmt/generated-asset checks.
 
 See also: [codex-execution-observations.md](codex-execution-observations.md),
+[codex-lifecycle-observations.md](codex-lifecycle-observations.md),
 [agent-trace-db.md](agent-trace-db.md),
 [agent-trace-hooks-command-routing.md](agent-trace-hooks-command-routing.md),
 [pi-extension-runtime.md](pi-extension-runtime.md)

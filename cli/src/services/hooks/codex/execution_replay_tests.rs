@@ -45,6 +45,20 @@ async fn replay(fixture: &Fixture, payloads: &[Value]) {
     }
 }
 
+const EXECUTION_TYPES: [&str; 5] = [
+    "turn_started",
+    "turn_ended",
+    "request_started",
+    "request_ended",
+    "request_turn_linked",
+];
+
+fn execution_rows(rows: Vec<ObservationRow>) -> Vec<ObservationRow> {
+    rows.into_iter()
+        .filter(|row| EXECUTION_TYPES.contains(&row.payload["type"].as_str().unwrap()))
+        .collect()
+}
+
 fn of_type<'a>(rows: &'a [ObservationRow], kind: &str) -> Vec<&'a ObservationRow> {
     rows.iter()
         .filter(|row| row.payload["type"] == kind)
@@ -81,7 +95,7 @@ async fn x7b_retries_store_one_logical_request_with_three_failed_attempts_and_re
     let payloads = cx_e34_hook_payloads("X7b");
 
     replay(&fixture, &payloads).await;
-    let first = fixture.observations().await;
+    let first = execution_rows(fixture.observations().await);
 
     let ended = of_type(&first, "request_ended");
     assert_eq!(ended.len(), 3);
@@ -109,7 +123,7 @@ async fn x7b_retries_store_one_logical_request_with_three_failed_attempts_and_re
     );
 
     replay(&fixture, &payloads).await;
-    let second = fixture.observations().await;
+    let second = execution_rows(fixture.observations().await);
 
     assert_eq!(second.len(), first.len());
     assert_eq!(logical_requests(&second), logical_requests(&first));
@@ -293,7 +307,7 @@ async fn x3_child_requests_keep_child_identity_and_start_no_turn() {
     let fixture = Fixture::new().await;
 
     replay(&fixture, &cx_e34_hook_payloads("X3")).await;
-    let rows = fixture.observations().await;
+    let rows = execution_rows(fixture.observations().await);
 
     let child_rows: Vec<&ObservationRow> = rows
         .iter()

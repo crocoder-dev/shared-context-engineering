@@ -178,9 +178,11 @@ show `[PASS]` for every asset area while its `Agent tracing` row is
 
 Codex's `Hooks` area covers `.codex/hooks/run-sce-or-show-install-guidance.sh`
 plus one row per required `.codex/hooks.json` registration instead of one
-whole-file row: the seven `sce hooks codex` registrations (`UserPromptSubmit`,
+whole-file row: the fourteen `sce hooks codex` registrations (`UserPromptSubmit`,
 `Stop`, `Interrupt`, `PreToolUse(Bash)`, `PostToolUse(apply_patch)`,
-`PreModelRequest`, `PostModelRequest`) and, under distinct
+`PreModelRequest`, `PostModelRequest`, `SessionStart`, `SessionEnd`,
+`SubagentStart`, `SubagentStop`, `PreCompact`, `PostCompact`,
+`PermissionRequest`) and, under distinct
 `(mutation-scope)` rows, the six `sce hooks codex-mutation-scope` registrations
 (`PreToolUse`, `PostToolUse`, `Stop`, `Interrupt`, `SubagentStop`,
 `SessionEnd`). Doctor classifies each registration

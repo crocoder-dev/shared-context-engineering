@@ -93,12 +93,18 @@ local assertCodexHookInvocationContract = (artifacts: Mapping) ->
       && text.split("\"SessionEnd\"").length == 2
       && text.split("\"PreModelRequest\"").length == 2
       && text.split("\"PostModelRequest\"").length == 2
-      && text.split("\"type\": \"command\"").length == 14
-      && text.split("\"timeout\": 5").length == 3
+      && text.split("\"SessionStart\"").length == 2
+      && text.split("\"SubagentStart\"").length == 2
+      && text.split("\"PreCompact\"").length == 2
+      && text.split("\"PostCompact\"").length == 2
+      && text.split("\"PermissionRequest\"").length == 2
+      && text.split("\"type\": \"command\"").length == 21
+      && text.split("\"timeout\": 5").length == 9
+      && text.split("\"timeout\": 3").length == 2
       && text.split("\"matcher\": \"Bash\"").length == 2
       && text.split("\"matcher\": \"apply_patch\"").length == 2
       && text.split("\"matcher\": \"^(Bash|apply_patch)$\"").length == 3
-      && text.split("sce hooks codex\"").length == 8
+      && text.split("sce hooks codex\"").length == 15
       && text.split("sce hooks codex-mutation-scope\"").length == 7
       && text.split("SCE_CODEX_PRE_TOOL_USE_FAIL_CLOSED=1").length == 2
       && text.contains("\\\"permissionDecision\\\":\\\"deny\\\"")
@@ -112,8 +118,8 @@ local assertCodexHookInvocationContract = (artifacts: Mapping) ->
       && text.contains("exec bash")
       && text.contains("$root/.codex/hooks/run-sce-or-show-install-guidance.sh")
       && !text.contains("eval")
-    ) "Codex hook invocation: seven sce-hooks-codex (two bounded model-request hooks) plus six mutation-scope registrations use safe repository-root resolution, with a tracked-tool matcher and fail-closed PreToolUse bootstrap"
-    else throw("Codex hook invocation must resolve the Git root safely, gate mutation-scope tool hooks on the ^(Bash|apply_patch)$ matcher, fail closed on the tracked PreToolUse bootstrap, bound the model-request hook timeouts, and preserve the seven sce-hooks-codex plus six mutation-scope registrations")
+    ) "Codex hook invocation: fourteen sce-hooks-codex (bounded model-request and lifecycle hooks, SessionEnd within the 3 s clamp) plus six mutation-scope registrations use safe repository-root resolution, with a tracked-tool matcher and fail-closed PreToolUse bootstrap"
+    else throw("Codex hook invocation must resolve the Git root safely, gate mutation-scope tool hooks on the ^(Bash|apply_patch)$ matcher, fail closed on the tracked PreToolUse bootstrap, bound the model-request and lifecycle hook timeouts, and preserve the fourteen sce-hooks-codex plus six mutation-scope registrations")
 
 local assertCodexHelperFailClosedMode = (artifacts: Mapping) ->
   let (text = artifacts["config/.codex/hooks/run-sce-or-show-install-guidance.sh"])
