@@ -52,6 +52,14 @@ The `parts` migration creates:
 - `created_at TEXT NOT NULL DEFAULT (...)`
 - `updated_at TEXT NOT NULL DEFAULT (...)`
 
+Migration `010_part_metadata` adds three nullable shared metadata columns to `parts`:
+
+- `tool_call_id TEXT` (nullable): shared tool-call identity. Several parts with distinct `message_id` values can share one value.
+- `agent_id TEXT` (nullable): native agent identity of the producing subagent. It is `NULL` for the main agent.
+- `agent_type TEXT` (nullable): native agent type, when the harness delivered it.
+
+Rows that existed before the migration read `NULL` for all three columns. The migration does not backfill, and it does not change an index, trigger, or uniqueness constraint. `message_id` and `session_id` stay opaque. A consumer must not parse a `cc:*` or `cx:*` prefix to find agent or tool identity. See [2026-12-16-typed-nullable-part-metadata-columns.md](../decisions/2026-12-16-typed-nullable-part-metadata-columns.md).
+
 Migration `009_agent_observations` creates the append-only `agent_observations` table:
 
 - `id INTEGER PRIMARY KEY`

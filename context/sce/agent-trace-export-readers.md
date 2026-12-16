@@ -46,6 +46,8 @@ Each stream has an owned `serde::Serialize` export-row DTO (`AgentTraceMessageEx
 
 `AgentTraceAgentTraceExportRow` carries `commit_patch_id: Option<String>`, read from the nullable `agent_traces.commit_patch_id` column (migration `007_commit_patch_id`, see [agent-trace-db.md](agent-trace-db.md)) and returned unchanged. It always serializes as `commitPatchId`: a lowercase hex Git patch ID string, or `null` when the post-commit fingerprint was unavailable (empty commit, merge commit, helper failure) or the row predates migration `007`. The field is never omitted, and adding it does not change `traceJson` bytes, the other existing fields, or `sourceRowId` ordering.
 
+`AgentTracePartExportRow` carries the optional keys `toolCallId`, `agentId`, and `agentType`, read from the nullable `parts` metadata columns (migration `010_part_metadata`, see [agent-trace-db-schema.md](agent-trace-db-schema.md)). Each key is omitted when its value is `NULL`, empty, or over the ID bound (3,074 bytes). An omitted key never withholds the row. A part without metadata exports byte-identical to a part that existed before the migration ([decision](../decisions/2026-12-16-typed-nullable-part-metadata-columns.md)).
+
 `AgentTraceAgentObservationExportRow` serializes with exactly the keys `sourceRowId`, `observationId`, `sessionId`, `agentId`, `harness`, `observedAtMs`, and `payload`. `agentId` is always present and is `null` for main-agent rows. `payload` is a JSON string that the reader re-serializes from the typed stored value (see [Export boundary](#export-boundary)). The reader validates `sourceRowId` and `observedAtMs` as JS-safe integers.
 
 ## Export boundary
@@ -80,7 +82,7 @@ A stored row without metadata that fits the bounds exports byte-identical text.
 
 The stored local shape keeps every key and stores an absent optional as `null`. Only the remote text omits them.
 
-A `text` part whose message ID starts with `SUBAGENT_RESPONSE_MESSAGE_ID_PREFIX` (`cc:subagent:`, in `agent_trace_db`) is cut to 16,384 bytes as a JSON-encoded string. Other `text` parts, and other part types under that prefix, export unchanged.
+A `text` part is a subagent response when its stored `agent_id` is non-empty, or when its message ID starts with the legacy `SUBAGENT_RESPONSE_MESSAGE_ID_PREFIX` (`cc:subagent:`, in `agent_trace_db`). A subagent response is cut to 16,384 bytes as a JSON-encoded string. The rule does not parse the message ID for any other purpose, so an opaque message ID with `agent_id` set also gets the cut. A stored `agent_id` over the ID bound still triggers the cut, but its `agentId` key is omitted. Other `text` parts, and other part types, export unchanged.
 
 ## Remote observation projection
 

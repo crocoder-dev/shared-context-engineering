@@ -60,6 +60,9 @@ impl ConversationEvent {
                 session_id,
                 message_id,
                 generated_at_unix_ms,
+                tool_call_id: None,
+                agent_id: None,
+                agent_type: None,
             },
             capture_truncated: false,
         }

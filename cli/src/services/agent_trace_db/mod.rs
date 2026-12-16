@@ -22,6 +22,9 @@ pub mod repository;
 mod agent_observation_tests;
 
 #[cfg(test)]
+mod part_metadata_tests;
+
+#[cfg(test)]
 pub(crate) mod transaction_tests;
 
 pub const LOCAL_MESSAGE_ID_PREFIX: &str = "cc:local:";
@@ -83,9 +86,10 @@ pub const INSERT_MESSAGE_SQL: &str =
 VALUES (?1, ?2, ?3, ?4)
 ON CONFLICT (session_id, message_id) DO NOTHING";
 
-pub const INSERT_PART_SQL: &str =
-    "INSERT INTO parts (type, text, message_id, session_id, generated_at_unix_ms)
-VALUES (?1, ?2, ?3, ?4, ?5)";
+pub const INSERT_PART_SQL: &str = "INSERT INTO parts (
+    type, text, message_id, session_id, generated_at_unix_ms, tool_call_id, agent_id, agent_type
+)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
 
 const SELECT_MESSAGE_EXISTS_SQL: &str =
     "SELECT 1 FROM messages WHERE session_id = ?1 AND message_id = ?2 LIMIT 1";
@@ -912,12 +916,32 @@ impl std::fmt::Display for PartType {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ToolCallId(String);
+
+impl ToolCallId {
+    #[allow(
+        dead_code,
+        reason = "adapter writers adopt ToolCallId in T03 of context/plans/shared-observation-conversation-contract.md"
+    )]
+    pub fn new(native_tool_use_id: impl Into<String>) -> Self {
+        Self(native_tool_use_id.into())
+    }
+
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InsertPartInsert {
     pub part_type: PartType,
     pub text: String,
     pub session_id: String,
     pub message_id: String,
     pub generated_at_unix_ms: i64,
+    pub tool_call_id: Option<ToolCallId>,
+    pub agent_id: Option<String>,
+    pub agent_type: Option<String>,
 }
 
 async fn insert_diff_trace_with<M: DbSpec>(
@@ -1242,25 +1266,32 @@ async fn insert_parts_with<M: DbSpec>(
     db: &TursoDb<M>,
     inputs: Vec<InsertPartInsert>,
 ) -> Result<u64> {
+    const PART_COLUMNS: usize = 8;
     if inputs.is_empty() {
         return Ok(0);
     }
 
-    let mut params = Vec::with_capacity(inputs.len() * 5);
+    let mut params = Vec::with_capacity(inputs.len() * PART_COLUMNS);
     let mut rows = Vec::with_capacity(inputs.len());
+    let optional_text = |value: Option<String>| value.map_or(TursoValue::Null, TursoValue::Text);
 
     for (row_index, input) in inputs.into_iter().enumerate() {
-        let param_start = row_index * 5 + 1;
-        rows.push(numbered_placeholders(param_start, 5));
+        let param_start = row_index * PART_COLUMNS + 1;
+        rows.push(numbered_placeholders(param_start, PART_COLUMNS));
         params.push(TursoValue::Text(input.part_type.to_string()));
         params.push(TursoValue::Text(input.text));
         params.push(TursoValue::Text(input.message_id));
         params.push(TursoValue::Text(input.session_id));
         params.push(TursoValue::Integer(input.generated_at_unix_ms));
+        params.push(optional_text(
+            input.tool_call_id.map(ToolCallId::into_inner),
+        ));
+        params.push(optional_text(input.agent_id));
+        params.push(optional_text(input.agent_type));
     }
 
     let sql = format!(
-        "INSERT INTO parts (type, text, message_id, session_id, generated_at_unix_ms)\nVALUES {}",
+        "INSERT INTO parts (type, text, message_id, session_id, generated_at_unix_ms, tool_call_id, agent_id, agent_type)\nVALUES {}",
         rows.join(", ")
     );
 
@@ -1322,6 +1353,9 @@ fn conversation_event_pair(
                 part.message_id,
                 part.session_id,
                 part.generated_at_unix_ms,
+                part.tool_call_id.map(ToolCallId::into_inner),
+                part.agent_id,
+                part.agent_type,
             ),
         )?,
     })

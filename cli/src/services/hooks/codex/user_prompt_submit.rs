@@ -80,6 +80,9 @@ async fn persist_with(
             session_id: prefixed_session_id,
             message_id,
             generated_at_unix_ms,
+            tool_call_id: None,
+            agent_id: None,
+            agent_type: None,
         },
     )
     .await

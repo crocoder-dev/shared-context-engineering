@@ -20,6 +20,9 @@ pub(crate) fn part(id: &str) -> InsertPartInsert {
         session_id: "session".to_string(),
         message_id: id.to_string(),
         generated_at_unix_ms: 1,
+        tool_call_id: None,
+        agent_id: None,
+        agent_type: None,
     }
 }
 

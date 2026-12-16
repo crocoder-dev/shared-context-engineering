@@ -142,13 +142,19 @@ Repository-wide checks `/validate` runs after the last task, regardless of which
   - Context impact: localized — `context/sce/agent-trace-db.md` (shared variants, partial-evidence and identity rules, subagent identity rejection) and `context/sce/agent-trace-export-readers.md` (remote projection rules, local-only `permission_denied.reason`).
   - Context synchronization: synced
 
-- [ ] T02: `Add nullable part metadata columns and export them` (status:todo)
+- [x] T02: `Add nullable part metadata columns and export them` (status:done)
   - Task ID: T02
   - Scope: In — migration `010_part_metadata`; `tool_call_id`, `agent_id`, and `agent_type` on `InsertPartInsert` and the atomic conversation-event insert; the `ToolCallId` newtype; optional part export keys with the existing remote ID bound; the metadata-based subagent text cut; a migration upgrade test from a `009` database. Out — any writer that fills the columns.
   - Dependencies: none
   - Done when: an upgraded database keeps existing rows with `NULL` metadata; a part written with metadata exports the three keys; a key that is empty or over the ID bound is omitted and the part still exports; a part without metadata exports byte-identical; a `text` part with `agent_id` and an opaque message ID gets the subagent cut.
   - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace_db`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace_export`.
-  - Context synchronization: pending
+  - Completed: 2026-12-16
+  - Files changed: `cli/migrations/agent-trace-repository/010_part_metadata.sql`, `cli/src/services/agent_trace_db/mod.rs`, `cli/src/services/agent_trace_db/part_metadata_tests.rs`, `cli/src/services/agent_trace_db/transaction_tests.rs`, `cli/src/services/agent_trace_export/mod.rs`, `cli/src/services/hooks/claude_transforms.rs`, `cli/src/services/hooks/codex/stop.rs`, `cli/src/services/hooks/codex/user_prompt_submit.rs`, `cli/src/services/hooks/conversation_trace.rs`
+  - Result: Migration `010_part_metadata` adds nullable `tool_call_id`, `agent_id`, and `agent_type` columns to `parts`, with no backfill and no index or trigger change. `InsertPartInsert` gained `tool_call_id: Option<ToolCallId>`, `agent_id`, and `agent_type`. Both `INSERT_PART_SQL` (atomic conversation event) and the batch `insert_parts_with` bind them. `ToolCallId` is a `String` newtype with `new` and `into_inner`. `AgentTracePartExportRow` gained `toolCallId`, `agentId`, and `agentType`, each omitted when `NULL`, empty, or over the remote ID bound, and the row still exports. A `text` part counts as a subagent response when its stored `agent_id` is non-empty or its message ID has the `cc:subagent:` prefix. Existing writers pass `None`.
+  - Verify outcome: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace_db` passed (64 passed). `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace_export` passed (51 passed). Additional checks: full `cargo test` passed (1108 passed, 1 ignored); `clippy --all-targets -- -D warnings` passed; `cargo fmt --check` passed.
+  - Deviations/assumptions: `ToolCallId::new` carries `#[allow(dead_code)]` with a reason that names T03, because no production writer constructs it before T03. An over-bound stored `agent_id` still triggers the subagent text cut, and its key is omitted from export. The migration upgrade test is in `agent_trace_db/part_metadata_tests.rs`. It builds a database from every embedded migration before `010_part_metadata`.
+  - Context impact: localized — `context/sce/agent-trace-db-schema.md` (migration `010_part_metadata`, three nullable `parts` columns), `context/sce/agent-trace-export-readers.md` (optional part metadata keys, metadata-based subagent text rule), `context/sce/agent-trace-db.md` (`ToolCallId` and `InsertPartInsert` metadata fields).
+  - Context synchronization: synced
 
 - [ ] T03: `Fill shared tool and agent metadata in Claude conversation parts` (status:todo)
   - Task ID: T03
