@@ -17,7 +17,9 @@ use crate::services::agent_trace_db::{
 use crate::services::version::PACKAGE_VERSION;
 
 use super::claude_model_resolver::{claude_subagent_transcript_path, claude_subagents_dir};
-use super::claude_transcript::{read_claude_transcript_usage, ClaudeTranscriptKind};
+use super::claude_transcript::{
+    read_claude_transcript_usage, ClaudeTranscriptKind, ClaudeUsageRecordOrigin,
+};
 use super::claude_transforms::ConversationEvent;
 use super::{
     current_unix_time_ms, normalize_claude_model_id, prefixed_diff_trace_session_id,
@@ -384,6 +386,7 @@ async fn persist_transcript_usage(
     let usage_inserts = usage
         .snapshots
         .into_iter()
+        .filter(|entry| entry.origin == ClaudeUsageRecordOrigin::Native)
         .map(|entry| ClaudeModelUsageInsert {
             session_id: hook_session_id.to_string(),
             agent_id: entry.agent_id,

@@ -6,12 +6,14 @@ use super::{
     find_claude_transcript_tool_use_model, find_tool_use_model_in, read_claude_subagent_meta,
     read_claude_transcript_usage, read_subagent_meta_from, read_usage_from, ClaudeSubagentMeta,
     ClaudeSubagentMetaReadError, ClaudeTranscriptInvocationTime, ClaudeTranscriptKind,
-    ClaudeTranscriptReadError, ClaudeTranscriptUsageSnapshot, CLAUDE_SUBAGENT_META_MAX_BYTES,
-    CLAUDE_TRANSCRIPT_MAX_RECORD_BYTES, CLAUDE_TRANSCRIPT_TAIL_WINDOW_BYTES,
+    ClaudeTranscriptReadError, ClaudeTranscriptUsageSnapshot, ClaudeUsageRecordOrigin,
+    CLAUDE_SUBAGENT_META_MAX_BYTES, CLAUDE_TRANSCRIPT_MAX_RECORD_BYTES,
+    CLAUDE_TRANSCRIPT_TAIL_WINDOW_BYTES,
 };
 use crate::services::agent_trace_db::{
     AgentObservationPayload, ClaudeModelUsageCounters, ClaudeModelUsageSnapshot,
 };
+use crate::services::hooks::claude_fixture::claude_transcript_fixture;
 
 const MIB: usize = 1024 * 1024;
 
@@ -358,6 +360,7 @@ fn main_snapshots(bytes: Vec<u8>) -> Vec<ClaudeModelUsageSnapshot> {
         .into_iter()
         .map(|entry| {
             assert_eq!(entry.agent_id, None);
+            assert_eq!(entry.origin, ClaudeUsageRecordOrigin::Native);
             entry.snapshot
         })
         .collect()
@@ -731,6 +734,7 @@ fn claude_model_usage_forked_subagent_skips_copied_parent_invocation() {
         usage_snapshots(transcript, ClaudeTranscriptKind::Subagent),
         vec![ClaudeTranscriptUsageSnapshot {
             agent_id: Some(String::from("a730b7f5")),
+            origin: ClaudeUsageRecordOrigin::Native,
             snapshot: opus_snapshot("msg_child", Some("req_child"), Some("tool_use"), 185),
         }]
     );
@@ -758,10 +762,12 @@ fn claude_model_usage_subagent_starting_with_user_record_keeps_every_invocation(
         vec![
             ClaudeTranscriptUsageSnapshot {
                 agent_id: Some(String::from("agent-b")),
+                origin: ClaudeUsageRecordOrigin::Native,
                 snapshot: opus_snapshot("msg_one", Some("req_one"), Some("tool_use"), 5),
             },
             ClaudeTranscriptUsageSnapshot {
                 agent_id: Some(String::from("agent-b")),
+                origin: ClaudeUsageRecordOrigin::Native,
                 snapshot: opus_snapshot("msg_two", Some("req_two"), Some("end_turn"), 6),
             },
         ]
@@ -859,6 +865,7 @@ fn claude_model_usage_forked_subagent_with_oversized_first_user_record_skips_par
         usage_snapshots(transcript, ClaudeTranscriptKind::Subagent),
         vec![ClaudeTranscriptUsageSnapshot {
             agent_id: Some(String::from("a730b7f5")),
+            origin: ClaudeUsageRecordOrigin::Native,
             snapshot: opus_snapshot("msg_child", Some("req_child"), Some("tool_use"), 185),
         }]
     );
@@ -1163,5 +1170,210 @@ fn claude_invocation_time_forked_subagent_skips_copied_parent_and_keeps_agent() 
             String::from("msg_child"),
             T0_MS
         )]
+    );
+}
+
+const CL_E36_ORIGINAL_SESSION: &str = "6d82e3ff-8abb-427b-a1ed-bc5f7a8d2a69";
+const CL_E36_INTERRUPTED: &str = "msg_011Ci3e5t2J35jWcWTrFUH19";
+const CL_E36_INTERRUPTED_REQUEST: &str = "req_011Ci3e5su6hJ28ZVhVgdifW";
+const CL_E36_COMPLETED: &str = "msg_011Ci3e6nonerrA25RpZErpS";
+const CL_E36_FORK_MESSAGE: &str = "msg_011Ci3e6vUey5pZ3bCTMH1Mn";
+
+fn haiku_snapshot(
+    message_id: &str,
+    request_id: &str,
+    stop_reason: Option<&str>,
+    counters: ClaudeModelUsageCounters,
+    iterations: Option<Vec<ClaudeModelUsageCounters>>,
+) -> ClaudeModelUsageSnapshot {
+    ClaudeModelUsageSnapshot {
+        message_id: message_id.to_string(),
+        request_id: Some(request_id.to_string()),
+        model_id: Some(String::from("claude/claude-haiku-5-5")),
+        stop_reason: stop_reason.map(str::to_string),
+        counters,
+        iterations,
+    }
+}
+
+fn counters(
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_creation: u64,
+    five_minute_cache_write: u64,
+    one_hour_cache_write: u64,
+) -> ClaudeModelUsageCounters {
+    ClaudeModelUsageCounters {
+        input_tokens: Some(input),
+        output_tokens: Some(output),
+        cache_read_input_tokens: Some(cache_read),
+        cache_creation_input_tokens: Some(cache_creation),
+        cache_creation_5m_input_tokens: Some(five_minute_cache_write),
+        cache_creation_1h_input_tokens: Some(one_hour_cache_write),
+    }
+}
+
+fn cl_e36_fork_copy() -> ClaudeUsageRecordOrigin {
+    ClaudeUsageRecordOrigin::ForkCopy {
+        origin_session_id: CL_E36_ORIGINAL_SESSION.to_string(),
+    }
+}
+
+#[test]
+fn claude_model_usage_fork_copy_cl_e36_original_keeps_the_provisional_interrupted_snapshot() {
+    let snapshots = usage_snapshots(
+        claude_transcript_fixture("CL-E36-original"),
+        ClaudeTranscriptKind::Main,
+    );
+
+    assert!(snapshots
+        .iter()
+        .all(|entry| entry.origin == ClaudeUsageRecordOrigin::Native));
+    let interrupted: Vec<_> = snapshots
+        .iter()
+        .filter(|entry| entry.snapshot.message_id == CL_E36_INTERRUPTED)
+        .map(|entry| entry.snapshot.clone())
+        .collect();
+    assert_eq!(
+        interrupted,
+        vec![haiku_snapshot(
+            CL_E36_INTERRUPTED,
+            CL_E36_INTERRUPTED_REQUEST,
+            None,
+            counters(2, 2, 18014, 93, 0, 93),
+            None,
+        )]
+    );
+}
+
+#[test]
+fn claude_model_usage_fork_copy_cl_e36_fork_keeps_copies_as_evidence_with_copied_counters() {
+    let usage = read_usage_from(
+        Cursor::new(claude_transcript_fixture("CL-E36-fork")),
+        ClaudeTranscriptKind::Main,
+    )
+    .expect("fixture read succeeds");
+
+    assert_eq!(
+        usage.snapshots,
+        vec![
+            ClaudeTranscriptUsageSnapshot {
+                agent_id: None,
+                origin: cl_e36_fork_copy(),
+                snapshot: haiku_snapshot(
+                    CL_E36_INTERRUPTED,
+                    CL_E36_INTERRUPTED_REQUEST,
+                    None,
+                    counters(0, 0, 0, 0, 0, 93),
+                    None,
+                ),
+            },
+            ClaudeTranscriptUsageSnapshot {
+                agent_id: None,
+                origin: cl_e36_fork_copy(),
+                snapshot: haiku_snapshot(
+                    CL_E36_COMPLETED,
+                    "req_011Ci3e6nf7CJ7Er69UPzU2x",
+                    Some("end_turn"),
+                    counters(2, 3, 12350, 7932, 0, 7932),
+                    Some(vec![counters(2, 3, 12350, 7932, 0, 7932)]),
+                ),
+            },
+            ClaudeTranscriptUsageSnapshot {
+                agent_id: None,
+                origin: ClaudeUsageRecordOrigin::Native,
+                snapshot: haiku_snapshot(
+                    CL_E36_FORK_MESSAGE,
+                    "req_011Ci3e6vPhN8XjYYXfXZ4cJ",
+                    Some("end_turn"),
+                    counters(2, 4, 15517, 4804, 0, 4804),
+                    Some(vec![counters(2, 4, 15517, 4804, 0, 4804)]),
+                ),
+            },
+        ]
+    );
+    assert_eq!(
+        usage
+            .invocation_times
+            .into_iter()
+            .map(|time| (time.agent_id, time.message_id, time.invocation_at_ms))
+            .collect::<Vec<_>>(),
+        vec![main_time(CL_E36_FORK_MESSAGE, 1_797_343_592_978)]
+    );
+}
+
+fn with_session_ids(
+    mut record: Value,
+    session_id: Option<&str>,
+    request_session_id: Option<&str>,
+) -> Value {
+    let object = record.as_object_mut().expect("record object");
+    object.remove("sessionId");
+    if let Some(session_id) = session_id {
+        object.insert(String::from("sessionId"), json!(session_id));
+    }
+    if let Some(request_session_id) = request_session_id {
+        object.insert(String::from("requestSessionId"), json!(request_session_id));
+    }
+    record
+}
+
+#[test]
+fn claude_model_usage_fork_copy_requires_both_session_ids_present_and_different() {
+    let native = ClaudeUsageRecordOrigin::Native;
+    let copy_of = |session: &str| ClaudeUsageRecordOrigin::ForkCopy {
+        origin_session_id: session.to_string(),
+    };
+    let cases = [
+        (None, None, native.clone()),
+        (Some("session-b"), None, native.clone()),
+        (None, Some("session-a"), native.clone()),
+        (Some("session-b"), Some("session-b"), native.clone()),
+        (Some("session-b"), Some(" session-b "), native.clone()),
+        (Some("session-b"), Some(""), native.clone()),
+        (Some("  "), Some("session-a"), native.clone()),
+        (Some("session-b"), Some("session-a"), copy_of("session-a")),
+        (Some("session-b"), Some(" session-a "), copy_of("session-a")),
+    ];
+
+    for (session_id, request_session_id, expected) in cases {
+        let record = with_session_ids(
+            usage_record("msg_a", Some("req_a"), Some("end_turn"), &full_usage(9)),
+            session_id,
+            request_session_id,
+        );
+        let snapshots = usage_snapshots(jsonl(&[record]), ClaudeTranscriptKind::Main);
+
+        assert_eq!(
+            snapshots,
+            vec![ClaudeTranscriptUsageSnapshot {
+                agent_id: None,
+                origin: expected,
+                snapshot: opus_snapshot("msg_a", Some("req_a"), Some("end_turn"), 9),
+            }],
+            "sessionId {session_id:?}, requestSessionId {request_session_id:?}"
+        );
+    }
+}
+
+#[test]
+fn claude_model_usage_fork_copy_records_yield_no_invocation_time_even_when_earlier() {
+    let copy = at(
+        with_session_ids(
+            usage_record("msg_a", Some("req_a"), None, &full_usage(2)),
+            Some("session-b"),
+            Some("session-a"),
+        ),
+        json!("2026-12-04T10:00:00.000Z"),
+    );
+    let native = at(
+        usage_record("msg_b", Some("req_b"), Some("end_turn"), &full_usage(5)),
+        json!("2026-12-04T10:00:05.000Z"),
+    );
+
+    assert_eq!(
+        invocation_times(jsonl(&[copy, native]), ClaudeTranscriptKind::Main),
+        vec![main_time("msg_b", T0_MS + 5_000)]
     );
 }

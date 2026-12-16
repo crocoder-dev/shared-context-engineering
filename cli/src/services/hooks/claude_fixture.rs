@@ -23,6 +23,25 @@ pub(crate) fn claude_fixture(name: &str) -> Value {
         .unwrap_or_else(|error| panic!("Claude fixture {} should be JSON: {error}", path.display()))
 }
 
+pub(crate) const CLAUDE_TRANSCRIPT_FIXTURE_VERSION: &str = "2.1.346";
+
+pub(crate) fn claude_transcript_fixture_path(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("src/services/hooks/fixtures/claude")
+        .join(CLAUDE_TRANSCRIPT_FIXTURE_VERSION)
+        .join(format!("transcript-{name}.jsonl"))
+}
+
+pub(crate) fn claude_transcript_fixture(name: &str) -> Vec<u8> {
+    let path = claude_transcript_fixture_path(name);
+    fs::read(&path).unwrap_or_else(|error| {
+        panic!(
+            "Claude transcript fixture {} should be readable: {error}",
+            path.display()
+        )
+    })
+}
+
 pub(crate) fn claude_fixture_names() -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(fixture_version_root())
         .expect("Claude fixture directory should exist")

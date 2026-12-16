@@ -2588,3 +2588,186 @@ mod remote_identity {
         assert!(fixture.events().is_empty(), "{:?}", fixture.events());
     }
 }
+
+mod fork_copy_usage {
+    use serde_json::{json, Value};
+
+    use super::Fixture;
+    use crate::services::agent_trace_db::{
+        AgentObservationPayload, ClaudeModelUsageCounters, ClaudeModelUsageSnapshot,
+    };
+    use crate::services::hooks::claude_fixture::claude_transcript_fixture;
+
+    const ORIGINAL_SESSION: &str = "6d82e3ff-8abb-427b-a1ed-bc5f7a8d2a69";
+    const FORK_SESSION: &str = "9e9439ec-07f3-444f-9a58-f54b8e911b1d";
+    const INTERRUPTED: &str = "msg_011Ci3e5t2J35jWcWTrFUH19";
+    const COMPLETED_COPY: &str = "msg_011Ci3e6nonerrA25RpZErpS";
+    const FORK_MESSAGE: &str = "msg_011Ci3e6vUey5pZ3bCTMH1Mn";
+    const FORK_MESSAGE_AT_MS: i64 = 1_797_343_592_978;
+
+    type SessionRow = (String, AgentObservationPayload);
+
+    fn capture_stop(fixture: &Fixture, session_id: &str, transcript: &str) -> Value {
+        let path = fixture
+            .dir
+            .path()
+            .join("project")
+            .join(format!("{session_id}.jsonl"));
+        std::fs::create_dir_all(path.parent().expect("transcript parent")).expect("project dir");
+        std::fs::write(&path, claude_transcript_fixture(transcript)).expect("transcript");
+        json!({
+            "hook_event_name": "Stop",
+            "session_id": session_id,
+            "transcript_path": path.to_string_lossy(),
+        })
+    }
+
+    async fn transcript_rows(fixture: &Fixture) -> Vec<SessionRow> {
+        fixture
+            .db()
+            .await
+            .query_map(
+                "SELECT session_id, payload FROM agent_observations \
+                 WHERE observation_id LIKE 'claude-%' ORDER BY id ASC",
+                (),
+                |row| {
+                    Ok((
+                        row.get::<String>(0)?,
+                        serde_json::from_str(&row.get::<String>(1)?)?,
+                    ))
+                },
+            )
+            .await
+            .expect("transcript-derived rows")
+    }
+
+    fn message_id_of(payload: &AgentObservationPayload) -> &str {
+        match payload {
+            AgentObservationPayload::ClaudeModelUsage(snapshot) => &snapshot.message_id,
+            AgentObservationPayload::ClaudeModelInvocationTime { message_id, .. } => message_id,
+            other => panic!("unexpected transcript-derived row: {other:?}"),
+        }
+    }
+
+    fn rows_for<'a>(rows: &'a [SessionRow], message_id: &str) -> Vec<&'a SessionRow> {
+        rows.iter()
+            .filter(|(_, payload)| message_id_of(payload) == message_id)
+            .collect()
+    }
+
+    fn fork_message_rows() -> Vec<SessionRow> {
+        let counters = ClaudeModelUsageCounters {
+            input_tokens: Some(2),
+            output_tokens: Some(4),
+            cache_read_input_tokens: Some(15517),
+            cache_creation_input_tokens: Some(4804),
+            cache_creation_5m_input_tokens: Some(0),
+            cache_creation_1h_input_tokens: Some(4804),
+        };
+        let session = format!("cc_{FORK_SESSION}");
+        vec![
+            (
+                session.clone(),
+                AgentObservationPayload::ClaudeModelUsage(ClaudeModelUsageSnapshot {
+                    message_id: FORK_MESSAGE.to_string(),
+                    request_id: Some(String::from("req_011Ci3e6vPhN8XjYYXfXZ4cJ")),
+                    model_id: Some(String::from("claude/claude-haiku-5-5")),
+                    stop_reason: Some(String::from("end_turn")),
+                    counters: counters.clone(),
+                    iterations: Some(vec![counters]),
+                }),
+            ),
+            (
+                session,
+                AgentObservationPayload::ClaudeModelInvocationTime {
+                    message_id: FORK_MESSAGE.to_string(),
+                    invocation_at_ms: FORK_MESSAGE_AT_MS,
+                },
+            ),
+        ]
+    }
+
+    fn provisional_interrupted_usage() -> AgentObservationPayload {
+        AgentObservationPayload::ClaudeModelUsage(ClaudeModelUsageSnapshot {
+            message_id: INTERRUPTED.to_string(),
+            request_id: Some(String::from("req_011Ci3e5su6hJ28ZVhVgdifW")),
+            model_id: Some(String::from("claude/claude-haiku-5-5")),
+            stop_reason: None,
+            counters: ClaudeModelUsageCounters {
+                input_tokens: Some(2),
+                output_tokens: Some(2),
+                cache_read_input_tokens: Some(18014),
+                cache_creation_input_tokens: Some(93),
+                cache_creation_5m_input_tokens: Some(0),
+                cache_creation_1h_input_tokens: Some(93),
+            },
+            iterations: None,
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn claude_model_usage_fork_copy_original_then_fork_adds_only_the_fork_message() {
+        let fixture = Fixture::new(&[]).await;
+        fixture
+            .run(&capture_stop(&fixture, ORIGINAL_SESSION, "CL-E36-original"))
+            .await;
+        let original_rows = transcript_rows(&fixture).await;
+        let original_session = format!("cc_{ORIGINAL_SESSION}");
+        let interrupted_usage: Vec<_> = rows_for(&original_rows, INTERRUPTED)
+            .into_iter()
+            .filter(|(_, payload)| matches!(payload, AgentObservationPayload::ClaudeModelUsage(_)))
+            .cloned()
+            .collect();
+        assert_eq!(
+            interrupted_usage,
+            vec![(original_session.clone(), provisional_interrupted_usage())]
+        );
+        assert_eq!(rows_for(&original_rows, COMPLETED_COPY).len(), 2);
+
+        fixture
+            .run(&capture_stop(&fixture, FORK_SESSION, "CL-E36-fork"))
+            .await;
+
+        let rows = transcript_rows(&fixture).await;
+        assert_eq!(rows[..original_rows.len()], original_rows[..]);
+        assert_eq!(rows[original_rows.len()..], fork_message_rows()[..]);
+        for message_id in [INTERRUPTED, COMPLETED_COPY] {
+            assert!(rows_for(&rows, message_id)
+                .iter()
+                .all(|(session, _)| *session == original_session));
+        }
+        assert!(fixture.events().is_empty(), "{:?}", fixture.events());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn claude_model_usage_fork_copy_fork_only_stores_no_copied_usage() {
+        let fixture = Fixture::new(&[]).await;
+
+        fixture
+            .run(&capture_stop(&fixture, FORK_SESSION, "CL-E36-fork"))
+            .await;
+
+        assert_eq!(transcript_rows(&fixture).await, fork_message_rows());
+        assert!(fixture.events().is_empty(), "{:?}", fixture.events());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn claude_model_usage_fork_copy_repeated_scans_add_no_rows() {
+        let fixture = Fixture::new(&[]).await;
+        let original = capture_stop(&fixture, ORIGINAL_SESSION, "CL-E36-original");
+        let fork = capture_stop(&fixture, FORK_SESSION, "CL-E36-fork");
+        fixture.run(&original).await;
+        fixture.run(&fork).await;
+        let first_scan = transcript_rows(&fixture).await;
+
+        fixture.run(&fork).await;
+        fixture.run(&original).await;
+        let mut fork_end = fork.clone();
+        fork_end["hook_event_name"] = json!("SessionEnd");
+        fork_end["reason"] = json!("other");
+        fixture.run(&fork_end).await;
+
+        assert_eq!(transcript_rows(&fixture).await, first_scan);
+        assert!(fixture.events().is_empty(), "{:?}", fixture.events());
+    }
+}
