@@ -125,13 +125,20 @@ Its generic core `read_usage_from<R: Read>` serves fixture tests.
   is `user`. The reader parses the record's first 1 MiB for the top-level `type`
   key and yields no snapshot from the record. A `type` key that is nested, or
   that starts after the first 1 MiB, does not end the fork context.
+- Each snapshot carries a `ClaudeUsageRecordOrigin`. A record is a fork copy
+  (`ForkCopy { origin_session_id }`) when its `sessionId` and
+  `requestSessionId` are both non-empty after trimming and differ. Claude
+  `--fork-session` writes these copies of the origin session's assistant
+  records, sometimes with rewritten counters (CL-E36, Claude Code 2.1.346).
+  Every other record is `Native`. The reader returns a fork copy with its
+  counters as recorded, as evidence only.
 - It reports an open or read failure as `ClaudeTranscriptReadError`.
-- For every record that yields a snapshot, it parses the top-level
+- For every `Native` record that yields a snapshot, it parses the top-level
   `timestamp` as RFC 3339 and keeps the earliest non-negative Unix-millisecond
   value per `message_id`, with that record's `agent_id`, in first-seen order.
   A missing, non-string, unparseable, or pre-1970 `timestamp` yields no time
   and never drops the snapshot. Skipped records (fork context, `<synthetic>`,
-  no usage) yield no time.
+  no usage) and fork copies yield no time.
 
 The usage snapshot and invocation time payloads and their storage are described in
 [agent-trace-db.md](./agent-trace-db.md).

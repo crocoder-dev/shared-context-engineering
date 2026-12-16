@@ -6,7 +6,8 @@ Real stdin payloads that Claude Code delivered to command hooks. The tests load 
 
 | Version | Status |
 |---|---|
-| 2.1.337 | Captured. This is the only fixture version. |
+| 2.1.337 | Captured. This is the only hook payload fixture version. |
+| 2.1.346 | Transcript fixtures only. See [Transcript fixtures](#transcript-fixtures-21346). |
 
 The plan `claude-hook-capture-expansion` originally asked for 2.1.309 and one newer release. On 2026-12-10 the user upgraded the installed Claude Code to 2.1.337 and decided that only 2.1.337 is captured. No 2.1.309 fixtures are committed.
 
@@ -147,3 +148,12 @@ One interactive TUI session on Linux, driven through `tmux`, in a scratch reposi
 The session did not run a failing tool or `Grep`. The headless smoke script covers both.
 
 Usage capture logs `usage_capture_failed` for a missing transcript on the first `UserPromptSubmit` of a session, because Claude Code has not written the file yet. `main` behaves the same. The smoke script counts these lines and does not fail on them.
+
+## Transcript fixtures (2.1.346)
+
+`2.1.346/transcript-<experiment>-<session>.jsonl` files are Claude transcript records, not hook payloads. The tests load them through `claude_transcript_fixture(name)`. Each line is rebuilt from a sanitized research record in `context/reports/harness-capabilities/fixtures/claude/<experiment>/events.jsonl`: the record's `payload`, with the top-level `type` (and `subtype` for `system:<subtype>` events) taken from the record's `event` field. Message `content` is already reduced to `content_types` in the research fixture. No other field was changed.
+
+| File | Source |
+|---|---|
+| `transcript-CL-E36-original.jsonl` | CL-E36 S1 (`transcript:S1`): sequential Reads, an interrupted streamed request (`msg_…t2J3`, output 2, no `stop_reason`), `/compact`, and a completed reply. |
+| `transcript-CL-E36-fork.jsonl` | CL-E36 S2 (`transcript:S2 fork`, `--resume S1 --fork-session`): the interrupted message copied with zero counters, a completed copy, and one new fork message. Copies carry `requestSessionId` (S1) and `sessionId` (S2). |

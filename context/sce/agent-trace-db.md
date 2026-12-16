@@ -87,7 +87,7 @@ The rule exists only as a test helper in `agent_observation_tests.rs`. No produc
 Usage snapshots have these known limitations:
 
 - For an invocation with more than one `iterations` entry, `model_id` is the model of the final attempt only. The model of an earlier fallback attempt is unknown.
-- Copied session history is not recognized as a copy. When the original session was captured first, the copy adds no row. Otherwise the copying session owns those snapshots.
+- A fork copy (a transcript record whose `requestSessionId` differs from its `sessionId`) is never stored as a usage snapshot or invocation time. Its usage is recorded only when SCE captures the origin session. When the origin session was never captured, that usage stays unrecorded. Fork-copy rows stored by earlier SCE versions are not repaired. Copied history without `requestSessionId` is still not recognized as a copy: when the original session was captured first, the copy adds no row; otherwise the copying session owns those snapshots.
 - An interrupted subagent without `SubagentStop` is recorded only when a `SessionEnd` sweep for its session completes. See [agent-trace-hooks-command-routing.md](agent-trace-hooks-command-routing.md).
 - A usage row's `observed_at_ms` is hook time, not invocation time. A rescan of an old transcript stores old snapshots with a recent `observed_at_ms`. Consumers that place usage in time must use [Claude invocation time selection](#claude-invocation-time-selection) instead.
 

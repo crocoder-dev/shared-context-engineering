@@ -105,8 +105,15 @@ pub enum ClaudeTranscriptKind {
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum ClaudeUsageRecordOrigin {
+    Native,
+    ForkCopy { origin_session_id: String },
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct ClaudeTranscriptUsageSnapshot {
     pub agent_id: Option<String>,
+    pub origin: ClaudeUsageRecordOrigin,
     pub snapshot: ClaudeModelUsageSnapshot,
 }
 
@@ -131,6 +138,10 @@ struct UsageTranscriptRecord {
     agent_id: Option<String>,
     #[serde(rename = "requestId")]
     request_id: Option<String>,
+    #[serde(rename = "sessionId")]
+    session_id: Option<String>,
+    #[serde(rename = "requestSessionId")]
+    request_session_id: Option<String>,
     timestamp: Option<Value>,
     message: Option<UsageTranscriptMessage>,
 }
@@ -189,7 +200,9 @@ pub(crate) fn read_usage_from<R: Read>(
         let Some(snapshot) = usage_snapshot(parsed, kind) else {
             continue;
         };
-        if let Some(invocation_at_ms) = invocation_at_ms {
+        let native_invocation_at_ms =
+            invocation_at_ms.filter(|_| snapshot.origin == ClaudeUsageRecordOrigin::Native);
+        if let Some(invocation_at_ms) = native_invocation_at_ms {
             retain_earliest_invocation_time(
                 &mut usage.invocation_times,
                 &mut invocation_time_index,
@@ -294,9 +307,11 @@ fn usage_snapshot(
         ClaudeTranscriptKind::Main => None,
         ClaudeTranscriptKind::Subagent => non_empty(record.agent_id),
     };
+    let origin = record_origin(record.session_id, record.request_session_id);
 
     Some(ClaudeTranscriptUsageSnapshot {
         agent_id,
+        origin,
         snapshot: ClaudeModelUsageSnapshot {
             message_id,
             request_id: non_empty(record.request_id),
@@ -306,6 +321,18 @@ fn usage_snapshot(
             iterations,
         },
     })
+}
+
+fn record_origin(
+    session_id: Option<String>,
+    request_session_id: Option<String>,
+) -> ClaudeUsageRecordOrigin {
+    match (non_empty(session_id), non_empty(request_session_id)) {
+        (Some(session_id), Some(origin_session_id)) if session_id != origin_session_id => {
+            ClaudeUsageRecordOrigin::ForkCopy { origin_session_id }
+        }
+        _ => ClaudeUsageRecordOrigin::Native,
+    }
 }
 
 fn usage_counters(usage: &serde_json::Map<String, Value>) -> ClaudeModelUsageCounters {
