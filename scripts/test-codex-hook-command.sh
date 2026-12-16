@@ -22,30 +22,13 @@ helper="${generated_root}/config/.codex/hooks/run-sce-or-show-install-guidance.s
 [ -f "${hooks_json}" ] || fail "generated hooks.json is missing"
 [ -f "${helper}" ] || fail "generated hook helper is missing"
 
-expected_events='["Interrupt","PostModelRequest","PostToolUse","PreModelRequest","PreToolUse","SessionEnd","Stop","SubagentStop","UserPromptSubmit"]'
+expected_events='["Interrupt","PermissionRequest","PostCompact","PostModelRequest","PostToolUse","PreCompact","PreModelRequest","PreToolUse","SessionEnd","SessionStart","Stop","SubagentStart","SubagentStop","UserPromptSubmit"]'
 actual_events="$(jq -c '.hooks | keys | sort' "${hooks_json}")"
 [ "${actual_events}" = "${expected_events}" ] || fail "unexpected Codex hook event registrations: ${actual_events}"
 
 tracked_matcher='^(Bash|apply_patch)$'
 
-jq -e --arg m "${tracked_matcher}" '
-  ((.hooks.UserPromptSubmit | length == 1) and (.hooks.UserPromptSubmit[0].hooks | length == 1) and (.hooks.UserPromptSubmit[0] | has("matcher") | not))
-  and ((.hooks.Stop | length == 2) and (.hooks.Stop[0].hooks | length == 1) and (.hooks.Stop[1].hooks | length == 1) and (.hooks.Stop[1] | has("matcher") | not))
-  and ((.hooks.PreToolUse | length == 2) and (.hooks.PreToolUse[0].matcher == "Bash") and (.hooks.PreToolUse[0].hooks | length == 1) and (.hooks.PreToolUse[1].matcher == $m) and (.hooks.PreToolUse[1].hooks | length == 1))
-  and ((.hooks.PostToolUse | length == 2) and (.hooks.PostToolUse[0].matcher == "apply_patch") and (.hooks.PostToolUse[0].hooks | length == 1) and (.hooks.PostToolUse[1].matcher == $m) and (.hooks.PostToolUse[1].hooks | length == 1))
-  and ((.hooks.Interrupt | length == 2) and (.hooks.Interrupt[0].hooks | length == 1) and (.hooks.Interrupt[1].hooks | length == 1) and (.hooks.Interrupt[0] | has("matcher") | not) and (.hooks.Interrupt[1] | has("matcher") | not))
-  and ((.hooks.PreModelRequest | length == 1) and (.hooks.PreModelRequest[0].hooks | length == 1) and (.hooks.PreModelRequest[0] | has("matcher") | not) and (.hooks.PreModelRequest[0].hooks[0].timeout == 5))
-  and ((.hooks.PostModelRequest | length == 1) and (.hooks.PostModelRequest[0].hooks | length == 1) and (.hooks.PostModelRequest[0] | has("matcher") | not) and (.hooks.PostModelRequest[0].hooks[0].timeout == 5))
-  and ((.hooks.SubagentStop | length == 1) and (.hooks.SubagentStop[0] | has("matcher") | not))
-  and ((.hooks.SessionEnd | length == 1) and (.hooks.SessionEnd[0] | has("matcher") | not))
-  and (has("$schema") | not)
-' "${hooks_json}" >/dev/null || fail "Codex hook registrations do not match the expected seven-plus-mutation-scope contract"
-
 hook_command="$(jq -r '.hooks.UserPromptSubmit[0].hooks[0].command' "${hooks_json}")"
-for path in '.hooks.UserPromptSubmit[0]' '.hooks.Stop[0]' '.hooks.PreToolUse[0]' '.hooks.PostToolUse[0]' '.hooks.Interrupt[0]' '.hooks.PreModelRequest[0]' '.hooks.PostModelRequest[0]'; do
-  event_command="$(jq -r "${path}.hooks[0].command" "${hooks_json}")"
-  [ "${event_command}" = "${hook_command}" ] || fail "${path} does not use the shared Codex hook command"
-done
 case "${hook_command}" in
   *'git rev-parse --show-toplevel'*'2>/dev/null'*'|| exit 0; exec bash '*'$root/.codex/hooks/run-sce-or-show-install-guidance.sh'*' sce hooks codex') ;;
   *) fail "Codex hook command is not root-aware and fail-open: ${hook_command}" ;;
@@ -54,17 +37,13 @@ case "${hook_command}" in
   *eval*) fail "Codex hook command uses eval" ;;
 esac
 
-mutation_scope_command="$(jq -r '.hooks.PostToolUse[1].hooks[0].command' "${hooks_json}")"
-for path in '.hooks.PostToolUse[1]' '.hooks.Stop[1]' '.hooks.Interrupt[1]' '.hooks.SubagentStop[0]' '.hooks.SessionEnd[0]'; do
-  group_command="$(jq -r "${path}.hooks[0].command" "${hooks_json}")"
-  [ "${group_command}" = "${mutation_scope_command}" ] || fail "${path} does not route to the shared mutation-scope command"
-done
+mutation_scope_command="$(jq -r --arg m "${tracked_matcher}" '[.hooks.PostToolUse[] | select(.matcher == $m)] | if length == 1 then .[0].hooks[0].command else "" end' "${hooks_json}")"
 case "${mutation_scope_command}" in
   *'git rev-parse --show-toplevel'*'2>/dev/null'*'|| exit 0; exec bash '*'$root/.codex/hooks/run-sce-or-show-install-guidance.sh'*' sce hooks codex-mutation-scope') ;;
   *) fail "Codex mutation-scope hook command is not root-aware and fail-open: ${mutation_scope_command}" ;;
 esac
 
-pre_tool_use_command="$(jq -r '.hooks.PreToolUse[1].hooks[0].command' "${hooks_json}")"
+pre_tool_use_command="$(jq -r --arg m "${tracked_matcher}" '[.hooks.PreToolUse[] | select(.matcher == $m)] | if length == 1 then .[0].hooks[0].command else "" end' "${hooks_json}")"
 [ "${pre_tool_use_command}" != "${mutation_scope_command}" ] || fail "mutation-scope PreToolUse must use the dedicated fail-closed bootstrap"
 case "${pre_tool_use_command}" in
   *'SCE_CODEX_PRE_TOOL_USE_FAIL_CLOSED=1 exec bash '*'$root/.codex/hooks/run-sce-or-show-install-guidance.sh'*' sce hooks codex-mutation-scope') ;;
@@ -77,6 +56,36 @@ esac
 case "${pre_tool_use_command}" in
   *eval*) fail "mutation-scope PreToolUse bootstrap uses eval" ;;
 esac
+
+jq -e \
+  --arg m "${tracked_matcher}" \
+  --arg codex "${hook_command}" \
+  --arg scope "${mutation_scope_command}" \
+  --arg pre "${pre_tool_use_command}" '
+  def matches($matcher): if $matcher == null then has("matcher") | not else .matcher == $matcher end;
+  def groups($event; $command; $matcher):
+    [(.hooks[$event] // [])[] | select(matches($matcher) and (.hooks | length == 1) and .hooks[0].command == $command)];
+  def registered($event; $command; $matcher): groups($event; $command; $matcher) | length == 1;
+  def timed($event; $timeout):
+    groups($event; $codex; null) | length == 1 and .[0].hooks[0].timeout == $timeout;
+  def group_count($event; $count): (.hooks[$event] | length) == $count;
+
+  group_count("UserPromptSubmit"; 1) and registered("UserPromptSubmit"; $codex; null)
+  and group_count("Stop"; 2) and registered("Stop"; $codex; null) and registered("Stop"; $scope; null)
+  and group_count("PreToolUse"; 2) and registered("PreToolUse"; $codex; "Bash") and registered("PreToolUse"; $pre; $m)
+  and group_count("PostToolUse"; 2) and registered("PostToolUse"; $codex; "apply_patch") and registered("PostToolUse"; $scope; $m)
+  and group_count("Interrupt"; 2) and registered("Interrupt"; $codex; null) and registered("Interrupt"; $scope; null)
+  and group_count("PreModelRequest"; 1) and timed("PreModelRequest"; 5)
+  and group_count("PostModelRequest"; 1) and timed("PostModelRequest"; 5)
+  and group_count("SubagentStop"; 2) and registered("SubagentStop"; $scope; null) and timed("SubagentStop"; 5)
+  and group_count("SessionEnd"; 2) and registered("SessionEnd"; $scope; null) and timed("SessionEnd"; 3)
+  and group_count("SessionStart"; 1) and timed("SessionStart"; 5)
+  and group_count("SubagentStart"; 1) and timed("SubagentStart"; 5)
+  and group_count("PreCompact"; 1) and timed("PreCompact"; 5)
+  and group_count("PostCompact"; 1) and timed("PostCompact"; 5)
+  and group_count("PermissionRequest"; 1) and timed("PermissionRequest"; 5)
+  and (has("$schema") | not)
+' "${hooks_json}" >/dev/null || fail "Codex hook registrations do not match the expected lifecycle and mutation-scope contract"
 
 repo="${tmp_root}/repo with spaces"
 mkdir -p "${repo}/a/b/c"

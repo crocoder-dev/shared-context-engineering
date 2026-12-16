@@ -17,6 +17,16 @@ const E23_FORKED_SESSION: &str = "01a27107-68f7-74c3-b8c8-fb716aa39fa9";
 const E28_SANDBOX_SESSION: &str = "01a2710f-6202-7180-a3f9-737fcd7a31da";
 const E28_MCP_SESSION: &str = "01a27102-2edb-7140-87fc-0039ec070ff7";
 
+const LIFECYCLE_HOOKS: [&str; 7] = [
+    "SessionStart",
+    "SessionEnd",
+    "SubagentStart",
+    "SubagentStop",
+    "PreCompact",
+    "PostCompact",
+    "PermissionRequest",
+];
+
 const LIFECYCLE_TYPES: [&str; 7] = [
     "session_started",
     "session_ended",
@@ -26,6 +36,8 @@ const LIFECYCLE_TYPES: [&str; 7] = [
     "compaction_ended",
     "permission_requested",
 ];
+
+type Summary = (String, Option<String>, String, Value);
 
 fn hook_payloads(experiment: &str) -> Vec<Value> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
@@ -54,19 +66,33 @@ fn hook_payload(experiment: &str, hook_event_name: &str) -> Value {
         .unwrap_or_else(|| panic!("{experiment} has a {hook_event_name} payload"))
 }
 
+fn with_field(mut payload: Value, field: &str, value: Option<&Value>) -> Value {
+    match value {
+        None => {
+            payload.as_object_mut().unwrap().remove(field);
+        }
+        Some(value) => payload[field] = value.clone(),
+    }
+    payload
+}
+
 async fn replay(fixture: &Fixture, payloads: &[Value]) {
     for payload in payloads {
         let _ = fixture.dispatch(payload).await;
     }
 }
 
-fn lifecycle_rows(rows: Vec<ObservationRow>) -> Vec<ObservationRow> {
-    rows.into_iter()
+async fn lifecycle_summaries(fixture: &Fixture) -> Vec<Summary> {
+    fixture
+        .observations()
+        .await
+        .iter()
         .filter(|row| LIFECYCLE_TYPES.contains(&row.payload["type"].as_str().unwrap()))
+        .map(summary)
         .collect()
 }
 
-fn summary(row: &ObservationRow) -> (String, Option<String>, String, Value) {
+fn summary(row: &ObservationRow) -> Summary {
     (
         row.session_id.clone(),
         row.agent_id.clone(),
@@ -75,8 +101,17 @@ fn summary(row: &ObservationRow) -> (String, Option<String>, String, Value) {
     )
 }
 
-fn root(session: &str, payload: Value) -> (String, Option<String>, String, Value) {
+fn root(session: &str, payload: Value) -> Summary {
     (format!("cx_{session}"), None, "codex".to_owned(), payload)
+}
+
+fn child(payload: Value) -> Summary {
+    (
+        format!("cx_{E18_SESSION}"),
+        Some(E18_CHILD_AGENT.to_owned()),
+        "codex".to_owned(),
+        payload,
+    )
 }
 
 fn child_turn() -> Value {
@@ -88,92 +123,30 @@ fn count_prefixed(ids: &[String], prefix: &str) -> usize {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn cx_e18_stores_session_and_subagent_lifecycle_with_native_child_identity() {
+async fn cx_e18_replays_store_subagent_lifecycle_and_response_once_with_native_identity() {
     let fixture = Fixture::new().await;
+    let payloads = hook_payloads("cx-e18");
 
-    replay(&fixture, &hook_payloads("cx-e18")).await;
-    let rows = lifecycle_rows(fixture.observations().await);
+    replay(&fixture, &payloads).await;
+    let first = fixture.observation_ids().await;
 
     assert_eq!(
-        rows.iter().map(summary).collect::<Vec<_>>(),
+        lifecycle_summaries(&fixture).await,
         vec![
             root(
                 E18_SESSION,
                 json!({"type": "session_started", "source": "startup", "model_id": "gpt-6-luna"})
             ),
-            (
-                format!("cx_{E18_SESSION}"),
-                Some(E18_CHILD_AGENT.to_owned()),
-                "codex".to_owned(),
+            child(
                 json!({"type": "subagent_started", "agent_type": "default", "turn": child_turn()})
             ),
-            (
-                format!("cx_{E18_SESSION}"),
-                Some(E18_CHILD_AGENT.to_owned()),
-                "codex".to_owned(),
-                json!({"type": "subagent_ended", "agent_type": "default", "turn": child_turn()})
-            ),
+            child(json!({"type": "subagent_ended", "agent_type": "default", "turn": child_turn()})),
             root(
                 E18_SESSION,
                 json!({"type": "session_ended", "reason": "other"})
             ),
         ]
     );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn cx_e18_replay_stores_each_subagent_fact_and_execution_observation_once() {
-    let fixture = Fixture::new().await;
-    let payloads = hook_payloads("cx-e18");
-
-    replay(&fixture, &payloads).await;
-    let first = fixture.observation_ids().await;
-    replay(&fixture, &payloads).await;
-    let second = fixture.observation_ids().await;
-
-    assert_eq!(count_prefixed(&first, "life-"), 2);
-    assert_eq!(count_prefixed(&second, "life-"), 2);
-    assert!(count_prefixed(&first, "exec-") > 0);
-    assert_eq!(
-        count_prefixed(&second, "exec-"),
-        count_prefixed(&first, "exec-")
-    );
-    let subagent_rows = |rows: &[ObservationRow]| {
-        rows.iter()
-            .filter(|row| {
-                row.payload["type"] == "subagent_started" || row.payload["type"] == "subagent_ended"
-            })
-            .count()
-    };
-    assert_eq!(subagent_rows(&fixture.observations().await), 2);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn cx_e18_replay_stores_each_subagent_response_message_and_part_once() {
-    let fixture = Fixture::new().await;
-    let payloads = hook_payloads("cx-e18");
-
-    replay(&fixture, &payloads).await;
-    let first = (
-        fixture.subagent_message_count().await,
-        fixture.subagent_parts().await.len(),
-    );
-    replay(&fixture, &payloads).await;
-    let second = (
-        fixture.subagent_message_count().await,
-        fixture.subagent_parts().await.len(),
-    );
-
-    assert_eq!(first, (1, 1));
-    assert_eq!(second, first);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn cx_e18_subagent_stop_stores_one_text_response_with_native_agent_metadata() {
-    let fixture = Fixture::new().await;
-
-    replay(&fixture, &hook_payloads("cx-e18")).await;
-
     assert_eq!(
         fixture.subagent_parts().await,
         vec![PartRow {
@@ -187,85 +160,142 @@ async fn cx_e18_subagent_stop_stores_one_text_response_with_native_agent_metadat
             agent_type: Some("default".to_owned()),
         }]
     );
+    assert_eq!(fixture.subagent_message_count().await, 1);
+    assert_eq!(count_prefixed(&first, "life-"), 2);
+    assert!(count_prefixed(&first, "exec-") > 0);
+
+    replay(&fixture, &payloads).await;
+    let second = fixture.observation_ids().await;
+
+    assert_eq!(count_prefixed(&second, "life-"), 2);
+    assert_eq!(
+        count_prefixed(&second, "exec-"),
+        count_prefixed(&first, "exec-")
+    );
+    assert_eq!(fixture.subagent_message_count().await, 1);
+    assert_eq!(fixture.subagent_parts().await.len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn subagent_stop_without_a_response_stores_the_observation_and_no_part() {
-    let messages = [
-        None,
-        Some(Value::Null),
-        Some(json!("")),
-        Some(json!(" \n\t")),
+async fn fixture_lifecycle_hooks_store_mapped_rows_and_return_no_output() {
+    let e20_turn =
+        json!({"harness": "codex", "thread_id": E20_SESSION, "turn_id": E20_COMPACTION_TURN});
+    let cases = [
+        (
+            "cx-e20",
+            vec![
+                root(
+                    E20_SESSION,
+                    json!({"type": "compaction_started", "trigger": "manual", "turn": e20_turn}),
+                ),
+                root(
+                    E20_SESSION,
+                    json!({"type": "compaction_ended", "trigger": "manual", "turn": e20_turn}),
+                ),
+                root(
+                    E20_SESSION,
+                    json!({"type": "session_started", "source": "compact", "model_id": "gpt-5.6-luna"}),
+                ),
+            ],
+        ),
+        (
+            "cx-e23",
+            vec![
+                root(
+                    E23_RESUMED_SESSION,
+                    json!({"type": "session_started", "source": "resume", "model_id": "gpt-6-luna"}),
+                ),
+                root(
+                    E23_RESUMED_SESSION,
+                    json!({"type": "session_ended", "reason": "other"}),
+                ),
+                root(
+                    E23_FORKED_SESSION,
+                    json!({"type": "session_started", "source": "fork", "model_id": "gpt-6-luna"}),
+                ),
+            ],
+        ),
+        (
+            "cx-e28",
+            vec![
+                root(
+                    E28_SANDBOX_SESSION,
+                    json!({"type": "permission_requested", "tool_name": "Bash", "permission_mode": "default"}),
+                ),
+                root(
+                    E28_MCP_SESSION,
+                    json!({"type": "permission_requested", "tool_name": "mcp__lab__lab_ok", "permission_mode": "bypassPermissions"}),
+                ),
+            ],
+        ),
     ];
-    for message in messages {
+
+    for (experiment, expected) in cases {
         let fixture = Fixture::new().await;
-        let mut payload = hook_payload("cx-e18", "SubagentStop");
-        match &message {
-            None => {
-                payload
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("last_assistant_message");
+        for payload in hook_payloads(experiment) {
+            let output = fixture.dispatch(&payload).await;
+            let hook = payload["hook_event_name"].as_str().unwrap();
+            if LIFECYCLE_HOOKS.contains(&hook) {
+                assert_eq!(output.unwrap(), "", "{experiment} {hook}");
             }
-            Some(message) => payload["last_assistant_message"] = message.clone(),
         }
 
-        assert_eq!(fixture.dispatch(&payload).await.unwrap(), "", "{message:?}");
-
         assert_eq!(
-            fixture
-                .observations()
-                .await
-                .iter()
-                .map(summary)
-                .collect::<Vec<_>>(),
-            vec![(
-                format!("cx_{E18_SESSION}"),
-                Some(E18_CHILD_AGENT.to_owned()),
-                "codex".to_owned(),
-                json!({"type": "subagent_ended", "agent_type": "default", "turn": child_turn()})
-            )],
-            "{message:?}"
+            lifecycle_summaries(&fixture).await,
+            expected,
+            "{experiment}"
         );
-        assert_eq!(fixture.subagent_message_count().await, 0, "{message:?}");
-        assert!(fixture.subagent_parts().await.is_empty(), "{message:?}");
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn subagent_stop_without_a_turn_id_stores_the_observation_and_no_part() {
-    for turn_id in [None, Some(""), Some("   ")] {
+async fn subagent_stop_without_response_text_or_turn_id_stores_the_observation_and_no_part() {
+    let ended = json!({"type": "subagent_ended", "agent_type": "default", "turn": child_turn()});
+    let ended_without_turn = json!({"type": "subagent_ended", "agent_type": "default"});
+    let cases = [
+        ("last_assistant_message", None, &ended),
+        ("last_assistant_message", Some(Value::Null), &ended),
+        ("last_assistant_message", Some(json!("")), &ended),
+        ("last_assistant_message", Some(json!(" \n\t")), &ended),
+        ("turn_id", None, &ended_without_turn),
+        ("turn_id", Some(json!("")), &ended_without_turn),
+        ("turn_id", Some(json!("   ")), &ended_without_turn),
+    ];
+    for (field, value, expected) in cases {
         let fixture = Fixture::new().await;
-        let mut payload = hook_payload("cx-e18", "SubagentStop");
-        match turn_id {
-            None => {
-                payload.as_object_mut().unwrap().remove("turn_id");
-            }
-            Some(turn_id) => payload["turn_id"] = json!(turn_id),
-        }
-
-        assert_eq!(fixture.dispatch(&payload).await.unwrap(), "", "{turn_id:?}");
+        let payload = with_field(
+            hook_payload("cx-e18", "SubagentStop"),
+            field,
+            value.as_ref(),
+        );
 
         assert_eq!(
-            fixture
-                .observations()
-                .await
-                .into_iter()
-                .map(|row| row.payload)
-                .collect::<Vec<_>>(),
-            vec![json!({"type": "subagent_ended", "agent_type": "default"})],
-            "{turn_id:?}"
+            fixture.dispatch(&payload).await.unwrap(),
+            "",
+            "{field} {value:?}"
         );
-        assert_eq!(fixture.subagent_message_count().await, 0, "{turn_id:?}");
-        assert!(fixture.subagent_parts().await.is_empty(), "{turn_id:?}");
+
+        assert_eq!(
+            lifecycle_summaries(&fixture).await,
+            vec![child(expected.clone())],
+            "{field} {value:?}"
+        );
+        assert_eq!(
+            fixture.subagent_message_count().await,
+            0,
+            "{field} {value:?}"
+        );
+        assert!(
+            fixture.subagent_parts().await.is_empty(),
+            "{field} {value:?}"
+        );
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn subagent_response_without_agent_type_stores_no_agent_type_metadata() {
     let fixture = Fixture::new().await;
-    let mut payload = hook_payload("cx-e18", "SubagentStop");
-    payload.as_object_mut().unwrap().remove("agent_type");
+    let payload = with_field(hook_payload("cx-e18", "SubagentStop"), "agent_type", None);
 
     fixture.dispatch(&payload).await.unwrap();
 
@@ -307,142 +337,41 @@ async fn failed_subagent_response_insert_is_logged_and_keeps_the_observation() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn cx_e20_stores_compaction_bounds_on_the_root_turn_and_the_compact_session_start() {
-    let fixture = Fixture::new().await;
-
-    replay(&fixture, &hook_payloads("cx-e20")).await;
-    let rows = lifecycle_rows(fixture.observations().await);
-
-    let turn =
-        json!({"harness": "codex", "thread_id": E20_SESSION, "turn_id": E20_COMPACTION_TURN});
-    assert_eq!(
-        rows.iter().map(summary).collect::<Vec<_>>(),
-        vec![
-            root(
-                E20_SESSION,
-                json!({"type": "compaction_started", "trigger": "manual", "turn": turn})
-            ),
-            root(
-                E20_SESSION,
-                json!({"type": "compaction_ended", "trigger": "manual", "turn": turn})
-            ),
-            root(
-                E20_SESSION,
-                json!({"type": "session_started", "source": "compact", "model_id": "gpt-5.6-luna"})
-            ),
-        ]
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn cx_e23_stores_resume_and_fork_session_starts_in_their_own_sessions() {
-    let fixture = Fixture::new().await;
-
-    replay(&fixture, &hook_payloads("cx-e23")).await;
-    let rows = lifecycle_rows(fixture.observations().await);
-
-    assert_eq!(
-        rows.iter().map(summary).collect::<Vec<_>>(),
-        vec![
-            root(
-                E23_RESUMED_SESSION,
-                json!({"type": "session_started", "source": "resume", "model_id": "gpt-6-luna"})
-            ),
-            root(
-                E23_RESUMED_SESSION,
-                json!({"type": "session_ended", "reason": "other"})
-            ),
-            root(
-                E23_FORKED_SESSION,
-                json!({"type": "session_started", "source": "fork", "model_id": "gpt-6-luna"})
-            ),
-        ]
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn cx_e28_permission_requests_store_native_permission_mode_without_tool_input() {
-    let fixture = Fixture::new().await;
-
-    for payload in hook_payloads("cx-e28") {
-        let output = fixture.dispatch(&payload).await;
-        if payload["hook_event_name"] == "PermissionRequest" {
-            assert_eq!(output.unwrap(), "", "PermissionRequest must not decide");
-        }
-    }
-    let rows = lifecycle_rows(fixture.observations().await);
-
-    assert_eq!(
-        rows.iter().map(summary).collect::<Vec<_>>(),
-        vec![
-            root(
-                E28_SANDBOX_SESSION,
-                json!({"type": "permission_requested", "tool_name": "Bash", "permission_mode": "default"})
-            ),
-            root(
-                E28_MCP_SESSION,
-                json!({"type": "permission_requested", "tool_name": "mcp__lab__lab_ok", "permission_mode": "bypassPermissions"})
-            ),
-        ]
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn subagent_hook_without_valid_agent_id_fails_before_the_database_opens() {
-    for hook in ["SubagentStart", "SubagentStop"] {
-        for agent_id in [None, Some(""), Some("   ")] {
-            let fixture = Fixture::new().await;
-            let mut payload = hook_payload("cx-e18", hook);
-            match agent_id {
-                None => {
-                    payload.as_object_mut().unwrap().remove("agent_id");
-                }
-                Some(agent_id) => payload["agent_id"] = json!(agent_id),
-            }
-
-            let error = fixture
-                .dispatch_with_unavailable_db(&payload)
-                .await
-                .unwrap_err();
-
-            assert_eq!(
-                error.to_string(),
-                format!(
-                    "Invalid Codex {hook} payload: field 'agent_id' must be a non-empty string."
-                ),
-                "{hook} {agent_id:?}"
-            );
-            fixture.dispatch(&payload).await.unwrap_err();
-            assert!(
-                fixture.observations().await.is_empty(),
-                "{hook} {agent_id:?}"
-            );
-            assert_eq!(
-                fixture.subagent_message_count().await,
-                0,
-                "{hook} {agent_id:?}"
-            );
-        }
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn lifecycle_hook_without_session_or_tool_name_writes_nothing() {
-    let cases = [
-        ("cx-e18", "SessionStart", "session_id"),
-        ("cx-e18", "SessionEnd", "session_id"),
-        ("cx-e20", "PreCompact", "session_id"),
-        ("cx-e28", "PermissionRequest", "tool_name"),
+async fn lifecycle_hook_without_required_identity_fails_before_the_database_opens() {
+    let blank = json!("   ");
+    let empty = json!("");
+    let mut cases = vec![
+        ("cx-e18", "SessionStart", "session_id", None),
+        ("cx-e18", "SessionEnd", "session_id", None),
+        ("cx-e20", "PreCompact", "session_id", None),
+        ("cx-e28", "PermissionRequest", "tool_name", None),
     ];
-    for (experiment, hook, field) in cases {
+    for hook in ["SubagentStart", "SubagentStop"] {
+        for value in [None, Some(&empty), Some(&blank)] {
+            cases.push(("cx-e18", hook, "agent_id", value));
+        }
+    }
+    for (experiment, hook, field, value) in cases {
         let fixture = Fixture::new().await;
-        let mut payload = hook_payload(experiment, hook);
-        payload.as_object_mut().unwrap().remove(field);
+        let payload = with_field(hook_payload(experiment, hook), field, value);
 
-        let error = fixture.dispatch(&payload).await.unwrap_err();
+        let error = fixture
+            .dispatch_with_unavailable_db(&payload)
+            .await
+            .unwrap_err();
 
-        assert!(error.to_string().contains(field), "{hook}: {error}");
-        assert!(fixture.observations().await.is_empty(), "{hook}");
+        assert_eq!(
+            error.to_string(),
+            format!("Invalid Codex {hook} payload: field '{field}' must be a non-empty string."),
+            "{hook} {value:?}"
+        );
+        fixture.dispatch(&payload).await.unwrap_err();
+        assert!(fixture.observations().await.is_empty(), "{hook} {value:?}");
+        assert_eq!(
+            fixture.subagent_message_count().await,
+            0,
+            "{hook} {value:?}"
+        );
     }
 }
 
@@ -499,13 +428,9 @@ async fn child_compaction_turn_uses_the_native_agent_thread() {
         .await
         .unwrap();
 
-    let rows = fixture.observations().await;
     assert_eq!(
-        rows.iter().map(summary).collect::<Vec<_>>(),
-        vec![(
-            format!("cx_{E18_SESSION}"),
-            Some(E18_CHILD_AGENT.to_owned()),
-            "codex".to_owned(),
+        lifecycle_summaries(&fixture).await,
+        vec![child(
             json!({"type": "compaction_ended", "trigger": "auto", "turn": child_turn()})
         )]
     );

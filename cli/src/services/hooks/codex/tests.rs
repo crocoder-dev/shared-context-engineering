@@ -64,7 +64,7 @@ impl Fixture {
         }
     }
 
-    fn db_path(&self) -> PathBuf {
+    pub(super) fn db_path(&self) -> PathBuf {
         self.dir.path().join("agent-trace.db")
     }
 
