@@ -704,6 +704,9 @@ pub(crate) fn parse_message_part_updated_item(
             "generated_at_unix_ms",
             conversation_trace_validation_error,
         )?,
+        tool_call_id: None,
+        agent_id: None,
+        agent_type: None,
     })
 }
 
@@ -1818,6 +1821,9 @@ mod tests {
                         session_id: session_id.to_owned(),
                         message_id,
                         generated_at_unix_ms: 1,
+                        tool_call_id: None,
+                        agent_id: None,
+                        agent_type: None,
                     },
                 )
                 .await

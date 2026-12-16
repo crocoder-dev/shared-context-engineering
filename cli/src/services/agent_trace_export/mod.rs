@@ -9,7 +9,7 @@ use crate::services::agent_trace_db::{
 use crate::services::hooks::claude_transforms::remote_prompt_expansion_part_text;
 use crate::services::hooks::tool_call_part::remote_tool_call_part_text;
 use crate::services::observability::traits::Logger;
-use remote_bounds::{capture_text, LONG_BOUND_BYTES};
+use remote_bounds::{capture_text, is_remote_id, LONG_BOUND_BYTES};
 
 pub const AGENT_TRACE_EXPORT_BATCH_SIZE: usize = 100;
 
@@ -74,6 +74,12 @@ pub struct AgentTracePartExportRow {
     pub part_type: String,
     pub text: String,
     pub generated_at_unix_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_type: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -109,7 +115,7 @@ ORDER BY id ASC
 LIMIT ?2";
 
 const SELECT_PARTS_AFTER_SQL: &str =
-    "SELECT id, session_id, message_id, type, text, generated_at_unix_ms
+    "SELECT id, session_id, message_id, type, text, generated_at_unix_ms, tool_call_id, agent_id, agent_type
 FROM parts
 WHERE id > ?1
   AND substr(message_id, 1, length(?3)) <> ?3
@@ -295,15 +301,22 @@ impl<'a, L: Logger> AgentTraceExportReader<'a, L> {
 }
 
 fn remote_part_row(mut row: AgentTracePartExportRow) -> Option<AgentTracePartExportRow> {
+    let is_subagent_response = row.agent_id.as_deref().is_some_and(|id| !id.is_empty())
+        || row
+            .message_id
+            .starts_with(SUBAGENT_RESPONSE_MESSAGE_ID_PREFIX);
+    for metadata in [
+        &mut row.tool_call_id,
+        &mut row.agent_id,
+        &mut row.agent_type,
+    ] {
+        *metadata = metadata.take().filter(|value| is_remote_id(value));
+    }
     if row.part_type == PartType::PromptExpansion.to_string() {
         row.text = remote_prompt_expansion_part_text(&row.text)?;
         return Some(row);
     }
-    if row.part_type == PartType::Text.to_string()
-        && row
-            .message_id
-            .starts_with(SUBAGENT_RESPONSE_MESSAGE_ID_PREFIX)
-    {
+    if row.part_type == PartType::Text.to_string() && is_subagent_response {
         row.text = capture_text(&row.text, LONG_BOUND_BYTES).value;
         return Some(row);
     }
@@ -359,6 +372,9 @@ fn part_export_row_from_turso(row: &turso::Row) -> Result<AgentTracePartExportRo
         generated_at_unix_ms: row
             .get(5)
             .context("failed to read parts.generated_at_unix_ms")?,
+        tool_call_id: row.get(6).context("failed to read parts.tool_call_id")?,
+        agent_id: row.get(7).context("failed to read parts.agent_id")?,
+        agent_type: row.get(8).context("failed to read parts.agent_type")?,
     })
 }
 
@@ -1498,5 +1514,280 @@ mod execution_observation_export {
             json!({"type":"request_started","request":request("t", "r"),"kind":"sampling"}),
         ]);
         assert_eq!(exported, expected);
+    }
+}
+
+#[cfg(test)]
+mod part_metadata_export {
+    use serde_json::{json, Value};
+
+    use super::AgentTraceExportReader;
+    use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
+    use crate::services::agent_trace_db::transaction_tests::open;
+    use crate::services::agent_trace_db::{
+        InsertMessageInsert, InsertPartInsert, MessageRole, PartType, ToolCallId,
+    };
+    use crate::services::observability::traits::NoopLogger;
+
+    const LONG: usize = 16_384;
+    const ID_BOUND: usize = 3_074;
+
+    struct Metadata<'a> {
+        tool_call_id: Option<&'a str>,
+        agent_id: Option<&'a str>,
+        agent_type: Option<&'a str>,
+    }
+
+    const NO_METADATA: Metadata<'static> = Metadata {
+        tool_call_id: None,
+        agent_id: None,
+        agent_type: None,
+    };
+
+    async fn write_part(
+        db: &mut RepositoryAgentTraceDb,
+        message_id: &str,
+        part_type: PartType,
+        text: &str,
+        metadata: Metadata<'_>,
+    ) {
+        let inserted = db
+            .insert_conversation_event(
+                InsertMessageInsert {
+                    session_id: String::from("session"),
+                    message_id: message_id.to_owned(),
+                    role: MessageRole::Assistant,
+                    generated_at_unix_ms: 7,
+                },
+                InsertPartInsert {
+                    part_type,
+                    text: text.to_owned(),
+                    session_id: String::from("session"),
+                    message_id: message_id.to_owned(),
+                    generated_at_unix_ms: 7,
+                    tool_call_id: metadata.tool_call_id.map(ToolCallId::new),
+                    agent_id: metadata.agent_id.map(str::to_owned),
+                    agent_type: metadata.agent_type.map(str::to_owned),
+                },
+            )
+            .await
+            .expect("insert conversation event");
+        assert!(inserted);
+    }
+
+    async fn exported_json(db: &RepositoryAgentTraceDb) -> Vec<String> {
+        AgentTraceExportReader::new(db, &NoopLogger)
+            .read_parts_after(0, 100)
+            .await
+            .expect("read parts")
+            .iter()
+            .map(|row| serde_json::to_string(row).expect("serialize part row"))
+            .collect()
+    }
+
+    fn encoded(text: &str) -> usize {
+        Value::from(text).to_string().len()
+    }
+
+    #[tokio::test]
+    async fn part_without_metadata_exports_the_legacy_key_set_byte_identical() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut db = open(&dir.path().join("agent-trace.db")).await;
+        write_part(&mut db, "m-plain", PartType::Text, "hello", NO_METADATA).await;
+
+        assert_eq!(
+            exported_json(&db).await,
+            [
+                r#"{"sourceRowId":1,"sessionId":"session","messageId":"m-plain","type":"text","text":"hello","generatedAtUnixMs":7}"#
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn part_metadata_exports_as_optional_camel_case_keys() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut db = open(&dir.path().join("agent-trace.db")).await;
+        write_part(
+            &mut db,
+            "m-all",
+            PartType::Reasoning,
+            "thinking",
+            Metadata {
+                tool_call_id: Some("toolu_01"),
+                agent_id: Some("agent-7"),
+                agent_type: Some("Explore"),
+            },
+        )
+        .await;
+        write_part(
+            &mut db,
+            "m-tool-only",
+            PartType::Reasoning,
+            "main agent",
+            Metadata {
+                tool_call_id: Some("toolu_02"),
+                ..NO_METADATA
+            },
+        )
+        .await;
+
+        let exported: Vec<Value> = exported_json(&db)
+            .await
+            .iter()
+            .map(|row| serde_json::from_str(row).expect("JSON"))
+            .collect();
+        assert_eq!(
+            exported,
+            [
+                json!({"sourceRowId":1,"sessionId":"session","messageId":"m-all","type":"reasoning","text":"thinking","generatedAtUnixMs":7,
+                       "toolCallId":"toolu_01","agentId":"agent-7","agentType":"Explore"}),
+                json!({"sourceRowId":2,"sessionId":"session","messageId":"m-tool-only","type":"reasoning","text":"main agent","generatedAtUnixMs":7,
+                       "toolCallId":"toolu_02"}),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_or_over_bound_metadata_is_omitted_and_the_part_still_exports() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut db = open(&dir.path().join("agent-trace.db")).await;
+        let at_bound = "i".repeat(ID_BOUND - 2);
+        assert_eq!(encoded(&at_bound), ID_BOUND);
+        let over_bound = format!("{at_bound}i");
+        let escaped_over_bound = "\"".repeat((ID_BOUND - 2) / 2 + 1);
+        assert!(escaped_over_bound.len() < ID_BOUND && encoded(&escaped_over_bound) > ID_BOUND);
+
+        write_part(
+            &mut db,
+            "m-empty",
+            PartType::Reasoning,
+            "a",
+            Metadata {
+                tool_call_id: Some(""),
+                agent_id: None,
+                agent_type: Some(""),
+            },
+        )
+        .await;
+        write_part(
+            &mut db,
+            "m-over",
+            PartType::Reasoning,
+            "b",
+            Metadata {
+                tool_call_id: Some(&over_bound),
+                agent_id: None,
+                agent_type: Some(&escaped_over_bound),
+            },
+        )
+        .await;
+        write_part(
+            &mut db,
+            "m-at-bound",
+            PartType::Reasoning,
+            "c",
+            Metadata {
+                tool_call_id: Some(&at_bound),
+                agent_id: None,
+                agent_type: Some("Plan"),
+            },
+        )
+        .await;
+
+        let exported: Vec<Value> = exported_json(&db)
+            .await
+            .iter()
+            .map(|row| serde_json::from_str(row).expect("JSON"))
+            .collect();
+        assert_eq!(
+            exported,
+            [
+                json!({"sourceRowId":1,"sessionId":"session","messageId":"m-empty","type":"reasoning","text":"a","generatedAtUnixMs":7}),
+                json!({"sourceRowId":2,"sessionId":"session","messageId":"m-over","type":"reasoning","text":"b","generatedAtUnixMs":7}),
+                json!({"sourceRowId":3,"sessionId":"session","messageId":"m-at-bound","type":"reasoning","text":"c","generatedAtUnixMs":7,
+                       "toolCallId":at_bound,"agentType":"Plan"}),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn text_with_agent_id_gets_the_subagent_cut_under_an_opaque_message_id() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut db = open(&dir.path().join("agent-trace.db")).await;
+        let long_text = "a".repeat(LONG + 10);
+        let cut = "a".repeat(LONG - 2);
+        assert_eq!(encoded(&cut), LONG);
+        let over_bound_agent = "g".repeat(ID_BOUND);
+
+        write_part(
+            &mut db,
+            "opaque-1",
+            PartType::Text,
+            &long_text,
+            Metadata {
+                agent_id: Some("agent-7"),
+                agent_type: Some("Explore"),
+                ..NO_METADATA
+            },
+        )
+        .await;
+        write_part(
+            &mut db,
+            "opaque-2",
+            PartType::Text,
+            &long_text,
+            Metadata {
+                agent_id: Some(&over_bound_agent),
+                ..NO_METADATA
+            },
+        )
+        .await;
+        write_part(
+            &mut db,
+            "opaque-3",
+            PartType::Text,
+            &long_text,
+            Metadata {
+                agent_id: Some(""),
+                agent_type: Some("Explore"),
+                ..NO_METADATA
+            },
+        )
+        .await;
+        write_part(&mut db, "opaque-4", PartType::Text, &long_text, NO_METADATA).await;
+        write_part(
+            &mut db,
+            "opaque-5",
+            PartType::Reasoning,
+            &long_text,
+            Metadata {
+                agent_id: Some("agent-7"),
+                ..NO_METADATA
+            },
+        )
+        .await;
+
+        let exported: Vec<(String, usize, Option<String>)> =
+            AgentTraceExportReader::new(&db, &NoopLogger)
+                .read_parts_after(0, 100)
+                .await
+                .expect("read parts")
+                .into_iter()
+                .map(|row| (row.message_id, row.text.len(), row.agent_id))
+                .collect();
+        assert_eq!(
+            exported,
+            [
+                ("opaque-1".to_owned(), cut.len(), Some("agent-7".to_owned())),
+                ("opaque-2".to_owned(), cut.len(), None),
+                ("opaque-3".to_owned(), long_text.len(), None),
+                ("opaque-4".to_owned(), long_text.len(), None),
+                (
+                    "opaque-5".to_owned(),
+                    long_text.len(),
+                    Some("agent-7".to_owned())
+                ),
+            ]
+        );
     }
 }
