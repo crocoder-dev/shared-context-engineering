@@ -204,9 +204,11 @@ structured response from this dispatcher.
 
 All eight `sce hooks codex` dispatch arms have real behavior. The
 `Interrupt`, `PreModelRequest`, and `PostModelRequest` arms record only
-execution observations. The `Lifecycle` arm records only shared lifecycle
-observations; see
-[codex-lifecycle-observations.md](codex-lifecycle-observations.md).
+execution observations. The `Lifecycle` arm records shared lifecycle
+observations (see
+[codex-lifecycle-observations.md](codex-lifecycle-observations.md)). For
+`SubagentStop` it also writes the subagent text response described in
+[codex-lifecycle-observations.md](codex-lifecycle-observations.md#subagent-text-response).
 `PreToolUse(apply_patch)` is deliberately not a `sce hooks codex` arm (see plan
 `context/plans/codex-cli-integration.md`'s no-snapshot design) and falls
 open as a `NoOp` like any other unsupported combination; the separate

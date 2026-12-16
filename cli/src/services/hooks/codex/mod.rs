@@ -262,9 +262,14 @@ where
             None => apply_patch::handle(repository_root, &event, logger).await?,
         },
         CodexDispatchArm::Lifecycle(hook) => {
-            let observation = lifecycle::observation(&event, hook, now()?)?;
-            let db = open_db(repository_root, hook.open_db_context()).await?;
+            let observed_at_ms = now()?;
+            let observation = lifecycle::observation(&event, hook, observed_at_ms)?;
+            let response = lifecycle::subagent_response(&event, hook, observed_at_ms);
+            let mut db = open_db(repository_root, hook.open_db_context()).await?;
             lifecycle::record(&db, observation, logger).await;
+            if let Some(response) = response {
+                lifecycle::record_subagent_response(&mut db, response, logger).await;
+            }
             String::new()
         }
         CodexDispatchArm::NoOp => String::new(),

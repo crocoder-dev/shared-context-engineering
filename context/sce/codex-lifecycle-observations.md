@@ -43,6 +43,27 @@ CX-E20, CX-E23, and CX-E28 evidence for Codex `0.177.4`.
 - Every other replayed lifecycle hook stores one new UUIDv7 row. No native
   per-delivery identity exists for these events.
 
+## Subagent text response
+
+After the `subagent_ended` observation, the `SubagentStop` arm writes one
+`role = "assistant"` message with one `part_type = "text"` part through
+`insert_conversation_event`. The part text is the native
+`last_assistant_message`, unchanged.
+
+- The session is `cx_<session_id>`. The message ID is
+  `cx:subagent:<agent_id>:<turn_id>`, from the native child identity.
+  Consumers must treat it as opaque.
+- The part stores the native `agent_id` and, when it is non-blank, the native
+  `agent_type`. It stores no `tool_call_id`.
+- A replayed `SubagentStop` writes no second message or part, through the
+  existing `(session_id, message_id)` deduplication.
+- No part is written when `last_assistant_message` is missing, `null`, or
+  blank, or when `turn_id` is missing or blank. The observation is still stored.
+  A blank `agent_id` rejects the whole hook before the database opens.
+- A failed response insert is logged as
+  `sce.hooks.codex.subagent_response_write_failed`. The hook still returns
+  empty output.
+
 ## Failure behavior
 
 - A hook without a non-blank `session_id`, a subagent hook without a non-blank
@@ -78,7 +99,8 @@ sanitized harness-capability fixtures, unchanged. The `codex::lifecycle_replay`
 tests replay them through the production dispatcher. They assert the stored
 rows for subagent identity (CX-E18), compaction and the `compact` session start
 (CX-E20), resume and fork session starts (CX-E23), and `permission_mode`
-(CX-E28), and that a second CX-E18 replay adds no `life-` or `exec-` row.
+(CX-E28). They assert that a second CX-E18 replay adds no `life-` or `exec-`
+row and no subagent response message or part.
 
 ## Related context
 
