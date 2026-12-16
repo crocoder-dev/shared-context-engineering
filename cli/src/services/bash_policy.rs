@@ -1,7 +1,9 @@
+use std::cmp::Reverse;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use ascent::{aggregators::min, ascent};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -33,10 +35,10 @@ const WRAPPER_BINARIES: &[&str] = &["env", "/usr/bin/env", "command", "nohup", "
 const SHELL_BINARIES: &[&str] = &["sh", "bash"];
 const SHELL_OPERATORS: &[&str] = &["|", "&&", "||", ";", "&"];
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) enum PolicySource {
-    Preset,
     Custom,
+    Preset,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -282,45 +284,64 @@ fn custom_policy_match(policy: &CustomBashPolicyEntry, order: usize) -> Option<P
     })
 }
 
+type PolicyPriority = (Reverse<usize>, PolicySource, usize, usize);
+
+ascent! {
+    struct BashPolicyRules;
+
+    relation command(Vec<String>);
+    relation wrapper(Vec<String>);
+    relation active_policy(usize, Vec<String>, PolicySource, usize);
+    relation satisfying_prefix(usize, Vec<String>);
+
+    relation satisfied(usize);
+    satisfied(index) <-- satisfying_prefix(index, prefix), wrapper(argv),
+        if argv.starts_with(prefix);
+
+    relation denial_priority(PolicyPriority);
+    denial_priority((Reverse(prefix.len()), *source, *order, *index)) <--
+        active_policy(index, prefix, source, order), command(argv),
+        if argv.starts_with(prefix), !satisfied(index);
+
+    relation selected(PolicyPriority);
+    selected(priority) <-- agg priority = min(candidate) in denial_priority(candidate);
+}
+
 fn select_matching_policy(
     active_policies: &[PolicyMatch],
     normalized: &NormalizedSegment,
 ) -> Option<PolicyMatch> {
-    active_policies
+    if active_policies.is_empty() {
+        return None;
+    }
+
+    let mut rules = BashPolicyRules::default();
+    rules.command.push((normalized.argv.clone(),));
+    rules.wrapper = normalized
+        .wrappers
         .iter()
-        .filter(|policy| argv_starts_with(&normalized.argv, &policy.argv_prefix))
-        .filter(|policy| !policy_is_satisfied_by_wrapper(policy, &normalized.wrappers))
-        .min_by(|left, right| compare_policy_priority(left, right))
         .cloned()
-}
+        .map(|argv| (argv,))
+        .collect();
+    for (index, policy) in active_policies.iter().enumerate() {
+        rules.active_policy.push((
+            index,
+            policy.argv_prefix.clone(),
+            policy.source,
+            policy.order,
+        ));
+        rules.satisfying_prefix.extend(
+            policy
+                .satisfied_by
+                .iter()
+                .cloned()
+                .map(|prefix| (index, prefix)),
+        );
+    }
+    rules.run();
 
-fn policy_is_satisfied_by_wrapper(policy: &PolicyMatch, wrappers: &[Vec<String>]) -> bool {
-    policy.satisfied_by.iter().any(|satisfying_prefix| {
-        wrappers
-            .iter()
-            .any(|wrapper| argv_starts_with(wrapper, satisfying_prefix))
-    })
-}
-
-fn compare_policy_priority(left: &PolicyMatch, right: &PolicyMatch) -> std::cmp::Ordering {
-    right
-        .argv_prefix
-        .len()
-        .cmp(&left.argv_prefix.len())
-        .then_with(|| match (left.source, right.source) {
-            (PolicySource::Custom, PolicySource::Preset) => std::cmp::Ordering::Less,
-            (PolicySource::Preset, PolicySource::Custom) => std::cmp::Ordering::Greater,
-            _ => std::cmp::Ordering::Equal,
-        })
-        .then_with(|| left.order.cmp(&right.order))
-}
-
-fn argv_starts_with(argv: &[String], prefix: &[String]) -> bool {
-    prefix.len() <= argv.len()
-        && prefix
-            .iter()
-            .enumerate()
-            .all(|(index, token)| argv.get(index) == Some(token))
+    let ((_, _, _, index),) = rules.selected.first()?;
+    Some(active_policies[*index].clone())
 }
 
 fn drop_leading_env_assignments(argv: &mut Vec<String>) {
@@ -812,6 +833,55 @@ mod tests {
         assert_eq!(
             blocked_policy_id("git status", &config).as_deref(),
             Some("custom-git")
+        );
+    }
+
+    #[test]
+    fn bash_policy_exemption_only_suppresses_the_satisfied_policy() {
+        let config = config(
+            &["forbid-git-all"],
+            vec![custom_satisfied_by(
+                "custom-git-push",
+                &["git", "push"],
+                &[&["nix", "shell", "nixpkgs#git"]],
+                "Run git push through nix.",
+            )],
+        );
+
+        assert_eq!(
+            blocked_policy_id("nix shell nixpkgs#git -c git push", &config).as_deref(),
+            Some("forbid-git-all")
+        );
+    }
+
+    #[test]
+    fn bash_policy_prioritizes_earlier_segment_over_more_specific_later_match() {
+        let config = config(&["forbid-git-all", "forbid-git-commit"], Vec::new());
+
+        let evaluation = evaluate_bash_command_policy("git status; git push", Some(&config));
+        assert!(matches!(
+            evaluation,
+            PolicyEvaluation::Blocked { normalized_argv, policy }
+                if normalized_argv == ["git", "status"] && policy.id == "forbid-git-all"
+        ));
+    }
+
+    #[test]
+    fn bash_policy_resolves_equal_prefixes_by_config_or_catalog_order() {
+        let config = config(
+            &["use-bun-over-npm", "use-pnpm-over-npm"],
+            vec![
+                custom("first", &["git"], "First message"),
+                custom("second", &["git"], "Second message"),
+            ],
+        );
+        assert_eq!(
+            blocked_policy_id("git status", &config).as_deref(),
+            Some("first")
+        );
+        assert_eq!(
+            blocked_policy_id("npm install", &config).as_deref(),
+            Some("use-pnpm-over-npm")
         );
     }
 

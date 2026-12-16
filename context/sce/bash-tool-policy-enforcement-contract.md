@@ -182,6 +182,8 @@ If multiple active policies match one normalized argv, the chosen denial is dete
 
 This allows a repository to add a narrower custom rule without redefining or mutating a built-in preset.
 
+The embedded Ascent program in `cli/src/services/bash_policy.rs` evaluates each normalized segment using facts for its argv, enclosing wrappers, and active policy prefixes. It derives wrapper satisfaction, candidate denials, and a single selected denial using the precedence above (with active-entry index as the final stable tie-breaker). Rust still owns tokenization, normalization, preset expansion, config validation, and hook responses. Segments are evaluated in encounter order and the first denial wins, regardless of the specificity of policies matching later segments. The `policies.bash` schema and fail-open behavior on parse failure are unchanged.
+
 ## Preset catalog
 
 The initial preset catalog is fixed to these IDs and behaviors.
