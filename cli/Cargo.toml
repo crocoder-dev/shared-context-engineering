@@ -27,6 +27,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
+ascent = { version = "0.8", default-features = false }
 chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
 # Turso's default `fts` feature (Tantivy) is unused; `mimalloc` stays because Turso installs it as the global allocator.
