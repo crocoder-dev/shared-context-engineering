@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::services::agent_trace_db::{MessageRole, PartType};
+use crate::services::agent_trace_db::{MessageRole, PartType, ToolCallId};
 use crate::services::agent_trace_export::remote_bounds::{
     capture_text, capture_value, is_remote_id, json_string_bytes, EMPTY_JSON_STRING_BYTES,
     LONG_BOUND_BYTES, TOOL_PART_TEXT_MAX_BYTES,
@@ -306,6 +306,9 @@ fn build_tool_call_event(
 
     let capture_truncated = input.truncated || truncated;
     let message_id = format!("{message_id_namespace}:{tool_use_id}");
+    let tool_call_id = ToolCallId::new(tool_use_id.clone());
+    let agent_id = metadata.agent_id.clone();
+    let agent_type = metadata.agent_type.clone();
     let text = serde_json::to_string(&ToolCallPart {
         tool_use_id,
         tool_name: tool_name.to_owned(),
@@ -326,7 +329,8 @@ fn build_tool_call_event(
         part_type,
         text,
         generated_at_unix_ms,
-    );
+    )
+    .with_part_metadata(Some(tool_call_id), agent_id, agent_type);
     Ok(if capture_truncated {
         event.with_truncated_capture()
     } else {

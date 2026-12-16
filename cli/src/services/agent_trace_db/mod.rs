@@ -919,10 +919,6 @@ impl std::fmt::Display for PartType {
 pub struct ToolCallId(String);
 
 impl ToolCallId {
-    #[allow(
-        dead_code,
-        reason = "adapter writers adopt ToolCallId in T03 of context/plans/shared-observation-conversation-contract.md"
-    )]
     pub fn new(native_tool_use_id: impl Into<String>) -> Self {
         Self(native_tool_use_id.into())
     }

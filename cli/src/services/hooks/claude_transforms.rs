@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::services::agent_trace_db::{
-    InsertMessageInsert, InsertPartInsert, MessageRole, PartType,
+    InsertMessageInsert, InsertPartInsert, MessageRole, PartType, ToolCallId,
 };
 use crate::services::agent_trace_export::remote_bounds::{
     capture_text, is_remote_id, json_string_bytes, EMPTY_JSON_STRING_BYTES, LONG_BOUND_BYTES,
@@ -66,6 +66,18 @@ impl ConversationEvent {
             },
             capture_truncated: false,
         }
+    }
+
+    pub(super) fn with_part_metadata(
+        mut self,
+        tool_call_id: Option<ToolCallId>,
+        agent_id: Option<String>,
+        agent_type: Option<String>,
+    ) -> Self {
+        self.part.tool_call_id = tool_call_id;
+        self.part.agent_id = agent_id;
+        self.part.agent_type = agent_type;
+        self
     }
 
     pub(super) fn with_truncated_capture(mut self) -> Self {
@@ -350,19 +362,28 @@ fn patch_event(
         &prefixed_conversation_trace_session_id(CLAUDE_TOOL_NAME, &session_id),
         enrichment,
     );
-    let message_id = match non_empty_string(payload.get("tool_use_id")) {
+    let tool_use_id = non_empty_string(payload.get("tool_use_id"));
+    let message_id = match tool_use_id {
         Some(tool_use_id) => format!("cc:patch:{tool_use_id}"),
         None => uuid::Uuid::now_v7().to_string(),
     };
+    let payload_string = |key| non_empty_string(payload.get(key)).map(str::to_owned);
 
-    Ok(Some(ConversationEvent::new(
-        &session_id,
-        message_id,
-        MessageRole::Assistant,
-        PartType::Patch,
-        serde_json::to_string(&patch)?,
-        generated_at_unix_ms,
-    )))
+    Ok(Some(
+        ConversationEvent::new(
+            &session_id,
+            message_id,
+            MessageRole::Assistant,
+            PartType::Patch,
+            serde_json::to_string(&patch)?,
+            generated_at_unix_ms,
+        )
+        .with_part_metadata(
+            tool_use_id.map(ToolCallId::new),
+            payload_string("agent_id"),
+            payload_string("agent_type"),
+        ),
+    ))
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -430,7 +451,7 @@ mod tests {
     use serde_json::{json, Map, Value};
 
     use crate::services::agent_trace_db::{
-        InsertMessageInsert, InsertPartInsert, MessageRole, PartType,
+        InsertMessageInsert, InsertPartInsert, MessageRole, PartType, ToolCallId,
     };
     use crate::services::hooks::claude_fixture::claude_fixture;
 
@@ -632,6 +653,104 @@ mod tests {
         });
         let (message, _) = transform(&unidentified).unwrap().unwrap().into_inserts();
         assert!(uuid::Uuid::parse_str(&message.message_id).is_ok());
+    }
+
+    #[test]
+    fn every_stage_of_one_tool_call_shares_its_native_tool_call_id() {
+        let subagent = json!({"session_id": "s1", "agent_id": "agent-7", "agent_type": "Explore"});
+        let stage = |fields: Value| {
+            let mut event = subagent.clone();
+            event
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            event
+        };
+        let events = [
+            stage(
+                json!({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": "toolu_1"}),
+            ),
+            stage(
+                json!({"hook_event_name": "PostToolUseFailure", "tool_name": "Bash", "tool_use_id": "toolu_1", "error": "boom"}),
+            ),
+            stage(
+                json!({"hook_event_name": "PostToolUse", "tool_name": "mcp__dash0__getSpans", "tool_use_id": "toolu_1"}),
+            ),
+            stage(json!({"hook_event_name": "PostToolBatch", "tool_calls": [
+                {"tool_use_id": "toolu_1", "tool_name": "Bash"},
+                {"tool_use_id": "toolu_2", "tool_name": "Read"},
+            ]})),
+        ];
+        let write = write_event(|event| {
+            event.insert("tool_use_id".into(), "toolu_1".into());
+            event.insert("agent_id".into(), "agent-7".into());
+            event.insert("agent_type".into(), "Explore".into());
+        });
+
+        let mut stored: Vec<_> = events
+            .iter()
+            .chain([&write])
+            .flat_map(transform_all)
+            .map(|(message, part)| {
+                assert_eq!(part.message_id, message.message_id);
+                (
+                    message.message_id,
+                    part.part_type,
+                    part.tool_call_id.map(ToolCallId::into_inner),
+                    part.agent_id,
+                    part.agent_type,
+                )
+            })
+            .collect();
+        stored.sort_by(|left, right| left.0.cmp(&right.0));
+
+        let shared = |message_id: &str, part_type, tool_call_id: &str| {
+            (
+                message_id.to_owned(),
+                part_type,
+                Some(tool_call_id.to_owned()),
+                Some("agent-7".to_owned()),
+                Some("Explore".to_owned()),
+            )
+        };
+        assert_eq!(
+            stored,
+            [
+                shared("cc:attempt:toolu_1", PartType::ToolCall, "toolu_1"),
+                shared("cc:batch:toolu_1", PartType::ToolResult, "toolu_1"),
+                shared("cc:batch:toolu_2", PartType::ToolResult, "toolu_2"),
+                shared("cc:mcp:toolu_1", PartType::McpTool, "toolu_1"),
+                shared("cc:patch:toolu_1", PartType::Patch, "toolu_1"),
+                shared("cc:result:toolu_1", PartType::ToolResult, "toolu_1"),
+                shared("cc:tool:toolu_1", PartType::ToolFailure, "toolu_1"),
+            ]
+        );
+    }
+
+    #[test]
+    fn main_agent_parts_and_unidentified_patches_carry_only_native_metadata() {
+        let (_, part) = transform(&json!({
+            "hook_event_name": "PostToolUse", "session_id": "s1",
+            "tool_name": "Bash", "tool_use_id": "toolu_main",
+        }))
+        .unwrap()
+        .unwrap()
+        .into_inserts();
+        assert_eq!(
+            (part.tool_call_id, part.agent_id, part.agent_type),
+            (Some(ToolCallId::new("toolu_main")), None, None)
+        );
+
+        let unidentified = write_event(|event| {
+            event.remove("tool_use_id");
+            event.insert("agent_id".into(), "agent-7".into());
+        });
+        let (message, part) = transform(&unidentified).unwrap().unwrap().into_inserts();
+        assert!(uuid::Uuid::parse_str(&message.message_id).is_ok());
+        assert_eq!(
+            (part.tool_call_id, part.agent_id, part.agent_type),
+            (None, Some("agent-7".to_owned()), None)
+        );
     }
 
     #[test]

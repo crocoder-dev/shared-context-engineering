@@ -1604,6 +1604,41 @@ mod subagent_response {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn subagent_response_part_stores_native_agent_metadata() {
+        let fixture = Fixture::new(&[]).await;
+        let mut payload = stop(&fixture, "SubagentStop-resumed-1");
+        payload["agent_type"] = json!("Explore");
+
+        fixture.run(&payload).await;
+
+        let metadata = fixture
+            .db()
+            .await
+            .query_map(
+                "SELECT tool_call_id, agent_id, agent_type FROM parts",
+                (),
+                |row| {
+                    Ok((
+                        row.get::<Option<String>>(0)?,
+                        row.get::<Option<String>>(1)?,
+                        row.get::<Option<String>>(2)?,
+                    ))
+                },
+            )
+            .await
+            .expect("parts");
+        assert_eq!(
+            metadata,
+            [(
+                None,
+                Some("afcffb688b1e171ac".to_owned()),
+                Some("Explore".to_owned())
+            )]
+        );
+        assert!(fixture.events().is_empty(), "{:?}", fixture.events());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn internal_agents_keep_lifecycle_and_usage_without_a_response() {
         for (name, drop_agent_type) in [
             ("SubagentStop-compaction", false),
@@ -2381,7 +2416,7 @@ mod remote_identity {
     use super::{assert_plain_uuidv7, session_fixture, write_transcript, Fixture};
     use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
     use crate::services::agent_trace_export::control_plane_contract::{
-        check_message_row, check_observation_row, check_part_row,
+        check_message_row, check_observation_row, check_part_row, take_proposed_part_metadata,
     };
     use crate::services::agent_trace_export::AgentTraceExportReader;
 
@@ -2523,7 +2558,17 @@ mod remote_identity {
             exported
         );
         for part in &parts {
-            let part_row = serde_json::to_value(part).expect("part row");
+            let mut part_row = serde_json::to_value(part).expect("part row");
+            assert_eq!(
+                take_proposed_part_metadata(&mut part_row),
+                [
+                    None,
+                    Some("afcffb688b1e171ac".to_owned()),
+                    Some("general-purpose".to_owned())
+                ],
+                "{}",
+                part.message_id
+            );
             assert_eq!(check_part_row(&part_row), [], "{}", part.message_id);
             let paired: Vec<_> = messages
                 .iter()

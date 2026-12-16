@@ -222,6 +222,20 @@ pub(crate) fn contract() -> &'static Contract {
     })
 }
 
+pub(crate) type ProposedPartMetadata = [Option<String>; 3];
+
+pub(crate) fn take_proposed_part_metadata(row: &mut Value) -> ProposedPartMetadata {
+    let object = row.as_object_mut().expect("part row is an object");
+    ["toolCallId", "agentId", "agentType"].map(|key| {
+        object.remove(key).map(|value| {
+            value
+                .as_str()
+                .unwrap_or_else(|| panic!("{key} is a string: {value}"))
+                .to_owned()
+        })
+    })
+}
+
 pub(crate) fn check_part_row(row: &Value) -> Vec<Violation> {
     let contract = contract();
     let mut checker = Checker::new(contract);

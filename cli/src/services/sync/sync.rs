@@ -1486,7 +1486,8 @@ mod contract_tests {
         AgentTraceInsert, DiffTraceInsert, LOCAL_MESSAGE_ID_PREFIX, LOCAL_OBSERVATION_ID_PREFIX,
     };
     use crate::services::agent_trace_export::control_plane_contract::{
-        check_message_row, check_observation_row, check_part_row,
+        check_message_row, check_observation_row, check_part_row, take_proposed_part_metadata,
+        ProposedPartMetadata,
     };
     use crate::services::agent_trace_export::{
         AgentTraceExportReader, AGENT_TRACE_EXPORT_BATCH_SIZE,
@@ -1881,6 +1882,7 @@ mod contract_tests {
     struct Outbound {
         messages: Vec<Value>,
         parts: Vec<Value>,
+        part_metadata: Vec<(String, ProposedPartMetadata)>,
         observations: Vec<Value>,
         batches: Vec<Value>,
         unpaired_messages: Vec<String>,
@@ -1893,6 +1895,7 @@ mod contract_tests {
         let mut outbound = Outbound {
             messages: Vec::new(),
             parts: Vec::new(),
+            part_metadata: Vec::new(),
             observations: Vec::new(),
             batches: Vec::new(),
             unpaired_messages: Vec::new(),
@@ -1976,6 +1979,12 @@ mod contract_tests {
     fn check_rows(outbound: &mut Outbound) {
         for part in &outbound.parts {
             let message_id = part["messageId"].as_str().unwrap_or_default();
+            let mut part = part.clone();
+            let metadata = take_proposed_part_metadata(&mut part);
+            outbound
+                .part_metadata
+                .push((message_id.to_owned(), metadata));
+            let part = &part;
             for violation in check_part_row(part) {
                 outbound
                     .violations
@@ -2424,6 +2433,22 @@ mod contract_tests {
                 })
                 .count();
             assert_eq!(subagent_responses, 2);
+
+            assert_eq!(outbound.part_metadata.len(), outbound.parts.len());
+            for (message_id, metadata) in &outbound.part_metadata {
+                let kind = message_kind(message_id);
+                let expected = match kind {
+                    "cc:attempt:" | "cc:batch:" | "cc:mcp:" | "cc:patch:" | "cc:result:"
+                    | "cc:tool:" => [Some(message_id[kind.len()..].to_owned()), None, None],
+                    "cc:subagent:" => [
+                        None,
+                        Some("afcffb688b1e171ac".to_owned()),
+                        Some("general-purpose".to_owned()),
+                    ],
+                    _ => [None, None, None],
+                };
+                assert_eq!(metadata, &expected, "{message_id}");
+            }
 
             let observation_types: BTreeSet<String> = outbound
                 .observations

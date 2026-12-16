@@ -268,7 +268,7 @@ fn subagent_response_event(
     observation: &AgentObservation,
 ) -> Option<ConversationEvent> {
     let AgentObservationPayload::ClaudeSubagentStop {
-        agent_type: Some(_),
+        agent_type: Some(agent_type),
         ..
     } = &observation.payload
     else {
@@ -280,17 +280,20 @@ fn subagent_response_event(
         .and_then(Value::as_str)
         .filter(|response| !response.trim().is_empty())?;
 
-    Some(ConversationEvent::new(
-        &raw_session_id(parsed)?,
-        format!(
-            "{SUBAGENT_RESPONSE_MESSAGE_ID_PREFIX}{agent_id}:{}",
-            uuid::Uuid::now_v7()
-        ),
-        MessageRole::Assistant,
-        PartType::Text,
-        response.to_string(),
-        observation.observed_at_ms,
-    ))
+    Some(
+        ConversationEvent::new(
+            &raw_session_id(parsed)?,
+            format!(
+                "{SUBAGENT_RESPONSE_MESSAGE_ID_PREFIX}{agent_id}:{}",
+                uuid::Uuid::now_v7()
+            ),
+            MessageRole::Assistant,
+            PartType::Text,
+            response.to_string(),
+            observation.observed_at_ms,
+        )
+        .with_part_metadata(None, Some(agent_id.to_owned()), Some(agent_type.clone())),
+    )
 }
 
 fn usage_capture_for(parsed: &Value) -> Option<UsageCapture> {
