@@ -200,8 +200,8 @@ sources. The rest of the E01–E29 catalog was not rerun; native behavior (§2�
 | Bash policy | throw from `execute.before` for tool `shell` | not persisted | runtime: `python3` denied with the policy message, `executed: false`, `error.type: "unknown"`; fail-open path code only |
 
 **Bus-event records persist synchronously.** The agent-trace plugin persists each assistant step, text and
-reasoning record with a synchronous `sce hooks conversation-trace` child (10 000 ms timeout) and does not await
-it in its `for await` loop. [OC-E37](fixtures/opencode/OC-E37/) checked every delivered record by message id,
+reasoning record with a synchronous `sce hooks conversation-trace` child (2 000 ms timeout) and does not await
+it in its `for await` loop. OC-E37 measured the earlier 10 000 ms configuration. [OC-E37](fixtures/opencode/OC-E37/) checked every delivered record by message id,
 part type and exact text: 20/20 `--standalone` runs and 10/10 clients of one `opencode serve` kept all records
 (71 and 37 checked, 0 missing), including the final text. One call took 25.8 ms median and 56.8 ms max.
 
