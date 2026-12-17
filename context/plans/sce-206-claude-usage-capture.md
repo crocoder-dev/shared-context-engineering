@@ -156,31 +156,31 @@ Persist this field in every plan; this is durable plan state, not chat state:
 ## Validation Report
 
 **Status:** validated  
-**Date:** 2026-12-16
+**Date:** 2026-12-17
 
 ### Commands run
 
 - `nix develop -c ./scripts/run-cli-cargo.sh fmt --manifest-path cli/Cargo.toml -- --check` -> exit 0 (clean)
 - `nix develop -c ./scripts/run-cli-cargo.sh clippy --manifest-path cli/Cargo.toml --all-targets -- -D warnings` -> exit 0 (clean)
-- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml` -> exit 0 (1097 passed, 0 failed)
-- `nix run .#pkl-check-generated` -> exit 0 (ephemeral Pkl generation passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml` -> exit 0 (1138 passed, 0 failed, 1 ignored; 2 and 1 passed in the other targets)
+- `nix run .#pkl-check-generated` -> exit 0 (ephemeral Pkl generation passed, 181 files)
 - `nix flake check` -> exit 0 (all checks passed; non-host systems omitted)
 - `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_model_usage_fork_copy` -> exit 0 (7 passed)
 - `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_model_usage` -> exit 0 (30 passed)
 - `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_transcript` -> exit 0 (45 passed)
 - `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_model_call` -> exit 0 (12 passed)
-- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_observation` -> exit 0 (51 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_observation` -> exit 0 (52 passed)
 - `git diff origin/main --stat -- cli/migrations cli/src/services/agent_trace_db/mod.rs cli/src/services/sync cli/src/services/agent_trace_export` -> exit 0 (empty)
-- `git status --short --untracked-files=all` -> exit 0 (no leftover temporary or untracked files)
+- `git status --short --untracked-files=all` -> exit 0 (clean before this report was written; no leftover temporary or untracked files)
 
 ### Success-criteria verification
 
-- [x] AC1: CL-E36 original-then-fork regression -> `claude_model_usage_fork_copy_original_then_fork_adds_only_the_fork_message` and `..._cl_e36_original_keeps_the_provisional_interrupted_snapshot` passed (7/7 fork-copy tests).
-- [x] AC2: Completed-message dedup unchanged -> `claude_model_usage` 30 passed, `claude_transcript` 45 passed, including `..._requires_both_session_ids_present_and_different` and `..._repeated_scans_add_no_rows`.
+- [x] AC1: CL-E36 original-then-fork regression -> `claude_model_usage_fork_copy` 7 passed, including `..._original_then_fork_adds_only_the_fork_message` and `..._cl_e36_original_keeps_the_provisional_interrupted_snapshot`.
+- [x] AC2: Completed-message dedup unchanged -> `claude_model_usage` 30 passed and `claude_transcript` 45 passed, including `..._requires_both_session_ids_present_and_different` and `..._repeated_scans_add_no_rows`.
 - [x] AC3: Fork-only capture stores no copied usage; copies kept as evidence -> `..._fork_only_stores_no_copied_usage` and `..._cl_e36_fork_keeps_copies_as_evidence_with_copied_counters` passed.
 - [x] AC4: `model_call` reader parses CL-E36/CL-E31 into one fact per `came` -> `claude_model_call` 12 passed, including `..._cl_e36_and_cl_e31_compaction_records_yield_one_fact_per_came` and `..._missing_request_id_outcome_and_counters_stay_absent`.
-- [x] AC5: Bounded reading, typed errors, sorted discovery -> `..._skips_unreadable_and_foreign_records_and_keeps_reading`, `..._open_and_read_failures_are_typed_errors`, `..._discovery_lists_only_record_files_in_sorted_order`, `..._discovery_without_directory_is_empty` passed.
-- [x] AC6: No persistence/export change -> scoped `git diff origin/main --stat` empty; `claude_observation` 51 passed.
+- [x] AC5: Bounded reading, typed errors, sorted discovery -> `..._skips_unreadable_and_foreign_records_and_keeps_reading`, `..._open_and_read_failures_are_typed_errors`, `..._discovery_lists_only_record_files_in_sorted_order`, `..._discovery_without_directory_is_empty` passed within the 12 `claude_model_call` tests.
+- [x] AC6: No persistence/export change -> scoped `git diff origin/main --stat` empty; `claude_observation` 52 passed.
 
 ### Failed checks and follow-ups
 
