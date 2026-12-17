@@ -17,12 +17,23 @@ projection lives in `cli/src/services/agent_trace_db/remote_observation.rs`.
 
 | Key | Fields | Identifies |
 |---|---|---|
-| `RequestKey` | `harness`, `thread_id`, `request_id`, `attempt_number` | One request attempt. |
-| `TurnKey` | `harness`, `thread_id`, `turn_id` | One turn. |
+| `RequestKey::Codex` | `harness`, `thread_id`, `request_id`, `attempt_number` | One request attempt. |
+| `RequestKey::Claude` | `harness`, `source`, `native_id` | One Claude request. |
+| `TurnKey::Codex` | `harness`, `thread_id`, `turn_id` | One turn. |
+| `TurnKey::Claude` | `harness`, `prompt_id` | One Claude turn. |
 
-- Both keys are serde enums tagged by `harness`. `Codex` is the only variant.
-- The logical request is a `RequestKey` without `attempt_number`. No separate
-  type exists. A consumer groups attempts by `(harness, thread_id, request_id)`.
+- Both keys are serde enums tagged by `harness` (`codex` or `claude`).
+- The logical Codex request is a `RequestKey::Codex` without `attempt_number`.
+  No separate type exists. A consumer groups attempts by
+  `(harness, thread_id, request_id)`.
+- `RequestKey::Claude.source` is `ClaudeRequestSource`: `api_message`, where
+  `native_id` is the API `message.id` (`msg_…`), or `model_call`, where
+  `native_id` is the model-call side file's `came.requestId` (`req_…`). Claude
+  retries are invisible, so the key has no attempt.
+- `TurnKey::Claude.prompt_id` is the hook `prompt_id`, which equals the
+  transcript `turnPromptId` of the prompt record. It is a UUID, so the key holds
+  no session or thread. A Claude turn key has no thread, so the subagent
+  lifecycle check that compares a turn thread with `agent_id` does not apply.
 - Key equality and hashing cover only the native identifiers. `response_id`,
   `model_id`, `kind`, usage, and timestamps are observation fields, not key
   fields.
@@ -34,7 +45,7 @@ projection lives in `cli/src/services/agent_trace_db/remote_observation.rs`.
 | `turn_started` | `turn` |
 | `turn_ended` | `turn`, `outcome` (`TurnOutcome`: `completed` or `interrupted`) |
 | `request_started` | `request`, `kind`, `model_id?` |
-| `request_ended` | `request`, `kind`, `model_id?`, `outcome` (`RequestOutcome`: `completed`, `failed`, `cancelled`, or `unknown`), `response_id?`, `error?`, `usage` |
+| `request_ended` | `request`, `kind`, `model_id?`, `outcome` (`RequestOutcome`: `completed`, `failed`, `cancelled`, or `unknown`), `response_id?`, `api_request_id?`, `provider_request_id?`, `started_at_ms?`, `error?`, `usage` |
 | `request_turn_linked` | `request`, `turn` |
 
 - The variant names are harness-neutral. The harness lives in the typed key.
@@ -50,6 +61,12 @@ projection lives in `cli/src/services/agent_trace_db/remote_observation.rs`.
   a counter.
 - A `request_started` without a matching `request_ended` means the end is
   unknown. SCE never writes a synthetic end fact.
+- `api_request_id`, `provider_request_id`, and `started_at_ms` are optional and
+  omitted when absent, so Codex payloads and their IDs are unchanged. Only Claude
+  sets them: `api_request_id` is the transcript `requestRef` (`api-request.id`),
+  `provider_request_id` is the record `requestId` (`req_…`), and `started_at_ms`
+  is the native `api-request.timestamp`. `started_at_ms` is native execution
+  time; `observed_at_ms` stays capture time.
 
 ## Storage and identity
 
@@ -86,8 +103,11 @@ follows:
   within the ID bound. Otherwise the export reader withholds
   the row through the logged withhold path. SCE never truncates or rewrites an
   identifier.
-- `response_id` and `model_id` are omitted when they are empty or over the ID
-  bound; they never cause the row to be withheld. `error` is omitted when it
+- Claude `native_id` and `prompt_id` follow the same rule.
+- `response_id`, `model_id`, `api_request_id`, and `provider_request_id` are
+  omitted when they are empty or over the ID bound; they never cause the row to
+  be withheld. `started_at_ms` is omitted when it is not a non-negative safe
+  integer. `error` is omitted when it
   is over the Long bound.
 - A counter that is not a non-negative safe integer is omitted. It is never
   replaced by `0`.

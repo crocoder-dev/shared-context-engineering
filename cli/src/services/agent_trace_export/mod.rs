@@ -1350,6 +1350,9 @@ mod execution_observation_export {
                     response_id: Some(text(
                         "resp_03265e198db223ac016b214c61689087d29391803e840fc47c",
                     )),
+                    api_request_id: None,
+                    provider_request_id: None,
+                    started_at_ms: None,
                     error: None,
                     usage: RequestUsage::Final(TokenCounters {
                         input_tokens: Some(12_010),
@@ -1381,6 +1384,9 @@ mod execution_observation_export {
                     model_id: Some(text("gpt-6-luna")),
                     outcome: RequestOutcome::Failed,
                     response_id: None,
+                    api_request_id: None,
+                    provider_request_id: None,
+                    started_at_ms: None,
                     error: Some(text(
                         "stream disconnected before completion: idle timeout waiting for SSE",
                     )),
@@ -1397,6 +1403,9 @@ mod execution_observation_export {
                     model_id: Some(text("gpt-6-luna")),
                     outcome: RequestOutcome::Cancelled,
                     response_id: None,
+                    api_request_id: None,
+                    provider_request_id: None,
+                    started_at_ms: None,
                     error: None,
                     usage: RequestUsage::Unreported,
                 },
@@ -1514,6 +1523,53 @@ mod execution_observation_export {
             json!({"type":"request_started","request":request("t", "r"),"kind":"sampling"}),
         ]);
         assert_eq!(exported, expected);
+    }
+
+    #[tokio::test]
+    async fn claude_execution_projection_withholds_invalid_native_ids_and_omits_invalid_timing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = open(&dir.path().join("agent-trace.db")).await;
+        let over_id_bound = "i".repeat(ID_MAX_CHARS + 1);
+        let request = |native_id: &str| json!({"harness":"claude","source":"api_message","native_id":native_id});
+        let turn = |prompt_id: &str| json!({"harness":"claude","prompt_id":prompt_id});
+        let ended = |api_request_id: &str, started_at_ms: Value| {
+            json!({"type":"request_ended","request":request("msg_a"),"kind":"assistant_message","outcome":"unknown",
+                   "api_request_id":api_request_id,"provider_request_id":api_request_id,
+                   "started_at_ms":started_at_ms,"usage":{"state":"provisional","output_tokens":2}})
+        };
+        let withheld = [
+            json!({"type":"turn_started","turn":turn("")}),
+            json!({"type":"request_turn_linked","request":request(&over_id_bound),"turn":turn("p")}),
+        ];
+        let kept = [
+            json!({"type":"request_turn_linked","request":request("msg_a"),"turn":turn("p")}),
+            ended("ref", json!(9_007_199_254_740_991_i64)),
+            ended(&over_id_bound, json!(-1)),
+            ended("", json!(9_007_199_254_740_992_i64)),
+        ];
+        for (index, payload) in withheld.iter().chain(&kept).enumerate() {
+            insert_raw(&db, &format!("o{index}"), payload).await;
+        }
+
+        let exported: Vec<Value> = exported_rows(&db)
+            .await
+            .into_iter()
+            .map(|row| {
+                serde_json::from_str(row["payload"].as_str().expect("payload")).expect("JSON")
+            })
+            .collect();
+
+        let without_optional = json!({"type":"request_ended","request":request("msg_a"),"kind":"assistant_message",
+                                       "outcome":"unknown","usage":{"state":"provisional","output_tokens":2}});
+        assert_eq!(
+            exported,
+            vec![
+                kept[0].clone(),
+                kept[1].clone(),
+                without_optional.clone(),
+                without_optional
+            ]
+        );
     }
 }
 
