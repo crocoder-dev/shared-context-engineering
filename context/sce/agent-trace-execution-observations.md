@@ -121,12 +121,14 @@ follows:
   Activation uses release coordination instead.
 
 The SCE-proposed remote contract lives in
-`cli/src/services/agent_trace_export/fixtures/execution_observations/`: a README
-with the field tables and `codex.jsonl` with outbound rows. The vendored Control
-Plane contract in `fixtures/control_plane/` is separate and accepts only
-`harness = claude`. The `execution_observation_export` tests in
+`cli/src/services/agent_trace_export/fixtures/execution_observations/`. It holds
+a README with the field tables and the Claude mapping. It also holds two files
+of outbound rows: `codex.jsonl` and `claude.jsonl`. The `claude.jsonl` rows use
+native values from the CL-E31 and CL-E36 fixtures for Claude Code 2.1.346. The
+vendored Control Plane contract in `fixtures/control_plane/` is separate and
+accepts only `harness = claude`. The `execution_observation_export` tests in
 `cli/src/services/agent_trace_export/mod.rs` check that the export reader output
-equals `codex.jsonl`.
+equals each file.
 
 ## Related context
 
