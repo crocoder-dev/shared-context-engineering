@@ -105,7 +105,8 @@ impl Fixture {
         self.db()
             .await
             .query_map(
-                "SELECT session_id, agent_id, harness, observed_at_ms, payload FROM agent_observations ORDER BY id ASC",
+                "SELECT session_id, agent_id, harness, observed_at_ms, payload FROM agent_observations \
+                 WHERE observation_id NOT LIKE 'exec-%' ORDER BY id ASC",
                 (),
                 |row| {
                     assert_eq!(row.get::<String>(0)?, "cc_session-1");
@@ -122,7 +123,8 @@ impl Fixture {
         self.db()
             .await
             .query_map(
-                "SELECT session_id, agent_id, harness, payload FROM agent_observations ORDER BY id ASC",
+                "SELECT session_id, agent_id, harness, payload FROM agent_observations \
+                 WHERE observation_id NOT LIKE 'exec-%' ORDER BY id ASC",
                 (),
                 |row| {
                     assert_eq!(row.get::<String>(0)?, "cc_session-1");
@@ -328,6 +330,7 @@ async fn claude_observation_lifecycle_events_append_typed_observation_only() {
             json!({
                 "hook_event_name": "PostCompact",
                 "session_id": "session-1",
+                "transcript_path": "/tmp/session-1.jsonl",
                 "agent_id": "agent-3",
                 "trigger": "auto",
                 "compact_summary": "summary text",
@@ -997,7 +1000,11 @@ async fn claude_observation_session_end_keeps_main_usage_when_subagent_discovery
 
     fixture.run(&fixture.session_end()).await;
 
-    assert_eq!(fixture.events(), [USAGE_CAPTURE_FAILED_EVENT]);
+    assert_eq!(
+        fixture.events(),
+        [USAGE_CAPTURE_FAILED_EVENT, USAGE_CAPTURE_FAILED_EVENT],
+        "model-call and subagent discovery each fail once"
+    );
     assert_eq!(
         fixture.usage_rows().await,
         vec![usage(None, "msg_main", Some("end_turn"), 40)]
@@ -1412,7 +1419,8 @@ mod stop_and_prompt_lifecycle {
             .db()
             .await
             .query_map(
-                "SELECT observation_id, payload FROM agent_observations ORDER BY id ASC",
+                "SELECT observation_id, payload FROM agent_observations \
+                 WHERE observation_id NOT LIKE 'exec-%' ORDER BY id ASC",
                 (),
                 |row| {
                     Ok((
@@ -1479,10 +1487,13 @@ mod stop_and_prompt_lifecycle {
             assert_plain_uuidv7(observation_id);
             assert_eq!(payload, &expected, "{name}");
             let db = fixture.db().await;
-            let exported = AgentTraceExportReader::new(&db, &fixture.logger)
+            let exported: Vec<_> = AgentTraceExportReader::new(&db, &fixture.logger)
                 .read_agent_observations_after(0, 100)
                 .await
-                .expect("export");
+                .expect("export")
+                .into_iter()
+                .filter(|row| !row.observation_id.starts_with("exec-"))
+                .collect();
             assert_eq!(exported.len(), 1, "{name}");
             assert_eq!(&exported[0].observation_id, observation_id);
             assert_eq!(
@@ -2271,7 +2282,8 @@ mod additional_lifecycle {
             .db()
             .await
             .query_map(
-                "SELECT observation_id, payload FROM agent_observations ORDER BY id ASC",
+                "SELECT observation_id, payload FROM agent_observations \
+                 WHERE observation_id NOT LIKE 'exec-%' ORDER BY id ASC",
                 (),
                 |row| {
                     Ok((
@@ -2297,10 +2309,13 @@ mod additional_lifecycle {
             assert_eq!(rows[0].1, expected, "{name}");
             assert_eq!(fixture.model_state_row_count().await, 0, "{name}");
             let db = fixture.db().await;
-            let exported = AgentTraceExportReader::new(&db, &fixture.logger)
+            let exported: Vec<_> = AgentTraceExportReader::new(&db, &fixture.logger)
                 .read_agent_observations_after(0, 100)
                 .await
-                .expect("export");
+                .expect("export")
+                .into_iter()
+                .filter(|row| !row.observation_id.starts_with("exec-"))
+                .collect();
             assert_eq!(exported.len(), 1, "{name}");
             assert_eq!(exported[0].observation_id, rows[0].0, "{name}");
             assert_eq!(
@@ -2471,7 +2486,7 @@ mod remote_identity {
     async fn new_type_observation_ids(db: &RepositoryAgentTraceDb) -> Vec<(String, String)> {
         db.query_map(
             "SELECT observation_id, json_extract(payload, '$.type') FROM agent_observations
-             WHERE observation_id <> ?1 ORDER BY id",
+             WHERE observation_id <> ?1 AND observation_id NOT LIKE 'exec-%' ORDER BY id",
             [HISTORICAL_OBSERVATION_ID],
             |row| Ok((row.get::<String>(0)?, row.get::<String>(1)?)),
         )
@@ -2514,9 +2529,13 @@ mod remote_identity {
         let exported_ids: BTreeSet<&str> = exported
             .iter()
             .map(|row| row.observation_id.as_str())
+            .filter(|observation_id| !observation_id.starts_with("exec-"))
             .collect();
         assert_eq!(exported_ids, distinct);
-        for row in &exported {
+        for row in exported
+            .iter()
+            .filter(|row| !row.observation_id.starts_with("exec-"))
+        {
             let row_json = serde_json::to_value(row).expect("observation row");
             assert_eq!(check_observation_row(&row_json), [], "{row_json}");
         }
