@@ -7,11 +7,20 @@ This file describes the committed real Claude Code hook payloads and the hook be
 ## Fixture set
 
 - Fixtures live in `cli/src/services/hooks/fixtures/claude/<version>/<Event>[-<variant>].json`.
-- The only fixture version is Claude Code 2.1.337.
+- The only hook payload fixture version is Claude Code 2.1.337.
 - Each fixture is one stdin payload that Claude Code delivered to a command hook in a real headless (`claude -p`) or interactive session.
 - Synthetic payloads must not be added to this directory.
 - Paths are redacted to `/workspace/repo`, `/home/user`, and `/tmp/claude/...`. No other field is changed.
 - The README lists each deferred hook with its reason. Deferred hooks are `WorktreeRemove`, `InstructionsLoaded`, `DirectoryAdded`, `PermissionDenied`, `Elicitation`, `ElicitationResult`, and `TeammateIdle`.
+
+## Transcript fixtures
+
+- Claude Code 2.1.346 transcript fixtures live in `cli/src/services/hooks/fixtures/claude/2.1.346/transcript-<experiment>-<session>.jsonl`. They are transcript records, not hook payloads.
+- Each line is rebuilt from a sanitized research record of CL-E31 or CL-E36 under `context/reports/harness-capabilities/fixtures/claude/`. The research dropped records between kept chain records.
+- One bridge record per missing `parentUuid` restores the chain: `{"type":"attachment","uuid":"<missing>","parentUuid":"<nearest preceding kept uuid>","sceFixtureBridge":true}`. It is the only synthetic content in these files, and the `sceFixtureBridge` marker identifies it.
+- With the bridges, `tooling/claude-request-attribution.py` reproduces `CL-E31/correlation-matrix.json`, which the research computed on the raw transcripts. The `claude_request_attribution_*` reader tests assert those values.
+- `claude_transcript_fixture(name)` returns the bytes of `transcript-<name>.jsonl`.
+- The fixtures README lists each file, its source run, and the scenario it covers.
 
 ## Test helper
 

@@ -12,6 +12,13 @@ use serde_json::Value;
 use super::diff_trace::normalize_claude_model_id;
 use crate::services::agent_trace_db::{ClaudeModelUsageCounters, ClaudeModelUsageSnapshot};
 
+#[path = "claude_transcript/request_attribution.rs"]
+pub mod request_attribution;
+
+use request_attribution::{
+    ClaudeTranscriptRequest, RequestCollector, RequestRecordLinks, TranscriptChainIndex,
+};
+
 pub const CLAUDE_TRANSCRIPT_TAIL_WINDOW_BYTES: u64 = 4 * 1024 * 1024;
 pub const CLAUDE_TRANSCRIPT_MAX_RECORD_BYTES: usize = 1024 * 1024;
 
@@ -128,12 +135,25 @@ pub struct ClaudeTranscriptInvocationTime {
 pub struct ClaudeTranscriptUsage {
     pub snapshots: Vec<ClaudeTranscriptUsageSnapshot>,
     pub invocation_times: Vec<ClaudeTranscriptInvocationTime>,
+    pub requests: Vec<ClaudeTranscriptRequest>,
 }
 
 #[derive(Deserialize)]
 struct UsageTranscriptRecord {
     #[serde(rename = "type")]
     record_type: Option<String>,
+    id: Option<String>,
+    uuid: Option<String>,
+    #[serde(rename = "parentUuid")]
+    parent_uuid: Option<String>,
+    #[serde(rename = "isSidechain")]
+    is_sidechain: Option<bool>,
+    #[serde(rename = "promptId")]
+    prompt_id: Option<String>,
+    #[serde(rename = "turnPromptId")]
+    turn_prompt_id: Option<String>,
+    #[serde(rename = "requestRef")]
+    request_ref: Option<String>,
     #[serde(rename = "agentId")]
     agent_id: Option<String>,
     #[serde(rename = "requestId")]
@@ -174,6 +194,8 @@ pub(crate) fn read_usage_from<R: Read>(
     let mut seen = HashSet::new();
     let mut usage = ClaudeTranscriptUsage::default();
     let mut invocation_time_index = HashMap::new();
+    let mut chain_index = TranscriptChainIndex::default();
+    let mut requests = RequestCollector::default();
     let mut in_fork_context = kind == ClaudeTranscriptKind::Subagent;
 
     while let Some(outcome) =
@@ -190,6 +212,7 @@ pub(crate) fn read_usage_from<R: Read>(
         let Ok(parsed) = serde_json::from_slice::<UsageTranscriptRecord>(&record) else {
             continue;
         };
+        chain_index.observe(&parsed);
         if in_fork_context && parsed.record_type.as_deref() == Some("user") {
             in_fork_context = false;
         }
@@ -197,9 +220,11 @@ pub(crate) fn read_usage_from<R: Read>(
             continue;
         }
         let invocation_at_ms = parsed.timestamp.as_ref().and_then(record_timestamp_ms);
+        let links = RequestRecordLinks::of(&parsed);
         let Some(snapshot) = usage_snapshot(parsed, kind) else {
             continue;
         };
+        requests.record(&snapshot, links);
         let native_invocation_at_ms =
             invocation_at_ms.filter(|_| snapshot.origin == ClaudeUsageRecordOrigin::Native);
         if let Some(invocation_at_ms) = native_invocation_at_ms {
@@ -215,6 +240,7 @@ pub(crate) fn read_usage_from<R: Read>(
         }
     }
 
+    usage.requests = requests.resolve(&chain_index);
     Ok(usage)
 }
 
@@ -738,3 +764,7 @@ fn matching_assistant_message<'a>(
 #[cfg(test)]
 #[path = "claude_transcript/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "claude_transcript/request_attribution_tests.rs"]
+mod request_attribution_tests;

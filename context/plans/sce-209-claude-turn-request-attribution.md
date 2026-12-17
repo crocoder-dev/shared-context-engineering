@@ -114,13 +114,23 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Context impact: `context/sce/agent-trace-execution-observations.md` keys, payload fields, and projection rules.
   - Context synchronization: synced
 
-- [ ] T02: `Resolve request-to-turn attribution and native timing in the Claude transcript reader` (status:todo)
+- [x] T02: `Resolve request-to-turn attribution and native timing in the Claude transcript reader` (status:done)
   - Task ID: T02
   - Scope: In — extend `read_usage_from` with a uuid index, a bounded typed turn walk, and the `requestRef` → `api-request.timestamp` lookup; return one request entry per native message with its distinct attributions, `api_request_id`, `provider_request_id`, and `started_at_ms`; rebuilt CL-E31 transcript fixtures (sessions A, B, B subagent, C, E fork, I) and bridges in the CL-E36 original and fork fixtures; the fixture README; reader tests named `claude_request_attribution_*`. Out — any database write or hook change.
   - Dependencies: T01
   - Done when: every CL-E31 and CL-E36 fixture message resolves to the prompt in `correlation-matrix.json`; S2 `rFUH19` stays unattributed; synthetic missing-parent, cycle, and over-bound chains return their explicit results; prefix rescans equal the full-file result; existing usage and invocation-time tests still pass.
-  - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_request_attribution`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_transcript`
-  - Context synchronization: pending
+  - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_request_attribution` passed (15 tests); `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_transcript` passed (60 tests). Also passed: `claude_model_usage` (30), `claude_invocation` (5), `claude_observation` (52), `model_call` (12), and `fmt -- --check`. `clippy --all-targets -- -D warnings` is clean for this change. It still fails on the existing `clippy::large_enum_variant` at `cli/src/services/agent_trace_db/remote_observation.rs:17`, which comes from the T01 payload growth in a file this task does not touch. Final validation must resolve that error.
+  - Completed: 2026-12-17
+  - Files changed: `cli/src/services/hooks/claude_transcript.rs`, `cli/src/services/hooks/claude_transcript/request_attribution.rs` (new), `cli/src/services/hooks/claude_transcript/request_attribution_tests.rs` (new), `cli/src/services/hooks/fixtures/claude/2.1.346/transcript-CL-E31-A.jsonl` (new), `transcript-CL-E31-B.jsonl` (new), `transcript-CL-E31-B-subagent.jsonl` (new), `transcript-CL-E31-C.jsonl` (new), `transcript-CL-E31-E-fork.jsonl` (new), `transcript-CL-E31-I.jsonl` (new), `transcript-CL-E36-original.jsonl`, `transcript-CL-E36-fork.jsonl`, `cli/src/services/hooks/fixtures/claude/README.md`
+  - Result:
+    - `ClaudeTranscriptUsage.requests` returns one `ClaudeTranscriptRequest` per native message. Each entry has `agent_id`, `origin`, `message_id`, `api_request_id` (`requestRef`), `provider_request_id` (`requestId`), `started_at_ms` (the timestamp of the referenced `api-request` record), and `ClaudeTurnAttribution`.
+    - The attribution is `Attributed(prompt ids)` or `Unattributed(ClaudeTurnWalkEnd)`, where `ClaudeTurnWalkEnd` is `MissingParent`, `Cycle`, `ChainRoot`, or `BoundExceeded`.
+    - The walk visits at most `CLAUDE_TURN_WALK_MAX_STEPS` = 10 000 records. It stops at the nearest `user` record with `turnPromptId`. When the walk reaches a sidechain root, the root's `promptId` is the fallback.
+    - Fork copies keep their attribution in the reader and carry the `ForkCopy` origin, so T03 must drop them.
+    - The new types live in the public module `claude_transcript::request_attribution`.
+    - Fixtures are rebuilt from the research records, with bridge records marked `sceFixtureBridge`. Without bridges, the rebuild reproduces both CL-E36 fixtures byte for byte. With bridges, `claude-request-attribution.py --prefix-check` reproduces `correlation-matrix.json` for runs A, B, C, E, I, S1, and S2 with no prefix mismatches.
+  - Context impact: `context/sce/claude-model-resolver.md` (the reader returns request entries, the walk rule, its bound, and its unattributed results); `context/sce/agent-trace-capture-glossary.md` (the terms prompt record and request-to-turn attribution); `context/sce/claude-hook-payload-fixtures.md` (the rebuilt CL-E31 fixtures and bridge records).
+  - Context synchronization: synced
 
 - [ ] T03: `Write Claude turn, request, and link observations from hooks` (status:todo)
   - Task ID: T03

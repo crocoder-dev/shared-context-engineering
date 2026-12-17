@@ -151,10 +151,32 @@ Usage capture logs `usage_capture_failed` for a missing transcript on the first 
 
 ## Transcript fixtures (2.1.346)
 
-`2.1.346/transcript-<experiment>-<session>.jsonl` files are Claude transcript records, not hook payloads. The tests load them through `claude_transcript_fixture(name)`. Each line is rebuilt from a sanitized research record in `context/reports/harness-capabilities/fixtures/claude/<experiment>/events.jsonl`: the record's `payload`, with the top-level `type` (and `subtype` for `system:<subtype>` events) taken from the record's `event` field. Message `content` is already reduced to `content_types` in the research fixture. No other field was changed.
+`2.1.346/transcript-<experiment>-<session>.jsonl` files are Claude transcript records, not hook payloads. The tests load them through `claude_transcript_fixture(name)`. Each line is rebuilt from a sanitized research record in `context/reports/harness-capabilities/fixtures/claude/<experiment>/events.jsonl` (CL-E36) or `transcripts.jsonl` (CL-E31): the record's `payload`, with the top-level `type` (and `subtype` for `system:<subtype>` events) taken from the record's `event` field. Message `content` is already reduced to `content_types` in the research fixture. No other field was changed.
+
+### Bridge records
+
+The sanitized research transcripts dropped records (tool results, attachments, and system records) that sit between kept records on a `parentUuid` chain. The request attribution walk needs those links. Each rebuilt transcript fixture therefore inserts one bridge record per `parentUuid` that no kept record of the same file defines:
+
+```json
+{"type":"attachment","uuid":"<missing parentUuid>","parentUuid":"<uuid of the nearest preceding kept record with a uuid>","sceFixtureBridge":true}
+```
+
+- A bridge is inserted directly before the first record that references the missing uuid. Records without a `uuid` (`api-request`, `queue-operation`) are not bridge targets.
+- A bridge is never real Claude output. The marker `"sceFixtureBridge": true` identifies it.
+- Removing every bridge line from the CL-E36 original and fork fixtures gives the earlier rebuild, byte for byte.
+- The bridged files reproduce `CL-E31/correlation-matrix.json` when given to `tooling/claude-request-attribution.py --prefix-check`: every message has the same prompt, chain result, record count, and `requestRef`, and no prefix mismatches. The research computed that matrix on the raw transcripts. The `claude_request_attribution_*` tests assert the same values, transcribed from the matrix.
+- The `model-calls` fixtures need no bridges.
+
+### Files
 
 | File | Source |
 |---|---|
+| `transcript-CL-E31-A.jsonl` | CL-E31 run A with the D and F resumes (`transcript:A(+D,F resume)`, session `bf9cb259…`): sequential Reads, two identical `Reply with exactly: ok` prompts, a two-block parallel Read message (`msg_…7vgdtp`), the resume, `/compact`, and a post-compaction Read. |
+| `transcript-CL-E31-B.jsonl` | CL-E31 run B (`transcript:B`, session `ab49d647…`): a background Agent call and the later `task_notification` prompt turn. |
+| `transcript-CL-E31-B-subagent.jsonl` | CL-E31 run B (`transcript:B subagent`, agent `a2064ec8d17ac8933`): a sidechain root `user` record with the spawning `promptId` and two subagent messages. Read as a subagent transcript. |
+| `transcript-CL-E31-C.jsonl` | CL-E31 run C (`transcript:C`, session `7baf5eca…`): a tool turn interrupted through the SDK, then a new prompt. |
+| `transcript-CL-E31-E-fork.jsonl` | CL-E31 run E (`transcript:E fork`, session `af5f5b50…`, `--resume A --fork-session`): eight messages copied from A, carrying `requestSessionId` (A) and user records with a rewritten `promptId` but the original `turnPromptId`, then one new fork message. No `api-request` record is copied. |
+| `transcript-CL-E31-I.jsonl` | CL-E31 run I (`transcript:I`, session `f6b45be3…`): a second prompt queued mid-turn and absorbed without a new prompt record. |
 | `transcript-CL-E36-original.jsonl` | CL-E36 S1 (`transcript:S1`): sequential Reads, an interrupted streamed request (`msg_…t2J3`, output 2, no `stop_reason`), `/compact`, and a completed reply. |
 | `transcript-CL-E36-fork.jsonl` | CL-E36 S2 (`transcript:S2 fork`, `--resume S1 --fork-session`): the interrupted message copied with zero counters, a completed copy, and one new fork message. Copies carry `requestSessionId` (S1) and `sessionId` (S2). |
 | `transcript-CL-E36-model-calls.jsonl` | CL-E36 S1 (`transcript:S1 model-calls`): the `/compact` request from `<session>/subagents/model-calls/*.record`. It contains an `attachment{model_call, sent{model}}`, the `user` prompt linked by `parentUuid`, and an `attachment{model_call, came{requestId, isAborted, stop_reason, usage}}`. It has no `msg_…` id. |
