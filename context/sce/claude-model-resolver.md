@@ -161,10 +161,11 @@ to these files (CL-E31, CL-E36). Its generic core
 - `model_id` is the `sent.model` of the nearest `sent` attachment reached
   through `parentUuid` links in the same file, normalized with the `claude/`
   prefix. The walk ends without a model at an earlier `came` attachment, a
-  cycle, or a missing parent. A call therefore never takes the model of an
-  earlier call.
-- Record `uuid`s are assumed unique within one file. The reader keeps
-  `parentUuid` links and `sent` models in uuid-keyed maps and resolves every
+  missing parent, or after one step per record in the file, which bounds a
+  cycle. A call therefore never takes the model of an earlier call.
+- Record `uuid`s are assumed unique within one file. The reader keeps one
+  uuid-keyed map of nodes (`sent` with its model, `came`, or another record
+  with its `parentUuid`) and resolves every
   `came` attachment after the whole file is read, so a later record that reuses
   a uuid with a different `parentUuid` or `sent.model` would replace the earlier
   entry and could give an earlier call the wrong model. Conflicting duplicate
