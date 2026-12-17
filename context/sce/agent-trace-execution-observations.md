@@ -72,6 +72,24 @@ Claude capture also states how a consumer joins Claude requests with the legacy
   is the native `api-request.timestamp`. `started_at_ms` is native execution
   time; `observed_at_ms` stays capture time.
 
+### `request_ended` rows per request key
+
+One `request` key can have several `request_ended` rows, because each distinct
+payload is a separate row. A consumer resolves them with these rules:
+
+- A consumer counts one request and one usage per `request` key.
+- A `final` row supersedes every `provisional` row with the same key.
+- When a key has `provisional` rows and no `final` row, no order among those
+  rows is guaranteed. `observed_at_ms` is capture time, and one capture can
+  write several snapshots. The consumer counts one request, and its usage is
+  an estimate.
+- These rules do not choose between several `final` rows with one key, and
+  they make no claim about `unreported` rows.
+
+The
+[supersession decision](../decisions/2026-12-17-request-ended-final-supersedes-provisional-per-request-key.md)
+records this rule.
+
 ## Storage and identity
 
 `RepositoryAgentTraceDb::insert_execution_observations(Vec<ExecutionObservationInsert>)`
