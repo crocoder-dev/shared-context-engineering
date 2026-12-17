@@ -40,7 +40,10 @@ Each capture reads the whole transcript with the
 
 - Each distinct native usage snapshot writes one `request_ended` with
   `RequestKey::Claude { source: api_message, native_id: message.id }`. A
-  provisional snapshot and its final snapshot are two facts with one key. The
+  provisional snapshot and its final snapshot are two facts with one key. A
+  consumer resolves them with the
+  [rows-per-key rule](agent-trace-execution-observations.md#request_ended-rows-per-request-key):
+  the `final` row supersedes the `provisional` rows. The
   parallel-block records of one message share one snapshot and write one fact.
 - `kind` is `assistant_message`. This is an SCE label, because Claude has no
   native request kind.

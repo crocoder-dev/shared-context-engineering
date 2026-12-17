@@ -68,7 +68,7 @@ unchanged.
 | `state` | Fields |
 |---|---|
 | `final` | Token counters reported when the attempt ended. |
-| `provisional` | Token counters that a later report may replace. Codex never emits this state. Claude emits it for a snapshot without `stop_reason`. |
+| `provisional` | Token counters that a later report may replace. A `final` row with the same `request` key supersedes every `provisional` row. When a key has only `provisional` rows, their order is not guaranteed, and the consumer counts one request whose usage is an estimate. Codex never emits this state. Claude emits it for a snapshot without `stop_reason`. |
 | `unreported` | No counters. This makes no claim that the attempt was free. |
 
 The token counters are `input_tokens`, `output_tokens`, `cache_read_tokens`,
@@ -82,7 +82,7 @@ optional. An absent counter stays absent, and a reported `0` stays `0`.
 | `turn_started` | Written on `UserPromptSubmit`. |
 | `turn_ended` | `completed` on `Stop`, `interrupted` on `Interrupt`. A turn with neither has no `turn_ended`. `StopFailure` writes none. |
 | `kind` | `assistant_message` for an API message. This is an SCE label, because Claude has no native kind. For `model_call`, the native `source` (such as `compact`), or `model_call` when `source` is absent. |
-| `usage.state` | `final` when `stop_reason` is present, otherwise `provisional`. An aborted `model_call` is `provisional`. A provisional snapshot and its final snapshot are two `request_ended` rows with one key. |
+| `usage.state` | `final` when `stop_reason` is present, otherwise `provisional`. An aborted `model_call` is `provisional`. A provisional snapshot and its final snapshot are two `request_ended` rows with one key. The `final` row supersedes the `provisional` rows, and a consumer counts one request and one usage per key. |
 | `outcome` | `completed` with a `stop_reason`, `cancelled` when `isAborted` is `true`, otherwise `unknown`. |
 | Counters | `input_tokens` → `input_tokens`, `output_tokens` → `output_tokens`, `cache_read_input_tokens` → `cache_read_tokens`, `cache_creation_input_tokens` → `cache_write_tokens`. `reasoning_tokens` and `total_tokens` are absent. |
 | `response_id` | Absent. For `api_message`, the key already holds `message.id`. |

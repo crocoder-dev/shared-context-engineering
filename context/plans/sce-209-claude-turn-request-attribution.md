@@ -48,6 +48,10 @@ How this plan is proven complete. Each criterion is observable and names the che
 - [x] AC5: One bounded real headless multi-prompt Claude run gives request counts and links that match its transcript, and a missing link or terminal event stays absent. The run takes at most 120 s, uses a scratch config with sync disabled and a freshly built SCE, and records the Claude Code and SCE versions. No raw transcript is committed.
   - Validate: manual run; inspect `agent_observations` execution rows against the transcript and record the result in the validation report.
 
+- [x] AC6: The execution contract states how `request_ended` rows that share one `request` key resolve. A `final` row supersedes every `provisional` row with the same key, and a consumer counts one request and one usage per key. The rule for a key with only `provisional` rows is stated, and the decision is recorded as an ADR.
+  - Validate: review `context/sce/agent-trace-execution-observations.md`, `context/sce/claude-execution-observations.md`, the `execution_observations` fixture README, and the new ADR under `context/decisions/`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_execution`
+
+
 ### Full validation
 
 - `nix develop -c ./scripts/run-cli-cargo.sh fmt --manifest-path cli/Cargo.toml -- --check`
@@ -65,6 +69,7 @@ How this plan is proven complete. Each criterion is observable and names the che
 - T03 — `context/sce/agent-trace-execution-observations.md`: Claude as a producer, the Claude mapping, and the SCE-213 overlap rule.
 - T03 — `context/sce/agent-trace-hooks-command-routing.md`: `claude-observation` turn, request, and link capture, the `Interrupt` registration, and the `model_call` reader caller.
 - T04 — `context/sce/agent-trace-execution-observations.md`: the `claude.jsonl` export contract fixture.
+- T05 — `context/sce/agent-trace-execution-observations.md` and `context/sce/claude-execution-observations.md`: the `request_ended` supersession rule per `request` key, linked to its ADR.
 
 ## Task context synchronization lifecycle
 
@@ -187,6 +192,24 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Context impact: `context/sce/agent-trace-execution-observations.md` (the remote contract directory now holds `claude.jsonl`, and the export test checks it).
   - Context synchronization: synced
 
+- [x] T05: `State request_ended supersession per request key` (status:done)
+  - Task ID: T05
+  - Scope: In — the supersession rule for `request_ended` rows that share one `request` key, in `context/sce/agent-trace-execution-observations.md`, `context/sce/claude-execution-observations.md`, and the `usage.state` and `provisional` rows of `cli/src/services/agent_trace_export/fixtures/execution_observations/README.md`; an ADR through task context synchronization; a test that pins the rule's producer-side precondition (a provisional and a final snapshot of one message share one key and differ in `usage.state`). Out — emitting one row per message (AC2 keeps both snapshots), any payload field or ID change, Control Plane and SCE-213 consumer changes.
+  - Dependencies: T04
+  - Decision (2026-12-17, option a): for a `request` key with `provisional` rows and no `final` row, no ordering among the provisional rows is guaranteed; the consumer counts one request whose usage is an estimate. Rejected: (b) highest counters win, because no evidence shows that snapshots of one message only grow; (c) a new ordering field, because it changes the payload contract and the content-addressed IDs.
+  - Done when: the three documents state the same rule: a `final` row supersedes every `provisional` row with the same key; a consumer counts one request and one usage per key; and for a key with only `provisional` rows, no ordering is guaranteed and the consumer counts one request whose usage is an estimate. The ADR records the rule and refines `context/decisions/2026-12-15-typed-execution-observations-with-content-addressed-identity.md` (which allows several rows per key but does not say which row wins). AC2 and the `claude.jsonl` fixture are unchanged.
+  - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_execution` passed (12 tests, including the new `claude_execution_provisional_and_final_snapshots_share_one_request_key`). `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml execution_observation` passed (7 tests, including the unchanged `claude.jsonl` and `codex.jsonl` fixture tests). `fmt -- --check` passed.
+  - Completed: 2026-12-17
+  - Files changed: `context/sce/agent-trace-execution-observations.md`, `context/sce/claude-execution-observations.md`, `cli/src/services/agent_trace_export/fixtures/execution_observations/README.md`, `cli/src/services/hooks/claude_observation/execution_tests.rs`, `context/plans/sce-209-claude-turn-request-attribution.md`
+  - Result:
+    - `context/sce/agent-trace-execution-observations.md` has the new subsection "`request_ended` rows per request key". A consumer counts one request and one usage per key. A `final` row supersedes every `provisional` row with the same key. When a key has only `provisional` rows, no order is guaranteed, and the consumer counts one request whose usage is an estimate. The rule does not choose between several `final` rows with one key, and it makes no claim about `unreported` rows.
+    - `context/sce/claude-execution-observations.md` links its snapshot bullet to that subsection. The fixture README `provisional` and `usage.state` rows state the same rule.
+    - The new test captures a provisional snapshot on `UserPromptSubmit`, then the final snapshot on two `Stop` hooks. It asserts two `request_ended` rows with an equal `request` key, `kind`, and `model_id`, the states `provisional` then `final`, and one link.
+    - No producer code, payload field, or ID changed. `claude.jsonl` is unchanged. The ADR is written by task context synchronization.
+    - Recorded decision: option (a) for the provisional-only rule (see the Decision line above).
+  - Context impact: `context/sce/agent-trace-execution-observations.md` and `context/sce/claude-execution-observations.md` (the `request_ended` supersession rule per `request` key); a new ADR under `context/decisions/` that refines `2026-12-15-typed-execution-observations-with-content-addressed-identity.md`.
+  - Context synchronization: synced
+
 ## Open questions
 
 - `Interrupt` is not known to every Claude Code version. On 2.1.337, an unknown registered event shows a startup warning in the interactive TUI. The event is present in 2.1.346 and 2.1.351. If that warning is not acceptable for users on older versions, the smaller alternative is to leave `Interrupt` unregistered; an interrupted turn then has no `turn_ended`, which the contract already treats as unknown.
@@ -200,24 +223,25 @@ Persist this field in every plan; this is durable plan state, not chat state:
 
 - `nix develop -c ./scripts/run-cli-cargo.sh fmt --manifest-path cli/Cargo.toml -- --check` -> exit 0 (formatting clean)
 - `nix develop -c ./scripts/run-cli-cargo.sh clippy --manifest-path cli/Cargo.toml --all-targets -- -D warnings` -> exit 0 (no warnings)
-- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml` -> exit 0 (1165 passed, 0 failed, 1 ignored; plus 2 and 1 passed in the other test targets)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml` -> exit 0 (1166 passed, 0 failed, 1 ignored; plus 2 and 1 passed in the other test targets)
 - `nix run .#pkl-check-generated` -> exit 0 (181 files)
 - `nix flake check` -> exit 0 (all checks passed for x86_64-linux)
 - `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_request_attribution` -> exit 0 (15 passed)
-- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_execution` -> exit 0 (11 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_execution` -> exit 0 (12 passed)
 - `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml execution_observation` -> exit 0 (7 passed)
 - `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_model_usage` -> exit 0 (30 passed)
-- AC5 live run: `claude-stream-driver.mjs` with 3 prompts under `timeout 120` -> exit 0 (3 results in about 7 s)
-- AC5 row dump: `SCE_SMOKE_AGENT_TRACE_DB=<scratch db> SCE_SMOKE_DUMP=<scratch> ... test claude_smoke_database_outbound_bodies -- --ignored` -> exit 0 (14 execution rows exported, 0 contract violations)
-- AC5 oracle: `claude-request-attribution.py <transcript> --prefix-check` -> exit 0 (4 messages attributed, no prefix mismatches)
+- AC5 live run (earlier today, before T05): `claude-stream-driver.mjs` with 3 prompts under `timeout 120` -> exit 0 (3 results in about 7 s)
+- AC5 row dump (earlier today, before T05): `SCE_SMOKE_AGENT_TRACE_DB=<scratch db> SCE_SMOKE_DUMP=<scratch> ... test claude_smoke_database_outbound_bodies -- --ignored` -> exit 0 (14 execution rows exported, 0 contract violations)
+- AC5 oracle (earlier today, before T05): `claude-request-attribution.py <transcript> --prefix-check` -> exit 0 (4 messages attributed, no prefix mismatches)
 
 ### Success-criteria verification
 
 - [x] AC1: CL-E31 attribution on rebuilt 2.1.346 fixtures -> `claude_request_attribution` passed 15 tests covering the correlation matrix, identical prompt texts, parallel blocks, the background subagent sidechain root, the compact boundary in a fork, a missing parent, a cycle, the walk bound, and prefix rescans.
-- [x] AC2: Replay-safe capture -> `claude_execution` passed, including `claude_execution_fixture_replays_store_the_correlation_matrix_requests_once`, `claude_execution_turn_facts_come_only_from_prompt_stop_and_interrupt` (a repeated `prompt_id` stores one `turn_started`; `StopFailure` and an undelivered end write no `turn_ended`), and `claude_execution_request_fields_follow_the_claude_mapping` (provisional and final snapshots stay two `request_ended` facts with one key).
+- [x] AC2: Replay-safe capture -> `claude_execution` passed 12 tests, including `claude_execution_fixture_replays_store_the_correlation_matrix_requests_once`, `claude_execution_turn_facts_come_only_from_prompt_stop_and_interrupt` (a repeated `prompt_id` stores one `turn_started`; `StopFailure` and an undelivered end write no `turn_ended`), and `claude_execution_request_fields_follow_the_claude_mapping` (provisional and final snapshots stay two `request_ended` facts with one key).
 - [x] AC3: CL-E36 compaction and fork -> `claude_execution_compaction_call_is_one_unlinked_model_call_request` and `claude_execution_fork_capture_stores_no_request_for_copied_messages` passed.
 - [x] AC4: Codex and legacy capture unchanged; Claude export equals `claude.jsonl` -> `execution_observation` passed 7 tests (the Codex fixture test and `every_claude_execution_shape_exports_exactly_the_claude_contract_fixture`); `claude_model_usage` passed 30 tests.
-- [x] AC5: Bounded real headless run -> Claude Code 2.1.351 (`claude-haiku-5-5`) and SCE `0.4.0-pre-alpha-v19` built from this working tree (`cli/target/debug/sce`). The lab was made with `tooling/make-lab-repo.sh` and `sce setup --claude --hooks --non-interactive` (which registers `Interrupt`), with lab `.sce/config.json` `auth.mode: disabled` and `agent_trace.auto_sync: false`, `XDG_STATE_HOME=<scratch>`, `--setting-sources project,local`, and an empty strict MCP config. One session ran 3 prompts, the 1st and 3rd with identical text, and finished in about 7 s. The stored rows were 3 `turn_started`, 3 `turn_ended{completed}`, 4 `request_ended{api_message}` (final usage, `api_request_id`, `provider_request_id`, `started_at_ms`), and 4 `request_turn_linked`. This matches the transcript's 4 distinct `message.id`s and the research tool's attribution (1 → prompt 1, 2 → prompt 2, 1 → prompt 3), with no prefix mismatches. The identical-text prompts link to their own `promptId`s. `started_at_ms` equals the referenced `api-request.timestamp`. No extra link or terminal fact was written. No transcript was committed; the lab project directory under `~/.claude/projects` was deleted after the check.
+- [x] AC5: Bounded real headless run -> evidence carried forward from the live run earlier today; T05 changed only documentation and one test, with no producer code, payload field, or ID change. Claude Code 2.1.351 (`claude-haiku-5-5`) and SCE `0.4.0-pre-alpha-v19` built from this working tree. Scratch lab with `auth.mode: disabled`, `agent_trace.auto_sync: false`, and `XDG_STATE_HOME=<scratch>`. One session ran 3 prompts (the 1st and 3rd with identical text) in about 7 s. Stored rows: 3 `turn_started`, 3 `turn_ended{completed}`, 4 `request_ended{api_message}` (final usage, `api_request_id`, `provider_request_id`, `started_at_ms`), and 4 `request_turn_linked`. These match the transcript's 4 distinct `message.id`s and the research tool's attribution, with no prefix mismatches. No extra link or terminal fact was written. No transcript was committed.
+- [x] AC6: `request_ended` supersession per request key -> inspected `context/sce/agent-trace-execution-observations.md` (subsection "`request_ended` rows per request key"), `context/sce/claude-execution-observations.md` (links to that rule), the `execution_observations` fixture README (`provisional` and `usage.state` rows), and `context/decisions/2026-12-17-request-ended-final-supersedes-provisional-per-request-key.md`. All four state the same rule: one request and one usage per key, `final` supersedes every `provisional` row, and a provisional-only key has no guaranteed order and counts as one request with estimated usage. The ADR refines the 2026-12-15 typed execution observations decision and is listed in `context/context-map.md`. `claude_execution` passed 12 tests, including `claude_execution_provisional_and_final_snapshots_share_one_request_key`.
 
 ### Failed checks and follow-ups
 
@@ -225,6 +249,7 @@ Persist this field in every plan; this is durable plan state, not chat state:
 
 ### Residual risks
 
+- AC5 was not rerun after T05. T05 changed no producer code, so the earlier live evidence still applies.
 - The live run delivered every `Stop`, so absent terminal events and missing links were confirmed only by the fixture tests, not live.
 - The live run used Claude Code 2.1.351. The fixtures pin 2.1.346; no compaction or fork case was exercised live.
 - Execution rows are exported unconditionally. Release still depends on SCE-212 being deployed first.

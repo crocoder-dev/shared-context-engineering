@@ -427,6 +427,61 @@ async fn claude_execution_request_fields_follow_the_claude_mapping() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn claude_execution_provisional_and_final_snapshots_share_one_request_key() {
+    let session_id = "session-supersession";
+    let harness = Harness::new().await;
+    let prompt = json!({"type": "user", "uuid": "u-1", "parentUuid": null,
+                        "promptId": "prompt-1", "turnPromptId": "prompt-1"});
+    let snapshot = |uuid: &str, parent: &str, stop: Value, output_tokens: u64| {
+        json!({
+            "type": "assistant",
+            "uuid": uuid,
+            "parentUuid": parent,
+            "message": {
+                "id": "msg_streamed",
+                "model": "claude-opus-5-5",
+                "stop_reason": stop,
+                "usage": {"input_tokens": 7, "output_tokens": output_tokens},
+            },
+        })
+    };
+    let provisional = snapshot("a-1", "u-1", Value::Null, 2);
+    let final_snapshot = snapshot("a-2", "a-1", json!("end_turn"), 40);
+
+    harness.write_main_records(session_id, &[prompt.clone(), provisional.clone()]);
+    harness
+        .run(&harness.prompt_hook("UserPromptSubmit", session_id, "prompt-1"))
+        .await;
+    harness.write_main_records(session_id, &[prompt, provisional, final_snapshot]);
+    harness.run(&harness.hook("Stop", session_id)).await;
+    harness.run(&harness.hook("Stop", session_id)).await;
+
+    let ended = harness.payloads_of_type("request_ended").await;
+    assert_eq!(ended.len(), 2, "both snapshots stay stored: {ended:#?}");
+    let (first, second) = (&ended[0], &ended[1]);
+    assert_eq!(first["request"], api_message("msg_streamed"));
+    assert_eq!(second["request"], first["request"]);
+    assert_eq!(second["kind"], first["kind"]);
+    assert_eq!(second["model_id"], first["model_id"]);
+    assert_eq!(
+        (&first["usage"]["state"], &first["usage"]["output_tokens"]),
+        (&json!("provisional"), &json!(2))
+    );
+    assert_eq!(
+        (&second["usage"]["state"], &second["usage"]["output_tokens"]),
+        (&json!("final"), &json!(40))
+    );
+    assert_eq!(
+        harness.payloads_of_type("request_turn_linked").await,
+        vec![json!({
+            "type": "request_turn_linked",
+            "request": api_message("msg_streamed"),
+            "turn": claude_turn("prompt-1"),
+        })]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn claude_execution_turn_facts_come_only_from_prompt_stop_and_interrupt() {
     let session_id = "session-turns";
     let harness = Harness::new().await;
