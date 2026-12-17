@@ -15,7 +15,7 @@ use crate::services::agent_trace_export::JS_MAX_SAFE_INTEGER;
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub enum RemoteAgentObservationPayload {
-    Projected(AgentObservationPayload),
+    Projected(Box<AgentObservationPayload>),
     CwdChanged(RemoteCwdChanged),
 }
 
@@ -48,7 +48,7 @@ impl AgentObservationPayload {
         }
         let mut remote = self.project_new_fields()?;
         remote.fit_payload_bound();
-        Some(RemoteAgentObservationPayload::Projected(remote))
+        Some(RemoteAgentObservationPayload::Projected(Box::new(remote)))
     }
 
     fn project_new_fields(&self) -> Option<Self> {

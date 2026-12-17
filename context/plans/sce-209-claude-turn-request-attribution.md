@@ -37,15 +37,15 @@ This plan extends existing behavior: Claude becomes a second producer of the SCE
 
 How this plan is proven complete. Each criterion is observable and names the check that proves it. `/validate` runs these checks; no task in the stack performs final validation.
 
-- [ ] AC1: CL-E31 attribution holds on the rebuilt 2.1.346 transcript fixtures. Sequential and identical-text prompts link to their own `turnPromptId`. The parallel-block records of one message yield one request and one link. Fork copies yield no request or link. Background subagent messages link to the spawning prompt through the sidechain root `promptId`. A compact boundary, a missing parent, a cycle, and an over-bound walk stay unattributed. Every transcript prefix that ends at a prompt record yields the same links as the full file.
+- [x] AC1: CL-E31 attribution holds on the rebuilt 2.1.346 transcript fixtures. Sequential and identical-text prompts link to their own `turnPromptId`. The parallel-block records of one message yield one request and one link. Fork copies yield no request or link. Background subagent messages link to the spawning prompt through the sidechain root `promptId`. A compact boundary, a missing parent, a cycle, and an over-bound walk stay unattributed. Every transcript prefix that ends at a prompt record yields the same links as the full file.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_request_attribution`
-- [ ] AC2: Capture is replay-safe. Capturing the same transcript twice, or on several hooks, adds no execution row. A repeated `UserPromptSubmit` with the same `prompt_id` stores one `turn_started`. A provisional snapshot and its final snapshot remain two `request_ended` facts with one key. A turn without a delivered `Stop` or `Interrupt` has no `turn_ended`, and `StopFailure` writes no `turn_ended`.
+- [x] AC2: Capture is replay-safe. Capturing the same transcript twice, or on several hooks, adds no execution row. A repeated `UserPromptSubmit` with the same `prompt_id` stores one `turn_started`. A provisional snapshot and its final snapshot remain two `request_ended` facts with one key. A turn without a delivered `Stop` or `Interrupt` has no `turn_ended`, and `StopFailure` writes no `turn_ended`.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_execution`
-- [ ] AC3: The CL-E36 compaction call is stored as one `request_ended` with `source: model_call`, `native_id` `req_…`, `kind: compact`, final usage, the `sent` model, and no link. The CL-E36 fork capture stores no request fact for the copied interrupted message.
+- [x] AC3: The CL-E36 compaction call is stored as one `request_ended` with `source: model_call`, `native_id` `req_…`, `kind: compact`, final usage, the `sent` model, and no link. The CL-E36 fork capture stores no request fact for the copied interrupted message.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_execution`
-- [ ] AC4: Codex execution rows, their IDs, and the `codex.jsonl` export are unchanged. Claude legacy usage and invocation-time capture are unchanged. The export reader output for Claude execution rows equals `claude.jsonl`.
+- [x] AC4: Codex execution rows, their IDs, and the `codex.jsonl` export are unchanged. Claude legacy usage and invocation-time capture are unchanged. The export reader output for Claude execution rows equals `claude.jsonl`.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml execution_observation`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_model_usage`
-- [ ] AC5: One bounded real headless multi-prompt Claude run gives request counts and links that match its transcript, and a missing link or terminal event stays absent. The run takes at most 120 s, uses a scratch config with sync disabled and a freshly built SCE, and records the Claude Code and SCE versions. No raw transcript is committed.
+- [x] AC5: One bounded real headless multi-prompt Claude run gives request counts and links that match its transcript, and a missing link or terminal event stays absent. The run takes at most 120 s, uses a scratch config with sync disabled and a freshly built SCE, and records the Claude Code and SCE versions. No raw transcript is committed.
   - Validate: manual run; inspect `agent_observations` execution rows against the transcript and record the result in the validation report.
 
 ### Full validation
@@ -190,3 +190,42 @@ Persist this field in every plan; this is durable plan state, not chat state:
 ## Open questions
 
 - `Interrupt` is not known to every Claude Code version. On 2.1.337, an unknown registered event shows a startup warning in the interactive TUI. The event is present in 2.1.346 and 2.1.351. If that warning is not acceptable for users on older versions, the smaller alternative is to leave `Interrupt` unregistered; an interrupted turn then has no `turn_ended`, which the contract already treats as unknown.
+
+## Validation Report
+
+**Status:** validated  
+**Date:** 2026-12-17
+
+### Commands run
+
+- `nix develop -c ./scripts/run-cli-cargo.sh fmt --manifest-path cli/Cargo.toml -- --check` -> exit 0 (formatting clean)
+- `nix develop -c ./scripts/run-cli-cargo.sh clippy --manifest-path cli/Cargo.toml --all-targets -- -D warnings` -> exit 0 (no warnings)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml` -> exit 0 (1165 passed, 0 failed, 1 ignored; plus 2 and 1 passed in the other test targets)
+- `nix run .#pkl-check-generated` -> exit 0 (181 files)
+- `nix flake check` -> exit 0 (all checks passed for x86_64-linux)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_request_attribution` -> exit 0 (15 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_execution` -> exit 0 (11 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml execution_observation` -> exit 0 (7 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_model_usage` -> exit 0 (30 passed)
+- AC5 live run: `claude-stream-driver.mjs` with 3 prompts under `timeout 120` -> exit 0 (3 results in about 7 s)
+- AC5 row dump: `SCE_SMOKE_AGENT_TRACE_DB=<scratch db> SCE_SMOKE_DUMP=<scratch> ... test claude_smoke_database_outbound_bodies -- --ignored` -> exit 0 (14 execution rows exported, 0 contract violations)
+- AC5 oracle: `claude-request-attribution.py <transcript> --prefix-check` -> exit 0 (4 messages attributed, no prefix mismatches)
+
+### Success-criteria verification
+
+- [x] AC1: CL-E31 attribution on rebuilt 2.1.346 fixtures -> `claude_request_attribution` passed 15 tests covering the correlation matrix, identical prompt texts, parallel blocks, the background subagent sidechain root, the compact boundary in a fork, a missing parent, a cycle, the walk bound, and prefix rescans.
+- [x] AC2: Replay-safe capture -> `claude_execution` passed, including `claude_execution_fixture_replays_store_the_correlation_matrix_requests_once`, `claude_execution_turn_facts_come_only_from_prompt_stop_and_interrupt` (a repeated `prompt_id` stores one `turn_started`; `StopFailure` and an undelivered end write no `turn_ended`), and `claude_execution_request_fields_follow_the_claude_mapping` (provisional and final snapshots stay two `request_ended` facts with one key).
+- [x] AC3: CL-E36 compaction and fork -> `claude_execution_compaction_call_is_one_unlinked_model_call_request` and `claude_execution_fork_capture_stores_no_request_for_copied_messages` passed.
+- [x] AC4: Codex and legacy capture unchanged; Claude export equals `claude.jsonl` -> `execution_observation` passed 7 tests (the Codex fixture test and `every_claude_execution_shape_exports_exactly_the_claude_contract_fixture`); `claude_model_usage` passed 30 tests.
+- [x] AC5: Bounded real headless run -> Claude Code 2.1.351 (`claude-haiku-5-5`) and SCE `0.4.0-pre-alpha-v19` built from this working tree (`cli/target/debug/sce`). The lab was made with `tooling/make-lab-repo.sh` and `sce setup --claude --hooks --non-interactive` (which registers `Interrupt`), with lab `.sce/config.json` `auth.mode: disabled` and `agent_trace.auto_sync: false`, `XDG_STATE_HOME=<scratch>`, `--setting-sources project,local`, and an empty strict MCP config. One session ran 3 prompts, the 1st and 3rd with identical text, and finished in about 7 s. The stored rows were 3 `turn_started`, 3 `turn_ended{completed}`, 4 `request_ended{api_message}` (final usage, `api_request_id`, `provider_request_id`, `started_at_ms`), and 4 `request_turn_linked`. This matches the transcript's 4 distinct `message.id`s and the research tool's attribution (1 → prompt 1, 2 → prompt 2, 1 → prompt 3), with no prefix mismatches. The identical-text prompts link to their own `promptId`s. `started_at_ms` equals the referenced `api-request.timestamp`. No extra link or terminal fact was written. No transcript was committed; the lab project directory under `~/.claude/projects` was deleted after the check.
+
+### Failed checks and follow-ups
+
+- None.
+
+### Residual risks
+
+- The live run delivered every `Stop`, so absent terminal events and missing links were confirmed only by the fixture tests, not live.
+- The live run used Claude Code 2.1.351. The fixtures pin 2.1.346; no compaction or fork case was exercised live.
+- Execution rows are exported unconditionally. Release still depends on SCE-212 being deployed first.
+- The open question about registering `Interrupt` on Claude Code versions before 2.1.346 remains open.
