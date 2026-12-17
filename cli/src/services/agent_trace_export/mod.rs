@@ -1259,12 +1259,13 @@ mod execution_observation_export {
     use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
     use crate::services::agent_trace_db::transaction_tests::open;
     use crate::services::agent_trace_db::{
-        AgentObservationPayload, ExecutionObservationInsert, RequestKey, RequestOutcome,
-        RequestUsage, TokenCounters, TurnKey, TurnOutcome,
+        AgentObservationPayload, ClaudeRequestSource, ExecutionObservationInsert, RequestKey,
+        RequestOutcome, RequestUsage, TokenCounters, TurnKey, TurnOutcome,
     };
     use crate::services::observability::traits::NoopLogger;
 
     const CODEX_FIXTURE: &str = include_str!("fixtures/execution_observations/codex.jsonl");
+    const CLAUDE_FIXTURE: &str = include_str!("fixtures/execution_observations/claude.jsonl");
     const ID_MAX_CHARS: usize = 3_072;
     const LONG_MAX_CHARS: usize = 16_382;
 
@@ -1431,8 +1432,180 @@ mod execution_observation_export {
         ]
     }
 
-    fn fixture_rows() -> Vec<Value> {
-        CODEX_FIXTURE
+    fn claude_api_message(native_id: &str) -> RequestKey {
+        RequestKey::Claude {
+            source: ClaudeRequestSource::ApiMessage,
+            native_id: text(native_id),
+        }
+    }
+
+    fn claude_turn(prompt_id: &str) -> TurnKey {
+        TurnKey::Claude {
+            prompt_id: text(prompt_id),
+        }
+    }
+
+    fn claude_insert(
+        session_id: &str,
+        agent_id: Option<&str>,
+        observed_at_ms: i64,
+        payload: AgentObservationPayload,
+    ) -> ExecutionObservationInsert {
+        ExecutionObservationInsert {
+            session_id: text(session_id),
+            agent_id: agent_id.map(text),
+            observed_at_ms,
+            payload,
+        }
+    }
+
+    fn claude_counters(
+        input: u64,
+        output: u64,
+        cache_read: u64,
+        cache_write: u64,
+    ) -> TokenCounters {
+        TokenCounters {
+            input_tokens: Some(input),
+            output_tokens: Some(output),
+            cache_read_tokens: Some(cache_read),
+            cache_write_tokens: Some(cache_write),
+            reasoning_tokens: None,
+            total_tokens: None,
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn claude_rows() -> Vec<ExecutionObservationInsert> {
+        let sequential = "bf9cb259-174f-4970-ba24-7880ff7a0ad2";
+        let sequential_turn = claude_turn("c9c65e63-6ce6-49a2-858d-24bb1b5ad121");
+        let sequential_request = claude_api_message("msg_011Ci3dm1MnmPf8N1wAkZera");
+        let background = "ab49d647-59df-494a-83d1-6bfb7d0840ca";
+        let subagent = "a2064ec8d17ac8933";
+        let subagent_request = claude_api_message("msg_011Ci3doi4ZeHEf3J6Xr6LJc");
+        let interrupted = "7baf5eca-29fa-499c-b635-7721374b100b";
+        let compacted = "6d82e3ff-8abb-427b-a1ed-bc5f7a8d2a69";
+        vec![
+            claude_insert(
+                sequential,
+                None,
+                1_797_343_321_510,
+                AgentObservationPayload::TurnStarted {
+                    turn: sequential_turn.clone(),
+                },
+            ),
+            claude_insert(
+                sequential,
+                None,
+                1_797_343_324_380,
+                AgentObservationPayload::RequestEnded {
+                    request: sequential_request.clone(),
+                    kind: text("assistant_message"),
+                    model_id: Some(text("claude-haiku-5-5")),
+                    outcome: RequestOutcome::Completed,
+                    response_id: None,
+                    api_request_id: Some(text("b71dae9d-471b-49d9-aa5c-d1d5c6d2fdc8")),
+                    provider_request_id: Some(text("req_011Ci3dm1G5fn6HRgxUHQwRC")),
+                    started_at_ms: Some(1_797_343_321_992),
+                    error: None,
+                    usage: RequestUsage::Final(claude_counters(2, 85, 0, 19_090)),
+                },
+            ),
+            claude_insert(
+                sequential,
+                None,
+                1_797_343_324_381,
+                AgentObservationPayload::RequestTurnLinked {
+                    request: sequential_request,
+                    turn: sequential_turn.clone(),
+                },
+            ),
+            claude_insert(
+                sequential,
+                None,
+                1_797_343_324_382,
+                AgentObservationPayload::TurnEnded {
+                    turn: sequential_turn,
+                    outcome: TurnOutcome::Completed,
+                },
+            ),
+            claude_insert(
+                background,
+                Some(subagent),
+                1_797_343_360_120,
+                AgentObservationPayload::RequestEnded {
+                    request: subagent_request.clone(),
+                    kind: text("assistant_message"),
+                    model_id: Some(text("claude-haiku-5-5")),
+                    outcome: RequestOutcome::Completed,
+                    response_id: None,
+                    api_request_id: Some(text("06bcd38f-ec6d-4728-b8f2-45d0533c0cbd")),
+                    provider_request_id: Some(text("req_011Ci3dohzqobWz9Cpeej333")),
+                    started_at_ms: Some(1_797_343_358_654),
+                    error: None,
+                    usage: RequestUsage::Final(claude_counters(2, 83, 0, 11_947)),
+                },
+            ),
+            claude_insert(
+                background,
+                Some(subagent),
+                1_797_343_360_121,
+                AgentObservationPayload::RequestTurnLinked {
+                    request: subagent_request,
+                    turn: claude_turn("ee80230a-4969-4ce0-aa35-f71046ddfe0c"),
+                },
+            ),
+            claude_insert(
+                interrupted,
+                None,
+                1_797_343_400_215,
+                AgentObservationPayload::TurnEnded {
+                    turn: claude_turn("116d91f8-7102-49d3-aa9a-fb3e6fe439be"),
+                    outcome: TurnOutcome::Interrupted,
+                },
+            ),
+            claude_insert(
+                compacted,
+                None,
+                1_797_343_579_300,
+                AgentObservationPayload::RequestEnded {
+                    request: claude_api_message("msg_011Ci3e5t2J35jWcWTrFUH19"),
+                    kind: text("assistant_message"),
+                    model_id: Some(text("claude-haiku-5-5")),
+                    outcome: RequestOutcome::Unknown,
+                    response_id: None,
+                    api_request_id: Some(text("cb1164e1-a528-42c3-8125-1b5f68203ff6")),
+                    provider_request_id: Some(text("req_011Ci3e5su6hJ28ZVhVgdifW")),
+                    started_at_ms: Some(1_797_343_578_051),
+                    error: None,
+                    usage: RequestUsage::Provisional(claude_counters(2, 2, 18_014, 93)),
+                },
+            ),
+            claude_insert(
+                compacted,
+                None,
+                1_797_343_605_840,
+                AgentObservationPayload::RequestEnded {
+                    request: RequestKey::Claude {
+                        source: ClaudeRequestSource::ModelCall,
+                        native_id: text("req_011Ci3e69wkd1JTxkxKb12F1"),
+                    },
+                    kind: text("compact"),
+                    model_id: Some(text("claude-haiku-5-5")),
+                    outcome: RequestOutcome::Completed,
+                    response_id: None,
+                    api_request_id: None,
+                    provider_request_id: None,
+                    started_at_ms: None,
+                    error: None,
+                    usage: RequestUsage::Final(claude_counters(1_895, 1_775, 18_107, 390)),
+                },
+            ),
+        ]
+    }
+
+    fn fixture_rows(fixture: &str) -> Vec<Value> {
+        fixture
             .lines()
             .map(|line| serde_json::from_str(line).expect("fixture row"))
             .collect()
@@ -1465,7 +1638,18 @@ mod execution_observation_export {
             .await
             .expect("insert execution observations");
 
-        assert_eq!(exported_rows(&db).await, fixture_rows());
+        assert_eq!(exported_rows(&db).await, fixture_rows(CODEX_FIXTURE));
+    }
+
+    #[tokio::test]
+    async fn every_claude_execution_shape_exports_exactly_the_claude_contract_fixture() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = open(&dir.path().join("agent-trace.db")).await;
+        db.insert_execution_observations(claude_rows())
+            .await
+            .expect("insert execution observations");
+
+        assert_eq!(exported_rows(&db).await, fixture_rows(CLAUDE_FIXTURE));
     }
 
     #[tokio::test]

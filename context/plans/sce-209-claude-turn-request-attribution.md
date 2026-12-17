@@ -166,13 +166,26 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Context impact: `context/sce/agent-trace-execution-observations.md` (Claude as a producer, the Claude mapping, and the SCE-213 overlap rule); `context/sce/agent-trace-hooks-command-routing.md` (`claude-observation` turn, request, and link capture, the `Interrupt` registration, the `PostCompact` model-call capture, and the `model_call` reader caller).
   - Context synchronization: synced
 
-- [ ] T04: `Publish the Claude execution export contract fixture` (status:todo)
+- [x] T04: `Publish the Claude execution export contract fixture` (status:done)
   - Task ID: T04
   - Scope: In — `execution_observations/claude.jsonl` with outbound rows built from the CL-E31 and CL-E36 values, the fixture README Claude keys and fields, and an export test that compares the reader output with `claude.jsonl`. Out — Control Plane changes.
   - Dependencies: T03
   - Done when: the export reader output for the Claude rows equals `claude.jsonl`, and the README documents the Claude keys, fields, and mapping.
-  - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml execution_observation`
-  - Context synchronization: pending
+  - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml execution_observation` passed (7 tests, including the new `every_claude_execution_shape_exports_exactly_the_claude_contract_fixture` and the unchanged Codex fixture test). `fmt -- --check` passed. `clippy --all-targets -- -D warnings` reports no new lint. It still fails on the existing `clippy::large_enum_variant` at `cli/src/services/agent_trace_db/remote_observation.rs:17`, which comes from T01. Final validation must resolve that error.
+  - Completed: 2026-12-17
+  - Files changed: `cli/src/services/agent_trace_export/mod.rs`, `cli/src/services/agent_trace_export/fixtures/execution_observations/claude.jsonl` (new), `cli/src/services/agent_trace_export/fixtures/execution_observations/README.md`
+  - Result:
+    - `claude_rows()` in the `execution_observation_export` tests builds nine Claude execution inserts by hand, with native values from the committed 2.1.346 fixtures. This follows the `codex_rows()` pattern and does not depend on the producer:
+      - CL-E31 A `turn_started`, a final `request_ended{api_message}` with `api_request_id`, `provider_request_id`, and `started_at_ms`, its link, and `turn_ended{completed}`.
+      - A CL-E31 B subagent request with `agentId`, linked to the sidechain root `promptId`.
+      - CL-E31 C `turn_ended{interrupted}`.
+      - The CL-E36 provisional interrupted message `msg_…rFUH19` (`outcome: unknown`, no link).
+      - The CL-E36 compaction `request_ended{model_call}` (`kind: compact`, final usage, no `provider_request_id`, no link).
+    - `claude.jsonl` was generated from the reader output, and each line was checked by hand against the transcript values. Each `exec-` ID was checked as the SHA-256 of its `payload` string. Columns follow the `codex.jsonl` order.
+    - The README now documents both harnesses: per-harness row columns, the Claude keys and `source` values, the three optional `request_ended` fields, a Claude mapping table, the SCE-213 overlap rule, and the Claude projection rules.
+    - Deviation: no fixture holds a provisional and final snapshot pair for one message, so `claude.jsonl` has only the real provisional snapshot, and no counters were invented. The README states the pair rule.
+  - Context impact: `context/sce/agent-trace-execution-observations.md` (the remote contract directory now holds `claude.jsonl`, and the export test checks it).
+  - Context synchronization: synced
 
 ## Open questions
 
