@@ -163,6 +163,16 @@ to these files (CL-E31, CL-E36). Its generic core
   prefix. The walk ends without a model at an earlier `came` attachment, a
   cycle, or a missing parent. A call therefore never takes the model of an
   earlier call.
+- Record `uuid`s are assumed unique within one file. The reader keeps
+  `parentUuid` links and `sent` models in uuid-keyed maps and resolves every
+  `came` attachment after the whole file is read, so a later record that reuses
+  a uuid with a different `parentUuid` or `sent.model` would replace the earlier
+  entry and could give an earlier call the wrong model. Conflicting duplicate
+  uuids are unsupported input. The reader does not detect or handle them, and
+  no test covers them. PR #381 found no repeated uuid within any one transcript
+  (CL-E31): fork copies keep their `uuid` but live in the fork's own file, and
+  `api-request` records are not copied. Revisit this if a real transcript shows
+  a reused uuid.
 - It reports an open or read failure as `ClaudeTranscriptReadError`.
 - No hook path calls it yet. The module carries
   `cfg_attr(not(test), expect(dead_code))` until its first caller exists.
