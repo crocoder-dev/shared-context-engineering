@@ -10,8 +10,12 @@ and computes aggregates. See the
 
 The types live in `cli/src/services/agent_trace_db/mod.rs`. The remote
 projection lives in `cli/src/services/agent_trace_db/remote_observation.rs`.
-`sce hooks codex` is the only producer; see
-[Codex execution observation capture](codex-execution-observations.md).
+Two hooks produce them: `sce hooks codex`, described in
+[Codex execution observation capture](codex-execution-observations.md), and
+`sce hooks claude-observation`, described in
+[Claude execution observation capture](claude-execution-observations.md). The
+Claude capture also states how a consumer joins Claude requests with the legacy
+`claude_model_usage` rows.
 
 ## Keys
 
@@ -129,3 +133,4 @@ equals `codex.jsonl`.
 - [Agent Trace DB adapter](agent-trace-db.md)
 - [Agent Trace export readers](agent-trace-export-readers.md)
 - [Codex execution observation capture](codex-execution-observations.md)
+- [Claude execution observation capture](claude-execution-observations.md)

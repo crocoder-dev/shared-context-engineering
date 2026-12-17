@@ -13,20 +13,20 @@ use super::{
 };
 use crate::services::hooks::claude_fixture::claude_transcript_fixture;
 
-struct ExpectedRequest {
-    fixture: &'static str,
-    message_id: &'static str,
-    prompt_id: Option<&'static str>,
-    api_request_id: &'static str,
-    provider_request_id: &'static str,
-    started_at: Option<&'static str>,
-    fork_copy_of: Option<&'static str>,
-    agent_id: Option<&'static str>,
+pub(crate) struct ExpectedRequest {
+    pub(crate) fixture: &'static str,
+    pub(crate) message_id: &'static str,
+    pub(crate) prompt_id: Option<&'static str>,
+    pub(crate) api_request_id: &'static str,
+    pub(crate) provider_request_id: &'static str,
+    pub(crate) started_at: Option<&'static str>,
+    pub(crate) fork_copy_of: Option<&'static str>,
+    pub(crate) agent_id: Option<&'static str>,
 }
 
 // Transcribed from context/reports/harness-capabilities/fixtures/claude/CL-E31/correlation-matrix.json,
 // which the research computed on the raw (unsanitized) transcripts.
-const CORRELATION_MATRIX: &[ExpectedRequest] = &[
+pub(crate) const CORRELATION_MATRIX: &[ExpectedRequest] = &[
     ExpectedRequest {
         fixture: "CL-E31-A",
         message_id: "msg_011Ci3dm1MnmPf8N1wAkZera",

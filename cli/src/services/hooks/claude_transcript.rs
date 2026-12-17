@@ -385,13 +385,6 @@ fn usage_iterations(
         })
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "no hook captures compaction usage yet, so the model_call reader has no production caller"
-    )
-)]
 pub mod model_call {
     use std::collections::HashMap;
     use std::fs::File;
@@ -767,4 +760,4 @@ mod tests;
 
 #[cfg(test)]
 #[path = "claude_transcript/request_attribution_tests.rs"]
-mod request_attribution_tests;
+pub(crate) mod request_attribution_tests;

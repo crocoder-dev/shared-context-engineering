@@ -730,6 +730,7 @@ mod tests {
             "TaskCompleted",
             "Notification",
             "Setup",
+            "Interrupt",
         ] {
             assert_eq!(generated["hooks"][event], json!([sce_entry]), "{event}");
         }

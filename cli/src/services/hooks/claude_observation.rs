@@ -11,12 +11,13 @@ use crate::services::agent_trace_db::{
     AgentObservation, AgentObservationPayload, ClaudeModelInvocationTimeInsert,
     ClaudeModelStateObservation, ClaudeModelSwitchLocal, ClaudeModelUsageInsert,
     ClaudePermissionDeniedLocal, ClaudePermissionRequestLocal, ClaudeSessionStartLocal,
-    ClaudeSubagentStopLocal, MessageRole, ObservationKind, PartType,
+    ClaudeSubagentStopLocal, MessageRole, ObservationKind, PartType, TurnOutcome,
     SUBAGENT_RESPONSE_MESSAGE_ID_PREFIX,
 };
 use crate::services::version::PACKAGE_VERSION;
 
 use super::claude_model_resolver::{claude_subagent_transcript_path, claude_subagents_dir};
+use super::claude_transcript::model_call::read_claude_model_call_records;
 use super::claude_transcript::{
     read_claude_transcript_usage, ClaudeTranscriptKind, ClaudeUsageRecordOrigin,
 };
@@ -25,6 +26,7 @@ use super::{
     current_unix_time_ms, normalize_claude_model_id, prefixed_diff_trace_session_id,
     read_hook_stdin, CLAUDE_TOOL_NAME,
 };
+use execution::TurnEvent;
 
 const SESSION_START_EVENT: &str = "SessionStart";
 const POST_MODEL_SWITCH_EVENT: &str = "PostModelSwitch";
@@ -37,6 +39,7 @@ const SUBAGENT_START_EVENT: &str = "SubagentStart";
 const SUBAGENT_STOP_EVENT: &str = "SubagentStop";
 const STOP_EVENT: &str = "Stop";
 const STOP_FAILURE_EVENT: &str = "StopFailure";
+const INTERRUPT_EVENT: &str = "Interrupt";
 const USER_PROMPT_SUBMIT_EVENT: &str = "UserPromptSubmit";
 const CONFIG_CHANGE_EVENT: &str = "ConfigChange";
 const CWD_CHANGED_EVENT: &str = "CwdChanged";
@@ -53,6 +56,8 @@ const AGENT_OBSERVATION_WRITE_FAILED_EVENT: &str =
 const SUBAGENT_RESPONSE_WRITE_FAILED_EVENT: &str =
     "sce.hooks.claude_observation.subagent_response_write_failed";
 const USAGE_CAPTURE_FAILED_EVENT: &str = "sce.hooks.claude_observation.usage_capture_failed";
+const EXECUTION_OBSERVATION_WRITE_FAILED_EVENT: &str =
+    "sce.hooks.claude_observation.execution_observation_write_failed";
 
 const CLAUDE_VERSION_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -61,6 +66,7 @@ enum UsageCapture {
     MainTranscript,
     SubagentTranscript,
     SessionSweep,
+    ModelCalls,
 }
 
 pub(super) async fn run_claude_observation_subcommand<
@@ -158,16 +164,20 @@ where
     };
     record_claude_path_version(observation.as_mut(), claude_version).await;
     let usage_capture = usage_capture_for(&parsed);
-    let hook_session_id = match (&observation, usage_capture) {
+    let turn_event = turn_event_for(&parsed);
+    let hook_session_id = match (
+        &observation,
+        usage_capture.is_some() || turn_event.is_some(),
+    ) {
         (Some(observation), _) => observation.session_id.clone(),
-        (None, Some(_)) => match prefixed_session_id(&parsed) {
+        (None, true) => match prefixed_session_id(&parsed) {
             Ok(hook_session_id) => hook_session_id,
             Err(error) => {
                 log_fail_open(logger, ERROR_EVENT, &error, None);
                 return String::new();
             }
         },
-        (None, None) => return String::new(),
+        (None, false) => return String::new(),
     };
 
     let subagent_response = observation
@@ -198,19 +208,18 @@ where
     }
 
     if let Some(event) = subagent_response {
-        if let Err(error) = db
-            .insert_conversation_events(vec![event.into_inserts()])
-            .await
-            .context("Failed to persist Claude subagent response.")
-        {
-            log_fail_open(
-                logger,
-                SUBAGENT_RESPONSE_WRITE_FAILED_EVENT,
-                &error,
-                session_id.as_deref(),
-            );
-        }
+        append_subagent_response(&mut db, event, logger, session_id.as_deref()).await;
     }
+
+    append_turn_observation(
+        &db,
+        &parsed,
+        turn_event,
+        &hook_session_id,
+        observed_at_ms,
+        logger,
+    )
+    .await;
 
     if let Some(usage_capture) = usage_capture {
         capture_claude_model_usage(
@@ -225,6 +234,53 @@ where
     }
 
     String::new()
+}
+
+async fn append_subagent_response<L: crate::services::observability::traits::Logger>(
+    db: &mut RepositoryAgentTraceDb,
+    event: ConversationEvent,
+    logger: Option<&L>,
+    session_id: Option<&str>,
+) {
+    if let Err(error) = db
+        .insert_conversation_events(vec![event.into_inserts()])
+        .await
+        .context("Failed to persist Claude subagent response.")
+    {
+        log_fail_open(
+            logger,
+            SUBAGENT_RESPONSE_WRITE_FAILED_EVENT,
+            &error,
+            session_id,
+        );
+    }
+}
+
+async fn append_turn_observation<L: crate::services::observability::traits::Logger>(
+    db: &RepositoryAgentTraceDb,
+    parsed: &Value,
+    turn_event: Option<TurnEvent>,
+    hook_session_id: &str,
+    observed_at_ms: i64,
+    logger: Option<&L>,
+) {
+    let Some(turn_observation) = turn_event.and_then(|turn_event| {
+        execution::turn_observation(parsed, turn_event, hook_session_id, observed_at_ms)
+    }) else {
+        return;
+    };
+    if let Err(error) = db
+        .insert_execution_observations(vec![turn_observation])
+        .await
+        .context("Failed to append Claude turn observation.")
+    {
+        log_fail_open(
+            logger,
+            EXECUTION_OBSERVATION_WRITE_FAILED_EVENT,
+            &error,
+            Some(hook_session_id),
+        );
+    }
 }
 
 async fn record_claude_path_version(
@@ -309,6 +365,20 @@ fn usage_capture_for(parsed: &Value) -> Option<UsageCapture> {
         }
         SUBAGENT_STOP_EVENT => Some(UsageCapture::SubagentTranscript),
         SESSION_END_EVENT => Some(UsageCapture::SessionSweep),
+        POST_COMPACT_EVENT => Some(UsageCapture::ModelCalls),
+        _ => None,
+    }
+}
+
+fn turn_event_for(parsed: &Value) -> Option<TurnEvent> {
+    match parsed
+        .get("hook_event_name")
+        .and_then(Value::as_str)?
+        .trim()
+    {
+        USER_PROMPT_SUBMIT_EVENT => Some(TurnEvent::Started),
+        STOP_EVENT => Some(TurnEvent::Ended(TurnOutcome::Completed)),
+        INTERRUPT_EVENT => Some(TurnEvent::Ended(TurnOutcome::Interrupted)),
         _ => None,
     }
 }
@@ -337,8 +407,26 @@ async fn capture_claude_model_usage<L: crate::services::observability::traits::L
             return;
         }
     };
+    if usage_capture != UsageCapture::ModelCalls {
+        if let Err(error) =
+            persist_transcript_usage(db, &transcript_path, kind, hook_session_id, observed_at_ms)
+                .await
+        {
+            log_failure(&error);
+        }
+    }
+
+    if usage_capture == UsageCapture::SubagentTranscript {
+        return;
+    }
+    let Some(subagents_dir) = claude_subagents_dir(&transcript_path, hook_session_id) else {
+        log_failure(&anyhow!(
+            "Failed to resolve the Claude subagent transcript directory."
+        ));
+        return;
+    };
     if let Err(error) =
-        persist_transcript_usage(db, &transcript_path, kind, hook_session_id, observed_at_ms).await
+        persist_model_calls(db, &subagents_dir, hook_session_id, observed_at_ms).await
     {
         log_failure(&error);
     }
@@ -346,13 +434,7 @@ async fn capture_claude_model_usage<L: crate::services::observability::traits::L
     if usage_capture != UsageCapture::SessionSweep {
         return;
     }
-    let subagent_transcripts = match claude_subagents_dir(&transcript_path, hook_session_id) {
-        Some(subagents_dir) => subagent_transcripts_in(&subagents_dir),
-        None => Err(anyhow!(
-            "Failed to resolve the Claude subagent transcript directory."
-        )),
-    };
-    let subagent_transcripts = match subagent_transcripts {
+    let subagent_transcripts = match subagent_transcripts_in(&subagents_dir) {
         Ok(subagent_transcripts) => subagent_transcripts,
         Err(error) => {
             log_failure(&error);
@@ -383,6 +465,8 @@ async fn persist_transcript_usage(
 ) -> Result<()> {
     let usage = read_claude_transcript_usage(transcript_path, kind)
         .context("Failed to read Claude model usage from transcript.")?;
+    let execution_inserts =
+        execution::api_message_observations(&usage, hook_session_id, observed_at_ms);
     let usage_inserts = usage
         .snapshots
         .into_iter()
@@ -414,9 +498,44 @@ async fn persist_transcript_usage(
         .insert_claude_model_invocation_times(invocation_time_inserts)
         .await
         .context("Failed to append Claude model invocation times.");
+    let execution_result = db
+        .insert_execution_observations(execution_inserts)
+        .await
+        .context("Failed to append Claude request observations.");
     usage_result?;
     invocation_time_result?;
+    execution_result?;
     Ok(())
+}
+
+async fn persist_model_calls(
+    db: &RepositoryAgentTraceDb,
+    subagents_dir: &Path,
+    hook_session_id: &str,
+    observed_at_ms: i64,
+) -> Result<()> {
+    let mut first_error = None;
+    let mut observations = Vec::new();
+    for record_path in model_call_records_in(subagents_dir)? {
+        match read_claude_model_call_records(&record_path) {
+            Ok(facts) => observations.extend(execution::model_call_observations(
+                facts,
+                hook_session_id,
+                observed_at_ms,
+            )),
+            Err(error) => {
+                first_error.get_or_insert_with(|| {
+                    anyhow::Error::new(error).context("Failed to read Claude model-call records.")
+                });
+            }
+        }
+    }
+    let insert_result = db
+        .insert_execution_observations(observations)
+        .await
+        .context("Failed to append Claude model-call request observations.");
+    insert_result?;
+    first_error.map_or(Ok(()), Err)
 }
 
 fn usage_transcript(
@@ -431,7 +550,7 @@ fn usage_transcript(
         || required_non_empty_string(payload, "transcript_path").map(PathBuf::from);
 
     match usage_capture {
-        UsageCapture::MainTranscript | UsageCapture::SessionSweep => {
+        UsageCapture::MainTranscript | UsageCapture::SessionSweep | UsageCapture::ModelCalls => {
             Ok((transcript_path()?, ClaudeTranscriptKind::Main))
         }
         UsageCapture::SubagentTranscript => {
@@ -497,13 +616,6 @@ fn subagent_transcripts_in(subagents_dir: &Path) -> Result<Vec<PathBuf>> {
 const CLAUDE_MODEL_CALLS_DIR: &str = "model-calls";
 const CLAUDE_MODEL_CALL_RECORD_SUFFIX: &str = ".record";
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "no hook captures compaction usage yet, so the model_call reader has no production caller"
-    )
-)]
 fn model_call_records_in(subagents_dir: &Path) -> Result<Vec<PathBuf>> {
     let model_calls_dir = subagents_dir.join(CLAUDE_MODEL_CALLS_DIR);
     let list_failed = || {
@@ -1065,6 +1177,13 @@ pub(crate) async fn capture_claude_observation_at(
     .await
 }
 
+#[path = "claude_observation/execution.rs"]
+mod execution;
+
 #[cfg(test)]
 #[path = "claude_observation/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "claude_observation/execution_tests.rs"]
+mod execution_tests;

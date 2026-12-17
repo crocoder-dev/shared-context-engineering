@@ -123,5 +123,5 @@ to these files (CL-E31, CL-E36). Its generic core
   `api-request` records are not copied. Revisit this if a real transcript shows
   a reused uuid.
 - It reports an open or read failure as `ClaudeTranscriptReadError`.
-- No hook path calls it yet. The module carries
-  `cfg_attr(not(test), expect(dead_code))` until its first caller exists.
+- `sce hooks claude-observation` calls it on the `model_call` captures; see
+  [Claude execution observation capture](claude-execution-observations.md#model-call-requests).

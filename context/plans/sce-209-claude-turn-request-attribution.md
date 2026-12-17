@@ -132,13 +132,39 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Context impact: `context/sce/claude-model-resolver.md` (the reader returns request entries, the walk rule, its bound, and its unattributed results); `context/sce/agent-trace-capture-glossary.md` (the terms prompt record and request-to-turn attribution); `context/sce/claude-hook-payload-fixtures.md` (the rebuilt CL-E31 fixtures and bridge records).
   - Context synchronization: synced
 
-- [ ] T03: `Write Claude turn, request, and link observations from hooks` (status:todo)
+- [x] T03: `Write Claude turn, request, and link observations from hooks` (status:done)
   - Task ID: T03
   - Scope: In — turn facts on `UserPromptSubmit`, `Stop`, and `Interrupt`; the `Interrupt` registration for `claude-observation` in `config/pkl/renderers/claude-content.pkl`; `request_ended` and `request_turn_linked` facts on the existing usage captures; `model_call` `request_ended` facts on `PostCompact`, the main-transcript captures, and the `SessionEnd` sweep; removal of the SCE-206 `expect(dead_code)` attributes; DB-backed tests named `claude_execution_*`. Out — legacy observation changes and `StopFailure` outcomes.
   - Dependencies: T02
   - Done when: hook replays of CL-E31 and CL-E36 fixtures store the expected execution rows once; a repeated `prompt_id` stores one `turn_started`; fork copies store no request fact; the compaction call stores one unlinked `model_call` request; legacy usage rows are unchanged; generated Claude settings register `Interrupt` for `claude-observation`.
-  - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_execution`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_observation`; `nix run .#pkl-check-generated`
-  - Context synchronization: pending
+  - Verify:
+    - `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_execution` passed (10 tests: the 7 new `claude_execution_*` hook tests and 3 T01 tests).
+    - `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_observation` passed (59 tests).
+    - `nix run .#pkl-check-generated` passed (181 files).
+    - Also passed: `claude_model_usage` (30), `claude_transcript` (60), `claude_request_attribution` (15), `execution_observation` (6), `model_call` (14), `config_merge` (24), and `fmt -- --check`.
+    - A mutation check confirmed that the fixture tests fail when fork-copy links are not filtered.
+    - `clippy --all-targets -- -D warnings` reports no new lint. It still fails on the existing `clippy::large_enum_variant` at `cli/src/services/agent_trace_db/remote_observation.rs:17`, which comes from T01. Final validation must resolve that error.
+  - Completed: 2026-12-17
+  - Files changed: `cli/src/services/hooks/claude_observation.rs`, `cli/src/services/hooks/claude_observation/execution.rs` (new), `cli/src/services/hooks/claude_observation/execution_tests.rs` (new), `cli/src/services/hooks/claude_observation/tests.rs`, `cli/src/services/hooks/claude_transcript.rs`, `cli/src/services/hooks/claude_transcript/request_attribution_tests.rs`, `cli/src/services/setup/config_merge.rs`, `config/pkl/renderers/claude-content.pkl`
+  - Result:
+    - `claude_observation::execution` builds the Claude execution facts:
+      - Turn facts are keyed by the hook `prompt_id`: `turn_started` on `UserPromptSubmit`, `turn_ended{completed}` on `Stop`, and `turn_ended{interrupted}` on `Interrupt`. When the `prompt_id` is missing or blank, no turn fact is written. `StopFailure` and `SubagentStop` write no turn fact.
+      - Each distinct native usage snapshot gives one `request_ended{api_message}`. The message's `ClaudeTranscriptRequest` supplies `api_request_id`, `provider_request_id`, and `started_at_ms`.
+      - Each prompt of an `Attributed` request gives one `request_turn_linked`.
+      - Fork copies and unattributed requests give no link. Fork copies also give no request fact.
+      - Each `model_call` record with a `came.requestId` gives one `request_ended{model_call}` with no link. A record without `came.requestId` is skipped.
+    - Captures:
+      - API-message facts are written on every existing usage capture.
+      - `model_call` facts are read from `<session>/subagents/model-calls/*.record` on `PostCompact` (the new `UsageCapture::ModelCalls`), on `Stop`, `StopFailure`, and `UserPromptSubmit`, and on the `SessionEnd` sweep.
+      - `Interrupt` is execution-only and has no legacy observation.
+    - Writes use `insert_execution_observations`. IDs hash only the payload, so replays and repeated captures add no row.
+    - A failed turn write logs `sce.hooks.claude_observation.execution_observation_write_failed`. A failed request write is part of the usage-capture failure.
+    - Both SCE-206 `expect(dead_code)` attributes are removed.
+    - The `Interrupt` hook is registered for `claude-observation` with `timeout: 5`, like the other additional lifecycle hooks. The embedded-settings test asserts the registration.
+    - Legacy tests now read only non-`exec-` rows. On an unlistable subagents directory, the `SessionEnd` sweep logs two usage-capture failures: model-call discovery and subagent discovery.
+    - The T02 `CORRELATION_MATRIX` is now `pub(crate)`, so the hook tests share the research oracle.
+  - Context impact: `context/sce/agent-trace-execution-observations.md` (Claude as a producer, the Claude mapping, and the SCE-213 overlap rule); `context/sce/agent-trace-hooks-command-routing.md` (`claude-observation` turn, request, and link capture, the `Interrupt` registration, the `PostCompact` model-call capture, and the `model_call` reader caller).
+  - Context synchronization: synced
 
 - [ ] T04: `Publish the Claude execution export contract fixture` (status:todo)
   - Task ID: T04

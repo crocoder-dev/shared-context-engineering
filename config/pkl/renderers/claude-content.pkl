@@ -387,6 +387,17 @@ settings = new common.RenderedTextFile {
         ]
       }
     ],
+    "Interrupt": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\(sceHookCommand("sce hooks claude-observation"))",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
     "WorktreeRemove": [
       {
         "hooks": [
