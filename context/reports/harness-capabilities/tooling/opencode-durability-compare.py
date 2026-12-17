@@ -6,6 +6,9 @@ Usage: python3 opencode-durability-compare.py <opencode.db> [--sce <agent-trace.
 A run dir holds delivered.jsonl / persisted.jsonl from opencode-durability-probe.ts, or, with
 --server, only the client's out.jsonl: the probe records of the shared long-lived server are
 then filtered by the client's session id. signal.json (from run-sig.sh) is reported when present.
+With --sce, every delivered assistant step, text and reasoning record of a non-title agent is
+matched against the Agent Trace DB by message id, part type and exact text (needs delivered
+records with messageID/agent/text, as the probe writes them since OC-E37).
 """
 import json
 import sqlite3
@@ -16,6 +19,29 @@ from pathlib import Path
 def jsonl(path):
     p = Path(path)
     return [json.loads(l) for l in p.read_text().splitlines() if l.strip()] if p.exists() else []
+
+
+ASSISTANT_RECORDS = ("session.step.started", "session.text.ended", "session.reasoning.ended")
+
+
+def sce_record_check(sce, delivered):
+    title_messages = {d.get("messageID") for d in delivered if d.get("type") == "session.step.started" and d.get("agent") == "title"}
+    checked, missing = 0, []
+    for d in delivered:
+        if d.get("type") not in ASSISTANT_RECORDS or not d.get("messageID") or d.get("messageID") in title_messages:
+            continue
+        sid_sce = f"oc_{d['sessionID']}"
+        if d["type"] == "session.step.started":
+            found = sce.execute("select 1 from messages where session_id=? and message_id=? and role='assistant'", (sid_sce, d["messageID"])).fetchone()
+        elif not d.get("text"):
+            continue
+        else:
+            part_type = "text" if d["type"] == "session.text.ended" else "reasoning"
+            found = sce.execute("select 1 from parts where session_id=? and message_id=? and type=? and text=?", (sid_sce, d["messageID"], part_type, d["text"])).fetchone()
+        checked += 1
+        if not found:
+            missing.append({"id": d.get("id"), "type": d["type"], "messageID": d["messageID"]})
+    return {"checked": checked, "missing": len(missing), "missing_records": missing}
 
 
 def main():
@@ -46,7 +72,7 @@ def main():
         if server is None:
             row["exit_listener_ran"] = any(l.get("what") == "process.exit" for l in lifecycle)
         count = lambda items, t: sum(1 for i in items if i.get("type") == t)
-        row["delivered"] = {t: count(delivered, t) for t in ("session.step.ended", "session.text.ended", "session.execution.succeeded", "session.execution.interrupted", "location.shutdown")}
+        row["delivered"] = {t: count(delivered, t) for t in ("session.step.started", "session.step.ended", "session.reasoning.ended", "session.text.ended", "session.execution.succeeded", "session.execution.interrupted", "location.shutdown")}
         row["delivered_total"] = len(delivered)
         row["persisted_ids_missing"] = len({d["id"] for d in delivered} - {p.get("id") for p in persisted}) if persisted or delivered else None
         for sid in sessions:
@@ -67,6 +93,8 @@ def main():
                     "text_parts": sce.execute("select count(*) from parts where session_id=? and type='text'", (sid_sce,)).fetchone()[0],
                     "reasoning_parts": sce.execute("select count(*) from parts where session_id=? and type='reasoning'", (sid_sce,)).fetchone()[0],
                 }
+        if sce is not None:
+            row["sce_records"] = sce_record_check(sce, delivered)
         print(json.dumps(row))
 
 
