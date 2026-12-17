@@ -367,7 +367,7 @@ fn usage_iterations(
     )
 )]
 pub mod model_call {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
     use std::fs::File;
     use std::io::{BufReader, Read};
     use std::path::Path;
@@ -395,6 +395,12 @@ pub mod model_call {
         pub model_id: Option<String>,
         pub counters: ClaudeModelUsageCounters,
         pub iterations: Option<Vec<ClaudeModelUsageCounters>>,
+    }
+
+    enum ModelCallNode {
+        Sent(Option<String>),
+        Came,
+        Other { parent_uuid: Option<String> },
     }
 
     #[derive(Deserialize)]
@@ -444,9 +450,7 @@ pub mod model_call {
     ) -> Result<Vec<ClaudeModelCallFact>, ClaudeTranscriptReadError> {
         let mut reader = BufReader::new(source);
         let mut record = Vec::new();
-        let mut parents: HashMap<String, Option<String>> = HashMap::new();
-        let mut sent_models: HashMap<String, Option<String>> = HashMap::new();
-        let mut came_uuids = HashSet::new();
+        let mut nodes: HashMap<String, ModelCallNode> = HashMap::new();
         let mut answered: Vec<(Option<String>, ClaudeModelCallFact)> = Vec::new();
 
         while let Some(outcome) =
@@ -460,33 +464,34 @@ pub mod model_call {
             };
             let uuid = non_empty(parsed.uuid);
             let parent_uuid = non_empty(parsed.parent_uuid);
-            if let Some(uuid) = &uuid {
-                parents.insert(uuid.clone(), parent_uuid.clone());
-            }
-            let Some(attachment) =
-                model_call_attachment(parsed.record_type.as_deref(), parsed.attachment)
-            else {
-                continue;
-            };
-            if let (Some(uuid), Some(sent)) = (&uuid, attachment.sent) {
-                sent_models.insert(
-                    uuid.clone(),
-                    non_empty(sent.model)
-                        .as_deref()
-                        .and_then(normalize_claude_model_id),
-                );
-            }
-            let Some(came) = attachment.came else {
-                continue;
+            let attachment =
+                model_call_attachment(parsed.record_type.as_deref(), parsed.attachment);
+            let (sent, came, source) = match attachment {
+                Some(attachment) => (attachment.sent, attachment.came, attachment.source),
+                None => (None, None, None),
             };
             if let Some(uuid) = uuid {
-                came_uuids.insert(uuid);
+                let node = match (sent, came.is_some()) {
+                    (Some(sent), _) => ModelCallNode::Sent(
+                        non_empty(sent.model)
+                            .as_deref()
+                            .and_then(normalize_claude_model_id),
+                    ),
+                    (None, true) => ModelCallNode::Came,
+                    (None, false) => ModelCallNode::Other {
+                        parent_uuid: parent_uuid.clone(),
+                    },
+                };
+                nodes.insert(uuid, node);
             }
+            let Some(came) = came else {
+                continue;
+            };
             let usage = came.usage.unwrap_or_default();
             answered.push((
                 parent_uuid,
                 ClaudeModelCallFact {
-                    source: non_empty(attachment.source).map(|source| match source.as_str() {
+                    source: non_empty(source).map(|source| match source.as_str() {
                         "compact" => ClaudeModelCallSource::Compact,
                         _ => ClaudeModelCallSource::Other(source),
                     }),
@@ -503,7 +508,7 @@ pub mod model_call {
         Ok(answered
             .into_iter()
             .map(|(parent_uuid, mut fact)| {
-                fact.model_id = linked_sent_model(parent_uuid, &parents, &sent_models, &came_uuids);
+                fact.model_id = linked_sent_model(parent_uuid.as_deref(), &nodes);
                 fact
             })
             .collect())
@@ -523,22 +528,20 @@ pub mod model_call {
         serde_json::from_value(attachment).ok()
     }
 
-    fn linked_sent_model(
-        mut cursor: Option<String>,
-        parents: &HashMap<String, Option<String>>,
-        sent_models: &HashMap<String, Option<String>>,
-        came_uuids: &HashSet<String>,
+    fn linked_sent_model<'a>(
+        mut cursor: Option<&'a str>,
+        nodes: &'a HashMap<String, ModelCallNode>,
     ) -> Option<String> {
-        let mut visited = HashSet::new();
-        while let Some(uuid) = cursor {
-            if let Some(model) = sent_models.get(&uuid) {
-                return model.clone();
+        for _ in 0..nodes.len() {
+            match nodes.get(cursor?)? {
+                ModelCallNode::Sent(model) => return model.clone(),
+                ModelCallNode::Came => return None,
+                ModelCallNode::Other { parent_uuid } => {
+                    cursor = parent_uuid.as_deref();
+                }
             }
-            if came_uuids.contains(&uuid) || !visited.insert(uuid.clone()) {
-                return None;
-            }
-            cursor = parents.get(&uuid).cloned().flatten();
         }
+
         None
     }
 }
