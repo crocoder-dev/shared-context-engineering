@@ -14,6 +14,7 @@ Current TypeScript runtime source: `config/lib/agent-trace-plugin/opencode-sce-a
 
 - The title agent's steps (`agent: "title"`) are ignored.
 - Bus events are read from `ctx.event.subscribe()` (an async iterable over all bus events) in one background loop that processes events sequentially.
+- The loop persists each assistant step, text, and reasoning record with a synchronous `sce` child and does not `await` persistence. An awaited child stops the iterator from pulling later events, and a `--standalone` OpenCode process can exit before it consumes the last step's records.
 - The 1.x surfaces (`message.updated`, `message.part.updated`, `summary.diffs`, `session.created/updated` version tracking) are not delivered by 2.x and are not used.
 
 ## Conversation-trace handoff
@@ -31,9 +32,18 @@ Current TypeScript runtime source: `config/lib/agent-trace-plugin/opencode-sce-a
 
 ## Failure behavior
 
-- All `sce` hook invocations fail open: stdout/stderr ignored, the promise resolves on `error` or `close`; a missing CLI logs one install hint.
-- Hooks await their `sce` child, so OpenCode waits for intake before continuing (2.x applies no hook timeout).
+- All `sce` invocations fail open: stdout and stderr are ignored, and a missing CLI logs one install hint.
+- Hook records (prompt, `question` parts, `patch` parts, diff trace) use an asynchronous child that the hook awaits. The promise resolves on `error` or `close`, so OpenCode waits for intake before it continues (2.x applies no hook timeout).
+- Bus-event records (assistant step, text, reasoning) use `spawnSync` with a 10 000 ms timeout and the same arguments and newline-terminated JSON envelope on stdin. A spawn error, non-zero exit, timeout, or thrown exception skips only that record; the event loop continues with later events. Each record blocks the plugin host's event loop until the child exits or the timeout expires.
 - `sce` runs with `cwd` = `ctx.location.directory`, never the OpenCode service process cwd.
+
+## Shutdown limitations
+
+Runtime evidence: [OC-E37](../reports/harness-capabilities/fixtures/opencode/OC-E37/). In that experiment, 20 `--standalone` runs and one `opencode serve` lane persisted every delivered step, text, and reasoning record. One synchronous call took 25.8 ms at the median.
+
+- A SIGKILL of the plugin host can lose the one bus-event record whose child is running. Later events are never delivered.
+- The plugin host does no other work while a bus-event child runs: about 26 ms per record normally, and up to the 10 000 ms timeout when `sce` hangs.
+- Hook records keep the awaited asynchronous child. This change does not alter their exit behavior.
 
 ## Shared boundary with Claude and Pi
 

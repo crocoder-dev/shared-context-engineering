@@ -28,6 +28,7 @@ fs.mkdirSync(DIR, { recursive: true })
 const now = () => new Date().toISOString()
 const append = (file: string, value: unknown) => fs.appendFileSync(`${DIR}/${file}`, JSON.stringify(value) + "\n")
 const key = (ev: any) => ({ id: ev?.id, type: ev?.type, sessionID: ev?.data?.sessionID ?? ev?.properties?.sessionID })
+const content = (ev: any) => ({ messageID: ev?.data?.assistantMessageID, agent: ev?.data?.agent, text: ev?.data?.text })
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 const shellAppend = (line: string) => `sleep ${DELAY / 1000}; printf '%s\\n' '${line.replace(/'/g, "")}' >> '${DIR}/persisted.jsonl'`
 
@@ -77,7 +78,7 @@ export default {
     ;(async () => {
       for await (const ev of ctx.event.subscribe()) {
         if (!TRACKED.has(ev?.type)) continue
-        append("delivered.jsonl", { ts: now(), ...key(ev) })
+        append("delivered.jsonl", { ts: now(), ...key(ev), ...content(ev) })
         if (MODE === "shutdown" && ev.type === "location.shutdown") {
           await sleep(DELAY)
           append("persisted.jsonl", { ...key(ev), mode: MODE })

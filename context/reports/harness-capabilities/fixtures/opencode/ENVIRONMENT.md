@@ -45,3 +45,11 @@
 - The user's `~/.local/share/opencode/auth.json` hash was unchanged. No global state outside `<scratch>` was written.
 - Round 2: OpenCode 2.x reads credentials from the `credential` table of `opencode.db`, not `auth.json`. Only the active `opencode-go` API-key row was copied into the two scratch databases (standalone lane and server lane). Its value hash was unchanged afterwards. The rows were deleted, and the scratch databases were vacuumed and checkpointed; a search for the key in the scratch tree and the worktree found nothing.
 - Round 2 ran 275 measured runs: 195 standalone and 80 through private `opencode serve --hostname 127.0.0.1` processes with a random `OPENCODE_SERVER_PASSWORD`, each stopped with SIGTERM. The user's background `opencode serve --service` was not used or touched. Orphaned `sleep 20` children of interrupted tool calls were killed after each signal run.
+
+## E37 round (2026-12-17)
+
+- `opencode v2.5.1` from `@opencode/cli-linux-x64` 2.5.1 installed only into scratch (`bun add`); the machine's `~/.opencode/bin/opencode` is 2.4.5 and was not used.
+- `opencode/deepseek-v4.1-flash-free`, no credential. The `opencode-go` API-key row of round 2 is gone from the user's `opencode.db`; the only remaining credential is OAuth and was not copied or used. The user's `opencode.db` and `auth.json` were read only (credential metadata, no values).
+- SCE built from the checkout (`b7876231` plus the staged T01 plugin change) into a scratch out-link, behind a timing shim on `PATH`; see [OC-E37](OC-E37/).
+- Isolated `HOME`/`XDG_*` under scratch, `--standalone` for the 20 standalone runs; one private `opencode serve --hostname 127.0.0.1` with a random password for 10 clients, stopped with SIGTERM. The user's background service was not used.
+- 31 model-backed sessions (1 trial, 20 standalone, 10 server). Outside scratch, only the package managers' download caches under the real `HOME` (from `npm view` and `bun add`) may have been written.

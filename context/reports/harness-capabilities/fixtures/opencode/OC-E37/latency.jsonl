@@ -1,0 +1,2 @@
+{"lane": "standalone", "bus_calls": 71, "by_kind": {"step": 40, "text": 20, "reasoning": 11}, "nonzero_rc": 0, "median_ms": 25.8, "p95_ms": 50.9, "max_ms": 56.8, "min_ms": 17.2, "user_hook_calls": 20, "other": 0}
+{"lane": "server", "bus_calls": 37, "by_kind": {"step": 20, "text": 10, "reasoning": 7}, "nonzero_rc": 0, "median_ms": 25.8, "p95_ms": 40.4, "max_ms": 54.9, "min_ms": 18.0, "user_hook_calls": 10, "other": 0}

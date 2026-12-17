@@ -10,6 +10,7 @@ const TITLE_AGENT = "title";
 const QUESTION_TOOL = "question";
 const FILE_MUTATION_TOOLS = new Set(["write", "edit", "apply_patch"]);
 const QUESTION_TOOL_ANSWER_SEPARATOR = ", ";
+const SCE_SYNC_HOOK_TIMEOUT_MS = 10_000;
 
 type DiffTracePayload = {
 	sessionID: string;
@@ -142,6 +143,25 @@ function runSceHook(
 
 		child.stdin.end(`${JSON.stringify(payload)}\n`);
 	});
+}
+
+function runSceConversationTraceSync(
+	repoRoot: string,
+	payload: ConversationTracePayload,
+): void {
+	try {
+		const result = spawnSync("sce", ["hooks", "conversation-trace"], {
+			cwd: repoRoot,
+			input: `${JSON.stringify(payload)}\n`,
+			stdio: ["pipe", "ignore", "ignore"],
+			timeout: SCE_SYNC_HOOK_TIMEOUT_MS,
+		});
+		if (
+			(result.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT"
+		) {
+			console.warn(`sce CLI not found. Install it from ${SCE_INSTALL_URL}`);
+		}
+	} catch {}
 }
 
 function messageItem(
@@ -316,7 +336,7 @@ export default {
 		const observedModelBySessionId: Map<string, string> = new Map();
 		const contentBeforeByCallId: Map<string, string | undefined> = new Map();
 
-		const recordAssistantStep = async (data: StepStartedData | undefined) => {
+		const recordAssistantStep = (data: StepStartedData | undefined) => {
 			if (
 				!data ||
 				!nonEmpty(data.sessionID) ||
@@ -335,9 +355,8 @@ export default {
 			} else {
 				observedModelBySessionId.delete(data.sessionID);
 			}
-			await runSceHook(
+			runSceConversationTraceSync(
 				repoRoot,
-				"conversation-trace",
 				messageWithParts(
 					data.sessionID,
 					data.assistantMessageID,
@@ -347,7 +366,7 @@ export default {
 			);
 		};
 
-		const recordAssistantContent = async (
+		const recordAssistantContent = (
 			data: ContentEndedData | undefined,
 			partType: "text" | "reasoning",
 		) => {
@@ -359,9 +378,8 @@ export default {
 			) {
 				return;
 			}
-			await runSceHook(
+			runSceConversationTraceSync(
 				repoRoot,
-				"conversation-trace",
 				messageWithParts(data.sessionID, data.assistantMessageID, "assistant", [
 					partItem(
 						data.sessionID,
@@ -377,17 +395,11 @@ export default {
 			try {
 				for await (const event of ctx.event.subscribe()) {
 					if (event.type === "session.step.started") {
-						await recordAssistantStep(event.data as StepStartedData);
+						recordAssistantStep(event.data as StepStartedData);
 					} else if (event.type === "session.text.ended") {
-						await recordAssistantContent(
-							event.data as ContentEndedData,
-							"text",
-						);
+						recordAssistantContent(event.data as ContentEndedData, "text");
 					} else if (event.type === "session.reasoning.ended") {
-						await recordAssistantContent(
-							event.data as ContentEndedData,
-							"reasoning",
-						);
+						recordAssistantContent(event.data as ContentEndedData, "reasoning");
 					}
 				}
 			} catch {}
