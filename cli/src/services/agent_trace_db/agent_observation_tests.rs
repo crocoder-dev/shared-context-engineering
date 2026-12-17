@@ -985,8 +985,8 @@ async fn claude_model_invocation_time_leaves_usage_snapshots_and_selection_uncha
 use std::collections::HashSet;
 
 use super::{
-    ExecutionObservationInsert, RequestKey, RequestOutcome, RequestUsage, TokenCounters, TurnKey,
-    TurnOutcome,
+    ClaudeRequestSource, ExecutionObservationInsert, RequestKey, RequestOutcome, RequestUsage,
+    TokenCounters, TurnKey, TurnOutcome,
 };
 
 const THREAD: &str = "01a27a12-49b7-7b02-907f-5969e746c4df";
@@ -1027,6 +1027,9 @@ fn request_ended(response_id: Option<&str>, usage: RequestUsage) -> AgentObserva
         model_id: None,
         outcome: RequestOutcome::Completed,
         response_id: response_id.map(str::to_string),
+        api_request_id: None,
+        provider_request_id: None,
+        started_at_ms: None,
         error: None,
         usage,
     }
@@ -1181,6 +1184,160 @@ async fn execution_insert_rejects_missing_required_identifiers_but_not_optional_
         .await
         .expect("empty optional response ID is accepted");
     assert_eq!(inserted, 1);
+}
+
+const CLAUDE_PROMPT: &str = "c9c65e63-6ce6-49a2-858d-24bb1b5ad121";
+const CLAUDE_MESSAGE: &str = "msg_011Ci3dm1MnmPf8N1wAkZera";
+
+fn claude_request(source: ClaudeRequestSource, native_id: &str) -> RequestKey {
+    RequestKey::Claude {
+        source,
+        native_id: native_id.to_string(),
+    }
+}
+
+fn claude_turn(prompt_id: &str) -> TurnKey {
+    TurnKey::Claude {
+        prompt_id: prompt_id.to_string(),
+    }
+}
+
+fn claude_execution_insert(payload: AgentObservationPayload) -> ExecutionObservationInsert {
+    ExecutionObservationInsert {
+        session_id: String::from("cc_bf9cb259-174f-4970-ba24-7880ff7a0ad2"),
+        agent_id: None,
+        observed_at_ms: 10,
+        payload,
+    }
+}
+
+#[test]
+fn claude_execution_keys_serialize_with_the_claude_harness_tag_and_native_ids() {
+    let ended = AgentObservationPayload::RequestEnded {
+        request: claude_request(ClaudeRequestSource::ApiMessage, CLAUDE_MESSAGE),
+        kind: String::from("assistant_message"),
+        model_id: Some(String::from("claude/claude-haiku-5-5")),
+        outcome: RequestOutcome::Completed,
+        response_id: None,
+        api_request_id: Some(String::from("b71dae9d-471b-49d9-aa5c-d1d5c6d2fdc8")),
+        provider_request_id: Some(String::from("req_011Ci3dm1G5fn6HRgxUHQwRC")),
+        started_at_ms: Some(1_797_343_321_992),
+        error: None,
+        usage: RequestUsage::Final(TokenCounters {
+            input_tokens: Some(2),
+            ..TokenCounters::default()
+        }),
+    };
+    let link = AgentObservationPayload::RequestTurnLinked {
+        request: claude_request(
+            ClaudeRequestSource::ModelCall,
+            "req_011Ci3dt4obkYBF1mfw6ZcHd",
+        ),
+        turn: claude_turn(CLAUDE_PROMPT),
+    };
+
+    assert_eq!(
+        serde_json::to_string(&ended).expect("serialize"),
+        concat!(
+            r#"{"type":"request_ended","request":{"harness":"claude","source":"api_message","native_id":"msg_011Ci3dm1MnmPf8N1wAkZera"},"#,
+            r#""kind":"assistant_message","model_id":"claude/claude-haiku-5-5","outcome":"completed","#,
+            r#""api_request_id":"b71dae9d-471b-49d9-aa5c-d1d5c6d2fdc8","provider_request_id":"req_011Ci3dm1G5fn6HRgxUHQwRC","#,
+            r#""started_at_ms":1797343321992,"usage":{"state":"final","input_tokens":2}}"#
+        )
+    );
+    assert_eq!(
+        serde_json::to_string(&link).expect("serialize"),
+        concat!(
+            r#"{"type":"request_turn_linked","request":{"harness":"claude","source":"model_call","native_id":"req_011Ci3dt4obkYBF1mfw6ZcHd"},"#,
+            r#""turn":{"harness":"claude","prompt_id":"c9c65e63-6ce6-49a2-858d-24bb1b5ad121"}}"#
+        )
+    );
+    for payload in [ended, link] {
+        let stored = serde_json::to_string(&payload).expect("serialize");
+        assert_eq!(
+            serde_json::from_str::<AgentObservationPayload>(&stored).expect("deserialize"),
+            payload
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_execution_observations_store_claude_harness_rows_and_reject_empty_native_ids() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db = usage_db(&dir).await;
+    let turn_started = AgentObservationPayload::TurnStarted {
+        turn: claude_turn(CLAUDE_PROMPT),
+    };
+    let link = AgentObservationPayload::RequestTurnLinked {
+        request: claude_request(ClaudeRequestSource::ApiMessage, CLAUDE_MESSAGE),
+        turn: claude_turn(CLAUDE_PROMPT),
+    };
+
+    for rejected in [
+        AgentObservationPayload::TurnEnded {
+            turn: claude_turn(""),
+            outcome: TurnOutcome::Completed,
+        },
+        AgentObservationPayload::RequestTurnLinked {
+            request: claude_request(ClaudeRequestSource::ModelCall, ""),
+            turn: claude_turn(CLAUDE_PROMPT),
+        },
+    ] {
+        let result = db
+            .insert_execution_observations(vec![
+                claude_execution_insert(turn_started.clone()),
+                claude_execution_insert(rejected),
+            ])
+            .await;
+        assert!(result.is_err());
+    }
+    assert!(execution_rows(&db).await.is_empty());
+
+    let inserts = || {
+        vec![
+            claude_execution_insert(turn_started.clone()),
+            claude_execution_insert(link.clone()),
+            claude_execution_insert(link.clone()),
+        ]
+    };
+    let inserted = db
+        .insert_execution_observations(inserts())
+        .await
+        .expect("insert");
+    let replayed = db
+        .insert_execution_observations(inserts())
+        .await
+        .expect("replay");
+
+    assert_eq!((inserted, replayed), (2, 0));
+    for (observation_id, harness, _, stored) in execution_rows(&db).await {
+        assert_eq!(harness, "claude");
+        assert_eq!(
+            observation_id,
+            expected_usage_id(&stored).replacen("claude-usage-", "exec-", 1)
+        );
+    }
+}
+
+#[test]
+fn claude_subagent_lifecycle_turn_has_no_thread_to_match_the_agent_id() {
+    let observation = AgentObservation {
+        session_id: String::from("cc_session-a"),
+        agent_id: Some(String::from("a2064ec8d17ac8933")),
+        harness: "claude",
+        observed_at_ms: 10,
+        payload: AgentObservationPayload::SubagentStarted {
+            agent_type: None,
+            turn: Some(claude_turn(CLAUDE_PROMPT)),
+        },
+    };
+
+    assert_eq!(
+        observation
+            .payload
+            .validate_subagent_identity(observation.agent_id.as_deref()),
+        Ok(())
+    );
 }
 
 use super::SubagentIdentityError;

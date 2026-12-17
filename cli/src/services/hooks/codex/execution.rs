@@ -64,6 +64,9 @@ pub(super) fn request_ended(
         model_id: event.model.clone(),
         outcome: request_outcome(event.status.as_deref()),
         response_id: event.response_id.clone(),
+        api_request_id: None,
+        provider_request_id: None,
+        started_at_ms: None,
         error: event.error.clone(),
         usage: request_usage(event.token_usage.as_ref()),
     };

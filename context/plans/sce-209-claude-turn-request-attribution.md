@@ -104,7 +104,7 @@ Both `claude_model_usage` and `request_ended{RequestKey::Claude{source: api_mess
 
 ## Task stack
 
-- [ ] T01: `Add Claude turn and request keys to the execution contract` (status:todo)
+- [x] T01: `Add Claude turn and request keys to the execution contract` (status:done; context:synced)
   - Scope: `TurnKey::Claude`, `RequestKey::Claude`, `ClaudeRequestSource`, optional `api_request_id`, `provider_request_id`, and `started_at_ms` on `request_ended`, insert validation, and remote projection (ID bound; `started_at_ms` safe integer). Tests show that Codex payload hashes are unchanged.
   - Verify: `… test … agent_observation`; `… test … remote_observation`; `… test … execution_observation`
 - [ ] T02: `Resolve request-to-turn links and native timing in the transcript reader` (status:todo)
