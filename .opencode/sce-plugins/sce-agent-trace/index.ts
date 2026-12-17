@@ -10,7 +10,7 @@ const TITLE_AGENT = "title";
 const QUESTION_TOOL = "question";
 const FILE_MUTATION_TOOLS = new Set(["write", "edit", "apply_patch"]);
 const QUESTION_TOOL_ANSWER_SEPARATOR = ", ";
-const SCE_SYNC_HOOK_TIMEOUT_MS = 10_000;
+const SCE_SYNC_HOOK_TIMEOUT_MS = 2_000;
 
 type DiffTracePayload = {
 	sessionID: string;
@@ -145,10 +145,21 @@ function runSceHook(
 	});
 }
 
+function errorMessage(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
 function runSceConversationTraceSync(
 	repoRoot: string,
+	recordKind: "step" | "text" | "reasoning",
+	sessionId: string,
 	payload: ConversationTracePayload,
 ): void {
+	const warnFailure = (detail: string) => {
+		console.warn(
+			`sce conversation-trace failed to persist the ${recordKind} record of session ${sessionId}: ${detail}`,
+		);
+	};
 	try {
 		const result = spawnSync("sce", ["hooks", "conversation-trace"], {
 			cwd: repoRoot,
@@ -156,12 +167,19 @@ function runSceConversationTraceSync(
 			stdio: ["pipe", "ignore", "ignore"],
 			timeout: SCE_SYNC_HOOK_TIMEOUT_MS,
 		});
-		if (
-			(result.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT"
-		) {
+		const error = result.error as NodeJS.ErrnoException | undefined;
+		if (error?.code === "ENOENT") {
 			console.warn(`sce CLI not found. Install it from ${SCE_INSTALL_URL}`);
+		} else if (error) {
+			warnFailure(`spawn error ${error.code ?? "unknown"}: ${error.message}`);
+		} else if (result.signal) {
+			warnFailure(`terminated by signal ${result.signal}`);
+		} else if (result.status !== 0) {
+			warnFailure(`exit status ${result.status}`);
 		}
-	} catch {}
+	} catch (error) {
+		warnFailure(`exception: ${errorMessage(error)}`);
+	}
 }
 
 function messageItem(
@@ -357,6 +375,8 @@ export default {
 			}
 			runSceConversationTraceSync(
 				repoRoot,
+				"step",
+				data.sessionID,
 				messageWithParts(
 					data.sessionID,
 					data.assistantMessageID,
@@ -380,6 +400,8 @@ export default {
 			}
 			runSceConversationTraceSync(
 				repoRoot,
+				partType,
+				data.sessionID,
 				messageWithParts(data.sessionID, data.assistantMessageID, "assistant", [
 					partItem(
 						data.sessionID,
@@ -402,7 +424,11 @@ export default {
 						recordAssistantContent(event.data as ContentEndedData, "reasoning");
 					}
 				}
-			} catch {}
+			} catch (error) {
+				console.warn(
+					`sce agent-trace stopped observing OpenCode events: ${errorMessage(error)}`,
+				);
+			}
 		};
 		void observeEvents();
 

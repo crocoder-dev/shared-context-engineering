@@ -22,7 +22,13 @@ type HookCall = {
 	payload: Record<string, unknown>;
 };
 
-type SyncFailure = "error" | "enoent" | "nonzero" | "timeout" | "throw";
+type SyncFailure =
+	| "error"
+	| "enoent"
+	| "nonzero"
+	| "signal"
+	| "timeout"
+	| "throw";
 
 type SpawnSyncOptions = {
 	cwd?: string;
@@ -54,6 +60,8 @@ function sceSyncResult(failure: SyncFailure | undefined) {
 			};
 		case "nonzero":
 			return { status: 2, signal: null };
+		case "signal":
+			return { status: null, signal: "SIGKILL" };
 		case "timeout":
 			return {
 				status: null,
@@ -272,7 +280,7 @@ describe("SCE OpenCode agent-trace plugin", () => {
 				cwd: repo,
 			});
 			expect(call.stdin).toBe(`${JSON.stringify(call.payload)}\n`);
-			expect(call.timeout).toBeGreaterThan(0);
+			expect(call.timeout).toBe(2_000);
 			expect(call.payload.tool_name).toBe("opencode");
 			for (const item of items(call)) {
 				expect(item).toMatchObject({
@@ -283,37 +291,86 @@ describe("SCE OpenCode agent-trace plugin", () => {
 		}
 	});
 
-	for (const failure of ["error", "nonzero", "timeout", "throw"] as const) {
-		test(`a ${failure} persisting one bus event does not stop later events`, async () => {
-			const { emit } = await setupPlugin(repo);
-			sceSyncFailures = [failure];
+	const failureWarnings: Record<
+		Exclude<SyncFailure, "enoent">,
+		{ contains: string[]; excludes: string[] }
+	> = {
+		error: { contains: ["EACCES", "spawn EACCES"], excludes: [] },
+		nonzero: { contains: ["exit status 2"], excludes: [] },
+		signal: { contains: ["SIGKILL"], excludes: ["exit status"] },
+		timeout: { contains: ["ETIMEDOUT"], excludes: ["SIGTERM"] },
+		throw: { contains: ["spawnSync exploded"], excludes: [] },
+	};
 
-			await emit({
-				type: "session.step.started",
-				data: {
-					sessionID: "ses_1",
-					assistantMessageID: "msg_a",
-					agent: "build",
-				},
-			});
-			await emit({
-				type: "session.text.ended",
-				data: {
-					sessionID: "ses_1",
-					assistantMessageID: "msg_a",
-					text: "final answer",
-				},
-			});
+	for (const [failure, expected] of Object.entries(failureWarnings)) {
+		test(`a ${failure} persisting one bus event logs one warning without payload text and does not stop later events`, async () => {
+			const warn = spyOn(console, "warn").mockImplementation(() => {});
+			try {
+				const { emit } = await setupPlugin(repo);
+				sceSyncFailures = [failure as SyncFailure];
 
-			expect(hookCalls.map((call) => items(call))).toMatchObject([
-				[{ type: "message", message_id: "msg_a", role: "assistant" }],
-				[
-					{ type: "message", message_id: "msg_a" },
-					{ part_type: "text", text: "final answer" },
-				],
-			]);
+				await emit({
+					type: "session.reasoning.ended",
+					data: {
+						sessionID: "ses_1",
+						assistantMessageID: "msg_a",
+						text: "private reasoning content",
+					},
+				});
+				await emit({
+					type: "session.text.ended",
+					data: {
+						sessionID: "ses_1",
+						assistantMessageID: "msg_a",
+						text: "final answer",
+					},
+				});
+
+				expect(warn).toHaveBeenCalledTimes(1);
+				const logged = warn.mock.calls[0].map(String).join(" ");
+				for (const detail of expected.contains) {
+					expect(logged).toContain(detail);
+				}
+				for (const absent of [
+					...expected.excludes,
+					"private reasoning content",
+					"msg_a",
+					"payloads",
+				]) {
+					expect(logged).not.toContain(absent);
+				}
+				expect(logged).toContain("reasoning");
+				expect(logged).toContain("ses_1");
+				expect(hookCalls.map((call) => items(call))).toMatchObject([
+					[
+						{ type: "message", message_id: "msg_a" },
+						{ part_type: "reasoning", text: "private reasoning content" },
+					],
+					[
+						{ type: "message", message_id: "msg_a" },
+						{ part_type: "text", text: "final answer" },
+					],
+				]);
+			} finally {
+				warn.mockRestore();
+			}
 		});
 	}
+
+	test("a successful persistence logs no warning", async () => {
+		const warn = spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			const { emit } = await setupPlugin(repo);
+			await emit({
+				type: "session.text.ended",
+				data: { sessionID: "ses_1", assistantMessageID: "msg_a", text: "t" },
+			});
+			expect(hookCalls).toHaveLength(1);
+			expect(warn).not.toHaveBeenCalled();
+		} finally {
+			warn.mockRestore();
+		}
+	});
 
 	test("a missing sce CLI logs the install hint and later events still persist", async () => {
 		const warn = spyOn(console, "warn").mockImplementation(() => {});
