@@ -154,7 +154,7 @@ const CLAUDE_MODEL_USAGE_OBSERVATION_ID_PREFIX: &str = "claude-usage-";
 const CLAUDE_MODEL_INVOCATION_TIME_OBSERVATION_ID_PREFIX: &str = "claude-invocation-time-";
 const CLAUDE_HARNESS: &str = "claude";
 const CODEX_HARNESS: &str = "codex";
-const EXECUTION_OBSERVATION_ID_PREFIX: &str = "exec-";
+pub(crate) const EXECUTION_OBSERVATION_ID_PREFIX: &str = "exec-";
 const LIFECYCLE_OBSERVATION_ID_PREFIX: &str = "life-";
 
 const CONVERSATION_EVENT_OPERATION_NAME: &str = "insert conversation event";
