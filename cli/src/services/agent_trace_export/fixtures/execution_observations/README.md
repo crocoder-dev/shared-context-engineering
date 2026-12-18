@@ -101,6 +101,13 @@ request, link, and completed end; a background subagent request linked through
 its sidechain root; an interrupted CL-E31 turn; the CL-E36 provisional
 interrupted message, which stays unattributed; and the CL-E36 compaction call.
 
+Rows 10 and 11 are a synthetic supersession scenario. Their values are not
+native: the session `synthetic-supersession-session`, the request key
+`msg_synthetic_supersession`, the request IDs, the timestamps, and the counters
+are illustrative. The two rows are a `provisional` and a `final` `request_ended`
+snapshot with one `request` key and no link. A consumer counts one request with
+the `final` usage, as the `request_ended` rule per request key states.
+
 ## Projection rules
 
 - `thread_id`, `request_id`, `turn_id`, Claude `native_id` and `prompt_id`, and `kind` must be non-empty and within the ID bound. Otherwise the row is withheld. SCE never truncates or rewrites an identifier.

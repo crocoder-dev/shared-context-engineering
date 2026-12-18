@@ -1485,6 +1485,27 @@ mod execution_observation_export {
         let subagent_request = claude_api_message("msg_011Ci3doi4ZeHEf3J6Xr6LJc");
         let interrupted = "7baf5eca-29fa-499c-b635-7721374b100b";
         let compacted = "6d82e3ff-8abb-427b-a1ed-bc5f7a8d2a69";
+        let synthetic = "synthetic-supersession-session";
+        let synthetic_request = claude_api_message("msg_synthetic_supersession");
+        let synthetic_snapshot = |observed_at_ms, outcome, usage| {
+            claude_insert(
+                synthetic,
+                None,
+                observed_at_ms,
+                AgentObservationPayload::RequestEnded {
+                    request: synthetic_request.clone(),
+                    kind: text("assistant_message"),
+                    model_id: Some(text("claude-haiku-5-5")),
+                    outcome,
+                    response_id: None,
+                    api_request_id: Some(text("synthetic-api-request")),
+                    provider_request_id: Some(text("req_synthetic_supersession")),
+                    started_at_ms: Some(1_797_343_700_000),
+                    error: None,
+                    usage,
+                },
+            )
+        };
         vec![
             claude_insert(
                 sequential,
@@ -1600,6 +1621,16 @@ mod execution_observation_export {
                     error: None,
                     usage: RequestUsage::Final(claude_counters(1_895, 1_775, 18_107, 390)),
                 },
+            ),
+            synthetic_snapshot(
+                1_797_343_700_500,
+                RequestOutcome::Unknown,
+                RequestUsage::Provisional(claude_counters(3, 1, 12_000, 40)),
+            ),
+            synthetic_snapshot(
+                1_797_343_702_000,
+                RequestOutcome::Completed,
+                RequestUsage::Final(claude_counters(3, 214, 12_000, 40)),
             ),
         ]
     }
