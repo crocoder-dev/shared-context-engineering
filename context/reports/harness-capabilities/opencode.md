@@ -102,7 +102,7 @@ unaffected by the port; §8 is kept as the pre-port record.
 | E28 | `ask` headless auto-rejected (`permission.replied reject`); `--auto` → `once` | [OC-E28](fixtures/opencode/OC-E28/) |
 | E29 | per-step vs cumulative tokens; DB totals include title call | [OC-E29](fixtures/opencode/OC-E29/) |
 | E30 | real `sce setup --opencode --hooks`: all 3 plugins rejected; 0 SCE rows; doctor `ok` | [OC-E30](fixtures/opencode/OC-E30/) |
-| E30P | rerun on the ported plugins (`1658d8d2`): all 3 load; policy denies `python3`; 4 scopes, 2 diff traces, attributed commit; final text lost with `--standalone`; doctor `ready` | [OC-E30P](fixtures/opencode/OC-E30P/) |
+| E30P | rerun on the ported plugins (`1658d8d2`): all 3 load; policy denies `python3`; 4 scopes, 2 diff traces, attributed commit; final text lost with `--standalone` (fixed, see [OC-E37](fixtures/opencode/OC-E37/)); doctor `ready` | [OC-E30P](fixtures/opencode/OC-E30P/) |
 | E30L | pre-port SCE plugins on 1.18.31: persist rows; patch envelope rejected (`tool_name`); no part duplicates | [OC-E30L](fixtures/opencode/OC-E30L/) |
 
 ## 5. Identifier & timestamp semantics
@@ -192,33 +192,32 @@ sources. The rest of the E01–E29 catalog was not rerun; native behavior (§2�
 |---|---|---|---|
 | User prompt + text | `session.hook("prompt")`, user `messageID` | `messages`/`parts`, export | runtime |
 | Assistant message per model step | bus `session.step.started` (`agent: "title"` skipped) | `messages`, export (10 steps → 10 messages) | runtime |
-| Assistant text and reasoning, incl. intermediate steps | bus `session.text.ended` / `session.reasoning.ended` | `parts`, export (unbounded) | runtime; **final text lost with `--standalone`** (below) |
+| Assistant text and reasoning, incl. intermediate steps | bus `session.text.ended` / `session.reasoning.ended` | `parts`, export (unbounded) | runtime; final text kept in `--standalone` runs 20/20 ([OC-E37](fixtures/opencode/OC-E37/), below) |
 | Question answers | `execute.after` for tool `question` | `question` part, export | code |
 | Edit patches | `execute.after` for `edit`/`write`/`apply_patch`: `metadata.files[].patch`, else a before/after `git diff` | `patch` parts (export) + `diff_traces` (local) with `model_id` = `providerID/id` and `tool_version` = `ctx.app.version` | runtime for `edit` (metadata) and `write` (fallback); `apply_patch` code |
 | Mutation scopes | `execute.before` (fail closed) / `execute.after` for `shell` (sent to the adapter as `bash`), `edit`, `write`, `apply_patch` | `mutation_trace_*`, local only; per-scope model provenance | runtime: 4 closed scopes (edit, write, 2 shell); blocked call opened none |
 | Commit attribution | `diff_traces` + scopes | `agent_traces`, export: `tool {opencode, 2.5.1}`, `contributor {ai, model_id}`, session link | runtime |
 | Bash policy | throw from `execute.before` for tool `shell` | not persisted | runtime: `python3` denied with the policy message, `executed: false`, `error.type: "unknown"`; fail-open path code only |
 
-**Final assistant text is lost in `--standalone` runs.** In OC-E30P the last step's `session.text.ended`
-(`done`) arrived 27 ms before `location.shutdown`, and no text part was stored for that message. A second
-headless run reproduced it ("pong": message row stored, text part missing). The same prompt through a
-long-lived `opencode serve` process stored the text ("kiwi"). The agent-trace plugin hands each record to an
-`sce hooks conversation-trace` child process from its event loop, and the standalone process exits before that
-child finishes. Normal interactive use runs plugins in the background service and is not affected; one-shot
-headless and CI-style runs lose the turn's final answer.
+**Bus-event records persist synchronously.** The agent-trace plugin persists each assistant step, text and
+reasoning record with a synchronous `sce hooks conversation-trace` child (2 000 ms timeout) and does not await
+it in its `for await` loop. OC-E37 measured the earlier 10 000 ms configuration. [OC-E37](fixtures/opencode/OC-E37/) checked every delivered record by message id,
+part type and exact text: 20/20 `--standalone` runs and 10/10 clients of one `opencode serve` kept all records
+(71 and 37 checked, 0 missing), including the final text. One call took 25.8 ms median and 56.8 ms max.
 
-[OC-E33](fixtures/opencode/OC-E33/) measured the cause. Awaiting an async child or a timer inside the
-`for await` loop stops the loop from pulling later events, so they are never delivered before exit.
-`execFileSync` per record (9/9) and a synchronous `process.on("exit")` flush of buffered records (8/8)
-persisted everything delivered. Async work on `location.shutdown` never completed, and the awaited
-`experimental.idle` hook runs before the last step's usage arrives. The SCE plugin lost the final text in 6
-of 9 runs; `opencode.db` was complete in all of them.
+Before this change the plugin awaited an asynchronous child per record. The awaited child stopped the loop from
+pulling later events, so a standalone process exited before the last step's records were delivered: SCE lost
+the final text in 13 of 20 standalone runs and 0 of 20 server runs ([OC-E30P](fixtures/opencode/OC-E30P/),
+[OC-E33](fixtures/opencode/OC-E33/)). OC-E33 also showed that `execFileSync` per record lost nothing in normal
+completion, group SIGINT, SIGKILL of the plugin host, CLI-only SIGKILL or server mode; that a
+`process.on("exit")` flush loses everything on a host kill; and that async work on `location.shutdown` and the
+`experimental.idle` hook do not help. `opencode run` hosts plugins in a child process, and a SIGKILL to either
+process leaves the turn with no `execution.interrupted` and no `idle` row.
 
-Round 2 on OpenCode Go (20 runs per cell) extended this:
-- `execFileSync` per record lost nothing in normal completion, group SIGINT, SIGKILL of the plugin host, CLI-only SIGKILL, or a long-lived server.
-- The exit flush lost everything on a host kill.
-- In server mode, the current async pattern lost nothing, and SCE kept the final text 20/20. Standalone, SCE lost it in 13/20.
-- `opencode run` hosts plugins in a child process. A SIGKILL to either process leaves the turn with no `execution.interrupted` and no `idle` row.
+Remaining limitations ([OC-E37](fixtures/opencode/OC-E37/#remaining-shutdown-limitations)):
+- A SIGKILL of the plugin host can still lose the one record whose child is running.
+- Each record blocks the plugin host's event loop until its child exits, up to the timeout.
+- Hook records (prompt, tool hooks, diff trace) keep the awaited asynchronous child.
 
 The envelope always carries `tool_name`, so the 1.x patch-envelope bug ([OC-E30L](fixtures/opencode/OC-E30L/))
 does not apply. OpenCode 1.x is no longer supported.

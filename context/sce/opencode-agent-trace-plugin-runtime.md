@@ -14,6 +14,7 @@ Current TypeScript runtime source: `config/lib/agent-trace-plugin/opencode-sce-a
 
 - The title agent's steps (`agent: "title"`) are ignored.
 - Bus events are read from `ctx.event.subscribe()` (an async iterable over all bus events) in one background loop that processes events sequentially.
+- The loop persists each assistant step, text, and reasoning record with a synchronous `sce` child and does not `await` persistence. An awaited child stops the iterator from pulling later events, and a `--standalone` OpenCode process can exit before it consumes the last step's records.
 - The 1.x surfaces (`message.updated`, `message.part.updated`, `summary.diffs`, `session.created/updated` version tracking) are not delivered by 2.x and are not used.
 
 ## Conversation-trace handoff
@@ -31,9 +32,37 @@ Current TypeScript runtime source: `config/lib/agent-trace-plugin/opencode-sce-a
 
 ## Failure behavior
 
-- All `sce` hook invocations fail open: stdout/stderr ignored, the promise resolves on `error` or `close`; a missing CLI logs one install hint.
-- Hooks await their `sce` child, so OpenCode waits for intake before continuing (2.x applies no hook timeout).
+- All `sce` invocations fail open: stdout and stderr are ignored, and a missing CLI logs one install hint.
+- Hook records (prompt, `question` parts, `patch` parts, diff trace) use an asynchronous child that the hook awaits. The promise resolves on `error` or `close`, so OpenCode waits for intake before it continues (2.x applies no hook timeout).
+- Bus-event records (assistant step, text, reasoning) use `spawnSync` with a 2 000 ms timeout and the same arguments and newline-terminated JSON envelope on stdin. A spawn error, non-zero exit, timeout, or thrown exception skips only that record; the event loop continues with later events. Each record blocks the plugin host's event loop until the child exits or the timeout expires.
+- Each failed bus-event persistence attempt logs exactly one `console.warn`. The plugin checks the failure in this order and logs only the first match:
+  1. ENOENT: the install hint only.
+  2. Any other spawn error, including ETIMEDOUT: the error code and message. The SIGTERM that accompanies a timeout is not logged separately.
+  3. A signal termination: the signal.
+  4. A non-zero exit: the exit status.
+  5. A thrown exception: the exception message.
+- A bus-event failure warning names the record kind (`step`, `text`, or `reasoning`) and the session id. It must never contain message text, reasoning text, or the stdin envelope.
+- A failure of the bus-event loop itself (the iterator or a handler) is logged with `console.warn` and ends the loop.
 - `sce` runs with `cwd` = `ctx.location.directory`, never the OpenCode service process cwd.
+
+## Bus replay deduplication
+
+The plugin skips a repeated `session.text.ended` or `session.reasoning.ended` delivery for a part that it already persisted. It does not deduplicate step records or hook records.
+
+- The part identity is `JSON.stringify([sessionID, assistantMessageID, partType, ordinal])`. `partType` is `text` or `reasoning`. JSON encoding keeps identifiers that contain a delimiter distinct.
+- The identity includes `partType` because the bus `ordinal` is a per-kind index. One assistant message can deliver a reasoning part and a text part that both have `ordinal: 0`. The bus `ordinal` is not the native `session_part.ordinal`, which numbers all parts of a message together.
+- An `ordinal` is valid when `Number.isInteger(ordinal) && ordinal >= 0`. A record whose `ordinal` is absent or invalid is persisted on every delivery.
+- The plugin checks the identity before the `sce` call. It records the identity only after a call that returns no spawn error, no signal, and exit status 0. After any failure in [Failure behavior](#failure-behavior), a later delivery of the same part starts a new call. The plugin itself never retries a call.
+- Exit status 0 includes Rust fail-open intake, which stores no row. A redelivery after a fail-open intake is skipped. A timeout counts as a failure, although the child can commit the row before it is killed, so a redelivery after a timeout can store a duplicate row.
+- The identity set lives in the `setup` closure. It holds no message or reasoning text, has no eviction or size bound, and lasts for one plugin instance. A plugin reload, an OpenCode restart, or a second OpenCode process starts with an empty set, so deduplication is not durable and not cross-process. The Agent Trace DB has no unique constraint on `parts`.
+
+## Shutdown limitations
+
+Runtime evidence: [OC-E37](../reports/harness-capabilities/fixtures/opencode/OC-E37/). In that experiment, 20 `--standalone` runs and one `opencode serve` lane persisted every delivered step, text, and reasoning record. One synchronous call took 25.8 ms at the median. OC-E37 ran with the earlier 10 000 ms bus-event timeout. No run measured a cold `sce` start.
+
+- A SIGKILL of the plugin host can lose the one bus-event record whose child is running. Later events are never delivered.
+- The plugin host does no other work while a bus-event child runs: about 26 ms per record normally, and up to the 2 000 ms timeout when `sce` hangs. A record whose child exceeds the timeout is lost and logs a timeout warning.
+- Hook records keep the awaited asynchronous child. This change does not alter their exit behavior.
 
 ## Shared boundary with Claude and Pi
 

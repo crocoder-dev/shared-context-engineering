@@ -10,6 +10,7 @@ const TITLE_AGENT = "title";
 const QUESTION_TOOL = "question";
 const FILE_MUTATION_TOOLS = new Set(["write", "edit", "apply_patch"]);
 const QUESTION_TOOL_ANSWER_SEPARATOR = ", ";
+const SCE_SYNC_HOOK_TIMEOUT_MS = 2_000;
 
 type DiffTracePayload = {
 	sessionID: string;
@@ -81,6 +82,7 @@ type ContentEndedData = {
 	sessionID?: string;
 	assistantMessageID?: string;
 	text?: unknown;
+	ordinal?: unknown;
 };
 
 type BusEvent =
@@ -142,6 +144,59 @@ function runSceHook(
 
 		child.stdin.end(`${JSON.stringify(payload)}\n`);
 	});
+}
+
+function errorMessage(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+function runSceConversationTraceSync(
+	repoRoot: string,
+	recordKind: "step" | "text" | "reasoning",
+	sessionId: string,
+	payload: ConversationTracePayload,
+): boolean {
+	const warnFailure = (detail: string) => {
+		console.warn(
+			`sce conversation-trace failed to persist the ${recordKind} record of session ${sessionId}: ${detail}`,
+		);
+	};
+	try {
+		const result = spawnSync("sce", ["hooks", "conversation-trace"], {
+			cwd: repoRoot,
+			input: `${JSON.stringify(payload)}\n`,
+			stdio: ["pipe", "ignore", "ignore"],
+			timeout: SCE_SYNC_HOOK_TIMEOUT_MS,
+		});
+		const error = result.error as NodeJS.ErrnoException | undefined;
+		if (error?.code === "ENOENT") {
+			console.warn(`sce CLI not found. Install it from ${SCE_INSTALL_URL}`);
+		} else if (error) {
+			warnFailure(`spawn error ${error.code ?? "unknown"}: ${error.message}`);
+		} else if (result.signal) {
+			warnFailure(`terminated by signal ${result.signal}`);
+		} else if (result.status !== 0) {
+			warnFailure(`exit status ${result.status}`);
+		} else {
+			return true;
+		}
+	} catch (error) {
+		warnFailure(`exception: ${errorMessage(error)}`);
+	}
+	return false;
+}
+
+function isValidOrdinal(value: unknown): value is number {
+	return Number.isInteger(value) && (value as number) >= 0;
+}
+
+function busPartIdentity(
+	sessionId: string,
+	assistantMessageId: string,
+	partType: "text" | "reasoning",
+	ordinal: number,
+): string {
+	return JSON.stringify([sessionId, assistantMessageId, partType, ordinal]);
 }
 
 function messageItem(
@@ -315,8 +370,9 @@ export default {
 		const toolVersion = nonEmpty(ctx.app?.version) ? ctx.app.version : null;
 		const observedModelBySessionId: Map<string, string> = new Map();
 		const contentBeforeByCallId: Map<string, string | undefined> = new Map();
+		const persistedBusPartIdentities: Set<string> = new Set();
 
-		const recordAssistantStep = async (data: StepStartedData | undefined) => {
+		const recordAssistantStep = (data: StepStartedData | undefined) => {
 			if (
 				!data ||
 				!nonEmpty(data.sessionID) ||
@@ -335,9 +391,10 @@ export default {
 			} else {
 				observedModelBySessionId.delete(data.sessionID);
 			}
-			await runSceHook(
+			runSceConversationTraceSync(
 				repoRoot,
-				"conversation-trace",
+				"step",
+				data.sessionID,
 				messageWithParts(
 					data.sessionID,
 					data.assistantMessageID,
@@ -347,7 +404,7 @@ export default {
 			);
 		};
 
-		const recordAssistantContent = async (
+		const recordAssistantContent = (
 			data: ContentEndedData | undefined,
 			partType: "text" | "reasoning",
 		) => {
@@ -359,9 +416,21 @@ export default {
 			) {
 				return;
 			}
-			await runSceHook(
+			const identity = isValidOrdinal(data.ordinal)
+				? busPartIdentity(
+						data.sessionID,
+						data.assistantMessageID,
+						partType,
+						data.ordinal,
+					)
+				: undefined;
+			if (identity !== undefined && persistedBusPartIdentities.has(identity)) {
+				return;
+			}
+			const persisted = runSceConversationTraceSync(
 				repoRoot,
-				"conversation-trace",
+				partType,
+				data.sessionID,
 				messageWithParts(data.sessionID, data.assistantMessageID, "assistant", [
 					partItem(
 						data.sessionID,
@@ -371,26 +440,27 @@ export default {
 					),
 				]),
 			);
+			if (persisted && identity !== undefined) {
+				persistedBusPartIdentities.add(identity);
+			}
 		};
 
 		const observeEvents = async () => {
 			try {
 				for await (const event of ctx.event.subscribe()) {
 					if (event.type === "session.step.started") {
-						await recordAssistantStep(event.data as StepStartedData);
+						recordAssistantStep(event.data as StepStartedData);
 					} else if (event.type === "session.text.ended") {
-						await recordAssistantContent(
-							event.data as ContentEndedData,
-							"text",
-						);
+						recordAssistantContent(event.data as ContentEndedData, "text");
 					} else if (event.type === "session.reasoning.ended") {
-						await recordAssistantContent(
-							event.data as ContentEndedData,
-							"reasoning",
-						);
+						recordAssistantContent(event.data as ContentEndedData, "reasoning");
 					}
 				}
-			} catch {}
+			} catch (error) {
+				console.warn(
+					`sce agent-trace stopped observing OpenCode events: ${errorMessage(error)}`,
+				);
+			}
 		};
 		void observeEvents();
 

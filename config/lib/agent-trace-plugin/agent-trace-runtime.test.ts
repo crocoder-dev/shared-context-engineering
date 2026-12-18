@@ -1,19 +1,82 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import {
+	afterEach,
+	beforeEach,
+	describe,
+	expect,
+	mock,
+	spyOn,
+	test,
+} from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 type HookCall = {
+	mode: "async" | "sync";
 	subcommand: string;
+	command: string;
+	args: string[];
 	cwd?: string;
+	stdin: string;
+	timeout?: number;
 	payload: Record<string, unknown>;
+};
+
+type SyncFailure =
+	| "error"
+	| "enoent"
+	| "nonzero"
+	| "signal"
+	| "timeout"
+	| "throw";
+
+type SpawnSyncOptions = {
+	cwd?: string;
+	input?: string;
+	timeout?: number;
 };
 
 let hookCalls: HookCall[] = [];
 let gitDiffStdout = "";
+let sceSyncFailures: SyncFailure[] = [];
+
+function sceSyncResult(failure: SyncFailure | undefined) {
+	switch (failure) {
+		case undefined:
+			return { status: 0, signal: null };
+		case "error":
+			return {
+				status: null,
+				signal: null,
+				error: Object.assign(new Error("spawn EACCES"), { code: "EACCES" }),
+			};
+		case "enoent":
+			return {
+				status: null,
+				signal: null,
+				error: Object.assign(new Error("spawnSync sce ENOENT"), {
+					code: "ENOENT",
+				}),
+			};
+		case "nonzero":
+			return { status: 2, signal: null };
+		case "signal":
+			return { status: null, signal: "SIGKILL" };
+		case "timeout":
+			return {
+				status: null,
+				signal: "SIGTERM",
+				error: Object.assign(new Error("spawnSync sce ETIMEDOUT"), {
+					code: "ETIMEDOUT",
+				}),
+			};
+		case "throw":
+			throw new Error("spawnSync exploded");
+	}
+}
 
 mock.module("node:child_process", () => ({
-	spawn: (_command: string, args: string[], options: { cwd?: string }) => {
+	spawn: (command: string, args: string[], options: { cwd?: string }) => {
 		const listeners = new Map<string, () => void>();
 		return {
 			on(event: string, listener: () => void) {
@@ -22,8 +85,12 @@ mock.module("node:child_process", () => ({
 			stdin: {
 				end(data: string) {
 					hookCalls.push({
+						mode: "async",
 						subcommand: args[1],
+						command,
+						args,
 						cwd: options.cwd,
+						stdin: data,
 						payload: JSON.parse(data),
 					});
 					queueMicrotask(() => listeners.get("close")?.());
@@ -31,7 +98,23 @@ mock.module("node:child_process", () => ({
 			},
 		};
 	},
-	spawnSync: () => ({ status: 1, stdout: gitDiffStdout, stderr: "" }),
+	spawnSync: (command: string, args: string[], options: SpawnSyncOptions) => {
+		if (command !== "sce") {
+			return { status: 1, stdout: gitDiffStdout, stderr: "" };
+		}
+		const stdin = options.input ?? "";
+		hookCalls.push({
+			mode: "sync",
+			subcommand: args[1],
+			command,
+			args,
+			cwd: options.cwd,
+			stdin,
+			timeout: options.timeout,
+			payload: JSON.parse(stdin),
+		});
+		return sceSyncResult(sceSyncFailures.shift());
+	},
 }));
 
 const { default: plugin } = await import(
@@ -108,6 +191,7 @@ let repo: string;
 
 beforeEach(() => {
 	hookCalls = [];
+	sceSyncFailures = [];
 	gitDiffStdout = "";
 	repo = mkdtempSync(join(tmpdir(), "sce-opencode-agent-trace-test-"));
 });
@@ -132,6 +216,7 @@ describe("SCE OpenCode agent-trace plugin", () => {
 		});
 
 		expect(hookCalls).toHaveLength(1);
+		expect(hookCalls[0].mode).toBe("async");
 		expect(hookCalls[0].subcommand).toBe("conversation-trace");
 		expect(hookCalls[0].cwd).toBe(repo);
 		expect(hookCalls[0].payload.tool_name).toBe("opencode");
@@ -187,6 +272,133 @@ describe("SCE OpenCode agent-trace plugin", () => {
 				{ part_type: "text", text: "done" },
 			],
 		]);
+		for (const call of hookCalls) {
+			expect(call).toMatchObject({
+				mode: "sync",
+				command: "sce",
+				args: ["hooks", "conversation-trace"],
+				cwd: repo,
+			});
+			expect(call.stdin).toBe(`${JSON.stringify(call.payload)}\n`);
+			expect(call.timeout).toBe(2_000);
+			expect(call.payload.tool_name).toBe("opencode");
+			for (const item of items(call)) {
+				expect(item).toMatchObject({
+					session_id: "ses_1",
+					message_id: "msg_a",
+				});
+			}
+		}
+	});
+
+	const failureWarnings: Record<
+		Exclude<SyncFailure, "enoent">,
+		{ contains: string[]; excludes: string[] }
+	> = {
+		error: { contains: ["EACCES", "spawn EACCES"], excludes: [] },
+		nonzero: { contains: ["exit status 2"], excludes: [] },
+		signal: { contains: ["SIGKILL"], excludes: ["exit status"] },
+		timeout: { contains: ["ETIMEDOUT"], excludes: ["SIGTERM"] },
+		throw: { contains: ["spawnSync exploded"], excludes: [] },
+	};
+
+	for (const [failure, expected] of Object.entries(failureWarnings)) {
+		test(`a ${failure} persisting one bus event logs one warning without payload text and does not stop later events`, async () => {
+			const warn = spyOn(console, "warn").mockImplementation(() => {});
+			try {
+				const { emit } = await setupPlugin(repo);
+				sceSyncFailures = [failure as SyncFailure];
+
+				await emit({
+					type: "session.reasoning.ended",
+					data: {
+						sessionID: "ses_1",
+						assistantMessageID: "msg_a",
+						text: "private reasoning content",
+					},
+				});
+				await emit({
+					type: "session.text.ended",
+					data: {
+						sessionID: "ses_1",
+						assistantMessageID: "msg_a",
+						text: "final answer",
+					},
+				});
+
+				expect(warn).toHaveBeenCalledTimes(1);
+				const logged = warn.mock.calls[0].map(String).join(" ");
+				for (const detail of expected.contains) {
+					expect(logged).toContain(detail);
+				}
+				for (const absent of [
+					...expected.excludes,
+					"private reasoning content",
+					"msg_a",
+					"payloads",
+				]) {
+					expect(logged).not.toContain(absent);
+				}
+				expect(logged).toContain("reasoning");
+				expect(logged).toContain("ses_1");
+				expect(hookCalls.map((call) => items(call))).toMatchObject([
+					[
+						{ type: "message", message_id: "msg_a" },
+						{ part_type: "reasoning", text: "private reasoning content" },
+					],
+					[
+						{ type: "message", message_id: "msg_a" },
+						{ part_type: "text", text: "final answer" },
+					],
+				]);
+			} finally {
+				warn.mockRestore();
+			}
+		});
+	}
+
+	test("a successful persistence logs no warning", async () => {
+		const warn = spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			const { emit } = await setupPlugin(repo);
+			await emit({
+				type: "session.text.ended",
+				data: { sessionID: "ses_1", assistantMessageID: "msg_a", text: "t" },
+			});
+			expect(hookCalls).toHaveLength(1);
+			expect(warn).not.toHaveBeenCalled();
+		} finally {
+			warn.mockRestore();
+		}
+	});
+
+	test("a missing sce CLI logs the install hint and later events still persist", async () => {
+		const warn = spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			const { emit } = await setupPlugin(repo);
+			sceSyncFailures = ["enoent"];
+
+			await emit({
+				type: "session.reasoning.ended",
+				data: { sessionID: "ses_1", assistantMessageID: "msg_a", text: "r" },
+			});
+			await emit({
+				type: "session.text.ended",
+				data: { sessionID: "ses_1", assistantMessageID: "msg_a", text: "t" },
+			});
+
+			expect(warn).toHaveBeenCalledTimes(1);
+			expect(String(warn.mock.calls[0][0])).toContain(
+				"https://sce.crocoder.dev/docs/getting-started#install-cli",
+			);
+			expect(hookCalls).toHaveLength(2);
+			expect(items(hookCalls[1])[1]).toMatchObject({
+				part_type: "text",
+				text: "t",
+			});
+		} finally {
+			warn.mockRestore();
+		}
 	});
 
 	test("ignores the title agent's steps", async () => {
@@ -301,5 +513,190 @@ describe("SCE OpenCode agent-trace plugin", () => {
 				text: JSON.stringify([{ question: "Pick?", answer: "a, b" }]),
 			},
 		]);
+	});
+});
+
+describe("SCE OpenCode agent-trace plugin bus replay deduplication", () => {
+	type ContentEventType = "session.text.ended" | "session.reasoning.ended";
+
+	function contentEvent(
+		type: ContentEventType,
+		fields: {
+			sessionID?: string;
+			assistantMessageID?: string;
+			text?: string;
+			ordinal?: unknown;
+		},
+	) {
+		const data: Record<string, unknown> = {
+			sessionID: fields.sessionID ?? "ses_1",
+			assistantMessageID: fields.assistantMessageID ?? "msg_a",
+			text: fields.text ?? "same text",
+		};
+		if ("ordinal" in fields) {
+			data.ordinal = fields.ordinal;
+		}
+		return { type, data };
+	}
+
+	function persistedParts() {
+		return hookCalls.map((call) => items(call)[1]);
+	}
+
+	const contentKinds: Array<[ContentEventType, string]> = [
+		["session.text.ended", "text"],
+		["session.reasoning.ended", "reasoning"],
+	];
+
+	for (const [type, partType] of contentKinds) {
+		test(`three deliveries of one ${type} event persist once`, async () => {
+			const { emit } = await setupPlugin(repo);
+			const event = contentEvent(type, { ordinal: 0 });
+
+			await emit(event);
+			await emit(event);
+			await emit(event);
+
+			expect(hookCalls).toHaveLength(1);
+			expect(persistedParts()).toMatchObject([
+				{ part_type: partType, text: "same text", message_id: "msg_a" },
+			]);
+		});
+	}
+
+	test("identical text with different ordinals persists each part", async () => {
+		const { emit } = await setupPlugin(repo);
+
+		await emit(contentEvent("session.text.ended", { ordinal: 0 }));
+		await emit(contentEvent("session.text.ended", { ordinal: 1 }));
+		await emit(contentEvent("session.text.ended", { ordinal: 1 }));
+
+		expect(hookCalls).toHaveLength(2);
+	});
+
+	test("a text part and a reasoning part with the same ordinal persist separately", async () => {
+		const { emit } = await setupPlugin(repo);
+
+		await emit(contentEvent("session.reasoning.ended", { ordinal: 0 }));
+		await emit(contentEvent("session.text.ended", { ordinal: 0 }));
+
+		expect(persistedParts()).toMatchObject([
+			{ part_type: "reasoning" },
+			{ part_type: "text" },
+		]);
+	});
+
+	test("the same ordinal in another message or another session persists again", async () => {
+		const { emit } = await setupPlugin(repo);
+
+		await emit(contentEvent("session.text.ended", { ordinal: 2 }));
+		await emit(
+			contentEvent("session.text.ended", {
+				ordinal: 2,
+				assistantMessageID: "msg_b",
+			}),
+		);
+		await emit(
+			contentEvent("session.text.ended", { ordinal: 2, sessionID: "ses_2" }),
+		);
+
+		expect(
+			hookCalls.map((call) => [
+				items(call)[1].session_id,
+				items(call)[1].message_id,
+			]),
+		).toEqual([
+			["ses_1", "msg_a"],
+			["ses_1", "msg_b"],
+			["ses_2", "msg_a"],
+		]);
+	});
+
+	test("identifiers that would collide when joined by a delimiter stay distinct", async () => {
+		const { emit } = await setupPlugin(repo);
+
+		await emit(
+			contentEvent("session.text.ended", {
+				ordinal: 0,
+				sessionID: "a",
+				assistantMessageID: "b:c",
+			}),
+		);
+		await emit(
+			contentEvent("session.text.ended", {
+				ordinal: 0,
+				sessionID: "a:b",
+				assistantMessageID: "c",
+			}),
+		);
+
+		expect(hookCalls).toHaveLength(2);
+	});
+
+	const failures: SyncFailure[] = [
+		"error",
+		"enoent",
+		"nonzero",
+		"signal",
+		"timeout",
+		"throw",
+	];
+
+	for (const failure of failures) {
+		test(`after a ${failure} the same event persists again, and only once after success`, async () => {
+			const warn = spyOn(console, "warn").mockImplementation(() => {});
+			try {
+				const { emit } = await setupPlugin(repo);
+				const event = contentEvent("session.reasoning.ended", {
+					ordinal: 0,
+					text: "private reasoning content",
+				});
+				sceSyncFailures = [failure];
+
+				await emit(event);
+				await emit(event);
+				await emit(event);
+
+				expect(hookCalls).toHaveLength(2);
+				expect(warn).toHaveBeenCalledTimes(1);
+			} finally {
+				warn.mockRestore();
+			}
+		});
+	}
+
+	const invalidOrdinals: Array<[string, Record<string, unknown>]> = [
+		["absent", {}],
+		["null", { ordinal: null }],
+		["negative", { ordinal: -1 }],
+		["non-integer", { ordinal: 1.5 }],
+		["a numeric string", { ordinal: "0" }],
+		["NaN", { ordinal: Number.NaN }],
+		["Infinity", { ordinal: Number.POSITIVE_INFINITY }],
+	];
+
+	for (const [label, ordinalField] of invalidOrdinals) {
+		test(`an event whose ordinal is ${label} persists on every delivery`, async () => {
+			const { emit } = await setupPlugin(repo);
+			const event = contentEvent("session.text.ended", ordinalField);
+
+			await emit(event);
+			await emit(event);
+			await emit(event);
+
+			expect(hookCalls).toHaveLength(3);
+		});
+	}
+
+	test("a new plugin instance does not know parts persisted by another instance", async () => {
+		const first = await setupPlugin(repo);
+		const second = await setupPlugin(repo);
+		const event = contentEvent("session.text.ended", { ordinal: 0 });
+
+		await first.emit(event);
+		await second.emit(event);
+		await first.emit(event);
+
+		expect(hookCalls).toHaveLength(2);
 	});
 });

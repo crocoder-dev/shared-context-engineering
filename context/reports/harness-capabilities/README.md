@@ -70,8 +70,9 @@ averaged against unrelated features.
    rejected at load with only a WARN log line ([OC-E30](fixtures/opencode/OC-E30/)).
    Fixed by the 2.x port in `1658d8d2`, verified by the E30 rerun
    [OC-E30P](fixtures/opencode/OC-E30P/). OpenCode 1.x is no longer
-   supported. One regression remains: `--standalone` runs lose the final
-   assistant text ([parity-gaps.md §5](parity-gaps.md#5-follow-up-implementation-work) #15).
+   supported. The `--standalone` loss of the final assistant text is fixed by
+   synchronous bus-event persistence ([OC-E37](fixtures/opencode/OC-E37/):
+   20/20 runs, 0 records missing).
 2. **Inactive integrations look healthy.** OpenCode load failures, untrusted Pi
    projects, and untrusted Codex hooks all disable SCE silently, including the
    Bash policy. `sce doctor` reports ready for OpenCode and Pi. The port did
