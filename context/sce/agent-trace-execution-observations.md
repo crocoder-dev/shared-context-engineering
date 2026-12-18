@@ -142,7 +142,11 @@ The SCE-proposed remote contract lives in
 `cli/src/services/agent_trace_export/fixtures/execution_observations/`. It holds
 a README with the field tables and the Claude mapping. It also holds two files
 of outbound rows: `codex.jsonl` and `claude.jsonl`. The `claude.jsonl` rows use
-native values from the CL-E31 and CL-E36 fixtures for Claude Code 2.1.346. The
+native values from the CL-E31 and CL-E36 fixtures for Claude Code 2.1.346, with
+one exception. Rows 10 and 11 are a synthetic `provisional` and `final`
+`request_ended` pair with one `request` key. They show the supersession rule
+for consumer contract tests, and the fixture README marks their values as not
+native. A consumer counts that pair as one request with the `final` usage. The
 vendored Control Plane contract in `fixtures/control_plane/` is separate and
 accepts only `harness = claude`. The `execution_observation_export` tests in
 `cli/src/services/agent_trace_export/mod.rs` check that the export reader output
