@@ -786,12 +786,15 @@ fn claude_request_attribution_native_timing_comes_from_the_referenced_api_reques
     linked["timestamp"] = json!("2026-12-15T14:00:09.000Z");
     let mut unlinked = assistant("b", Some("p"), "msg_2");
     unlinked["requestRef"] = json!("api-absent");
+    let mut invalid = assistant("c", Some("p"), "msg_3");
+    invalid["requestRef"] = json!("api-2");
     let records = [
         prompt("p", None, "prompt-1"),
         json!({"type": "api-request", "id": "api-1", "timestamp": "2026-12-15T14:00:01.500Z"}),
         json!({"type": "api-request", "id": "api-2", "timestamp": "not a time"}),
         linked,
         unlinked,
+        invalid,
     ];
     let read = requests(jsonl(&records), ClaudeTranscriptKind::Main);
     let linked = find(&read, "msg_1");
@@ -804,4 +807,7 @@ fn claude_request_attribution_native_timing_comes_from_the_referenced_api_reques
     let unlinked = find(&read, "msg_2");
     assert_eq!(unlinked.api_request_id.as_deref(), Some("api-absent"));
     assert_eq!(unlinked.started_at_ms, None);
+    let invalid = find(&read, "msg_3");
+    assert_eq!(invalid.api_request_id.as_deref(), Some("api-2"));
+    assert_eq!(invalid.started_at_ms, None);
 }
