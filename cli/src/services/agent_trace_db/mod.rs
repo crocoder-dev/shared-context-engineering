@@ -154,7 +154,7 @@ const CLAUDE_MODEL_USAGE_OBSERVATION_ID_PREFIX: &str = "claude-usage-";
 const CLAUDE_MODEL_INVOCATION_TIME_OBSERVATION_ID_PREFIX: &str = "claude-invocation-time-";
 const CLAUDE_HARNESS: &str = "claude";
 const CODEX_HARNESS: &str = "codex";
-const EXECUTION_OBSERVATION_ID_PREFIX: &str = "exec-";
+pub(crate) const EXECUTION_OBSERVATION_ID_PREFIX: &str = "exec-";
 const LIFECYCLE_OBSERVATION_ID_PREFIX: &str = "life-";
 
 const CONVERSATION_EVENT_OPERATION_NAME: &str = "insert conversation event";
@@ -389,6 +389,12 @@ pub enum AgentObservationPayload {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         response_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        api_request_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider_request_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        started_at_ms: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
         usage: RequestUsage,
     },
@@ -538,11 +544,11 @@ impl AgentObservationPayload {
         let agent_id = agent_id
             .filter(|agent_id| !agent_id.trim().is_empty())
             .ok_or(SubagentIdentityError::MissingAgentId)?;
-        match self.subagent_turn() {
-            Some(turn) if turn.thread_id() != agent_id => {
+        match self.subagent_turn().and_then(TurnKey::thread_id) {
+            Some(thread_id) if thread_id != agent_id => {
                 Err(SubagentIdentityError::TurnThreadMismatch {
                     agent_id: agent_id.to_string(),
-                    thread_id: turn.thread_id().to_string(),
+                    thread_id: thread_id.to_string(),
                 })
             }
             _ => Ok(()),
@@ -551,17 +557,15 @@ impl AgentObservationPayload {
 
     fn execution_identifiers(&self) -> Option<Vec<&str>> {
         let identifiers = match self {
-            Self::TurnStarted { turn } | Self::TurnEnded { turn, .. } => {
-                turn.identifiers().to_vec()
-            }
+            Self::TurnStarted { turn } | Self::TurnEnded { turn, .. } => turn.identifiers(),
             Self::RequestStarted { request, kind, .. }
             | Self::RequestEnded { request, kind, .. } => {
-                let mut identifiers = request.identifiers().to_vec();
+                let mut identifiers = request.identifiers();
                 identifiers.push(kind);
                 identifiers
             }
             Self::RequestTurnLinked { request, turn } => {
-                let mut identifiers = request.identifiers().to_vec();
+                let mut identifiers = request.identifiers();
                 identifiers.extend(turn.identifiers());
                 identifiers
             }
@@ -579,22 +583,38 @@ pub enum RequestKey {
         request_id: String,
         attempt_number: u32,
     },
+    Claude {
+        source: ClaudeRequestSource,
+        native_id: String,
+    },
+}
+
+/// Which Claude record supplies a request's `native_id`: an API message's
+/// `message.id` (`msg_…`) or a model-call side file's `came.requestId`
+/// (`req_…`), which has no message id.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaudeRequestSource {
+    ApiMessage,
+    ModelCall,
 }
 
 impl RequestKey {
     pub fn harness(&self) -> &'static str {
         match self {
             Self::Codex { .. } => CODEX_HARNESS,
+            Self::Claude { .. } => CLAUDE_HARNESS,
         }
     }
 
-    fn identifiers(&self) -> [&str; 2] {
+    fn identifiers(&self) -> Vec<&str> {
         match self {
             Self::Codex {
                 thread_id,
                 request_id,
                 ..
-            } => [thread_id, request_id],
+            } => vec![thread_id, request_id],
+            Self::Claude { native_id, .. } => vec![native_id],
         }
     }
 }
@@ -603,24 +623,28 @@ impl RequestKey {
 #[serde(tag = "harness", rename_all = "snake_case")]
 pub enum TurnKey {
     Codex { thread_id: String, turn_id: String },
+    Claude { prompt_id: String },
 }
 
 impl TurnKey {
     pub fn harness(&self) -> &'static str {
         match self {
             Self::Codex { .. } => CODEX_HARNESS,
+            Self::Claude { .. } => CLAUDE_HARNESS,
         }
     }
 
-    fn identifiers(&self) -> [&str; 2] {
+    fn identifiers(&self) -> Vec<&str> {
         match self {
-            Self::Codex { thread_id, turn_id } => [thread_id, turn_id],
+            Self::Codex { thread_id, turn_id } => vec![thread_id, turn_id],
+            Self::Claude { prompt_id } => vec![prompt_id],
         }
     }
 
-    fn thread_id(&self) -> &str {
+    fn thread_id(&self) -> Option<&str> {
         match self {
-            Self::Codex { thread_id, .. } => thread_id,
+            Self::Codex { thread_id, .. } => Some(thread_id),
+            Self::Claude { .. } => None,
         }
     }
 }

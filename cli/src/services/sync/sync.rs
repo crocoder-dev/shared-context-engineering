@@ -1483,7 +1483,8 @@ mod contract_tests {
     use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
     use crate::services::agent_trace_db::transaction_tests::{message, open, part};
     use crate::services::agent_trace_db::{
-        AgentTraceInsert, DiffTraceInsert, LOCAL_MESSAGE_ID_PREFIX, LOCAL_OBSERVATION_ID_PREFIX,
+        AgentTraceInsert, DiffTraceInsert, EXECUTION_OBSERVATION_ID_PREFIX,
+        LOCAL_MESSAGE_ID_PREFIX, LOCAL_OBSERVATION_ID_PREFIX,
     };
     use crate::services::agent_trace_export::control_plane_contract::{
         check_message_row, check_observation_row, check_part_row, take_proposed_part_metadata,
@@ -2028,6 +2029,15 @@ mod contract_tests {
             }
         }
         for observation in &outbound.observations {
+            // Execution rows are checked against the SCE-proposed execution contract by the
+            // `execution_observation_export` tests; the vendored Control Plane contract does
+            // not list execution types yet.
+            if observation["observationId"]
+                .as_str()
+                .is_some_and(|id| id.starts_with(EXECUTION_OBSERVATION_ID_PREFIX))
+            {
+                continue;
+            }
             for violation in check_observation_row(observation) {
                 outbound.violations.push(format!(
                     "observation {}: {violation:?}",
@@ -2464,6 +2474,8 @@ mod contract_tests {
                 "claude_session_start",
                 "claude_subagent_start",
                 "claude_subagent_stop",
+                "turn_started",
+                "turn_ended",
             ]) {
                 assert!(
                     observation_types.contains(observation_type),

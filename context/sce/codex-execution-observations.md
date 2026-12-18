@@ -2,7 +2,9 @@
 
 `sce hooks codex` produces the typed
 [execution observations](agent-trace-execution-observations.md) from native
-Codex hooks. It is the only producer today. The mapping functions live in
+Codex hooks. `sce hooks claude-observation` is the other producer; see
+[Claude execution observation capture](claude-execution-observations.md). The
+mapping functions live in
 `cli/src/services/hooks/codex/execution.rs`. The dispatch arms live in
 `cli/src/services/hooks/codex/mod.rs`, `user_prompt_submit.rs`, and `stop.rs`.
 The mapping rests on CX-E34/CX-E35/CX-E36 evidence for Codex `0.177.4`.

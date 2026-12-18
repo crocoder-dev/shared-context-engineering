@@ -10,11 +10,12 @@ use crate::services::agent_trace_export::remote_bounds::{
     capture_value, json_string_bytes, non_negative_safe_integer, ID_BOUND_BYTES, LONG_BOUND_BYTES,
     NESTED_BOUND_BYTES, NESTED_ELEMENTS_MAX, OBSERVATION_PAYLOAD_MAX_BYTES,
 };
+use crate::services::agent_trace_export::JS_MAX_SAFE_INTEGER;
 
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub enum RemoteAgentObservationPayload {
-    Projected(AgentObservationPayload),
+    Projected(Box<AgentObservationPayload>),
     CwdChanged(RemoteCwdChanged),
 }
 
@@ -47,7 +48,7 @@ impl AgentObservationPayload {
         }
         let mut remote = self.project_new_fields()?;
         remote.fit_payload_bound();
-        Some(RemoteAgentObservationPayload::Projected(remote))
+        Some(RemoteAgentObservationPayload::Projected(Box::new(remote)))
     }
 
     fn project_new_fields(&self) -> Option<Self> {
@@ -127,12 +128,18 @@ impl AgentObservationPayload {
             Self::RequestEnded {
                 model_id,
                 response_id,
+                api_request_id,
+                provider_request_id,
+                started_at_ms,
                 error,
                 usage,
                 ..
             } => {
                 *model_id = id_string(model_id.as_ref());
                 *response_id = id_string(response_id.as_ref());
+                *api_request_id = id_string(api_request_id.as_ref());
+                *provider_request_id = id_string(provider_request_id.as_ref());
+                *started_at_ms = started_at_ms.filter(|ms| (0..=JS_MAX_SAFE_INTEGER).contains(ms));
                 *error = long_string(error.as_ref());
                 usage.project_remote();
             }

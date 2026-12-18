@@ -93,90 +93,12 @@ more than 4 MiB from the end, or longer than 1 MiB, resolves to `NULL` at the
 transcript step. A main-agent event then continues to the state and bridge
 steps.
 
-## Transcript usage reader
+## Transcript usage and model-call readers
 
-`claude_transcript::read_claude_transcript_usage(path, kind)` reads Claude
-usage snapshots and invocation times in one pass and returns
-`ClaudeTranscriptUsage { snapshots, invocation_times }`. It is separate from
-the model-resolution reader and does not change that reader's 4 MiB window.
-Its generic core `read_usage_from<R: Read>` serves fixture tests.
-
-- It streams the whole transcript one record at a time through the same 1 MiB
-  record cap. Memory is bounded by one capped record plus one entry per
-  distinct snapshot.
-- It skips an oversized record, a malformed record, and an unterminated last
-  line. A record that Claude has not finished flushing yields no snapshot until
-  its newline is written.
-- It reads only `type: "assistant"` records with a non-empty `message.id` and a
-  `message.usage` object. It skips `<synthetic>` records.
-- It returns one `ClaudeModelUsageSnapshot` per distinct payload, in first-seen
-  order. Streamed records of one invocation with identical usage collapse to
-  one snapshot. An in-progress record (`stop_reason: null`) and the final record
-  yield two snapshots.
-- It copies the top-level counters and every `usage.iterations` entry as
-  recorded. It never sums them. A missing or non-integer counter stays absent.
-  `model_id` is `message.model` normalized with the `claude/` prefix.
-- The caller states the `ClaudeTranscriptKind`. `Main` yields
-  `agent_id = None`. `Subagent` yields the record `agentId`, and skips every
-  record before the first `user` record. A forked subagent transcript copies
-  the parent's last invocation there, and that invocation belongs to the
-  parent.
-- An oversized record still ends that fork context when its top-level `type`
-  is `user`. The reader parses the record's first 1 MiB for the top-level `type`
-  key and yields no snapshot from the record. A `type` key that is nested, or
-  that starts after the first 1 MiB, does not end the fork context.
-- Each snapshot carries a `ClaudeUsageRecordOrigin`. A record is a fork copy
-  (`ForkCopy { origin_session_id }`) when its `sessionId` and
-  `requestSessionId` are both non-empty after trimming and differ. Claude
-  `--fork-session` writes these copies of the origin session's assistant
-  records, sometimes with rewritten counters (CL-E36, Claude Code 2.1.346).
-  Every other record is `Native`. The reader returns a fork copy with its
-  counters as recorded, as evidence only.
-- It reports an open or read failure as `ClaudeTranscriptReadError`.
-- For every `Native` record that yields a snapshot, it parses the top-level
-  `timestamp` as RFC 3339 and keeps the earliest non-negative Unix-millisecond
-  value per `message_id`, with that record's `agent_id`, in first-seen order.
-  A missing, non-string, unparseable, or pre-1970 `timestamp` yields no time
-  and never drops the snapshot. Skipped records (fork context, `<synthetic>`,
-  no usage) and fork copies yield no time.
-
-The usage snapshot and invocation time payloads and their storage are described in
-[agent-trace-db.md](./agent-trace-db.md).
-
-## Model-call record reader
-
-`claude_transcript::model_call::read_claude_model_call_records(path)` reads one
-`model_call` record file and returns one `ClaudeModelCallFact` per `came`
-attachment, in file order. Claude Code 2.1.346 writes compaction requests only
-to these files (CL-E31, CL-E36). Its generic core
-`read_model_call_records_from<R: Read>` serves fixture tests.
-
-- It uses the same 1 MiB record cap. It skips an oversized record, a malformed
-  record, an unterminated last line, and every record that is not a
-  `type: "attachment"` record with `attachment.type: "model_call"`.
-- A fact carries `source` (`Compact` for `compact`, otherwise
-  `Other(source)`), `request_id`, `is_aborted`, `stop_reason`, the counters and
-  `iterations` of `came.usage`, and `model_id`. A missing value stays absent.
-  Claude assigns these requests no message id, so a fact has none.
-- `model_id` is the `sent.model` of the nearest `sent` attachment reached
-  through `parentUuid` links in the same file, normalized with the `claude/`
-  prefix. The walk ends without a model at an earlier `came` attachment, a
-  missing parent, or after one step per record in the file, which bounds a
-  cycle. A call therefore never takes the model of an earlier call.
-- Record `uuid`s are assumed unique within one file. The reader keeps one
-  uuid-keyed map of nodes (`sent` with its model, `came`, or another record
-  with its `parentUuid`) and resolves every
-  `came` attachment after the whole file is read, so a later record that reuses
-  a uuid with a different `parentUuid` or `sent.model` would replace the earlier
-  entry and could give an earlier call the wrong model. Conflicting duplicate
-  uuids are unsupported input. The reader does not detect or handle them, and
-  no test covers them. PR #381 found no repeated uuid within any one transcript
-  (CL-E31): fork copies keep their `uuid` but live in the fork's own file, and
-  `api-request` records are not copied. Revisit this if a real transcript shows
-  a reused uuid.
-- It reports an open or read failure as `ClaudeTranscriptReadError`.
-- No hook path calls it yet. The module carries
-  `cfg_attr(not(test), expect(dead_code))` until its first caller exists.
+The whole-transcript usage reader, its request-to-turn attribution, and the
+`model_call` record reader are described in
+[claude-transcript-readers.md](./claude-transcript-readers.md). They share the
+1 MiB record cap but not the 4 MiB window.
 
 ## Patch-part attribution
 
