@@ -8,6 +8,8 @@ This plan extends existing behavior: Claude becomes a second producer of the SCE
 
 T06 extends the `claude.jsonl` export contract fixture with one `request_ended` supersession scenario: a `provisional` row and a `final` row that share one `request` key. Downstream consumers (SCE-212, SCE-213) can then test the supersession rule against the contract fixture. The producer-side test `claude_execution_provisional_and_final_snapshots_share_one_request_key` already covers the producer behavior. No committed 2.1.346 transcript holds such a pair, so the user chose a synthetic pair that the README marks as illustrative.
 
+T07 closes a gap in the T02 reader tests. `claude_request_attribution_native_timing_comes_from_the_referenced_api_request` writes an `api-request` record `api-2` with the timestamp `"not a time"`, but no assistant record references `api-2`. The test therefore never exercises an invalid timestamp. The reader already drops an unparseable `api-request` timestamp: `TranscriptChainIndex::observe` keeps an `api-request` only when `record_timestamp_ms` returns a value. T07 changes tests only.
+
 ### Contract additions (implemented in T01)
 
 - `TurnKey::Claude { prompt_id }`. The hook `prompt_id` equals the transcript `turnPromptId` (CL-E31). It is a UUID, so the key holds no session.
@@ -54,6 +56,8 @@ How this plan is proven complete. Each criterion is observable and names the che
   - Validate: review `context/sce/agent-trace-execution-observations.md`, `context/sce/claude-execution-observations.md`, the `execution_observations` fixture README, and the new ADR under `context/decisions/`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_execution`
 - [x] AC7: `claude.jsonl` holds exactly two `request_ended` rows with one synthetic `api_message` `request` key: one with `usage.state: provisional` and one with `usage.state: final`. The two rows have different `observationId` values, and each `observationId` is `exec-` plus the SHA-256 of its `payload`. The nine rows from T04 keep their `sourceRowId`, `observationId`, and `payload` values. The fixture README names the pair as a synthetic scenario, states that its values are not native, and states the expected consumer result: one request, with the `final` usage. The export reader output for the Claude rows equals `claude.jsonl`.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml execution_observation`; `git diff main -- cli/src/services/agent_trace_export/fixtures/execution_observations/claude.jsonl` shows only appended lines after the T04 rows; review the README scenario list and the synthetic-values note.
+- [x] AC8: An assistant record whose `requestRef` names an `api-request` record with an unparseable `timestamp` yields a request entry with that `api_request_id` and no `started_at_ms`. The valid-reference and missing-reference cases of the same test keep their current assertions. No production code changes.
+  - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_request_attribution_native_timing_comes_from_the_referenced_api_request`; `git diff -- cli/src` lists only `cli/src/services/hooks/claude_transcript/request_attribution_tests.rs`.
 
 
 ### Full validation
@@ -75,6 +79,7 @@ How this plan is proven complete. Each criterion is observable and names the che
 - T04 — `context/sce/agent-trace-execution-observations.md`: the `claude.jsonl` export contract fixture.
 - T05 — `context/sce/agent-trace-execution-observations.md` and `context/sce/claude-execution-observations.md`: the `request_ended` supersession rule per `request` key, linked to its ADR.
 - T06 — `context/sce/agent-trace-execution-observations.md`: `claude.jsonl` uses native CL-E31 and CL-E36 values, except one synthetic provisional-and-final pair that shows the supersession rule for consumer contract tests.
+- T07 — `context/sce/claude-transcript-readers.md`: `started_at_ms` is also absent when the referenced `api-request` record has a missing, non-string, unparseable, or pre-1970 `timestamp`. The file now states only the case where the record is not in the file.
 
 ## Task context synchronization lifecycle
 
@@ -232,6 +237,20 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Context impact: `context/sce/agent-trace-execution-observations.md` (`claude.jsonl` uses native CL-E31 and CL-E36 values, except one synthetic provisional-and-final pair that shows the supersession rule for consumer contract tests).
   - Context synchronization: synced
 
+- [x] T07: `Cover an invalid api-request timestamp in the native timing attribution test` (status:done)
+  - Task ID: T07
+  - Scope: In — `claude_request_attribution_native_timing_comes_from_the_referenced_api_request` in `cli/src/services/hooks/claude_transcript/request_attribution_tests.rs`: add a third assistant record (for example uuid `c`, parent `p`, message `msg_3`) whose `requestRef` is `api-2`, and assert that its request entry has `api_request_id` `api-2` and `started_at_ms` `None`. Keep the existing `api-1` (valid) and `api-absent` (missing) records and assertions. Out — production code, including `request_attribution.rs` and `claude_transcript.rs`; other tests; fixtures.
+  - Dependencies: T06
+  - Done when: an assistant record in the test references `api-2`; the test asserts its preserved `api_request_id` and its absent `started_at_ms`; the `api-1` and `api-absent` assertions are unchanged; no file under `cli/src` other than the test file changes.
+  - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_request_attribution` passed (15 tests, including the extended `claude_request_attribution_native_timing_comes_from_the_referenced_api_request`). `nix develop -c ./scripts/run-cli-cargo.sh fmt --manifest-path cli/Cargo.toml -- --check` passed. `git diff --stat -- cli/src` lists only `request_attribution_tests.rs` (6 added lines).
+  - Completed: 2026-12-18
+  - Files changed: `cli/src/services/hooks/claude_transcript/request_attribution_tests.rs`, `context/plans/sce-209-claude-turn-request-attribution.md`
+  - Result:
+    - The test adds the assistant record `c` (parent `p`, message `msg_3`) with `requestRef` `api-2`. It asserts that the `msg_3` request entry keeps `api_request_id` `api-2` and has `started_at_ms` `None`.
+    - The `api-1` and `api-absent` records and assertions are unchanged. The test passed with no production change, so the reader already drops an unparseable `api-request` timestamp and keeps the reference.
+  - Context impact: `context/sce/claude-transcript-readers.md` (`started_at_ms` is also absent when the referenced `api-request` record has an invalid `timestamp`); no behavior change.
+  - Context synchronization: synced
+
 ## Open questions
 
 - `Interrupt` is not known to every Claude Code version. On 2.1.337, an unknown registered event shows a startup warning in the interactive TUI. The event is present in 2.1.346 and 2.1.351. If that warning is not acceptable for users on older versions, the smaller alternative is to leave `Interrupt` unregistered; an interrupted turn then has no `turn_ended`, which the contract already treats as unknown.
@@ -248,24 +267,26 @@ Persist this field in every plan; this is durable plan state, not chat state:
 - `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml` -> exit 0 (1166 passed, 0 failed, 1 ignored; plus 2 and 1 passed in the other test targets)
 - `nix run .#pkl-check-generated` -> exit 0 (181 files)
 - `nix flake check` -> exit 0 (all checks passed for x86_64-linux)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_request_attribution_native_timing_comes_from_the_referenced_api_request` -> exit 0 (1 passed)
 - `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_request_attribution` -> exit 0 (15 passed)
 - `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_execution` -> exit 0 (12 passed)
 - `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml execution_observation` -> exit 0 (7 passed)
 - `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_model_usage` -> exit 0 (30 passed)
-- `git diff main -- cli/src/services/agent_trace_export/fixtures/execution_observations/claude.jsonl` -> exit 0 (the file does not exist on `main`, so all 11 lines show as added)
-- `git diff HEAD -- cli/src/services/agent_trace_export/fixtures/execution_observations/claude.jsonl` (T04 and T05 baseline `559c2c6c`) -> exit 0 (two added lines, rows 10 and 11; no removed or changed line)
+- `git diff -- cli/src` -> exit 0 (only `cli/src/services/hooks/claude_transcript/request_attribution_tests.rs`, 6 added lines)
+- `git diff 559c2c6c -- cli/src/services/agent_trace_export/fixtures/execution_observations/claude.jsonl` (T04 baseline) -> exit 0 (2 added lines, rows 10 and 11; no removed or changed line); the file is unchanged since `HEAD`
 - Python check of `claude.jsonl` -> exit 0 (11 rows; each `observationId` equals `exec-` plus the SHA-256 of its `payload` string)
-- AC5 live run, row dump, and oracle (2026-12-17, before T05 and T06) -> exit 0 (evidence carried forward; see AC5)
+- AC5 live run, row dump, and oracle (2026-12-17, before T05 to T07) -> exit 0 (evidence carried forward; see AC5)
 
 ### Success-criteria verification
 
 - [x] AC1: CL-E31 attribution on rebuilt 2.1.346 fixtures -> `claude_request_attribution` passed 15 tests covering the correlation matrix, identical prompt texts, parallel blocks, the background subagent sidechain root, the compact boundary, a missing parent, a cycle, the walk bound, and prefix rescans.
 - [x] AC2: Replay-safe capture -> `claude_execution` passed 12 tests, including fixture replays that store each request once, one `turn_started` per repeated `prompt_id`, no `turn_ended` for `StopFailure` or an undelivered end, and provisional and final snapshots kept as two `request_ended` facts with one key.
-- [x] AC3: CL-E36 compaction and fork -> `claude_execution_compaction_call_is_one_unlinked_model_call_request` and `claude_execution_fork_capture_stores_no_request_for_copied_messages` passed.
+- [x] AC3: CL-E36 compaction and fork -> `claude_execution_compaction_call_is_one_unlinked_model_call_request` and `claude_execution_fork_capture_stores_no_request_for_copied_messages` passed within the `claude_execution` run.
 - [x] AC4: Codex and legacy capture unchanged; Claude export equals `claude.jsonl` -> `execution_observation` passed 7 tests (the unchanged Codex fixture test and `every_claude_execution_shape_exports_exactly_the_claude_contract_fixture`); `claude_model_usage` passed 30 tests.
-- [x] AC5: Bounded real headless run -> evidence carried forward from the 2026-12-17 live run. T05 and T06 changed no producer code, payload field, or ID derivation. The run used Claude Code 2.1.351 (`claude-haiku-5-5`) and SCE `0.4.0-pre-alpha-v19` built from this working tree, in a scratch lab with sync disabled. One session ran 3 prompts in about 7 s. Stored rows: 3 `turn_started`, 3 `turn_ended{completed}`, 4 `request_ended{api_message}`, and 4 `request_turn_linked`. These match the transcript's 4 distinct `message.id`s and the research oracle, with no prefix mismatches. No transcript was committed.
-- [x] AC6: `request_ended` supersession per request key -> the rule in `context/sce/agent-trace-execution-observations.md`, `context/sce/claude-execution-observations.md`, the fixture README, and `context/decisions/2026-12-17-request-ended-final-supersedes-provisional-per-request-key.md` is unchanged since the 2026-12-17 inspection; `claude_execution` passed 12 tests, including `claude_execution_provisional_and_final_snapshots_share_one_request_key`.
-- [x] AC7: Synthetic supersession pair in `claude.jsonl` -> the file has 11 rows. Rows 10 and 11 are `request_ended` rows with one key `{claude, api_message, msg_synthetic_supersession}`, `usage.state` `provisional` then `final`, and different `observationId` values, each verified as `exec-` plus the SHA-256 of its `payload`. Against the T04 baseline, the diff shows only the two appended lines, so rows 1 to 9 keep their `sourceRowId`, `observationId`, and `payload`. The README scenario list marks the pair as synthetic, states that its values are not native, and states that a consumer counts one request with the `final` usage. `every_claude_execution_shape_exports_exactly_the_claude_contract_fixture` passed.
+- [x] AC5: Bounded real headless run -> evidence carried forward from the 2026-12-17 live run. T05, T06, and T07 changed no producer code, payload field, or ID derivation. The run used Claude Code 2.1.351 (`claude-haiku-5-5`) and SCE `0.4.0-pre-alpha-v19` built from this working tree, in a scratch lab with sync disabled. One session ran 3 prompts in about 7 s. Stored rows: 3 `turn_started`, 3 `turn_ended{completed}`, 4 `request_ended{api_message}`, and 4 `request_turn_linked`. These match the transcript's 4 distinct `message.id`s and the research oracle, with no prefix mismatches. No transcript was committed.
+- [x] AC6: `request_ended` supersession per request key -> the rule in `context/sce/agent-trace-execution-observations.md`, `context/sce/claude-execution-observations.md`, the fixture README, and `context/decisions/2026-12-17-request-ended-final-supersedes-provisional-per-request-key.md` is unchanged since the 2026-12-17 inspection (T07 touched none of them); `claude_execution` passed 12 tests, including `claude_execution_provisional_and_final_snapshots_share_one_request_key`.
+- [x] AC7: Synthetic supersession pair in `claude.jsonl` -> the file has 11 rows and is unchanged since the previous validation. Rows 10 and 11 are `request_ended` rows with one key `{claude, api_message, msg_synthetic_supersession}`, `usage.state` `provisional` then `final`, and different `observationId` values, each verified as `exec-` plus the SHA-256 of its `payload`. Against the T04 baseline, the diff shows only the two appended lines. The README scenario list marks the pair as synthetic and states the expected consumer result. `every_claude_execution_shape_exports_exactly_the_claude_contract_fixture` passed.
+- [x] AC8: Invalid `api-request` timestamp -> `claude_request_attribution_native_timing_comes_from_the_referenced_api_request` passed; the test asserts that `msg_3` (`requestRef` `api-2`, `timestamp` `"not a time"`) keeps `api_request_id` `api-2` with `started_at_ms` `None`, and the `api-1` and `api-absent` assertions are unchanged. `git diff -- cli/src` lists only `request_attribution_tests.rs`, so no production code changed.
 
 ### Failed checks and follow-ups
 
@@ -273,10 +294,11 @@ Persist this field in every plan; this is durable plan state, not chat state:
 
 ### Residual risks
 
-- AC7's `git diff main` check could not show appended-only lines, because `claude.jsonl` is not on `main` (the branch is stacked on SCE-206). The T04 commit was used as the baseline instead.
-- AC5 was not rerun after T05 and T06. Neither task changed producer code, so the earlier live evidence still applies.
+- AC7's `git diff main` check cannot show appended-only lines, because `claude.jsonl` is not on `main` (the branch is stacked on SCE-206). The T04 commit `559c2c6c` was used as the baseline instead.
+- AC5 was not rerun after T05 to T07. None of them changed producer code, so the earlier live evidence still applies.
 - The live run delivered every `Stop`, so absent terminal events and missing links were confirmed only by the fixture tests, not live.
 - The live run used Claude Code 2.1.351. The fixtures pin 2.1.346; no compaction or fork case was exercised live.
 - Execution rows are exported unconditionally. Release still depends on SCE-212 being deployed first.
 - The open question about registering `Interrupt` on Claude Code versions before 2.1.346 remains open.
-- An untracked SCE hook session log, `context/plans/context/tmp/sce-18_12_2026-cc_7fa2d5c1-b501-4525-9f42-c3623fb9e7f0.log`, was written by the hook runtime during this session. It is not plan output and was left in place.
+- T07's changes (the test, the plan, and `context/sce/claude-transcript-readers.md`) are uncommitted in the working tree.
+- Untracked SCE hook session logs under `context/plans/context/tmp/` and `.claude/skills/sce-change-to-plan/context/tmp/` were written by the hook runtime. They are not plan output and were left in place.

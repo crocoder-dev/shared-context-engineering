@@ -61,7 +61,9 @@ yield a snapshot, in first-seen order:
   record `requestId`. The first non-empty value of each wins.
 - `started_at_ms` is the RFC 3339 `timestamp` of the `api-request` record whose
   `id` equals `api_request_id`. It is absent when that record is not in the
-  file. Fork copies have no such record.
+  file. Fork copies have no such record. It is also absent when the record
+  `timestamp` is missing, is not a string, is not RFC 3339, or is before
+  1970. In each case `api_request_id` is kept.
 - `agent_id` and `origin` match the snapshot. Fork copies are returned, so a
   caller must drop them.
 - `attribution` is a `ClaudeTurnAttribution`. The walk never matches by
