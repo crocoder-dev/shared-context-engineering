@@ -82,6 +82,7 @@ type ContentEndedData = {
 	sessionID?: string;
 	assistantMessageID?: string;
 	text?: unknown;
+	ordinal?: unknown;
 };
 
 type BusEvent =
@@ -154,7 +155,7 @@ function runSceConversationTraceSync(
 	recordKind: "step" | "text" | "reasoning",
 	sessionId: string,
 	payload: ConversationTracePayload,
-): void {
+): boolean {
 	const warnFailure = (detail: string) => {
 		console.warn(
 			`sce conversation-trace failed to persist the ${recordKind} record of session ${sessionId}: ${detail}`,
@@ -176,10 +177,26 @@ function runSceConversationTraceSync(
 			warnFailure(`terminated by signal ${result.signal}`);
 		} else if (result.status !== 0) {
 			warnFailure(`exit status ${result.status}`);
+		} else {
+			return true;
 		}
 	} catch (error) {
 		warnFailure(`exception: ${errorMessage(error)}`);
 	}
+	return false;
+}
+
+function isValidOrdinal(value: unknown): value is number {
+	return Number.isInteger(value) && (value as number) >= 0;
+}
+
+function busPartIdentity(
+	sessionId: string,
+	assistantMessageId: string,
+	partType: "text" | "reasoning",
+	ordinal: number,
+): string {
+	return JSON.stringify([sessionId, assistantMessageId, partType, ordinal]);
 }
 
 function messageItem(
@@ -353,6 +370,7 @@ export default {
 		const toolVersion = nonEmpty(ctx.app?.version) ? ctx.app.version : null;
 		const observedModelBySessionId: Map<string, string> = new Map();
 		const contentBeforeByCallId: Map<string, string | undefined> = new Map();
+		const persistedBusPartIdentities: Set<string> = new Set();
 
 		const recordAssistantStep = (data: StepStartedData | undefined) => {
 			if (
@@ -398,7 +416,18 @@ export default {
 			) {
 				return;
 			}
-			runSceConversationTraceSync(
+			const identity = isValidOrdinal(data.ordinal)
+				? busPartIdentity(
+						data.sessionID,
+						data.assistantMessageID,
+						partType,
+						data.ordinal,
+					)
+				: undefined;
+			if (identity !== undefined && persistedBusPartIdentities.has(identity)) {
+				return;
+			}
+			const persisted = runSceConversationTraceSync(
 				repoRoot,
 				partType,
 				data.sessionID,
@@ -411,6 +440,9 @@ export default {
 					),
 				]),
 			);
+			if (persisted && identity !== undefined) {
+				persistedBusPartIdentities.add(identity);
+			}
 		};
 
 		const observeEvents = async () => {

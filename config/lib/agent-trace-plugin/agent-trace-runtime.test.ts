@@ -515,3 +515,188 @@ describe("SCE OpenCode agent-trace plugin", () => {
 		]);
 	});
 });
+
+describe("SCE OpenCode agent-trace plugin bus replay deduplication", () => {
+	type ContentEventType = "session.text.ended" | "session.reasoning.ended";
+
+	function contentEvent(
+		type: ContentEventType,
+		fields: {
+			sessionID?: string;
+			assistantMessageID?: string;
+			text?: string;
+			ordinal?: unknown;
+		},
+	) {
+		const data: Record<string, unknown> = {
+			sessionID: fields.sessionID ?? "ses_1",
+			assistantMessageID: fields.assistantMessageID ?? "msg_a",
+			text: fields.text ?? "same text",
+		};
+		if ("ordinal" in fields) {
+			data.ordinal = fields.ordinal;
+		}
+		return { type, data };
+	}
+
+	function persistedParts() {
+		return hookCalls.map((call) => items(call)[1]);
+	}
+
+	const contentKinds: Array<[ContentEventType, string]> = [
+		["session.text.ended", "text"],
+		["session.reasoning.ended", "reasoning"],
+	];
+
+	for (const [type, partType] of contentKinds) {
+		test(`three deliveries of one ${type} event persist once`, async () => {
+			const { emit } = await setupPlugin(repo);
+			const event = contentEvent(type, { ordinal: 0 });
+
+			await emit(event);
+			await emit(event);
+			await emit(event);
+
+			expect(hookCalls).toHaveLength(1);
+			expect(persistedParts()).toMatchObject([
+				{ part_type: partType, text: "same text", message_id: "msg_a" },
+			]);
+		});
+	}
+
+	test("identical text with different ordinals persists each part", async () => {
+		const { emit } = await setupPlugin(repo);
+
+		await emit(contentEvent("session.text.ended", { ordinal: 0 }));
+		await emit(contentEvent("session.text.ended", { ordinal: 1 }));
+		await emit(contentEvent("session.text.ended", { ordinal: 1 }));
+
+		expect(hookCalls).toHaveLength(2);
+	});
+
+	test("a text part and a reasoning part with the same ordinal persist separately", async () => {
+		const { emit } = await setupPlugin(repo);
+
+		await emit(contentEvent("session.reasoning.ended", { ordinal: 0 }));
+		await emit(contentEvent("session.text.ended", { ordinal: 0 }));
+
+		expect(persistedParts()).toMatchObject([
+			{ part_type: "reasoning" },
+			{ part_type: "text" },
+		]);
+	});
+
+	test("the same ordinal in another message or another session persists again", async () => {
+		const { emit } = await setupPlugin(repo);
+
+		await emit(contentEvent("session.text.ended", { ordinal: 2 }));
+		await emit(
+			contentEvent("session.text.ended", {
+				ordinal: 2,
+				assistantMessageID: "msg_b",
+			}),
+		);
+		await emit(
+			contentEvent("session.text.ended", { ordinal: 2, sessionID: "ses_2" }),
+		);
+
+		expect(
+			hookCalls.map((call) => [
+				items(call)[1].session_id,
+				items(call)[1].message_id,
+			]),
+		).toEqual([
+			["ses_1", "msg_a"],
+			["ses_1", "msg_b"],
+			["ses_2", "msg_a"],
+		]);
+	});
+
+	test("identifiers that would collide when joined by a delimiter stay distinct", async () => {
+		const { emit } = await setupPlugin(repo);
+
+		await emit(
+			contentEvent("session.text.ended", {
+				ordinal: 0,
+				sessionID: "a",
+				assistantMessageID: "b:c",
+			}),
+		);
+		await emit(
+			contentEvent("session.text.ended", {
+				ordinal: 0,
+				sessionID: "a:b",
+				assistantMessageID: "c",
+			}),
+		);
+
+		expect(hookCalls).toHaveLength(2);
+	});
+
+	const failures: SyncFailure[] = [
+		"error",
+		"enoent",
+		"nonzero",
+		"signal",
+		"timeout",
+		"throw",
+	];
+
+	for (const failure of failures) {
+		test(`after a ${failure} the same event persists again, and only once after success`, async () => {
+			const warn = spyOn(console, "warn").mockImplementation(() => {});
+			try {
+				const { emit } = await setupPlugin(repo);
+				const event = contentEvent("session.reasoning.ended", {
+					ordinal: 0,
+					text: "private reasoning content",
+				});
+				sceSyncFailures = [failure];
+
+				await emit(event);
+				await emit(event);
+				await emit(event);
+
+				expect(hookCalls).toHaveLength(2);
+				expect(warn).toHaveBeenCalledTimes(1);
+			} finally {
+				warn.mockRestore();
+			}
+		});
+	}
+
+	const invalidOrdinals: Array<[string, Record<string, unknown>]> = [
+		["absent", {}],
+		["null", { ordinal: null }],
+		["negative", { ordinal: -1 }],
+		["non-integer", { ordinal: 1.5 }],
+		["a numeric string", { ordinal: "0" }],
+		["NaN", { ordinal: Number.NaN }],
+		["Infinity", { ordinal: Number.POSITIVE_INFINITY }],
+	];
+
+	for (const [label, ordinalField] of invalidOrdinals) {
+		test(`an event whose ordinal is ${label} persists on every delivery`, async () => {
+			const { emit } = await setupPlugin(repo);
+			const event = contentEvent("session.text.ended", ordinalField);
+
+			await emit(event);
+			await emit(event);
+			await emit(event);
+
+			expect(hookCalls).toHaveLength(3);
+		});
+	}
+
+	test("a new plugin instance does not know parts persisted by another instance", async () => {
+		const first = await setupPlugin(repo);
+		const second = await setupPlugin(repo);
+		const event = contentEvent("session.text.ended", { ordinal: 0 });
+
+		await first.emit(event);
+		await second.emit(event);
+		await first.emit(event);
+
+		expect(hookCalls).toHaveLength(2);
+	});
+});
