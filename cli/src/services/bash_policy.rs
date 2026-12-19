@@ -15,6 +15,7 @@ use crate::services::error::CliError;
 
 mod scripts;
 mod syntax;
+mod wrappers;
 
 pub mod command {
     use crate::services::bash_policy;
@@ -34,7 +35,6 @@ pub mod command {
 pub const NAME: &str = "policy";
 
 const ENV_ASSIGNMENT_PREFIX_CHARS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_";
-const WRAPPER_BINARIES: &[&str] = &["env", "/usr/bin/env", "command", "nohup", "sudo"];
 const SHELL_BINARIES: &[&str] = &["sh", "bash"];
 const SHELL_OPERATORS: &[&str] = &["|", "&&", "||", ";", "&"];
 
@@ -216,45 +216,6 @@ fn legacy_segments(command: &str) -> Option<Vec<Vec<String>>> {
     Some(segments)
 }
 
-fn normalize_segment(segment: &[String], wrappers: &[Vec<String>]) -> Option<NormalizedSegment> {
-    let mut normalized = segment.to_vec();
-    drop_leading_env_assignments(&mut normalized);
-    while normalized
-        .first()
-        .is_some_and(|s| WRAPPER_BINARIES.contains(&s.as_str()))
-    {
-        let wrapper = normalized.remove(0);
-        while let Some(option) = normalized.first().filter(|s| s.starts_with('-')) {
-            let takes_value = match wrapper.as_str() {
-                "env" | "/usr/bin/env" => matches!(option.as_str(), "-u" | "--unset"),
-                "sudo" => matches!(
-                    option.as_str(),
-                    "-u" | "-g" | "-h" | "-p" | "--user" | "--group"
-                ),
-                _ => false,
-            };
-            if normalized.remove(0) == "--" {
-                break;
-            }
-            if takes_value && !normalized.is_empty() {
-                normalized.remove(0);
-            }
-        }
-        drop_leading_env_assignments(&mut normalized);
-    }
-    let executable = normalized.first()?.clone();
-    Path::new(&executable)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(&executable)
-        .clone_into(&mut normalized[0]);
-    Some(NormalizedSegment {
-        executable,
-        argv: normalized,
-        wrappers: wrappers.to_vec(),
-    })
-}
-
 fn extract_nix_command_argv(segment: &[String]) -> Option<Vec<String>> {
     for (index, token) in segment.iter().enumerate().skip(1) {
         if token == "-c" || token == "--command" {
@@ -376,12 +337,6 @@ fn select_matching_policy(
 
     let (((_, _, _, _, index), origin),) = rules.selected.first()?;
     Some((*origin, active_policies[*index].clone()))
-}
-
-fn drop_leading_env_assignments(argv: &mut Vec<String>) {
-    while argv.first().is_some_and(|token| is_env_assignment(token)) {
-        argv.remove(0);
-    }
 }
 
 fn is_env_assignment(token: &str) -> bool {
@@ -734,6 +689,74 @@ mod tests {
             PolicyEvaluation::Blocked { policy, .. } => Some(policy.id),
             PolicyEvaluation::Allowed { .. } => None,
         }
+    }
+
+    #[test]
+    fn checks_all_conditional_definitions_and_honors_redefinition() {
+        let config = config(&["forbid-git-all"], vec![]);
+        for command in [
+            "if cond; then f(){ git push; }; else f(){ echo ok; }; fi; f",
+            "if cond; then f(){ echo ok; }; else f(){ git push; }; fi; f",
+            "f(){ git push; }; if cond; then f(){ echo ok; }; fi; f",
+        ] {
+            assert_eq!(
+                blocked_policy_id(command, &config).as_deref(),
+                Some("forbid-git-all"),
+                "{command}"
+            );
+        }
+        for command in [
+            "f(){ git push; }; f(){ echo ok; }; f",
+            "f(){ git push; }; command f",
+            "f(){ git push; }; env f",
+            "command -v git",
+            "command -V git",
+            "bash -o noexec -c 'git push'",
+        ] {
+            assert_eq!(blocked_policy_id(command, &config), None, "{command}");
+        }
+        assert!(blocked_policy_id("command -p git status", &config).is_some());
+    }
+
+    #[test]
+    fn wrapper_directories_are_local_and_noexec_suppresses_script_calls() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("run.sh"), "echo ok").unwrap();
+        std::fs::write(root.join("sub/run.sh"), "git push").unwrap();
+        let config = config(&["forbid-git-all"], vec![]);
+        let check = |command| analyze(command, Some(&config), Some(root), root);
+        for command in [
+            "env -C sub bash run.sh",
+            "env --chdir=sub sh run.sh",
+            "env -Csub ./run.sh",
+            "sudo -D sub bash run.sh",
+            "bash -o noexec +n sub/run.sh",
+        ] {
+            assert!(
+                matches!(check(command).decision,PolicyEvaluation::Blocked{policy,..} if policy.id=="forbid-git-all"),
+                "{command}"
+            );
+        }
+        for command in [
+            "env -C sub echo ok; sh run.sh",
+            "bash -o noexec sub/run.sh",
+            "bash -n sub/run.sh",
+        ] {
+            let report = check(command);
+            assert!(
+                matches!(report.decision, PolicyEvaluation::Allowed { .. }),
+                "{command}"
+            );
+            assert!(report.unresolved.is_empty());
+        }
+        assert!(check("env -C missing bash run.sh")
+            .unresolved
+            .contains(&"unresolved wrapper directory"));
+        assert!(check("env --unknown sh run.sh")
+            .unresolved
+            .contains(&"unsupported wrapper option"));
     }
 
     #[test]
