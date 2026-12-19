@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use serde_json::json;
 
 use crate::services::bash_policy::{
-    evaluate_bash_command_policy, format_policy_block_message, PolicyEvaluation,
+    evaluate_in_directory, format_policy_block_message, PolicyEvaluation,
 };
 use crate::services::config;
 
@@ -19,12 +19,29 @@ pub(crate) fn evaluate_codex_bash_policy(
     repository_root: &Path,
     command: &str,
 ) -> Result<CodexBashPolicyDecision> {
+    let cwd = std::env::current_dir()
+        .ok()
+        .filter(|path| path.starts_with(repository_root));
+    evaluate_at(
+        repository_root,
+        cwd.as_deref().unwrap_or(repository_root),
+        command,
+    )
+}
+
+fn evaluate_at(
+    repository_root: &Path,
+    cwd: &Path,
+    command: &str,
+) -> Result<CodexBashPolicyDecision> {
     let policy_config = config::resolve_bash_policy_runtime_config(repository_root)
         .context("Failed to resolve bash policy configuration for Codex PreToolUse Bash.")?;
 
-    decision_from_evaluation(evaluate_bash_command_policy(
+    decision_from_evaluation(evaluate_in_directory(
         command,
         policy_config.as_ref(),
+        Some(repository_root),
+        cwd,
     ))
 }
 
@@ -64,7 +81,15 @@ pub(super) fn handle(repository_root: &Path, event: &CodexHookEvent) -> Result<S
     let command = bash_command_from_event(event)?;
 
     Ok(
-        match evaluate_codex_bash_policy(repository_root, command)? {
+        match evaluate_at(
+            repository_root,
+            event
+                .cwd
+                .as_deref()
+                .map(Path::new)
+                .unwrap_or(repository_root),
+            command,
+        )? {
             CodexBashPolicyDecision::Allowed => String::new(),
             CodexBashPolicyDecision::Blocked(response) => response,
         },
