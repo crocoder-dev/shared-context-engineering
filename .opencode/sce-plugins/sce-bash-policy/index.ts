@@ -7,6 +7,7 @@ interface JsonPolicyResult {
 	normalized_argv?: string[];
 	reason?: string;
 	policy_id?: string;
+	unresolved?: string[];
 }
 
 type ToolExecuteBeforeEvent = {
@@ -98,6 +99,11 @@ export default {
 			const policyResult = evaluateBashCommandPolicy(command, cwd);
 			if (!policyResult) {
 				return;
+			}
+
+			const { unresolved } = policyResult;
+			if (Array.isArray(unresolved) && unresolved.length > 0) {
+				console.warn(`SCE Bash policy analysis incomplete (${unresolved.join(", ")})`);
 			}
 
 			if (policyResult.decision === "deny" && policyResult.reason) {

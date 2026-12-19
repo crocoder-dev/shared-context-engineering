@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, mock, test } from "bun:test";
+import { beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 
 type SpawnCall = {
 	command: string;
@@ -127,6 +127,37 @@ describe("SCE OpenCode bash-policy plugin", () => {
 			Promise.resolve(before(shellEvent({ command: "git status" }))),
 		).resolves.toBeUndefined();
 		expect(spawnCalls).toHaveLength(1);
+	});
+
+	test("warns once on incomplete analysis and preserves the decision", async () => {
+		const warn = spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			const before = await setupPlugin();
+			for (const decision of ["allow", "deny"]) {
+				mockSpawnSyncResult = {
+					status: 0,
+					stdout: JSON.stringify({
+						decision,
+						reason: "policy denial",
+						unresolved: ["script cycle", "command limit"],
+					}),
+				};
+				const invoke = () => before(shellEvent({ command: "bash run.sh" }));
+				if (decision === "deny") {
+					expect(invoke).toThrow("policy denial");
+				} else {
+					expect(invoke()).toBeUndefined();
+				}
+			}
+			mockSpawnSyncResult = { status: 0, stdout: policyResult("allow") };
+			before(shellEvent({ command: "echo ok" }));
+			expect(warn).toHaveBeenCalledTimes(2);
+			expect(warn).toHaveBeenCalledWith(
+				"SCE Bash policy analysis incomplete (script cycle, command limit)",
+			);
+		} finally {
+			warn.mockRestore();
+		}
 	});
 
 	test("throws the policy reason when the decision is deny", async () => {

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use super::syntax::Statement;
-use super::{normalize_segment, syntax, BashPolicyRules, NormalizedSegment, SHELL_BINARIES};
+use super::{syntax, wrappers, BashPolicyRules, NormalizedSegment, SHELL_BINARIES};
 
 pub(super) enum ShellInput<'a> {
     Inline(&'a str),
@@ -15,7 +15,11 @@ pub(super) enum ShellInput<'a> {
 pub(super) fn shell_input(argv: &[String]) -> Option<ShellInput<'_>> {
     let mut operands = argv.iter().skip(1).map(String::as_str);
     let mut inline = false;
+    let mut noexec = false;
     while let Some(arg) = operands.next() {
+        if noexec && (inline || !arg.starts_with(['-', '+']) || arg == "--") {
+            return None;
+        }
         match arg {
             "--" => {
                 return operands.next().map(if inline {
@@ -26,13 +30,18 @@ pub(super) fn shell_input(argv: &[String]) -> Option<ShellInput<'_>> {
             }
             _ if inline => return Some(ShellInput::Inline(arg)),
             "-" | "--stdin" => return None,
-            "--rcfile" | "--init-file" | "-o" | "+o" | "-O" | "+O" => {
+            "-o" | "+o" => {
+                if operands.next()? == "noexec" {
+                    noexec = arg == "-o";
+                }
+            }
+            "--rcfile" | "--init-file" | "-O" | "+O" => {
                 operands.next()?;
             }
             option if option.starts_with("--") => (),
             option if option.starts_with(['-', '+']) => {
                 if option.contains('n') {
-                    return None;
+                    noexec = option.starts_with('-');
                 }
                 if option.contains('c') {
                     inline = true;
@@ -73,7 +82,7 @@ type Commands = Rc<Vec<Statement>>;
 #[derive(Clone)]
 struct Scope {
     dirs: Vec<PathBuf>,
-    functions: HashMap<String, Commands>,
+    functions: HashMap<String, Vec<Commands>>,
 }
 
 pub(super) struct Scanner {
@@ -168,7 +177,7 @@ impl Scanner {
             }
             match statement {
                 Statement::Define(name, body) => {
-                    scope.functions.insert(name.clone(), body.clone());
+                    scope.functions.insert(name.clone(), vec![body.clone()]);
                 }
                 Statement::Local(body) => {
                     self.visit(body, &mut scope.clone(), parent, wrappers, rules);
@@ -178,28 +187,72 @@ impl Scanner {
                     let mut other = scope.clone();
                     self.visit(yes, scope, parent, wrappers, rules);
                     self.visit(no, &mut other, parent, wrappers, rules);
-                    for path in other.dirs {
-                        if !scope.dirs.contains(&path) {
-                            if scope.dirs.len() >= 16 {
-                                self.partial("directory limit");
-                                break;
-                            }
-                            scope.dirs.push(path);
-                        }
-                    }
-                    if scope.functions != other.functions {
-                        self.partial("conditional function binding");
-                        scope.functions.extend(other.functions);
-                    }
+                    self.merge(scope, other);
                 }
-                Statement::Command(command) => {
-                    if let Some(segment) = normalize_segment(command, wrappers) {
-                        self.command(segment, scope, parent, rules);
+                Statement::Command(command) => match wrappers::parse(command, wrappers) {
+                    Ok(Some(invocation)) => self.invoke(invocation, scope, parent, rules),
+                    Ok(None) => (),
+                    Err(reason) => self.partial(reason),
+                },
+            }
+        }
+        self.calls -= 1;
+    }
+
+    fn merge(&mut self, scope: &mut Scope, other: Scope) {
+        for path in other.dirs {
+            if !scope.dirs.contains(&path) {
+                if scope.dirs.len() >= 16 {
+                    self.partial("directory limit");
+                    break;
+                }
+                scope.dirs.push(path);
+            }
+        }
+        if scope.functions != other.functions {
+            self.partial("conditional function binding");
+            for (name, bodies) in other.functions {
+                let alternatives = scope.functions.entry(name).or_default();
+                for body in bodies {
+                    if !alternatives.contains(&body) {
+                        alternatives.push(body);
                     }
                 }
             }
         }
-        self.calls -= 1;
+    }
+
+    fn invoke(
+        &mut self,
+        invocation: wrappers::Invocation,
+        scope: &mut Scope,
+        parent: Option<usize>,
+        rules: &mut BashPolicyRules,
+    ) {
+        if invocation.isolated {
+            let mut child = Scope {
+                dirs: scope.dirs.clone(),
+                functions: HashMap::new(),
+            };
+            for target in invocation.directories {
+                for dir in &mut child.dirs {
+                    if let Some(path) = self.resolve(dir, &target).filter(|p| p.is_dir()) {
+                        *dir = path;
+                    } else {
+                        self.partial("unresolved wrapper directory");
+                    }
+                }
+            }
+            self.command(invocation.segment, &mut child, parent, rules, true);
+        } else {
+            self.command(
+                invocation.segment,
+                scope,
+                parent,
+                rules,
+                invocation.bypass_functions,
+            );
+        }
     }
 
     fn command(
@@ -208,6 +261,7 @@ impl Scanner {
         scope: &mut Scope,
         parent: Option<usize>,
         rules: &mut BashPolicyRules,
+        bypass_functions: bool,
     ) {
         let argv = &segment.argv;
         let name = argv[0].as_str();
@@ -249,8 +303,13 @@ impl Scanner {
         rules
             .wrapper
             .extend(segment.wrappers.iter().cloned().map(|w| (id, w)));
-        if let Some(body) = scope.functions.get(&segment.executable).cloned() {
-            self.visit(&body, scope, Some(id), &[], rules);
+        if let Some(bodies) = scope
+            .functions
+            .get(&segment.executable)
+            .filter(|_| !bypass_functions)
+            .cloned()
+        {
+            self.call_function(&bodies, scope, id, rules);
             return;
         }
         if name.contains(['$', '`']) || name == "eval" {
@@ -275,7 +334,7 @@ impl Scanner {
         let Some((target, sourced)) = script(&segment) else {
             return;
         };
-        let mut dirs = Vec::new();
+        let mut joined = None;
         for dir in &scope.dirs {
             let mut child = Scope {
                 dirs: vec![dir.clone()],
@@ -287,20 +346,45 @@ impl Scanner {
             };
             self.follow(target, &mut child, id, rules);
             if sourced {
-                scope.functions.extend(child.functions);
-                for path in child.dirs {
-                    if !dirs.contains(&path) {
-                        dirs.push(path);
-                    }
+                if let Some(existing) = &mut joined {
+                    self.merge(existing, child);
+                } else {
+                    joined = Some(child);
                 }
             }
         }
-        if sourced {
-            if dirs.len() > 16 {
-                self.partial("directory limit");
-                dirs.truncate(16);
+        if let Some(result) = joined {
+            *scope = result;
+        }
+    }
+
+    fn call_function(
+        &mut self,
+        bodies: &[Commands],
+        scope: &mut Scope,
+        id: usize,
+        rules: &mut BashPolicyRules,
+    ) {
+        if let [body] = bodies {
+            self.visit(body, scope, Some(id), &[], rules);
+            return;
+        }
+        let mut joined = None;
+        for body in bodies {
+            if self.remaining_commands == 0 {
+                self.partial("command limit");
+                break;
             }
-            scope.dirs = dirs;
+            let mut branch = scope.clone();
+            self.visit(body, &mut branch, Some(id), &[], rules);
+            if let Some(existing) = &mut joined {
+                self.merge(existing, branch);
+            } else {
+                joined = Some(branch);
+            }
+        }
+        if let Some(result) = joined {
+            *scope = result;
         }
     }
 
