@@ -3651,6 +3651,7 @@ dependencies = [
  "quint-connect",
  "rand 0.8.6",
  "reqwest",
+ "rustix 1.1.4",
  "security-framework",
  "serde",
  "serde_json",
@@ -3665,6 +3666,7 @@ dependencies = [
  "turso",
  "uuid",
  "windows-native-keyring-store",
+ "windows-sys 0.61.2",
  "zbus-secret-service-keyring-store",
 ]
 

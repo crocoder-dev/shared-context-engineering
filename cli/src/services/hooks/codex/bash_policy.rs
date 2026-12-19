@@ -83,11 +83,7 @@ pub(super) fn handle(repository_root: &Path, event: &CodexHookEvent) -> Result<S
     Ok(
         match evaluate_at(
             repository_root,
-            event
-                .cwd
-                .as_deref()
-                .map(Path::new)
-                .unwrap_or(repository_root),
+            event.cwd.as_deref().map_or(repository_root, Path::new),
             command,
         )? {
             CodexBashPolicyDecision::Allowed => String::new(),
