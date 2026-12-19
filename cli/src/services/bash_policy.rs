@@ -13,6 +13,8 @@ use crate::services::config::policy::{
 };
 use crate::services::error::CliError;
 
+mod syntax;
+
 pub mod command {
     use crate::services::bash_policy;
     use crate::services::error::CliError;
@@ -129,6 +131,13 @@ pub(crate) fn format_policy_block_message(policy: &PolicyMatch) -> String {
 }
 
 pub(crate) fn parse_command_segments(command: &str) -> Option<Vec<Vec<String>>> {
+    if command.trim().is_empty() {
+        return None;
+    }
+    syntax::segments(command).or_else(|| legacy_segments(command))
+}
+
+fn legacy_segments(command: &str) -> Option<Vec<Vec<String>>> {
     let tokens = tokenize_shell_command(command)?;
     if tokens.is_empty() {
         return None;
@@ -695,6 +704,52 @@ mod tests {
             PolicyEvaluation::Blocked { policy, .. } => Some(policy.id),
             PolicyEvaluation::Allowed { .. } => None,
         }
+    }
+
+    #[test]
+    fn distinguishes_literal_text_from_nested_commands() {
+        let config = config(&["forbid-git-all"], Vec::new());
+        for command in [
+            "echo '$(git push)'",
+            "echo 'ok' # git push",
+            "cat <<'EOF'\ngit push\nEOF",
+        ] {
+            assert_eq!(blocked_policy_id(command, &config), None, "{command}");
+        }
+        for command in [
+            r#"echo "$(git push)""#,
+            "cat <(git status)",
+            "echo ok\nif true; then git push; fi",
+            "cat <<EOF\n$(git status)\nEOF",
+            "bash -c 'echo ok; (git push)'",
+        ] {
+            assert_eq!(
+                blocked_policy_id(command, &config).as_deref(),
+                Some("forbid-git-all"),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn extracts_quoted_words_and_excludes_redirect_targets() {
+        assert_eq!(
+            syntax::segments(r#"FOO=x g"it" >log 'push' "" "#).unwrap(),
+            vec![vec!["git", "push", ""]]
+        );
+    }
+
+    #[test]
+    fn script_input_scans_function_bodies_without_running_them() {
+        let script = "#!/bin/bash\npublish() { git push; }\necho ok";
+        let payload = json!({"command": script}).to_string();
+        let source = parse_command_from_stdin(PolicyInputMode::Normalized, &payload).unwrap();
+        let config = config(&["forbid-git-all"], Vec::new());
+        assert!(matches!(
+            evaluate_bash_command_policy(&source, Some(&config)),
+            PolicyEvaluation::Blocked { normalized_argv, .. } if normalized_argv == ["git", "push"]
+        ));
+        assert_eq!(syntax::segments("echo 'unclosed"), None);
     }
 
     #[test]
