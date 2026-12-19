@@ -91,7 +91,7 @@ Policy evaluation operates on one normalized argv token list resolved from `poli
 Normalization rules are deterministic and intentionally limited:
 
 1. Start from the bash-tool command string before execution.
-2. Tokenize it using shell-style quoting rules that preserve quoted substrings as one token.
+2. Parse Bash with Tree-sitter and extract each command’s words. If parsing fails in a hook, fall back to the existing shell tokenizer.
 3. If tokenization fails, do not emit a policy denial; fall through to the normal tool/runtime path.
 4. Drop leading environment assignments like `FOO=bar`.
 5. Unwrap these leading wrapper binaries only:
@@ -118,6 +118,18 @@ The following are intentionally out of scope for matching guarantees in this pla
 
 - alias expansion, functions, subshells, and process substitution
 - parsing command intent from comments, heredocs, or multi-line scripts
+
+## Tree-sitter command extraction
+
+Inline requests and script checks use the same Bash grammar and Ascent policies. To inspect one file without executing it, run the following from the project whose policies should apply.
+
+```bash
+jq -Rs '{command: .}' < scripts/deploy.sh | sce policy bash --input normalized --output json
+```
+
+The normalized JSON adapter accepts multiline Bash in the existing `command` field. Its response includes the supplied source and can contain sensitive values. Both inline and multiline requests use the compatibility fallback described above if Tree-sitter cannot parse the input.
+
+The scanner visits command nodes in syntax-tree order, including substitutions, branches and function bodies even when they may never run. Quoted literal text, comments and redirect targets are not commands. This is a conservative structural check. It does not evaluate variables, follow sourced files, open paths from commands, or determine function reachability. Check each file explicitly. A clean result means no matching command was found in the analyzed text.
 
 ## Shell Operator Parsing Extension (2026-03)
 
@@ -182,7 +194,7 @@ If multiple active policies match one normalized argv, the chosen denial is dete
 
 This allows a repository to add a narrower custom rule without redefining or mutating a built-in preset.
 
-The embedded Ascent program in `cli/src/services/bash_policy.rs` evaluates each normalized segment using facts for its argv, enclosing wrappers, and active policy prefixes. It derives wrapper satisfaction, candidate denials, and a single selected denial using the precedence above (with active-entry index as the final stable tie-breaker). Rust still owns tokenization, normalization, preset expansion, config validation, and hook responses. Segments are evaluated in encounter order and the first denial wins, regardless of the specificity of policies matching later segments. The `policies.bash` schema and fail-open behavior on parse failure are unchanged.
+The embedded Ascent program in `cli/src/services/bash_policy.rs` evaluates each normalized segment using facts for its argv, enclosing wrappers, and active policy prefixes. It derives wrapper satisfaction, candidate denials, and a single selected denial using the precedence above (with active-entry index as the final stable tie-breaker). Rust owns syntax extraction, normalization, preset expansion, config validation, and hook responses. Segments are evaluated in encounter order and the first denial wins, regardless of the specificity of policies matching later segments. The `policies.bash` schema and fail-open behavior on parse failure are unchanged.
 
 ## Preset catalog
 
