@@ -1,7 +1,9 @@
+use std::cmp::Reverse;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use ascent::{aggregators::min, ascent};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -10,6 +12,10 @@ use crate::services::config::policy::{
     runtime_bash_policy_presets, BashPolicyConfig, CustomBashPolicyEntry, RuntimeBashPolicyPreset,
 };
 use crate::services::error::CliError;
+
+mod scripts;
+mod syntax;
+mod wrappers;
 
 pub mod command {
     use crate::services::bash_policy;
@@ -28,15 +34,12 @@ pub mod command {
 
 pub const NAME: &str = "policy";
 
-const ENV_ASSIGNMENT_PREFIX_CHARS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_";
-const WRAPPER_BINARIES: &[&str] = &["env", "/usr/bin/env", "command", "nohup", "sudo"];
 const SHELL_BINARIES: &[&str] = &["sh", "bash"];
-const SHELL_OPERATORS: &[&str] = &["|", "&&", "||", ";", "&"];
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) enum PolicySource {
-    Preset,
     Custom,
+    Preset,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -50,12 +53,6 @@ pub(crate) struct PolicyMatch {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct NormalizedSegment {
-    argv: Vec<String>,
-    wrappers: Vec<Vec<String>>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum PolicyEvaluation {
     Allowed {
         normalized_argv: Option<Vec<String>>,
@@ -66,43 +63,89 @@ pub(crate) enum PolicyEvaluation {
     },
 }
 
-pub(crate) fn evaluate_bash_command_policy(
+#[cfg(test)]
+fn evaluate_bash_command_policy(
     command: &str,
-    policy_config: Option<&BashPolicyConfig>,
+    config: Option<&BashPolicyConfig>,
 ) -> PolicyEvaluation {
-    let Some(segments) = parse_command_segments(command) else {
-        return PolicyEvaluation::Allowed {
-            normalized_argv: None,
-        };
-    };
-    if segments.is_empty() {
-        return PolicyEvaluation::Allowed {
-            normalized_argv: None,
-        };
-    }
+    evaluate_in_directory(command, config, None, Path::new("."))
+}
 
-    let active_policies = policy_config.map(build_active_policies).unwrap_or_default();
-    let mut first_normalized = None;
+pub(crate) fn evaluate_in_directory(
+    command: &str,
+    config: Option<&BashPolicyConfig>,
+    root: Option<&Path>,
+    cwd: &Path,
+) -> PolicyEvaluation {
+    let report = analyze(command, config, root, cwd);
+    report.warn();
+    report.decision
+}
 
-    for segment in segments {
-        for normalized in normalize_segment(&segment, &[]) {
-            if normalized.argv.is_empty() {
-                continue;
-            }
-            if first_normalized.is_none() {
-                first_normalized = Some(normalized.argv.clone());
-            }
-            if let Some(policy) = select_matching_policy(&active_policies, &normalized) {
-                return PolicyEvaluation::Blocked {
-                    normalized_argv: normalized.argv,
-                    policy,
-                };
-            }
+struct Report {
+    decision: PolicyEvaluation,
+    unresolved: Vec<&'static str>,
+}
+
+impl Report {
+    fn warn(&self) {
+        if !self.unresolved.is_empty() {
+            eprintln!(
+                "SCE Bash policy analysis incomplete ({})",
+                self.unresolved.join(", ")
+            );
         }
     }
+}
 
-    PolicyEvaluation::Allowed {
-        normalized_argv: first_normalized,
+fn analyze(
+    command: &str,
+    config: Option<&BashPolicyConfig>,
+    root: Option<&Path>,
+    cwd: &Path,
+) -> Report {
+    let policies = config.map(build_active_policies).unwrap_or_default();
+    let mut rules = BashPolicyRules::default();
+    let mut scanner = scripts::Scanner::new(root.filter(|_| !policies.is_empty()));
+    scanner.collect(command, cwd, &mut rules);
+    let unresolved = if policies.is_empty() {
+        vec![]
+    } else {
+        scanner.unresolved
+    };
+    let matched = if policies.is_empty() {
+        None
+    } else {
+        select_matching_policy(&policies, &mut rules)
+    };
+    let decision = if let Some((origin, policy)) = matched {
+        PolicyEvaluation::Blocked {
+            normalized_argv: scanner.origins[origin].clone(),
+            policy,
+        }
+    } else if !policies.is_empty()
+        && !unresolved.is_empty()
+        && std::env::var("SCE_BASH_STRICT").as_deref() == Ok("1")
+    {
+        PolicyEvaluation::Blocked {
+            normalized_argv: scanner.origins.into_iter().next().unwrap_or_default(),
+            policy: PolicyMatch {
+                id: "incomplete-analysis".into(),
+                message: unresolved.join(", "),
+                argv_prefix: vec![],
+                satisfied_by: vec![],
+                source: PolicySource::Custom,
+                order: 0,
+            },
+        }
+    } else {
+        PolicyEvaluation::Allowed {
+            normalized_argv: scanner.origins.into_iter().next(),
+        }
+    };
+    Report {
+        decision,
+        unresolved,
     }
 }
 
@@ -113,92 +156,27 @@ pub(crate) fn format_policy_block_message(policy: &PolicyMatch) -> String {
     )
 }
 
-pub(crate) fn parse_command_segments(command: &str) -> Option<Vec<Vec<String>>> {
-    let tokens = tokenize_shell_command(command)?;
-    if tokens.is_empty() {
+#[cfg(test)]
+fn parse_command_segments(command: &str) -> Option<Vec<Vec<String>>> {
+    fn append(body: Vec<syntax::Statement>, out: &mut Vec<Vec<String>>) {
+        for stmt in body {
+            match stmt {
+                syntax::Statement::Command(argv) => out.push(argv),
+                syntax::Statement::Local(nested) => append(nested, out),
+                syntax::Statement::Branch(yes, no) => {
+                    append(yes, out);
+                    append(no, out);
+                }
+                _ => {}
+            }
+        }
+    }
+    if command.trim().is_empty() {
         return None;
     }
-
-    let mut segments = Vec::new();
-    let mut current_segment = Vec::new();
-    for token in tokens {
-        if is_shell_operator(&token) {
-            if !current_segment.is_empty() {
-                segments.push(current_segment);
-                current_segment = Vec::new();
-            }
-        } else {
-            current_segment.push(token);
-        }
-    }
-    if !current_segment.is_empty() {
-        segments.push(current_segment);
-    }
-
-    Some(segments)
-}
-
-fn normalize_segment(segment: &[String], wrappers: &[Vec<String>]) -> Vec<NormalizedSegment> {
-    if segment.is_empty() {
-        return Vec::new();
-    }
-
-    let mut normalized = segment.to_vec();
-    drop_leading_env_assignments(&mut normalized);
-
-    while let Some(executable) = normalized.first() {
-        if !WRAPPER_BINARIES.contains(&executable.as_str()) {
-            break;
-        }
-        normalized.remove(0);
-        drop_leading_env_assignments(&mut normalized);
-    }
-
-    if normalized.is_empty() {
-        return Vec::new();
-    }
-
-    normalized[0] = Path::new(&normalized[0])
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("")
-        .to_string();
-
-    let Some(nested_segments) = unwrap_nested_command_segments(&normalized) else {
-        return vec![NormalizedSegment {
-            argv: normalized,
-            wrappers: wrappers.to_vec(),
-        }];
-    };
-
-    let mut nested_wrappers = wrappers.to_vec();
-    nested_wrappers.push(normalized.clone());
-
-    let mut nested_normalized = Vec::new();
-    for nested_segment in nested_segments {
-        nested_normalized.extend(normalize_segment(&nested_segment, &nested_wrappers));
-    }
-
-    if nested_normalized.is_empty() {
-        vec![NormalizedSegment {
-            argv: normalized,
-            wrappers: wrappers.to_vec(),
-        }]
-    } else {
-        nested_normalized
-    }
-}
-
-fn unwrap_nested_command_segments(segment: &[String]) -> Option<Vec<Vec<String>>> {
-    let executable = segment.first()?;
-    if executable == "nix" {
-        return extract_nix_command_argv(segment).map(|argv| vec![argv]);
-    }
-    if SHELL_BINARIES.contains(&executable.as_str()) {
-        return extract_shell_command_payload(segment)
-            .and_then(|payload| parse_command_segments(&payload));
-    }
-    None
+    let mut out = Vec::new();
+    append(syntax::program(command)?, &mut out);
+    Some(out)
 }
 
 fn extract_nix_command_argv(segment: &[String]) -> Option<Vec<String>> {
@@ -206,18 +184,6 @@ fn extract_nix_command_argv(segment: &[String]) -> Option<Vec<String>> {
         if token == "-c" || token == "--command" {
             let nested_argv = segment[index + 1..].to_vec();
             return (!nested_argv.is_empty()).then_some(nested_argv);
-        }
-    }
-    None
-}
-
-fn extract_shell_command_payload(segment: &[String]) -> Option<String> {
-    for (index, token) in segment.iter().enumerate().skip(1) {
-        if token.is_empty() || token == "--" {
-            continue;
-        }
-        if token == "-c" || (token.starts_with('-') && token.contains('c')) {
-            return segment.get(index + 1).cloned();
         }
     }
     None
@@ -282,126 +248,69 @@ fn custom_policy_match(policy: &CustomBashPolicyEntry, order: usize) -> Option<P
     })
 }
 
+/// Field order determines which denial wins.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+struct PolicyPriority {
+    command: usize,
+    specificity: Reverse<usize>,
+    source: PolicySource,
+    order: usize,
+    policy: usize,
+}
+
+ascent! {
+    struct BashPolicyRules;
+
+    relation command(usize, Vec<String>);
+    relation wrapper(usize, Vec<String>);
+    relation invokes(usize, usize);
+    relation entry(usize, usize);
+    relation active_policy(usize, Vec<String>, PolicySource, usize);
+    relation satisfying_prefix(usize, Vec<String>);
+
+    relation satisfied(usize, usize);
+    satisfied(id, index) <-- satisfying_prefix(index, prefix), wrapper(id, argv),
+        if argv.starts_with(prefix);
+    satisfied(child, index) <-- invokes(parent, child), satisfied(parent, index);
+
+    relation denied(usize, PolicyPriority);
+    denied(id, PolicyPriority {
+        command: *id, specificity: Reverse(prefix.len()), source: *source,
+        order: *order, policy: *index,
+    }) <--
+        active_policy(index, prefix, source, order), command(id, argv),
+        if argv.starts_with(prefix), !satisfied(id, index);
+    denied(parent, priority) <-- invokes(parent, child), denied(child, priority);
+
+    relation selected((PolicyPriority, usize));
+    relation ranked((PolicyPriority, usize));
+    ranked((*priority, *origin)) <-- entry(id, origin), denied(id, priority);
+    selected(best) <-- agg best = min(rank) in ranked(rank);
+}
+
 fn select_matching_policy(
     active_policies: &[PolicyMatch],
-    normalized: &NormalizedSegment,
-) -> Option<PolicyMatch> {
-    active_policies
-        .iter()
-        .filter(|policy| argv_starts_with(&normalized.argv, &policy.argv_prefix))
-        .filter(|policy| !policy_is_satisfied_by_wrapper(policy, &normalized.wrappers))
-        .min_by(|left, right| compare_policy_priority(left, right))
-        .cloned()
-}
-
-fn policy_is_satisfied_by_wrapper(policy: &PolicyMatch, wrappers: &[Vec<String>]) -> bool {
-    policy.satisfied_by.iter().any(|satisfying_prefix| {
-        wrappers
-            .iter()
-            .any(|wrapper| argv_starts_with(wrapper, satisfying_prefix))
-    })
-}
-
-fn compare_policy_priority(left: &PolicyMatch, right: &PolicyMatch) -> std::cmp::Ordering {
-    right
-        .argv_prefix
-        .len()
-        .cmp(&left.argv_prefix.len())
-        .then_with(|| match (left.source, right.source) {
-            (PolicySource::Custom, PolicySource::Preset) => std::cmp::Ordering::Less,
-            (PolicySource::Preset, PolicySource::Custom) => std::cmp::Ordering::Greater,
-            _ => std::cmp::Ordering::Equal,
-        })
-        .then_with(|| left.order.cmp(&right.order))
-}
-
-fn argv_starts_with(argv: &[String], prefix: &[String]) -> bool {
-    prefix.len() <= argv.len()
-        && prefix
-            .iter()
-            .enumerate()
-            .all(|(index, token)| argv.get(index) == Some(token))
-}
-
-fn drop_leading_env_assignments(argv: &mut Vec<String>) {
-    while argv.first().is_some_and(|token| is_env_assignment(token)) {
-        argv.remove(0);
+    rules: &mut BashPolicyRules,
+) -> Option<(usize, PolicyMatch)> {
+    for (index, policy) in active_policies.iter().enumerate() {
+        rules.active_policy.push((
+            index,
+            policy.argv_prefix.clone(),
+            policy.source,
+            policy.order,
+        ));
+        rules.satisfying_prefix.extend(
+            policy
+                .satisfied_by
+                .iter()
+                .cloned()
+                .map(|prefix| (index, prefix)),
+        );
     }
-}
+    rules.run();
 
-fn is_env_assignment(token: &str) -> bool {
-    let Some((name, _value)) = token.split_once('=') else {
-        return false;
-    };
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    ENV_ASSIGNMENT_PREFIX_CHARS.contains(first)
-        && chars.all(|character| character == '_' || character.is_ascii_alphanumeric())
-}
-
-fn tokenize_shell_command(command: &str) -> Option<Vec<String>> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut quote: Option<char> = None;
-    let mut escaping = false;
-    let mut chars = command.chars().peekable();
-
-    while let Some(character) = chars.next() {
-        if escaping {
-            current.push(character);
-            escaping = false;
-            continue;
-        }
-        if character == '\\' && quote != Some('\'') {
-            escaping = true;
-            continue;
-        }
-        if let Some(active_quote) = quote {
-            if character == active_quote {
-                quote = None;
-            } else {
-                current.push(character);
-            }
-            continue;
-        }
-        if character == '"' || character == '\'' {
-            quote = Some(character);
-            continue;
-        }
-        if character.is_whitespace() {
-            push_current_token(&mut tokens, &mut current);
-            continue;
-        }
-        if matches!(character, '&' | '|' | ';') {
-            push_current_token(&mut tokens, &mut current);
-            if matches!(character, '&' | '|') && chars.peek() == Some(&character) {
-                chars.next();
-                tokens.push(format!("{character}{character}"));
-            } else {
-                tokens.push(character.to_string());
-            }
-            continue;
-        }
-        current.push(character);
-    }
-
-    if escaping || quote.is_some() {
-        return None;
-    }
-    push_current_token(&mut tokens, &mut current);
-    Some(tokens)
-}
-
-fn push_current_token(tokens: &mut Vec<String>, current: &mut String) {
-    if !current.is_empty() {
-        tokens.push(std::mem::take(current));
-    }
-}
-
-fn is_shell_operator(token: &str) -> bool {
-    SHELL_OPERATORS.contains(&token)
+    let ((priority, origin),) = rules.selected.first()?;
+    Some((*origin, active_policies[priority.policy].clone()))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -424,6 +333,7 @@ pub struct BashPolicyRequest {
 
 #[derive(Debug, Deserialize)]
 struct NormalizedBashPolicyRequest {
+    cwd: Option<PathBuf>,
     command: String,
 }
 
@@ -431,6 +341,7 @@ struct NormalizedBashPolicyRequest {
 struct ClaudePreToolUseEvent {
     #[serde(default)]
     tool_name: Option<String>,
+    cwd: Option<PathBuf>,
     tool_input: ClaudeBashToolInput,
 }
 
@@ -447,6 +358,8 @@ struct JsonPolicyResult<'a> {
     normalized_argv: Option<&'a [String]>,
     reason: Option<&'a str>,
     policy_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "<[&str]>::is_empty")]
+    unresolved: &'a [&'static str],
 }
 
 pub fn run_bash_policy_request(request: &BashPolicyRequest) -> Result<String, CliError> {
@@ -458,17 +371,25 @@ fn run_bash_policy_request_from_payload(
     request: &BashPolicyRequest,
     stdin_payload: &str,
 ) -> Result<String, CliError> {
-    let command = parse_command_from_stdin(request.input, stdin_payload)?;
-    let cwd = resolved_policy_project_root()?;
-    let policy_config = config::resolve_bash_policy_runtime_config(&cwd).map_err(|error| {
-        CliError::runtime(anyhow::Error::msg(format!(
-            "Failed to resolve bash policy configuration for '{}': {error}",
-            cwd.display()
-        )))
-    })?;
-    let evaluation = evaluate_bash_command_policy(&command, policy_config.as_ref());
-
-    render_policy_result(request.output, &command, &evaluation)
+    let (command, directory) = parse_request(request.input, stdin_payload)?;
+    let process = std::env::current_dir().map_err(CliError::runtime)?;
+    let cwd = directory.map_or_else(|| process.clone(), |path| process.join(path));
+    let root = resolve_git_root(&cwd);
+    let policy_config = config::resolve_bash_policy_runtime_config(root.as_deref().unwrap_or(&cwd))
+        .map_err(|error| {
+            CliError::runtime(anyhow::Error::msg(format!(
+                "Failed to resolve bash policy configuration for '{}': {error}",
+                cwd.display()
+            )))
+        })?;
+    let report = analyze(&command, policy_config.as_ref(), root.as_deref(), &cwd);
+    report.warn();
+    render_policy_result(
+        request.output,
+        &command,
+        &report.decision,
+        &report.unresolved,
+    )
 }
 
 fn read_stdin_payload() -> Result<String, CliError> {
@@ -486,17 +407,24 @@ fn read_stdin_payload() -> Result<String, CliError> {
     Ok(payload)
 }
 
-fn parse_command_from_stdin(
+#[cfg(test)]
+fn parse_command_from_stdin(input: PolicyInputMode, payload: &str) -> Result<String, CliError> {
+    parse_request(input, payload).map(|r| r.0)
+}
+
+fn parse_request(
     input: PolicyInputMode,
     stdin_payload: &str,
-) -> Result<String, CliError> {
+) -> Result<(String, Option<PathBuf>), CliError> {
     match input {
         PolicyInputMode::ClaudePreToolUse => parse_claude_pre_tool_use_command(stdin_payload),
         PolicyInputMode::Normalized => parse_normalized_command(stdin_payload),
     }
 }
 
-fn parse_claude_pre_tool_use_command(stdin_payload: &str) -> Result<String, CliError> {
+fn parse_claude_pre_tool_use_command(
+    stdin_payload: &str,
+) -> Result<(String, Option<PathBuf>), CliError> {
     let event: ClaudePreToolUseEvent = parse_json_payload(stdin_payload, "Claude PreToolUse")?;
     if let Some(tool_name) = event.tool_name.as_deref() {
         if tool_name != "Bash" {
@@ -506,12 +434,13 @@ fn parse_claude_pre_tool_use_command(stdin_payload: &str) -> Result<String, CliE
         }
     }
     validate_non_empty_command(event.tool_input.command, "Claude PreToolUse")
+        .map(|c| (c, event.cwd))
 }
 
-fn parse_normalized_command(stdin_payload: &str) -> Result<String, CliError> {
+fn parse_normalized_command(stdin_payload: &str) -> Result<(String, Option<PathBuf>), CliError> {
     let request: NormalizedBashPolicyRequest =
         parse_json_payload(stdin_payload, "normalized bash policy")?;
-    validate_non_empty_command(request.command, "normalized bash policy")
+    validate_non_empty_command(request.command, "normalized bash policy").map(|c| (c, request.cwd))
 }
 
 fn parse_json_payload<T>(stdin_payload: &str, label: &str) -> Result<T, CliError>
@@ -534,15 +463,6 @@ fn validate_non_empty_command(command: String, label: &str) -> Result<String, Cl
     Ok(command)
 }
 
-fn resolved_policy_project_root() -> Result<PathBuf, CliError> {
-    let cwd = std::env::current_dir().map_err(|error| {
-        CliError::runtime(anyhow::Error::msg(format!(
-            "Failed to determine current directory for bash policy configuration: {error}"
-        )))
-    })?;
-    Ok(resolve_git_root(&cwd).unwrap_or(cwd))
-}
-
 fn resolve_git_root(cwd: &Path) -> Option<PathBuf> {
     let output = Command::new("git")
         .args(["rev-parse", "--show-toplevel"])
@@ -561,10 +481,11 @@ fn render_policy_result(
     output: PolicyOutputMode,
     command: &str,
     evaluation: &PolicyEvaluation,
+    unresolved: &[&'static str],
 ) -> Result<String, CliError> {
     match output {
         PolicyOutputMode::ClaudeHook => render_claude_hook_result(evaluation),
-        PolicyOutputMode::Json => render_json_result(command, evaluation),
+        PolicyOutputMode::Json => render_json_result(command, evaluation, unresolved),
     }
 }
 
@@ -581,9 +502,14 @@ fn render_claude_hook_result(evaluation: &PolicyEvaluation) -> Result<String, Cl
     }
 }
 
-fn render_json_result(command: &str, evaluation: &PolicyEvaluation) -> Result<String, CliError> {
+fn render_json_result(
+    command: &str,
+    evaluation: &PolicyEvaluation,
+    unresolved: &[&'static str],
+) -> Result<String, CliError> {
     match evaluation {
         PolicyEvaluation::Allowed { normalized_argv } => serialize_json(&JsonPolicyResult {
+            unresolved,
             status: "ok",
             decision: "allow",
             command,
@@ -597,6 +523,7 @@ fn render_json_result(command: &str, evaluation: &PolicyEvaluation) -> Result<St
         } => {
             let reason = format_policy_block_message(policy);
             serialize_json(&JsonPolicyResult {
+                unresolved,
                 status: "ok",
                 decision: "deny",
                 command,
@@ -661,6 +588,282 @@ mod tests {
             PolicyEvaluation::Blocked { policy, .. } => Some(policy.id),
             PolicyEvaluation::Allowed { .. } => None,
         }
+    }
+
+    #[test]
+    fn checks_all_conditional_definitions_and_honors_redefinition() {
+        let config = config(&["forbid-git-all"], vec![]);
+        for command in [
+            "env(){ git push; }; env echo hi",
+            "bash(){ git push; }; bash -c 'echo ok'",
+            "if cond; then git(){ echo ok; }; fi; git status",
+            "git(){ echo ok; }; command git status",
+            "bash -c -x 'git status'",
+            "if cond; then f(){ git push; }; else f(){ echo ok; }; fi; f",
+            "if cond; then f(){ echo ok; }; else f(){ git push; }; fi; f",
+            "f(){ git push; }; if cond; then f(){ echo ok; }; fi; f",
+        ] {
+            assert_eq!(
+                blocked_policy_id(command, &config).as_deref(),
+                Some("forbid-git-all"),
+                "{command}"
+            );
+        }
+        for command in [
+            "f(){ git push; }; f(){ echo ok; }; f",
+            "git(){ echo ok; }; git status",
+            "f(){ git push; }; command f",
+            "f(){ git push; }; env f",
+            "command -v git",
+            "command -V git",
+            "bash -o noexec -c 'git push'",
+        ] {
+            assert_eq!(blocked_policy_id(command, &config), None, "{command}");
+        }
+        assert!(blocked_policy_id("command -p git status", &config).is_some());
+    }
+
+    #[test]
+    fn wrapper_directories_are_local_and_noexec_suppresses_script_calls() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("run.sh"), "echo ok").unwrap();
+        std::fs::write(root.join("sub/run.sh"), "git push").unwrap();
+        let config = config(&["forbid-git-all"], vec![]);
+        let check = |command| analyze(command, Some(&config), Some(root), root);
+        for command in [
+            "env -C sub bash run.sh",
+            "env --chdir=sub sh run.sh",
+            "env -Csub ./run.sh",
+            "sudo -D sub bash run.sh",
+            "bash -eo pipefail sub/run.sh",
+            "bash -o noexec +n sub/run.sh",
+        ] {
+            assert!(
+                matches!(check(command).decision,PolicyEvaluation::Blocked{policy,..} if policy.id=="forbid-git-all"),
+                "{command}"
+            );
+        }
+        for command in [
+            "env -C sub echo ok; sh run.sh",
+            "bash -o noexec sub/run.sh",
+            "bash -n sub/run.sh",
+        ] {
+            let report = check(command);
+            assert!(
+                matches!(report.decision, PolicyEvaluation::Allowed { .. }),
+                "{command}"
+            );
+            assert!(report.unresolved.is_empty());
+        }
+        assert!(matches!(
+            check("env -C missing bash sub/run.sh").decision,
+            PolicyEvaluation::Allowed { .. }
+        ));
+        assert!(check("env -C missing bash run.sh")
+            .unresolved
+            .contains(&"unresolved wrapper directory"));
+        assert!(check("env --unknown sh run.sh")
+            .unresolved
+            .contains(&"unsupported wrapper option"));
+    }
+
+    #[test]
+    fn resolves_calls_and_directory_changes_in_their_shell_scope() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("run.sh"), "git push").unwrap();
+        std::fs::write(root.join("sub/run.sh"), "echo ok").unwrap();
+        std::fs::write(root.join("sub/other.sh"), "git push").unwrap();
+        std::fs::write(root.join("defs"), "publish(){ git push; }").unwrap();
+        let config = config(&["forbid-git-all"], vec![]);
+        for command in [
+            "(cd sub); bash run.sh",
+            "echo $(cd sub); bash run.sh",
+            "cd sub | cat; bash run.sh",
+            "false && cd sub; bash run.sh",
+            "f(){ cd sub; }; bash run.sh",
+            "cd -- sub && sh other.sh",
+            "if true; then cd sub; else bash run.sh; fi",
+            "if condition; then cd sub; fi; bash other.sh",
+            "source ./defs; publish",
+            "env -i bash run.sh",
+            "env -u FOO -- sh run.sh",
+            "sudo -u nobody -- bash run.sh",
+            "bash -c -- 'git push'",
+            "bash -c '(cd sub); sh run.sh'",
+        ] {
+            let report = analyze(command, Some(&config), Some(root), root);
+            assert!(
+                matches!(report.decision, PolicyEvaluation::Blocked {ref policy,..} if policy.id=="forbid-git-all"),
+                "{command}"
+            );
+        }
+        for command in [
+            "f(){ git push; }; echo ok",
+            "source ./defs; echo ok",
+            "f(){ cd sub; }; f; sh run.sh",
+            "bash -n run.sh",
+            "bash -n -c 'git push'",
+            "bash -c 'publish(){ git push; }'; publish",
+        ] {
+            assert!(
+                matches!(
+                    evaluate_in_directory(command, Some(&config), Some(root), root),
+                    PolicyEvaluation::Allowed { .. }
+                ),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn partial_analysis_retains_definite_denials() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        let config = config(&["forbid-git-all"], vec![]);
+        let report = analyze("sh missing; git status", Some(&config), Some(root), root);
+        assert!(report.unresolved.contains(&"unresolved script"));
+        assert!(
+            matches!(report.decision,PolicyEvaluation::Blocked{policy,..} if policy.id=="forbid-git-all")
+        );
+    }
+
+    #[test]
+    fn reads_claude_working_directory() {
+        let (_, cwd) = parse_request(
+            PolicyInputMode::ClaudePreToolUse,
+            r#"{"cwd":"sub","tool_name":"Bash","tool_input":{"command":"bash run.sh"}}"#,
+        )
+        .unwrap();
+        assert_eq!(cwd.as_deref(), Some(Path::new("sub")));
+    }
+
+    #[test]
+    fn propagates_denials_through_script_calls_and_cycles() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir(root.join("scripts")).unwrap();
+        std::fs::write(root.join("scripts/top.sh"), "source ./common\n").unwrap();
+        std::fs::write(root.join("common"), "sh scripts/top.sh\n. ./publish\n").unwrap();
+        std::fs::write(root.join("publish"), "git push private-argument").unwrap();
+        let config = config(&["forbid-git-all"], vec![]);
+        for command in [
+            "sh scripts/top.sh",
+            "bash -ex scripts/top.sh",
+            "bash -- scripts/top.sh -c echo",
+            "./scripts/top.sh",
+            "bash -c 'sh scripts/top.sh'",
+        ] {
+            let result = evaluate_in_directory(command, Some(&config), Some(root), root);
+            assert!(
+                matches!(result, PolicyEvaluation::Blocked { normalized_argv, policy }
+                if policy.id == "forbid-git-all" && !normalized_argv.contains(&"private-argument".to_owned())),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn follows_static_cd_and_preserves_earliest_denial() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let sub = root.join("sub dir");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("run.sh"), "cargo test").unwrap();
+        let config = config(
+            &["forbid-git-all"],
+            vec![custom_satisfied_by(
+                "cargo",
+                &["cargo"],
+                &[&["nix", "develop"]],
+                "use nix",
+            )],
+        );
+        let run = |cmd, cwd: &Path| evaluate_in_directory(cmd, Some(&config), Some(root), cwd);
+        assert!(
+            matches!(run("cd 'sub dir' && bash run.sh; git push", root), PolicyEvaluation::Blocked{policy,..} if policy.id=="cargo")
+        );
+        assert!(matches!(
+            run("nix develop -c sh run.sh", &sub),
+            PolicyEvaluation::Allowed { .. }
+        ));
+        assert!(
+            matches!(run("nix develop -c sh run.sh; sh run.sh", &sub), PolicyEvaluation::Blocked{policy,..} if policy.id=="cargo")
+        );
+    }
+
+    #[test]
+    fn skips_unresolved_and_out_of_repo_files_without_skipping_later_commands() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(temp.path().join("external.sh"), "git push").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("../external.sh", root.join("link.sh")).unwrap();
+        let config = config(&["forbid-git-all"], vec![]);
+        let run = |cmd| evaluate_in_directory(cmd, Some(&config), Some(&root), &root);
+        for cmd in [
+            "bash ../external.sh",
+            "./link.sh",
+            "sh missing",
+            "bash $FILE",
+            "sh -s ../external.sh",
+        ] {
+            assert!(matches!(run(cmd), PolicyEvaluation::Allowed { .. }));
+        }
+        assert!(matches!(
+            run("bash missing; git status"),
+            PolicyEvaluation::Blocked { .. }
+        ));
+    }
+
+    #[test]
+    fn distinguishes_literal_text_from_nested_commands() {
+        let config = config(&["forbid-git-all"], Vec::new());
+        for command in [
+            "echo '$(git push)'",
+            "echo 'ok' # git push",
+            "cat <<'EOF'\ngit push\nEOF",
+        ] {
+            assert_eq!(blocked_policy_id(command, &config), None, "{command}");
+        }
+        for command in [
+            r#"echo "$(git push)""#,
+            "cat <(git status)",
+            "echo ok\nif true; then git push; fi",
+            "cat <<EOF\n$(git status)\nEOF",
+            "bash -c 'echo ok; (git push)'",
+        ] {
+            assert_eq!(
+                blocked_policy_id(command, &config).as_deref(),
+                Some("forbid-git-all"),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn extracts_quoted_words_and_excludes_redirect_targets() {
+        assert_eq!(
+            parse_command_segments(r#"FOO=x g"it" >log 'push' "" "#).unwrap(),
+            vec![vec!["git", "push", ""]]
+        );
+    }
+
+    #[test]
+    fn script_input_checks_called_function_bodies() {
+        let script = "#!/bin/bash\npublish() { git push; }\npublish";
+        let payload = json!({"command": script}).to_string();
+        let source = parse_command_from_stdin(PolicyInputMode::Normalized, &payload).unwrap();
+        let config = config(&["forbid-git-all"], Vec::new());
+        assert!(matches!(
+            evaluate_bash_command_policy(&source, Some(&config)),
+            PolicyEvaluation::Blocked { normalized_argv, .. } if normalized_argv == ["publish"]
+        ));
+        assert_eq!(syntax::program("echo 'unclosed"), None);
     }
 
     #[test]
@@ -816,6 +1019,55 @@ mod tests {
     }
 
     #[test]
+    fn bash_policy_exemption_only_suppresses_the_satisfied_policy() {
+        let config = config(
+            &["forbid-git-all"],
+            vec![custom_satisfied_by(
+                "custom-git-push",
+                &["git", "push"],
+                &[&["nix", "shell", "nixpkgs#git"]],
+                "Run git push through nix.",
+            )],
+        );
+
+        assert_eq!(
+            blocked_policy_id("nix shell nixpkgs#git -c git push", &config).as_deref(),
+            Some("forbid-git-all")
+        );
+    }
+
+    #[test]
+    fn bash_policy_prioritizes_earlier_segment_over_more_specific_later_match() {
+        let config = config(&["forbid-git-all", "forbid-git-commit"], Vec::new());
+
+        let evaluation = evaluate_bash_command_policy("git status; git push", Some(&config));
+        assert!(matches!(
+            evaluation,
+            PolicyEvaluation::Blocked { normalized_argv, policy }
+                if normalized_argv == ["git", "status"] && policy.id == "forbid-git-all"
+        ));
+    }
+
+    #[test]
+    fn bash_policy_resolves_equal_prefixes_by_config_or_catalog_order() {
+        let config = config(
+            &["use-bun-over-npm", "use-pnpm-over-npm"],
+            vec![
+                custom("first", &["git"], "First message"),
+                custom("second", &["git"], "Second message"),
+            ],
+        );
+        assert_eq!(
+            blocked_policy_id("git status", &config).as_deref(),
+            Some("first")
+        );
+        assert_eq!(
+            blocked_policy_id("npm install", &config).as_deref(),
+            Some("use-pnpm-over-npm")
+        );
+    }
+
+    #[test]
     fn bash_policy_fail_opens_without_config_or_matching_catalog_entries() {
         let unknown_only = config(&["missing-preset"], Vec::new());
 
@@ -879,7 +1131,7 @@ mod tests {
         let config = config(&["forbid-git-commit"], Vec::new());
         let evaluation = evaluate_bash_command_policy("git commit -m test", Some(&config));
         let rendered =
-            render_policy_result(PolicyOutputMode::ClaudeHook, "git commit", &evaluation)
+            render_policy_result(PolicyOutputMode::ClaudeHook, "git commit", &evaluation, &[])
                 .expect("result should render");
         let value: Value = serde_json::from_str(&rendered).expect("result should be JSON");
 
@@ -901,7 +1153,7 @@ mod tests {
     fn policy_adapter_renders_empty_claude_output_for_allowed_policy() {
         let evaluation = evaluate_bash_command_policy("git status", None);
         let rendered =
-            render_policy_result(PolicyOutputMode::ClaudeHook, "git status", &evaluation)
+            render_policy_result(PolicyOutputMode::ClaudeHook, "git status", &evaluation, &[])
                 .expect("result should render");
 
         assert_eq!(rendered, "");
@@ -911,9 +1163,13 @@ mod tests {
     fn policy_adapter_renders_normalized_json_result_for_blocked_policy() {
         let config = config(&["forbid-git-commit"], Vec::new());
         let evaluation = evaluate_bash_command_policy("git commit -m test", Some(&config));
-        let rendered =
-            render_policy_result(PolicyOutputMode::Json, "git commit -m test", &evaluation)
-                .expect("result should render");
+        let rendered = render_policy_result(
+            PolicyOutputMode::Json,
+            "git commit -m test",
+            &evaluation,
+            &[],
+        )
+        .expect("result should render");
         let value: Value = serde_json::from_str(&rendered).expect("result should be JSON");
 
         assert_eq!(value["status"], Value::String("ok".to_string()));
@@ -1028,28 +1284,18 @@ mod tests {
     }
 
     #[test]
-    fn parse_command_segments_handles_only_operators() {
-        assert_eq!(parse_command_segments("| | |"), Some(vec![]));
-    }
-
-    #[test]
-    fn parse_command_segments_handles_trailing_operator() {
-        assert_eq!(
-            parse_command_segments("ls |"),
-            Some(vec![vec!["ls".to_string()]])
-        );
-    }
-
-    #[test]
-    fn parse_command_segments_handles_consecutive_operators() {
-        let result = parse_command_segments("cat abc || || git diff");
-        assert_eq!(
-            result,
-            Some(vec![
-                vec!["cat".to_string(), "abc".to_string()],
-                vec!["git".to_string(), "diff".to_string()],
-            ])
-        );
+    fn malformed_input_is_reported_without_guessing_commands() {
+        let config = config(&["forbid-git-all"], vec![]);
+        for command in ["| | |", "git status |", "cat abc || || git diff"] {
+            let report = analyze(command, Some(&config), None, Path::new("."));
+            assert_eq!(report.unresolved, ["unsupported syntax"], "{command}");
+            assert!(matches!(
+                report.decision,
+                PolicyEvaluation::Allowed {
+                    normalized_argv: None
+                }
+            ));
+        }
     }
 
     #[test]

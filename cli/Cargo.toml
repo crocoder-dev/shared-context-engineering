@@ -27,6 +27,9 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
+ascent = { version = "0.8", default-features = false }
+tree-sitter = "0.25"
+tree-sitter-bash = "0.25"
 chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
 # Turso's default `fts` feature (Tantivy) is unused; `mimalloc` stays because Turso installs it as the global allocator.
@@ -45,6 +48,7 @@ serde = { version = "1", features = ["derive"] }
 # `raw_value` matches the feature set the `quint-connect` dev-dependency enables, so build and test share one dependency graph.
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 sha2 = "0.11"
+shlex = "1.3"
 tokio = { version = "1", default-features = false, features = ["rt", "io-util", "sync", "time", "macros", "rt-multi-thread", "process", "fs"] }
 toml = "0.9"
 tracing = "0.1"
@@ -54,6 +58,7 @@ markdown = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.186"
+rustix = { version = "1.1", features = ["fs"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 zbus-secret-service-keyring-store = { version = "1.0.0", features = ["rt-tokio-crypto-rust"] }
@@ -64,6 +69,7 @@ security-framework = "3"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-native-keyring-store = "1"
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Foundation"] }
 
 [build-dependencies]
 serde_json = "1"
