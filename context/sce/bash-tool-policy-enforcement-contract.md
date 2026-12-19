@@ -129,7 +129,15 @@ jq -Rs '{command: .}' < scripts/deploy.sh | sce policy bash --input normalized -
 
 The normalized JSON adapter accepts multiline Bash in the existing `command` field. Its response includes the supplied source and can contain sensitive values. Both inline and multiline requests use the compatibility fallback described above if Tree-sitter cannot parse the input.
 
-The scanner visits command nodes in syntax-tree order, including substitutions, branches and function bodies even when they may never run. Quoted literal text, comments and redirect targets are not commands. This is a conservative structural check. It does not evaluate variables, follow sourced files, open paths from commands, or determine function reachability. Check each file explicitly. A clean result means no matching command was found in the analyzed text.
+The scanner visits command nodes in syntax-tree order, including substitutions, branches and function bodies even when they may never run. Quoted literal text, comments and redirect targets are not commands. This is a conservative structural check. It does not evaluate variables or determine function reachability. A clean result means no matching command was found in the analyzed text.
+
+### Local shell script calls
+
+With active policies and a repository root, SCE reads literal file operands of `bash` and `sh`, direct paths such as `./deploy.sh` and `./deploy.bash`, and files referenced by `source` or `.`. It treats sh input as Bash syntax. It never executes a script. The working directory starts at the caller's directory. Static `cd` changes apply in syntax order, including in sourced files. Child scripts receive a copy of the directory. Control flow, subshells, PATH lookup, CDPATH and computed paths are not modeled reliably.
+
+SCE checks canonical paths against the repository root and skips nonregular files, cycles, missing or dynamic targets, invalid UTF-8, NUL-containing files and script parse failures. Scripts are parsed once per canonical path per evaluation. The scanner follows at most 128 references, 16 levels, 256 KiB per file, 1 MiB of cumulative file input including repeat visits, and 4096 nested commands. Set `SCE_BASH_MAX_DEPTH` or `SCE_BASH_MAX_FILE_BYTES` to lower the corresponding limit. Zero disables that part of inspection. Skipped references do not cause a denial. This best-effort check cannot enforce isolation or guarantee file contents remain unchanged before execution.
+
+Ascent propagates wrapper exemptions down invocation edges and denials back to the entry command. The first matching command in depth-first order wins. The response identifies the originating invocation and matched policy to avoid returning arguments from referenced files.
 
 ## Shell Operator Parsing Extension (2026-03)
 
@@ -141,7 +149,7 @@ The original contract intentionally excluded shell control operators (`|`, `&&`,
 - If ANY segment matches a blocking policy, the entire command is blocked
 - This applies to both preset policies (e.g., `forbid-git-all`) and custom policies
 
-**Implementation:** `cli/src/services/bash_policy.rs` owns the canonical Rust evaluator and the hidden `sce policy bash` command adapter for hook callers. The OpenCode plugin at `config/lib/bash-policy-plugin/opencode-bash-policy-plugin.ts` is a thin wrapper that delegates to `sce policy bash --input normalized --output json` via `spawnSync`, while generated Claude settings register a `PreToolUse` `Bash` command hook that calls `.claude/hooks/run-sce-or-show-install-guidance.sh` before `sce policy bash`; neither target contains independent policy logic. Both preserve original single-command behavior for commands without operators. Codex's `PreToolUse(Bash)` Codex-hook dispatch arm (`cli/src/services/hooks/codex/bash_policy.rs`) is a third caller, but reaches `evaluate_bash_command_policy` through a direct in-process Rust call rather than the `sce policy bash` CLI adapter (it already runs inside the `sce` process as part of `sce hooks codex`), and returns Codex's own native `PreToolUse` deny response shape instead of Claude's. See [codex-integration-runtime.md](codex-integration-runtime.md).
+**Implementation:** `cli/src/services/bash_policy.rs` owns the canonical Rust evaluator and the hidden `sce policy bash` command adapter for hook callers. The OpenCode plugin at `config/lib/bash-policy-plugin/opencode-bash-policy-plugin.ts` is a thin wrapper that delegates to `sce policy bash --input normalized --output json` via `spawnSync`, while generated Claude settings register a `PreToolUse` `Bash` command hook that calls `.claude/hooks/run-sce-or-show-install-guidance.sh` before `sce policy bash`; neither target contains independent policy logic. Both preserve original single-command behavior for commands without operators. Codex's `PreToolUse(Bash)` Codex-hook dispatch arm (`cli/src/services/hooks/codex/bash_policy.rs`) is a third caller, but reaches `evaluate_in_directory` through a direct in-process Rust call rather than the `sce policy bash` CLI adapter (it already runs inside the `sce` process as part of `sce hooks codex`), and returns Codex's own native `PreToolUse` deny response shape instead of Claude's. See [codex-integration-runtime.md](codex-integration-runtime.md).
 
 **Examples:**
 - `cat abc | git diff` with `forbid-git-all` -> blocked (segment "git diff" matches)
@@ -194,7 +202,7 @@ If multiple active policies match one normalized argv, the chosen denial is dete
 
 This allows a repository to add a narrower custom rule without redefining or mutating a built-in preset.
 
-The embedded Ascent program in `cli/src/services/bash_policy.rs` evaluates each normalized segment using facts for its argv, enclosing wrappers, and active policy prefixes. It derives wrapper satisfaction, candidate denials, and a single selected denial using the precedence above (with active-entry index as the final stable tie-breaker). Rust owns syntax extraction, normalization, preset expansion, config validation, and hook responses. Segments are evaluated in encounter order and the first denial wins, regardless of the specificity of policies matching later segments. The `policies.bash` schema and fail-open behavior on parse failure are unchanged.
+The embedded Ascent program in `cli/src/services/bash_policy.rs` evaluates all normalized segments together using command IDs, invocation edges and facts for its argv, enclosing wrappers, and active policy prefixes. It derives wrapper satisfaction, candidate denials, and a single selected denial using the precedence above (with active-entry index as the final stable tie-breaker). Rust owns syntax extraction, normalization, preset expansion, config validation, and hook responses. Segments are evaluated in encounter order and the first denial wins, regardless of the specificity of policies matching later segments. The `policies.bash` schema and fail-open behavior on parse failure are unchanged.
 
 ## Preset catalog
 
