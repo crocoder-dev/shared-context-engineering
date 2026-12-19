@@ -5,84 +5,96 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use super::syntax::Statement;
-use super::{syntax, wrappers, BashPolicyRules, NormalizedSegment, SHELL_BINARIES};
+use super::{syntax, wrappers, BashPolicyRules, SHELL_BINARIES};
 
-pub(super) enum ShellInput<'a> {
+enum ShellInput<'a> {
     Inline(&'a str),
     File(&'a str),
+    Source(&'a str),
 }
 
-pub(super) fn shell_input(argv: &[String]) -> Option<ShellInput<'_>> {
+fn shell_input(argv: &[String]) -> Option<ShellInput<'_>> {
     let mut operands = argv.iter().skip(1).map(String::as_str);
     let mut inline = false;
     let mut noexec = false;
-    while let Some(arg) = operands.next() {
-        if noexec && (inline || !arg.starts_with(['-', '+']) || arg == "--") {
-            return None;
-        }
+    let mut stdin = false;
+    let input = loop {
+        let arg = operands.next()?;
         match arg {
-            "--" => {
-                return operands.next().map(if inline {
-                    ShellInput::Inline
-                } else {
-                    ShellInput::File
-                })
-            }
-            _ if inline => return Some(ShellInput::Inline(arg)),
-            "-" | "--stdin" => return None,
-            "-o" | "+o" => {
-                if operands.next()? == "noexec" {
-                    noexec = arg == "-o";
-                }
-            }
-            "--rcfile" | "--init-file" | "-O" | "+O" => {
+            "--" | "-" => break operands.next()?,
+            "--rcfile" | "--init-file" => {
                 operands.next()?;
             }
-            option if option.starts_with("--") => (),
-            option if option.starts_with(['-', '+']) => {
-                if option.contains('n') {
-                    noexec = option.starts_with('-');
-                }
-                if option.contains('c') {
-                    inline = true;
-                    continue;
-                }
-                if option.contains('s') {
-                    return None;
+            "--stdin" => stdin = true,
+            _ if arg.starts_with("--") => (),
+            _ if arg.starts_with(['-', '+']) => {
+                let enabled = arg.starts_with('-');
+                for flag in arg[1..].chars() {
+                    match flag {
+                        'c' => inline = true,
+                        's' => stdin = enabled,
+                        'n' => noexec = enabled,
+                        'o' | 'O' => {
+                            let option = operands.next()?;
+                            if option == "noexec" && flag == 'o' {
+                                noexec = enabled;
+                            }
+                        }
+                        _ => (),
+                    }
                 }
             }
-            path => return Some(ShellInput::File(path)),
+            _ => break arg,
         }
+    };
+    match (noexec, inline, stdin) {
+        (false, true, _) => Some(ShellInput::Inline(input)),
+        (false, false, false) => Some(ShellInput::File(input)),
+        _ => None,
     }
-    None
 }
 
-fn script(segment: &NormalizedSegment) -> Option<(&str, bool)> {
+fn script<'a>(segment: &'a wrappers::Invocation<'_>) -> Option<ShellInput<'a>> {
     let argv = &segment.argv;
     if SHELL_BINARIES.contains(&argv[0].as_str()) {
-        return match shell_input(argv)? {
-            ShellInput::File(path) => Some((path, false)),
-            ShellInput::Inline(_) => None,
-        };
+        return shell_input(argv);
     }
     if matches!(argv[0].as_str(), "." | "source") {
-        return Some((argv.get(1)?.as_str(), true));
+        return Some(ShellInput::Source(argv.get(1)?));
     }
-    let path = &segment.executable;
+    let path = segment.executable;
     (path.contains('/')
         && (matches!(
             Path::new(path).extension().and_then(|ext| ext.to_str()),
             Some("sh" | "bash")
         )))
-    .then_some((path, false))
+    .then_some(ShellInput::File(path))
 }
 
 type Commands = Rc<Vec<Statement>>;
 
-#[derive(Clone)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct ScopeId(usize);
+
+enum Binding {
+    Root,
+    Define(ScopeId, String, Commands),
+    Join(ScopeId, ScopeId),
+}
+
+#[derive(Clone, Default)]
 struct Scope {
     dirs: Vec<PathBuf>,
-    functions: HashMap<String, Vec<Commands>>,
+    bindings: ScopeId,
+}
+
+impl Scope {
+    fn new(dir: &Path) -> Self {
+        Self {
+            dirs: vec![dir.to_owned()],
+            ..Self::default()
+        }
+    }
 }
 
 pub(super) struct Scanner {
@@ -91,6 +103,8 @@ pub(super) struct Scanner {
     #[cfg(unix)]
     directory: Option<File>,
     pub(super) unresolved: Vec<&'static str>,
+    bindings: Vec<Binding>,
+    names: HashSet<String>,
     calls: usize,
     cache: HashMap<PathBuf, Commands>,
     visiting: HashSet<PathBuf>,
@@ -116,6 +130,8 @@ impl Scanner {
             #[cfg(unix)]
             directory: root.and_then(|p| File::open(p).ok()),
             unresolved: vec![],
+            bindings: vec![Binding::Root],
+            names: HashSet::new(),
             calls: 0,
             root: root.and_then(|p| p.canonicalize().ok()),
             cache: HashMap::new(),
@@ -135,10 +151,7 @@ impl Scanner {
     }
 
     pub(super) fn collect(&mut self, source: &str, cwd: &Path, rules: &mut BashPolicyRules) {
-        let mut scope = Scope {
-            dirs: vec![cwd.to_owned()],
-            functions: HashMap::new(),
-        };
+        let mut scope = Scope::new(cwd);
         let program = self.parse(source);
         self.visit(&program, &mut scope, None, &[], rules);
     }
@@ -146,11 +159,7 @@ impl Scanner {
     fn parse(&mut self, source: &str) -> Vec<Statement> {
         syntax::program(source).unwrap_or_else(|| {
             self.partial("unsupported syntax");
-            super::legacy_segments(source)
-                .unwrap_or_default()
-                .into_iter()
-                .map(Statement::Command)
-                .collect()
+            Vec::new()
         })
     }
 
@@ -177,7 +186,10 @@ impl Scanner {
             }
             match statement {
                 Statement::Define(name, body) => {
-                    scope.functions.insert(name.clone(), vec![body.clone()]);
+                    self.names.insert(name.clone());
+                    self.bindings
+                        .push(Binding::Define(scope.bindings, name.clone(), body.clone()));
+                    scope.bindings = ScopeId(self.bindings.len() - 1);
                 }
                 Statement::Local(body) => {
                     self.visit(body, &mut scope.clone(), parent, wrappers, rules);
@@ -189,11 +201,9 @@ impl Scanner {
                     self.visit(no, &mut other, parent, wrappers, rules);
                     self.merge(scope, other);
                 }
-                Statement::Command(command) => match wrappers::parse(command, wrappers) {
-                    Ok(Some(invocation)) => self.invoke(invocation, scope, parent, rules),
-                    Ok(None) => (),
-                    Err(reason) => self.partial(reason),
-                },
+                Statement::Command(command) => {
+                    self.dispatch(command, scope, parent, wrappers, rules);
+                }
             }
         }
         self.calls -= 1;
@@ -209,81 +219,153 @@ impl Scanner {
                 scope.dirs.push(path);
             }
         }
-        if scope.functions != other.functions {
+        if scope.bindings != other.bindings {
             self.partial("conditional function binding");
-            for (name, bodies) in other.functions {
-                let alternatives = scope.functions.entry(name).or_default();
-                for body in bodies {
-                    if !alternatives.contains(&body) {
-                        alternatives.push(body);
-                    }
+            self.bindings
+                .push(Binding::Join(scope.bindings, other.bindings));
+            scope.bindings = ScopeId(self.bindings.len() - 1);
+        }
+    }
+
+    fn targets(&self, start: ScopeId, name: &str) -> Vec<ScopeId> {
+        let bindings = &self.bindings;
+        let result = ascent::ascent_run! {
+            relation search(ScopeId);
+            relation target(ScopeId);
+            search(start);
+            search(*left), search(*right) <-- search(id),
+                if let Binding::Join(left, right) = &bindings[id.0];
+            search(*prev) <-- search(id),
+                if let Binding::Define(prev, key, _) = &bindings[id.0], if key != name;
+            target(*id) <-- search(id),
+                if let Binding::Define(_, key, _) = &bindings[id.0], if key == name;
+            target(*id) <-- search(id), if matches!(bindings[id.0], Binding::Root);
+        };
+        let mut targets: Vec<_> = result.target.into_iter().map(|(id,)| id).collect();
+        targets.sort_unstable();
+        targets
+    }
+
+    fn dispatch(
+        &mut self,
+        command: &[String],
+        scope: &mut Scope,
+        parent: Option<usize>,
+        wrappers: &[Vec<String>],
+        rules: &mut BashPolicyRules,
+    ) {
+        let name = &command[0];
+        let mut joined = None;
+        if scope.bindings != ScopeId::default() && self.names.contains(name) {
+            let mut external = false;
+            for target in self.targets(scope.bindings, name) {
+                let Binding::Define(_, _, body) = &self.bindings[target.0] else {
+                    external = true;
+                    continue;
+                };
+                if self.remaining_commands == 0 {
+                    self.partial("command limit");
+                    break;
                 }
+                let body = body.clone();
+                let mut branch = scope.clone();
+                let id = self.record(command, parent, wrappers, rules);
+                self.visit(&body, &mut branch, Some(id), &[], rules);
+                self.join(&mut joined, branch);
+            }
+            if !external {
+                if let Some(result) = joined {
+                    *scope = result;
+                }
+                return;
             }
         }
+        match wrappers::parse(command) {
+            Ok(Some(invocation)) => self.invoke(invocation, scope, parent, wrappers, rules),
+            Ok(None) => (),
+            Err(reason) => self.partial(reason),
+        }
+        if let Some(other) = joined {
+            self.merge(scope, other);
+        }
+    }
+
+    fn join(&mut self, joined: &mut Option<Scope>, branch: Scope) {
+        match joined {
+            Some(existing) => self.merge(existing, branch),
+            None => *joined = Some(branch),
+        }
+    }
+
+    fn record(
+        &mut self,
+        argv: &[String],
+        parent: Option<usize>,
+        wrappers: &[Vec<String>],
+        rules: &mut BashPolicyRules,
+    ) -> usize {
+        let id = rules.entry.len() + rules.invokes.len();
+        if let Some(parent) = parent {
+            rules.invokes.push((parent, id));
+        } else {
+            rules.entry.push((id, self.origins.len()));
+            self.origins.push(argv.to_vec());
+        }
+        rules
+            .wrapper
+            .extend(wrappers.iter().cloned().map(|w| (id, w)));
+        id
     }
 
     fn invoke(
         &mut self,
-        invocation: wrappers::Invocation,
+        segment: wrappers::Invocation<'_>,
         scope: &mut Scope,
         parent: Option<usize>,
+        wrappers: &[Vec<String>],
         rules: &mut BashPolicyRules,
     ) {
-        if invocation.isolated {
-            let mut child = Scope {
+        let mut child;
+        let scope = if segment.isolated {
+            child = Scope {
                 dirs: scope.dirs.clone(),
-                functions: HashMap::new(),
+                ..Scope::default()
             };
-            for target in invocation.directories {
-                for dir in &mut child.dirs {
-                    if let Some(path) = self.resolve(dir, &target).filter(|p| p.is_dir()) {
+            for target in &segment.directories {
+                child.dirs.retain_mut(|dir| {
+                    if let Some(path) = self.resolve(dir, target).filter(|p| p.is_dir()) {
                         *dir = path;
-                    } else {
-                        self.partial("unresolved wrapper directory");
+                        return true;
                     }
+                    self.partial("unresolved wrapper directory");
+                    false
+                });
+                if child.dirs.is_empty() {
+                    return;
                 }
             }
-            self.command(invocation.segment, &mut child, parent, rules, true);
+            &mut child
         } else {
-            self.command(
-                invocation.segment,
-                scope,
-                parent,
-                rules,
-                invocation.bypass_functions,
-            );
-        }
-    }
-
-    fn command(
-        &mut self,
-        segment: NormalizedSegment,
-        scope: &mut Scope,
-        parent: Option<usize>,
-        rules: &mut BashPolicyRules,
-        bypass_functions: bool,
-    ) {
+            scope
+        };
         let argv = &segment.argv;
         let name = argv[0].as_str();
-        let nested = if name == "nix" {
-            super::extract_nix_command_argv(argv).map(|a| vec![Statement::Command(a)])
-        } else if SHELL_BINARIES.contains(&name) {
-            if let Some(ShellInput::Inline(payload)) = shell_input(argv) {
-                Some(self.parse(payload))
-            } else {
-                None
+        let input = script(&segment);
+        let nested = match input {
+            Some(ShellInput::Inline(payload)) => Some(self.parse(payload)),
+            None if name == "nix" => {
+                super::extract_nix_command_argv(argv).map(|a| vec![Statement::Command(a)])
             }
-        } else {
-            None
+            _ => None,
         };
         if let Some(body) = nested.filter(|b| !b.is_empty()) {
-            let mut wrappers = segment.wrappers;
+            let mut wrappers = wrappers.to_vec();
             wrappers.push(segment.argv);
             self.visit(
                 &body,
                 &mut Scope {
                     dirs: scope.dirs.clone(),
-                    functions: HashMap::new(),
+                    ..Scope::default()
                 },
                 parent,
                 &wrappers,
@@ -292,26 +374,8 @@ impl Scanner {
             return;
         }
 
-        let id = rules.command.len();
-        if let Some(parent) = parent {
-            rules.invokes.push((parent, id));
-        } else {
-            rules.entry.push((id, self.origins.len()));
-            self.origins.push(argv.clone());
-        }
+        let id = self.record(argv, parent, wrappers, rules);
         rules.command.push((id, argv.clone()));
-        rules
-            .wrapper
-            .extend(segment.wrappers.iter().cloned().map(|w| (id, w)));
-        if let Some(bodies) = scope
-            .functions
-            .get(&segment.executable)
-            .filter(|_| !bypass_functions)
-            .cloned()
-        {
-            self.call_function(&bodies, scope, id, rules);
-            return;
-        }
         if name.contains(['$', '`']) || name == "eval" {
             self.partial("dynamic command");
         }
@@ -331,56 +395,19 @@ impl Scanner {
             }
             return;
         }
-        let Some((target, sourced)) = script(&segment) else {
+        let Some(ShellInput::File(target) | ShellInput::Source(target)) = input else {
             return;
         };
+        let sourced = matches!(input, Some(ShellInput::Source(_)));
         let mut joined = None;
         for dir in &scope.dirs {
-            let mut child = Scope {
-                dirs: vec![dir.clone()],
-                functions: if sourced {
-                    scope.functions.clone()
-                } else {
-                    HashMap::new()
-                },
-            };
+            let mut child = Scope::new(dir);
+            if sourced {
+                child.bindings = scope.bindings;
+            }
             self.follow(target, &mut child, id, rules);
             if sourced {
-                if let Some(existing) = &mut joined {
-                    self.merge(existing, child);
-                } else {
-                    joined = Some(child);
-                }
-            }
-        }
-        if let Some(result) = joined {
-            *scope = result;
-        }
-    }
-
-    fn call_function(
-        &mut self,
-        bodies: &[Commands],
-        scope: &mut Scope,
-        id: usize,
-        rules: &mut BashPolicyRules,
-    ) {
-        if let [body] = bodies {
-            self.visit(body, scope, Some(id), &[], rules);
-            return;
-        }
-        let mut joined = None;
-        for body in bodies {
-            if self.remaining_commands == 0 {
-                self.partial("command limit");
-                break;
-            }
-            let mut branch = scope.clone();
-            self.visit(body, &mut branch, Some(id), &[], rules);
-            if let Some(existing) = &mut joined {
-                self.merge(existing, branch);
-            } else {
-                joined = Some(branch);
+                self.join(&mut joined, child);
             }
         }
         if let Some(result) = joined {

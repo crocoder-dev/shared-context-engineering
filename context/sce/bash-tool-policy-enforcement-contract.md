@@ -91,8 +91,8 @@ Policy evaluation operates on one normalized argv token list resolved from `poli
 Normalization rules are deterministic and intentionally limited:
 
 1. Start from the bash-tool command string before execution.
-2. Parse Bash with Tree-sitter and extract each command’s words. If parsing fails in a hook, fall back to the existing shell tokenizer.
-3. If tokenization fails, do not emit a policy denial; fall through to the normal tool/runtime path.
+2. Parse Bash with Tree-sitter and extract each command’s words.
+3. If parsing fails, report incomplete analysis for that input. Active policies allow unresolved input by default. Set `SCE_BASH_STRICT=1` to block it. Definite denials from other inputs still apply.
 4. Drop leading environment assignments like `FOO=bar`.
 5. Unwrap these leading wrapper binaries only:
    - `env`
@@ -127,9 +127,9 @@ Inline requests and script checks use the same Bash grammar and Ascent policies.
 jq -Rs '{command: .}' < scripts/deploy.sh | sce policy bash --input normalized --output json
 ```
 
-The normalized JSON adapter accepts multiline Bash in the existing `command` field. Its response includes the supplied source and can contain sensitive values. Both inline and multiline requests use the compatibility fallback described above if Tree-sitter cannot parse the input.
+The normalized JSON adapter accepts multiline Bash in the existing `command` field. Its response includes the supplied source and can contain sensitive values. Inline and multiline requests use the same parse error handling.
 
-The scanner records function definitions and checks bodies at literal calls, including functions from sourced files. Shell functions and sourced files can change their caller’s working directory. Subshells, background jobs, pipeline stages, substitutions, nested shells and child scripts use separate scopes. Both branches of an if statement are inspected. The scanner retains possible directories after branches and conditional lists, up to 16. When branches define a function differently, the scanner retains the distinct bodies and checks each at a literal call. Each starts from the same caller scope. The scanner reports conditional bindings as uncertain because the branch actually taken is unknown. A later unconditional definition replaces the alternatives. Loops and case statements remain approximate.
+Ascent resolves literal calls to the nearest function definition on each incoming branch, including definitions from sourced files. Function lookup precedes wrapper normalization. A branch without a matching definition still checks the external command. Shell functions and sourced files can change their caller’s working directory. Subshells, background jobs, pipeline stages, substitutions, nested shells and child scripts use separate scopes. Both branches of an if statement are inspected. The scanner retains possible directories after branches and conditional lists, up to 16. When branches define a function differently, the scanner retains the distinct bodies and checks each at a literal call. Each starts from the same caller scope. The scanner reports conditional bindings as uncertain because the branch actually taken is unknown. A later unconditional definition replaces the alternatives. Loops and case statements remain approximate.
 
 ### Local shell script calls
 
@@ -179,7 +179,7 @@ The enforcement layer now also inspects a narrow set of nested command wrappers 
 **Still out of scope:**
 - shells or wrappers other than the explicit cases above
 - arbitrary script files passed to shells without `-c`
-- alias expansion, shell functions, and runtime evaluation features beyond tokenization of the `-c` payload
+- alias expansion and runtime generation of commands
 
 ## Wrapper Exemption Extension (2026-07)
 
@@ -210,7 +210,7 @@ If multiple active policies match one normalized argv, the chosen denial is dete
 
 This allows a repository to add a narrower custom rule without redefining or mutating a built-in preset.
 
-The embedded Ascent program in `cli/src/services/bash_policy.rs` evaluates all normalized segments together using command IDs, invocation edges and facts for its argv, enclosing wrappers, and active policy prefixes. It derives wrapper satisfaction, candidate denials, and a single selected denial using the precedence above (with active-entry index as the final stable tie-breaker). Rust owns syntax extraction, normalization, preset expansion, config validation, and hook responses. Segments are evaluated in encounter order and the first denial wins, regardless of the specificity of policies matching later segments. The `policies.bash` schema is unchanged. The compatibility fallback remains enabled by default.
+The embedded Ascent program in `cli/src/services/bash_policy.rs` evaluates all normalized segments together using command IDs, invocation edges and facts for its argv, enclosing wrappers, and active policy prefixes. It derives wrapper satisfaction, candidate denials, and a single selected denial using the precedence above (with active-entry index as the final stable tie-breaker). Rust owns syntax extraction, normalization, preset expansion, config validation, and hook responses. Segments are evaluated in encounter order and the first denial wins, regardless of the specificity of policies matching later segments. The `policies.bash` schema is unchanged. Tree-sitter is the sole parser for shell structure.
 
 ## Preset catalog
 
