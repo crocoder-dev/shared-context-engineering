@@ -34,9 +34,7 @@ pub mod command {
 
 pub const NAME: &str = "policy";
 
-const ENV_ASSIGNMENT_PREFIX_CHARS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_";
 const SHELL_BINARIES: &[&str] = &["sh", "bash"];
-const SHELL_OPERATORS: &[&str] = &["|", "&&", "||", ";", "&"];
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) enum PolicySource {
@@ -52,13 +50,6 @@ pub(crate) struct PolicyMatch {
     pub(crate) satisfied_by: Vec<Vec<String>>,
     pub(crate) source: PolicySource,
     pub(crate) order: usize,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct NormalizedSegment {
-    argv: Vec<String>,
-    wrappers: Vec<Vec<String>>,
-    executable: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -196,37 +187,9 @@ fn parse_command_segments(command: &str) -> Option<Vec<Vec<String>>> {
     if command.trim().is_empty() {
         return None;
     }
-    let Some(program) = syntax::program(command) else {
-        return legacy_segments(command);
-    };
     let mut out = Vec::new();
-    append(program, &mut out);
+    append(syntax::program(command)?, &mut out);
     Some(out)
-}
-
-fn legacy_segments(command: &str) -> Option<Vec<Vec<String>>> {
-    let tokens = tokenize_shell_command(command)?;
-    if tokens.is_empty() {
-        return None;
-    }
-
-    let mut segments = Vec::new();
-    let mut current_segment = Vec::new();
-    for token in tokens {
-        if is_shell_operator(&token) {
-            if !current_segment.is_empty() {
-                segments.push(current_segment);
-                current_segment = Vec::new();
-            }
-        } else {
-            current_segment.push(token);
-        }
-    }
-    if !current_segment.is_empty() {
-        segments.push(current_segment);
-    }
-
-    Some(segments)
 }
 
 fn extract_nix_command_argv(segment: &[String]) -> Option<Vec<String>> {
@@ -298,7 +261,15 @@ fn custom_policy_match(policy: &CustomBashPolicyEntry, order: usize) -> Option<P
     })
 }
 
-type PolicyPriority = (usize, Reverse<usize>, PolicySource, usize, usize);
+/// Field order determines which denial wins.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+struct PolicyPriority {
+    command: usize,
+    specificity: Reverse<usize>,
+    source: PolicySource,
+    order: usize,
+    policy: usize,
+}
 
 ascent! {
     struct BashPolicyRules;
@@ -316,7 +287,10 @@ ascent! {
     satisfied(child, index) <-- invokes(parent, child), satisfied(parent, index);
 
     relation denied(usize, PolicyPriority);
-    denied(id, (*id, Reverse(prefix.len()), *source, *order, *index)) <--
+    denied(id, PolicyPriority {
+        command: *id, specificity: Reverse(prefix.len()), source: *source,
+        order: *order, policy: *index,
+    }) <--
         active_policy(index, prefix, source, order), command(id, argv),
         if argv.starts_with(prefix), !satisfied(id, index);
     denied(parent, priority) <-- invokes(parent, child), denied(child, priority);
@@ -348,83 +322,8 @@ fn select_matching_policy(
     }
     rules.run();
 
-    let (((_, _, _, _, index), origin),) = rules.selected.first()?;
-    Some((*origin, active_policies[*index].clone()))
-}
-
-fn is_env_assignment(token: &str) -> bool {
-    let Some((name, _value)) = token.split_once('=') else {
-        return false;
-    };
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    ENV_ASSIGNMENT_PREFIX_CHARS.contains(first)
-        && chars.all(|character| character == '_' || character.is_ascii_alphanumeric())
-}
-
-fn tokenize_shell_command(command: &str) -> Option<Vec<String>> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut quote: Option<char> = None;
-    let mut escaping = false;
-    let mut chars = command.chars().peekable();
-
-    while let Some(character) = chars.next() {
-        if escaping {
-            current.push(character);
-            escaping = false;
-            continue;
-        }
-        if character == '\\' && quote != Some('\'') {
-            escaping = true;
-            continue;
-        }
-        if let Some(active_quote) = quote {
-            if character == active_quote {
-                quote = None;
-            } else {
-                current.push(character);
-            }
-            continue;
-        }
-        if character == '"' || character == '\'' {
-            quote = Some(character);
-            continue;
-        }
-        if character.is_whitespace() {
-            push_current_token(&mut tokens, &mut current);
-            continue;
-        }
-        if matches!(character, '&' | '|' | ';') {
-            push_current_token(&mut tokens, &mut current);
-            if matches!(character, '&' | '|') && chars.peek() == Some(&character) {
-                chars.next();
-                tokens.push(format!("{character}{character}"));
-            } else {
-                tokens.push(character.to_string());
-            }
-            continue;
-        }
-        current.push(character);
-    }
-
-    if escaping || quote.is_some() {
-        return None;
-    }
-    push_current_token(&mut tokens, &mut current);
-    Some(tokens)
-}
-
-fn push_current_token(tokens: &mut Vec<String>, current: &mut String) {
-    if !current.is_empty() {
-        tokens.push(std::mem::take(current));
-    }
-}
-
-fn is_shell_operator(token: &str) -> bool {
-    SHELL_OPERATORS.contains(&token)
+    let ((priority, origin),) = rules.selected.first()?;
+    Some((*origin, active_policies[priority.policy].clone()))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -708,6 +607,11 @@ mod tests {
     fn checks_all_conditional_definitions_and_honors_redefinition() {
         let config = config(&["forbid-git-all"], vec![]);
         for command in [
+            "env(){ git push; }; env echo hi",
+            "bash(){ git push; }; bash -c 'echo ok'",
+            "if cond; then git(){ echo ok; }; fi; git status",
+            "git(){ echo ok; }; command git status",
+            "bash -c -x 'git status'",
             "if cond; then f(){ git push; }; else f(){ echo ok; }; fi; f",
             "if cond; then f(){ echo ok; }; else f(){ git push; }; fi; f",
             "f(){ git push; }; if cond; then f(){ echo ok; }; fi; f",
@@ -720,6 +624,7 @@ mod tests {
         }
         for command in [
             "f(){ git push; }; f(){ echo ok; }; f",
+            "git(){ echo ok; }; git status",
             "f(){ git push; }; command f",
             "f(){ git push; }; env f",
             "command -v git",
@@ -745,6 +650,7 @@ mod tests {
             "env --chdir=sub sh run.sh",
             "env -Csub ./run.sh",
             "sudo -D sub bash run.sh",
+            "bash -eo pipefail sub/run.sh",
             "bash -o noexec +n sub/run.sh",
         ] {
             assert!(
@@ -764,6 +670,10 @@ mod tests {
             );
             assert!(report.unresolved.is_empty());
         }
+        assert!(matches!(
+            check("env -C missing bash sub/run.sh").decision,
+            PolicyEvaluation::Allowed { .. }
+        ));
         assert!(check("env -C missing bash run.sh")
             .unresolved
             .contains(&"unresolved wrapper directory"));
@@ -1387,28 +1297,18 @@ mod tests {
     }
 
     #[test]
-    fn parse_command_segments_handles_only_operators() {
-        assert_eq!(parse_command_segments("| | |"), Some(vec![]));
-    }
-
-    #[test]
-    fn parse_command_segments_handles_trailing_operator() {
-        assert_eq!(
-            parse_command_segments("ls |"),
-            Some(vec![vec!["ls".to_string()]])
-        );
-    }
-
-    #[test]
-    fn parse_command_segments_handles_consecutive_operators() {
-        let result = parse_command_segments("cat abc || || git diff");
-        assert_eq!(
-            result,
-            Some(vec![
-                vec!["cat".to_string(), "abc".to_string()],
-                vec!["git".to_string(), "diff".to_string()],
-            ])
-        );
+    fn malformed_input_is_reported_without_guessing_commands() {
+        let config = config(&["forbid-git-all"], vec![]);
+        for command in ["| | |", "git status |", "cat abc || || git diff"] {
+            let report = analyze(command, Some(&config), None, Path::new("."));
+            assert_eq!(report.unresolved, ["unsupported syntax"], "{command}");
+            assert!(matches!(
+                report.decision,
+                PolicyEvaluation::Allowed {
+                    normalized_argv: None
+                }
+            ));
+        }
     }
 
     #[test]

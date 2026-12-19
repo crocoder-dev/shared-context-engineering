@@ -1,12 +1,20 @@
 use std::path::Path;
 
-use super::{is_env_assignment, NormalizedSegment};
-
-pub(super) struct Invocation {
-    pub segment: NormalizedSegment,
-    pub directories: Vec<String>,
+pub(super) struct Invocation<'a> {
+    pub executable: &'a str,
+    pub argv: Vec<String>,
+    pub directories: Vec<&'a str>,
     pub isolated: bool,
-    pub bypass_functions: bool,
+}
+
+fn assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(key, _)| {
+        let mut chars = key.chars();
+        chars
+            .next()
+            .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
+            && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+    })
 }
 
 enum OptionEffect {
@@ -43,16 +51,11 @@ fn option(wrapper: &str, flag: &str) -> OptionEffect {
     }
 }
 
-pub(super) fn parse(
-    command: &[String],
-    wrappers: &[Vec<String>],
-) -> Result<Option<Invocation>, &'static str> {
-    let mut rest = command;
+pub(super) fn parse(mut rest: &[String]) -> Result<Option<Invocation<'_>>, &'static str> {
     let mut directories = Vec::new();
     let mut isolated = false;
-    let mut bypass_functions = false;
     'outer: loop {
-        while rest.first().is_some_and(|word| is_env_assignment(word)) {
+        while rest.first().is_some_and(|word| assignment(word)) {
             rest = &rest[1..];
         }
         let Some((head, tail)) = rest.split_first() else {
@@ -78,7 +81,7 @@ pub(super) fn parse(
                     .strip_prefix("--chdir=")
                     .or_else(|| flag.strip_prefix(short).filter(|s| !s.is_empty()))
                 {
-                    directories.push(dir.to_owned());
+                    directories.push(dir);
                     continue;
                 }
             }
@@ -89,31 +92,26 @@ pub(super) fn parse(
                 effect => {
                     let (value, remaining) = args.split_first().ok_or("missing wrapper operand")?;
                     if matches!(effect, OptionEffect::Directory) {
-                        directories.push(value.clone());
+                        directories.push(value.as_str());
                     }
                     args = remaining;
                 }
             }
         }
         isolated |= wrapper != "command";
-        bypass_functions = true;
         rest = args;
     }
-    let executable = rest[0].clone();
+    let executable = rest[0].as_str();
     let mut argv = rest.to_vec();
-    Path::new(&executable)
+    Path::new(executable)
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or(&executable)
+        .unwrap_or(executable)
         .clone_into(&mut argv[0]);
     Ok(Some(Invocation {
-        segment: NormalizedSegment {
-            executable,
-            argv,
-            wrappers: wrappers.to_vec(),
-        },
+        executable,
+        argv,
         directories,
         isolated,
-        bypass_functions,
     }))
 }
