@@ -4,6 +4,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use super::syntax::Statement;
 use super::{normalize_segment, syntax, BashPolicyRules, NormalizedSegment, SHELL_BINARIES};
 
 pub(super) enum ShellInput<'a> {
@@ -12,18 +13,30 @@ pub(super) enum ShellInput<'a> {
 }
 
 pub(super) fn shell_input(argv: &[String]) -> Option<ShellInput<'_>> {
-    let mut args = argv.iter().skip(1).map(String::as_str);
-    while let Some(arg) = args.next() {
+    let mut operands = argv.iter().skip(1).map(String::as_str);
+    let mut inline = false;
+    while let Some(arg) = operands.next() {
         match arg {
-            "--" => return args.next().map(ShellInput::File),
+            "--" => {
+                return operands.next().map(if inline {
+                    ShellInput::Inline
+                } else {
+                    ShellInput::File
+                })
+            }
+            _ if inline => return Some(ShellInput::Inline(arg)),
             "-" | "--stdin" => return None,
             "--rcfile" | "--init-file" | "-o" | "+o" | "-O" | "+O" => {
-                args.next()?;
+                operands.next()?;
             }
-            option if option.starts_with("--") => continue,
+            option if option.starts_with("--") => (),
             option if option.starts_with(['-', '+']) => {
+                if option.contains('n') {
+                    return None;
+                }
                 if option.contains('c') {
-                    return args.next().map(ShellInput::Inline);
+                    inline = true;
+                    continue;
                 }
                 if option.contains('s') {
                     return None;
@@ -47,15 +60,29 @@ fn script(segment: &NormalizedSegment) -> Option<(&str, bool)> {
         return Some((argv.get(1)?.as_str(), true));
     }
     let path = &segment.executable;
-    (path.contains('/') && (path.ends_with(".sh") || path.ends_with(".bash")))
-        .then_some((path, false))
+    (path.contains('/')
+        && (matches!(
+            Path::new(path).extension().and_then(|ext| ext.to_str()),
+            Some("sh" | "bash")
+        )))
+    .then_some((path, false))
 }
 
-type Commands = Rc<Vec<Vec<String>>>;
+type Commands = Rc<Vec<Statement>>;
+
+#[derive(Clone)]
+struct Scope {
+    dirs: Vec<PathBuf>,
+    functions: HashMap<String, Commands>,
+}
 
 pub(super) struct Scanner {
     pub(super) origins: Vec<Vec<String>>,
     root: Option<PathBuf>,
+    #[cfg(unix)]
+    directory: Option<File>,
+    pub(super) unresolved: Vec<&'static str>,
+    calls: usize,
     cache: HashMap<PathBuf, Commands>,
     visiting: HashSet<PathBuf>,
     depth: usize,
@@ -77,99 +104,291 @@ impl Scanner {
     pub(super) fn new(root: Option<&Path>) -> Self {
         Self {
             origins: Vec::new(),
+            #[cfg(unix)]
+            directory: root.and_then(|p| File::open(p).ok()),
+            unresolved: vec![],
+            calls: 0,
             root: root.and_then(|p| p.canonicalize().ok()),
             cache: HashMap::new(),
             visiting: HashSet::new(),
-            depth: limit("SCE_BASH_MAX_DEPTH", 16) as usize,
-            file_bytes: limit("SCE_BASH_MAX_FILE_BYTES", 262144),
-            remaining_bytes: 1048576,
+            depth: usize::try_from(limit("SCE_BASH_MAX_DEPTH", 16)).unwrap_or(16),
+            file_bytes: limit("SCE_BASH_MAX_FILE_BYTES", 262_144),
+            remaining_bytes: 1_048_576,
             attempts: 128,
             remaining_commands: 4096,
         }
     }
 
-    pub(super) fn collect(
-        &mut self,
-        commands: &[Vec<String>],
-        cwd: &Path,
-        rules: &mut BashPolicyRules,
-    ) {
-        self.visit(commands, &mut cwd.to_owned(), None, rules);
+    fn partial(&mut self, reason: &'static str) {
+        if !self.unresolved.contains(&reason) {
+            self.unresolved.push(reason);
+        }
+    }
+
+    pub(super) fn collect(&mut self, source: &str, cwd: &Path, rules: &mut BashPolicyRules) {
+        let mut scope = Scope {
+            dirs: vec![cwd.to_owned()],
+            functions: HashMap::new(),
+        };
+        let program = self.parse(source);
+        self.visit(&program, &mut scope, None, &[], rules);
+    }
+
+    fn parse(&mut self, source: &str) -> Vec<Statement> {
+        syntax::program(source).unwrap_or_else(|| {
+            self.partial("unsupported syntax");
+            super::legacy_segments(source)
+                .unwrap_or_default()
+                .into_iter()
+                .map(Statement::Command)
+                .collect()
+        })
     }
 
     fn visit(
         &mut self,
-        commands: &[Vec<String>],
-        cwd: &mut PathBuf,
+        program: &[Statement],
+        scope: &mut Scope,
+        parent: Option<usize>,
+        wrappers: &[Vec<String>],
+        rules: &mut BashPolicyRules,
+    ) {
+        if self.calls >= 48 {
+            self.partial("call depth");
+            return;
+        }
+        self.calls += 1;
+        for statement in program {
+            if parent.is_some() || self.calls > 1 {
+                if self.remaining_commands == 0 {
+                    self.partial("command limit");
+                    break;
+                }
+                self.remaining_commands -= 1;
+            }
+            match statement {
+                Statement::Define(name, body) => {
+                    scope.functions.insert(name.clone(), body.clone());
+                }
+                Statement::Local(body) => {
+                    self.visit(body, &mut scope.clone(), parent, wrappers, rules);
+                }
+                Statement::Uncertain => self.partial("approximate control flow"),
+                Statement::Branch(yes, no) => {
+                    let mut other = scope.clone();
+                    self.visit(yes, scope, parent, wrappers, rules);
+                    self.visit(no, &mut other, parent, wrappers, rules);
+                    for path in other.dirs {
+                        if !scope.dirs.contains(&path) {
+                            if scope.dirs.len() >= 16 {
+                                self.partial("directory limit");
+                                break;
+                            }
+                            scope.dirs.push(path);
+                        }
+                    }
+                    if scope.functions != other.functions {
+                        self.partial("conditional function binding");
+                        scope.functions.extend(other.functions);
+                    }
+                }
+                Statement::Command(command) => {
+                    if let Some(segment) = normalize_segment(command, wrappers) {
+                        self.command(segment, scope, parent, rules);
+                    }
+                }
+            }
+        }
+        self.calls -= 1;
+    }
+
+    fn command(
+        &mut self,
+        segment: NormalizedSegment,
+        scope: &mut Scope,
         parent: Option<usize>,
         rules: &mut BashPolicyRules,
     ) {
-        for command in commands {
-            let mut local_dir = cwd.clone();
-            for segment in normalize_segment(command, &[]) {
-                if parent.is_some() {
-                    if self.remaining_commands == 0 {
-                        return;
-                    }
-                    self.remaining_commands -= 1;
-                }
-                let cwd = if !segment.wrappers.is_empty() {
-                    &mut local_dir
-                } else {
-                    &mut *cwd
-                };
-                let id = rules.command.len();
-                if let Some(parent) = parent {
-                    rules.invokes.push((parent, id));
-                } else {
-                    rules.entry.push((id, self.origins.len()));
-                    self.origins.push(segment.argv.clone());
-                }
-                rules.command.push((id, segment.argv.clone()));
-                rules
-                    .wrapper
-                    .extend(segment.wrappers.iter().cloned().map(|w| (id, w)));
-                if self.root.is_none() {
-                    continue;
-                }
-                if segment.argv[0] == "cd" {
-                    if let Some(target) = segment.argv.get(1).filter(|p| !p.starts_with('-')) {
-                        if let Some(dir) = self.resolve(cwd, target).filter(|p| p.is_dir()) {
-                            *cwd = dir;
-                        }
-                    }
-                    continue;
-                }
-                let Some((target, sourced)) = script(&segment) else {
-                    continue;
-                };
-                if self.visiting.len() >= self.depth
-                    || self.attempts == 0
-                    || self.remaining_commands == 0
+        let argv = &segment.argv;
+        let name = argv[0].as_str();
+        let nested = if name == "nix" {
+            super::extract_nix_command_argv(argv).map(|a| vec![Statement::Command(a)])
+        } else if SHELL_BINARIES.contains(&name) {
+            if let Some(ShellInput::Inline(payload)) = shell_input(argv) {
+                Some(self.parse(payload))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(body) = nested.filter(|b| !b.is_empty()) {
+            let mut wrappers = segment.wrappers;
+            wrappers.push(segment.argv);
+            self.visit(
+                &body,
+                &mut Scope {
+                    dirs: scope.dirs.clone(),
+                    functions: HashMap::new(),
+                },
+                parent,
+                &wrappers,
+                rules,
+            );
+            return;
+        }
+
+        let id = rules.command.len();
+        if let Some(parent) = parent {
+            rules.invokes.push((parent, id));
+        } else {
+            rules.entry.push((id, self.origins.len()));
+            self.origins.push(argv.clone());
+        }
+        rules.command.push((id, argv.clone()));
+        rules
+            .wrapper
+            .extend(segment.wrappers.iter().cloned().map(|w| (id, w)));
+        if let Some(body) = scope.functions.get(&segment.executable).cloned() {
+            self.visit(&body, scope, Some(id), &[], rules);
+            return;
+        }
+        if name.contains(['$', '`']) || name == "eval" {
+            self.partial("dynamic command");
+        }
+        if name == "cd" {
+            let target = argv
+                .iter()
+                .skip(1)
+                .find(|v| !matches!(v.as_str(), "--" | "-L" | "-P"));
+            for dir in &mut scope.dirs {
+                match target
+                    .and_then(|t| self.resolve(dir, t))
+                    .filter(|p| p.is_dir())
                 {
-                    continue;
+                    Some(path) => *dir = path,
+                    None => self.partial("unresolved directory"),
                 }
-                self.attempts -= 1;
-                let Some(path) = self.resolve(cwd, target) else {
-                    continue;
-                };
-                if self.visiting.contains(&path) {
-                    continue;
+            }
+            return;
+        }
+        let Some((target, sourced)) = script(&segment) else {
+            return;
+        };
+        let mut dirs = Vec::new();
+        for dir in &scope.dirs {
+            let mut child = Scope {
+                dirs: vec![dir.clone()],
+                functions: if sourced {
+                    scope.functions.clone()
+                } else {
+                    HashMap::new()
+                },
+            };
+            self.follow(target, &mut child, id, rules);
+            if sourced {
+                scope.functions.extend(child.functions);
+                for path in child.dirs {
+                    if !dirs.contains(&path) {
+                        dirs.push(path);
+                    }
                 }
-                let Some(children) = self.load(&path) else {
-                    continue;
-                };
-                self.visiting.insert(path.clone());
-                let mut child_dir = cwd.clone();
-                self.visit(
-                    &children,
-                    if sourced { cwd } else { &mut child_dir },
-                    Some(id),
-                    rules,
-                );
-                self.visiting.remove(&path);
             }
         }
+        if sourced {
+            if dirs.len() > 16 {
+                self.partial("directory limit");
+                dirs.truncate(16);
+            }
+            scope.dirs = dirs;
+        }
+    }
+
+    fn follow(&mut self, target: &str, scope: &mut Scope, id: usize, rules: &mut BashPolicyRules) {
+        if self.visiting.len() >= self.depth || self.attempts == 0 {
+            self.partial("script traversal limit");
+            return;
+        }
+        self.attempts -= 1;
+        let Some(path) = self.resolve(&scope.dirs[0], target) else {
+            self.partial("unresolved script");
+            return;
+        };
+        if !self.visiting.insert(path.clone()) {
+            self.partial("script cycle");
+            return;
+        }
+        if let Some(body) = self.load(&path) {
+            self.visit(&body, scope, Some(id), &[], rules);
+        } else {
+            self.partial("unreadable, unsupported or oversized script");
+        }
+        self.visiting.remove(&path);
+    }
+
+    #[cfg(unix)]
+    fn open(&self, path: &Path) -> Option<File> {
+        use rustix::fs::{Mode, OFlags};
+        let base = self.directory.as_ref()?;
+        let relative = path.strip_prefix(self.root.as_ref()?).ok()?;
+        let flags =
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::NOCTTY;
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::fs::{openat2, ResolveFlags};
+            match openat2(
+                base,
+                relative,
+                flags,
+                Mode::empty(),
+                ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+            ) {
+                Ok(fd) => return Some(fd.into()),
+                Err(rustix::io::Errno::NOSYS) => (),
+                Err(_) => return None,
+            }
+        }
+        let mut dir = base.try_clone().ok()?;
+        let mut parts = relative.components().peekable();
+        while let Some(component) = parts.next() {
+            let std::path::Component::Normal(name) = component else {
+                return None;
+            };
+            let mode = if parts.peek().is_some() {
+                flags | OFlags::DIRECTORY
+            } else {
+                flags
+            };
+            dir = rustix::fs::openat(&dir, name, mode, Mode::empty())
+                .ok()?
+                .into();
+        }
+        Some(dir)
+    }
+
+    #[cfg(windows)]
+    fn open(&self, path: &Path) -> Option<File> {
+        use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+        let file = File::open(path).ok()?;
+        let mut buffer = vec![0u16; 32_768];
+        let capacity = u32::try_from(buffer.len()).ok()?;
+        // SAFETY: file owns the live handle and buffer holds capacity writable UTF-16 units.
+        let len = unsafe {
+            GetFinalPathNameByHandleW(file.as_raw_handle(), buffer.as_mut_ptr(), capacity, 0)
+        };
+        if len == 0 || len >= capacity {
+            return None;
+        }
+        let actual = PathBuf::from(std::ffi::OsString::from_wide(
+            &buffer[..usize::try_from(len).ok()?],
+        ));
+        (actual == path && actual.starts_with(self.root.as_ref()?)).then_some(file)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn open(&self, _path: &Path) -> Option<File> {
+        None
     }
 
     fn resolve(&self, cwd: &Path, target: &str) -> Option<PathBuf> {
@@ -181,7 +400,8 @@ impl Scanner {
     }
 
     fn load(&mut self, path: &Path) -> Option<Commands> {
-        let metadata = path.metadata().ok()?;
+        let file = self.open(path)?;
+        let metadata = file.metadata().ok()?;
         if !metadata.is_file() || metadata.len() > self.file_bytes {
             return None;
         }
@@ -190,15 +410,13 @@ impl Scanner {
             return Some(cached.clone());
         }
         let mut source = String::new();
-        File::open(path)
-            .ok()?
-            .take(metadata.len() + 1)
+        file.take(metadata.len() + 1)
             .read_to_string(&mut source)
             .ok()?;
         if source.len() as u64 != metadata.len() || source.contains('\0') {
             return None;
         }
-        let commands = Rc::new(syntax::segments(&source)?);
+        let commands = Rc::new(syntax::program(&source)?);
         self.cache.insert(path.to_owned(), commands.clone());
         Some(commands)
     }
@@ -207,6 +425,22 @@ impl Scanner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_a_symlink_replaced_after_resolution() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("run.sh");
+        std::fs::write(&path, "echo ok").unwrap();
+        let scanner = Scanner::new(Some(&root));
+        let resolved = scanner.resolve(&root, "run.sh").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(temp.path().join("outside"), "echo other").unwrap();
+        std::os::unix::fs::symlink("../outside", &path).unwrap();
+        assert!(scanner.open(&resolved).is_none());
+    }
 
     #[test]
     fn enforces_file_and_depth_limits_and_reuses_syntax() {
@@ -222,7 +456,7 @@ mod tests {
         assert!(Rc::ptr_eq(&first, &scanner.load(&path).unwrap()));
         scanner.depth = 0;
         let mut rules = BashPolicyRules::default();
-        scanner.collect(&[vec!["sh".into(), "run.sh".into()]], root, &mut rules);
+        scanner.collect("sh run.sh", root, &mut rules);
         assert!(rules.invokes.is_empty());
     }
 }

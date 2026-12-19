@@ -1,6 +1,16 @@
+use std::rc::Rc;
 use tree_sitter::{Node, Parser};
 
-pub(super) fn segments(source: &str) -> Option<Vec<Vec<String>>> {
+#[derive(Debug, PartialEq)]
+pub(super) enum Statement {
+    Command(Vec<String>),
+    Local(Vec<Statement>),
+    Define(String, Rc<Vec<Statement>>),
+    Branch(Vec<Statement>, Vec<Statement>),
+    Uncertain,
+}
+
+pub(super) fn program(source: &str) -> Option<Vec<Statement>> {
     let mut parser = Parser::new();
     parser
         .set_language(&tree_sitter_bash::LANGUAGE.into())
@@ -10,23 +20,66 @@ pub(super) fn segments(source: &str) -> Option<Vec<Vec<String>>> {
     if root.has_error() {
         return None;
     }
+    lower(root, source, 0)
+}
 
-    let mut commands = Vec::new();
-    let mut cursor = root.walk();
-    loop {
-        let node = cursor.node();
-        if node.kind() == "command" {
-            commands.push(argv(node, source)?);
-        }
-        if cursor.goto_first_child() {
+fn lower(node: Node<'_>, source: &str, depth: usize) -> Option<Vec<Statement>> {
+    use Statement::{Branch, Command, Define, Local, Uncertain};
+    if depth > 128 {
+        return None;
+    }
+    let kind = node.kind();
+    if kind == "function_definition" {
+        let name = decode(node.child_by_field_name("name")?, source);
+        let body = lower(node.child_by_field_name("body")?, source, depth + 1)?;
+        return Some(vec![Define(name, Rc::new(body))]);
+    }
+    let mut out = Vec::new();
+    let mut yes = Vec::new();
+    let mut no = Vec::new();
+    let mut cursor = node.walk();
+    for (index, child) in node.children(&mut cursor).enumerate() {
+        if !child.is_named() {
             continue;
         }
-        while !cursor.goto_next_sibling() {
-            if !cursor.goto_parent() {
-                return Some(commands);
+        let statements = lower(child, source, depth + 1)?;
+        if statements.is_empty() {
+            continue;
+        }
+        if kind == "if_statement"
+            && node.field_name_for_child(u32::try_from(index).ok()?) != Some("condition")
+        {
+            if matches!(child.kind(), "else_clause" | "elif_clause") {
+                no.extend(statements);
+            } else {
+                yes.extend(statements);
             }
+        } else if kind == "list"
+            && child
+                .prev_sibling()
+                .is_some_and(|s| matches!(s.kind(), "&&" | "||"))
+        {
+            out.push(Branch(statements, vec![]));
+        } else if kind == "pipeline" || child.next_sibling().is_some_and(|s| s.kind() == "&") {
+            out.push(Local(statements));
+        } else {
+            out.extend(statements);
         }
     }
+    match kind {
+        "command" => out.push(Command(argv(node, source)?)),
+        "subshell" | "command_substitution" | "process_substitution" => {
+            return Some(vec![Local(out)])
+        }
+        "if_statement" => out.push(Branch(yes, no)),
+        "case_statement"
+        | "while_statement"
+        | "for_statement"
+        | "c_style_for_statement"
+        | "elif_clause" => return Some(vec![Uncertain, Branch(out, vec![])]),
+        _ => {}
+    }
+    Some(out)
 }
 
 fn argv(command: Node<'_>, source: &str) -> Option<Vec<String>> {

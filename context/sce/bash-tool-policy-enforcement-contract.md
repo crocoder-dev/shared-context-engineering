@@ -129,13 +129,21 @@ jq -Rs '{command: .}' < scripts/deploy.sh | sce policy bash --input normalized -
 
 The normalized JSON adapter accepts multiline Bash in the existing `command` field. Its response includes the supplied source and can contain sensitive values. Both inline and multiline requests use the compatibility fallback described above if Tree-sitter cannot parse the input.
 
-The scanner visits command nodes in syntax-tree order, including substitutions, branches and function bodies even when they may never run. Quoted literal text, comments and redirect targets are not commands. This is a conservative structural check. It does not evaluate variables or determine function reachability. A clean result means no matching command was found in the analyzed text.
+The scanner records function definitions and checks bodies at literal calls, including functions from sourced files. Shell functions and sourced files can change their caller’s working directory. Subshells, background jobs, pipeline stages, substitutions, nested shells and child scripts use separate scopes. Both branches of an if statement are inspected. The scanner retains possible directories after branches and conditional lists, up to 16. Conditional function definitions, loops and case statements are approximate.
 
 ### Local shell script calls
 
-With active policies and a repository root, SCE reads literal file operands of `bash` and `sh`, direct paths such as `./deploy.sh` and `./deploy.bash`, and files referenced by `source` or `.`. It treats sh input as Bash syntax. It never executes a script. The working directory starts at the caller's directory. Static `cd` changes apply in syntax order, including in sourced files. Child scripts receive a copy of the directory. Control flow, subshells, PATH lookup, CDPATH and computed paths are not modeled reliably.
+With active policies and a repository root, SCE reads literal file operands of `bash` and `sh`, direct paths such as `./deploy.sh` and `./deploy.bash`, and files referenced by `source` or `.`. It treats sh input as Bash syntax. It never executes a script. Claude and normalized requests can supply a `cwd` field. Otherwise the adapter uses the process directory. Codex passes its hook directory to the evaluator.
 
-SCE checks canonical paths against the repository root and skips nonregular files, cycles, missing or dynamic targets, invalid UTF-8, NUL-containing files and script parse failures. Scripts are parsed once per canonical path per evaluation. The scanner follows at most 128 references, 16 levels, 256 KiB per file, 1 MiB of cumulative file input including repeat visits, and 4096 nested commands. Set `SCE_BASH_MAX_DEPTH` or `SCE_BASH_MAX_FILE_BYTES` to lower the corresponding limit. Zero disables that part of inspection. Skipped references do not cause a denial. This best-effort check cannot enforce isolation or guarantee file contents remain unchanged before execution.
+Examples include `bash -ex deploy.sh`, `bash -c -- 'git status'`, `env -i sh deploy.sh` and `cd -- scripts && ./deploy.sh`. A Bash syntax-only invocation such as `bash -n deploy.sh` does not inspect the file as an execution. Option support is limited to common forms. The scanner does not reproduce shell expansion, PATH or CDPATH search, aliases, runtime-generated code, every wrapper option or full control-flow semantics. It may miss commands or report unreachable commands.
+
+Canonical targets must be inside the repository. Linux uses a repository directory descriptor and openat2 with BENEATH and NO_SYMLINKS. Unix systems without that syscall walk components relative to directory descriptors with NOFOLLOW. Windows checks the final path of the open handle. The scanner checks regular-file status and size on the handle it reads. This cannot guarantee that files stay unchanged until execution.
+
+### Incomplete analysis
+
+Missing, dynamic, inaccessible, oversized or unparseable scripts, cycles and exhausted budgets produce an incomplete result. A hook emits a warning on stderr. Normalized JSON includes an optional `unresolved` array of reasons. Known denials take precedence. With active policies, `SCE_BASH_STRICT=1` denies an otherwise allowed incomplete result with policy ID `incomplete-analysis`. The default permits the unresolved part. Strict mode covers detected uncertainty only.
+
+The scanner caches parsed files per evaluation. Limits are 128 script references, 16 file levels, 48 nested evaluation levels, 256 KiB per file, 1 MiB cumulative file input including repeat visits, and 4096 nested statements. Set `SCE_BASH_MAX_DEPTH` or `SCE_BASH_MAX_FILE_BYTES` to lower the corresponding maximum. The parser limits syntax nesting to 128 levels.
 
 Ascent propagates wrapper exemptions down invocation edges and denials back to the entry command. The first matching command in depth-first order wins. The response identifies the originating invocation and matched policy to avoid returning arguments from referenced files.
 
@@ -202,7 +210,7 @@ If multiple active policies match one normalized argv, the chosen denial is dete
 
 This allows a repository to add a narrower custom rule without redefining or mutating a built-in preset.
 
-The embedded Ascent program in `cli/src/services/bash_policy.rs` evaluates all normalized segments together using command IDs, invocation edges and facts for its argv, enclosing wrappers, and active policy prefixes. It derives wrapper satisfaction, candidate denials, and a single selected denial using the precedence above (with active-entry index as the final stable tie-breaker). Rust owns syntax extraction, normalization, preset expansion, config validation, and hook responses. Segments are evaluated in encounter order and the first denial wins, regardless of the specificity of policies matching later segments. The `policies.bash` schema and fail-open behavior on parse failure are unchanged.
+The embedded Ascent program in `cli/src/services/bash_policy.rs` evaluates all normalized segments together using command IDs, invocation edges and facts for its argv, enclosing wrappers, and active policy prefixes. It derives wrapper satisfaction, candidate denials, and a single selected denial using the precedence above (with active-entry index as the final stable tie-breaker). Rust owns syntax extraction, normalization, preset expansion, config validation, and hook responses. Segments are evaluated in encounter order and the first denial wins, regardless of the specificity of policies matching later segments. The `policies.bash` schema is unchanged. The compatibility fallback remains enabled by default.
 
 ## Preset catalog
 
