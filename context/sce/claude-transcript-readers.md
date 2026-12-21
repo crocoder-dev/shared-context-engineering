@@ -69,6 +69,13 @@ yield a snapshot, in first-seen order:
 - `attribution` is a `ClaudeTurnAttribution`. The walk never matches by
   timestamp or text.
 
+The reader treats each attribution field as absent when it has an unexpected
+JSON type. These fields are `id`, `uuid`, `parentUuid`, `promptId`,
+`turnPromptId`, and `requestRef`, which must be strings, and `isSidechain`,
+which must be a boolean. A wrongly typed attribution field never drops the
+record. The record still yields its usage snapshot, its invocation time, and
+its request entry.
+
 The walk starts at each record's `parentUuid` and follows `parentUuid` through
 a uuid index of every complete record in the file:
 

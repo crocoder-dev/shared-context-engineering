@@ -142,17 +142,19 @@ pub struct ClaudeTranscriptUsage {
 struct UsageTranscriptRecord {
     #[serde(rename = "type")]
     record_type: Option<String>,
+    #[serde(default, deserialize_with = "lenient_string")]
     id: Option<String>,
+    #[serde(default, deserialize_with = "lenient_string")]
     uuid: Option<String>,
-    #[serde(rename = "parentUuid")]
+    #[serde(rename = "parentUuid", default, deserialize_with = "lenient_string")]
     parent_uuid: Option<String>,
-    #[serde(rename = "isSidechain")]
+    #[serde(rename = "isSidechain", default, deserialize_with = "lenient_bool")]
     is_sidechain: Option<bool>,
-    #[serde(rename = "promptId")]
+    #[serde(rename = "promptId", default, deserialize_with = "lenient_string")]
     prompt_id: Option<String>,
-    #[serde(rename = "turnPromptId")]
+    #[serde(rename = "turnPromptId", default, deserialize_with = "lenient_string")]
     turn_prompt_id: Option<String>,
-    #[serde(rename = "requestRef")]
+    #[serde(rename = "requestRef", default, deserialize_with = "lenient_string")]
     request_ref: Option<String>,
     #[serde(rename = "agentId")]
     agent_id: Option<String>,
@@ -164,6 +166,21 @@ struct UsageTranscriptRecord {
     request_session_id: Option<String>,
     timestamp: Option<Value>,
     message: Option<UsageTranscriptMessage>,
+}
+
+fn lenient_string<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(match Value::deserialize(deserializer)? {
+        Value::String(value) => Some(value),
+        _ => None,
+    })
+}
+
+fn lenient_bool<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<bool>, D::Error> {
+    Ok(Value::deserialize(deserializer)?.as_bool())
 }
 
 #[derive(Deserialize)]
