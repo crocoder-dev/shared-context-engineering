@@ -24,6 +24,8 @@ pub struct ClaudeTranscriptRequest {
     pub attribution: Result<BTreeSet<String>, WalkError>,
 }
 
+pub(super) type TurnWalkMemo<'a> = HashMap<&'a str, (&'a str, usize)>;
+
 struct ChainNode {
     parent_uuid: Option<String>,
     turn_prompt_id: Option<String>,
@@ -72,12 +74,64 @@ impl TranscriptChainIndex {
         );
     }
 
-    fn resolve_turn(&self, parent_uuid: Option<&str>) -> Result<String, WalkError> {
+    pub(super) fn resolve_turn<'a>(
+        &'a self,
+        parent_uuid: Option<&str>,
+        memo: &mut TurnWalkMemo<'a>,
+        max_steps: usize,
+    ) -> Result<String, WalkError> {
+        let mut visited = HashSet::new();
+        let mut path: Vec<&'a str> = Vec::new();
+        let mut root: Option<&'a ChainNode> = None;
+        let mut cursor = parent_uuid;
+        let (prompt_id, distance_past_path) = loop {
+            let Some(uuid) = cursor else {
+                let prompt_id = root
+                    .and_then(|root| root.sidechain_prompt_id.as_deref())
+                    .ok_or(WalkError::ChainRoot)?;
+                break (prompt_id, 0);
+            };
+            if path.len() == max_steps {
+                return Err(WalkError::BoundExceeded);
+            }
+            if let Some(&(prompt_id, distance)) = memo.get(uuid) {
+                if path.len() + distance > max_steps {
+                    return Err(WalkError::BoundExceeded);
+                }
+                break (prompt_id, distance);
+            }
+            if !visited.insert(uuid) {
+                return Err(WalkError::Cycle);
+            }
+            let (key, node) = self
+                .nodes
+                .get_key_value(uuid)
+                .ok_or(WalkError::MissingParent)?;
+            path.push(key);
+            if let Some(prompt_id) = node.turn_prompt_id.as_deref() {
+                break (prompt_id, 0);
+            }
+            root = Some(node);
+            cursor = node.parent_uuid.as_deref();
+        };
+        let path_len = path.len();
+        for (position, uuid) in path.into_iter().enumerate() {
+            memo.insert(uuid, (prompt_id, path_len - position + distance_past_path));
+        }
+        Ok(prompt_id.to_owned())
+    }
+
+    #[cfg(test)]
+    pub(super) fn resolve_turn_unmemoized(
+        &self,
+        parent_uuid: Option<&str>,
+        max_steps: usize,
+    ) -> Result<String, WalkError> {
         let mut visited = HashSet::new();
         let mut root: Option<&ChainNode> = None;
         let mut cursor = parent_uuid;
         while let Some(uuid) = cursor {
-            if visited.len() == CLAUDE_TURN_WALK_MAX_STEPS {
+            if visited.len() == max_steps {
                 return Err(WalkError::BoundExceeded);
             }
             if !visited.insert(uuid) {
@@ -139,6 +193,7 @@ pub(super) fn resolve_requests(
     pending_requests: HashMap<String, PendingRequest>,
     index: &TranscriptChainIndex,
 ) -> Vec<ClaudeTranscriptRequest> {
+    let mut memo = TurnWalkMemo::new();
     let mut pending_requests: Vec<PendingRequest> = pending_requests.into_values().collect();
     pending_requests.sort_unstable_by_key(|pending| pending.first_seen);
     pending_requests
@@ -151,7 +206,9 @@ pub(super) fn resolve_requests(
             let attribution = pending
                 .record_parents
                 .iter()
-                .map(|parent| index.resolve_turn(parent.as_deref()))
+                .map(|parent| {
+                    index.resolve_turn(parent.as_deref(), &mut memo, CLAUDE_TURN_WALK_MAX_STEPS)
+                })
                 .collect();
             ClaudeTranscriptRequest {
                 agent_id: pending.agent_id,

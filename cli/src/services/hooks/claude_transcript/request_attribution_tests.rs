@@ -1,12 +1,16 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Cursor;
 
 use chrono::DateTime;
+use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
 use serde_json::{json, Value};
 
-use super::request_attribution::{ClaudeTranscriptRequest, WalkError, CLAUDE_TURN_WALK_MAX_STEPS};
+use super::request_attribution::{
+    ClaudeTranscriptRequest, TranscriptChainIndex, TurnWalkMemo, WalkError,
+    CLAUDE_TURN_WALK_MAX_STEPS,
+};
 use super::{
-    read_usage_from, ClaudeTranscriptKind, ClaudeUsageRecordOrigin,
+    read_usage_from, ClaudeTranscriptKind, ClaudeUsageRecordOrigin, UsageTranscriptRecord,
     CLAUDE_TRANSCRIPT_MAX_RECORD_BYTES,
 };
 use crate::services::hooks::claude_fixture::claude_transcript_fixture;
@@ -845,4 +849,197 @@ fn claude_request_attribution_malformed_metadata_keeps_usage_capture() {
             }
         }
     }
+}
+
+const MEMOIZED_WALK_SEEDS: u64 = 500;
+
+fn chain_index(records: &[Value]) -> TranscriptChainIndex {
+    let mut index = TranscriptChainIndex::default();
+    for record in records {
+        let parsed: UsageTranscriptRecord =
+            serde_json::from_value(record.clone()).expect("record parses");
+        index.observe(&parsed);
+    }
+    index
+}
+
+fn random_chain_record(rng: &mut StdRng, position: usize, nodes: usize) -> Value {
+    let uuid = format!("n{position}");
+    let parent = match rng.gen_range(0..10) {
+        0 => None,
+        1 => Some(format!("gone-{position}")),
+        2 | 3 => Some(format!("n{}", rng.gen_range(0..nodes))),
+        _ if position > 0 => Some(format!("n{}", position - 1)),
+        _ => None,
+    };
+    match rng.gen_range(0..10) {
+        0 => prompt(&uuid, parent.as_deref(), &format!("p{position}")),
+        1 => json!({
+            "type": "assistant",
+            "uuid": uuid,
+            "parentUuid": parent,
+            "turnPromptId": format!("not-a-prompt-{position}"),
+        }),
+        2 => json!({
+            "type": "attachment",
+            "uuid": uuid,
+            "parentUuid": parent,
+            "isSidechain": true,
+            "promptId": format!("s{position}"),
+        }),
+        3 => json!({"type": "attachment", "uuid": uuid, "parentUuid": parent, "isSidechain": true}),
+        _ => link(&uuid, parent.as_deref()),
+    }
+}
+
+fn parent_chain(
+    parents: &HashMap<String, Option<String>>,
+    start: Option<&str>,
+    limit: usize,
+) -> Vec<String> {
+    let mut chain = Vec::new();
+    let mut cursor = start.map(str::to_owned);
+    while let Some(uuid) = cursor {
+        if chain.len() == limit {
+            break;
+        }
+        cursor = parents.get(&uuid).cloned().flatten();
+        chain.push(uuid);
+    }
+    chain
+}
+
+fn walk_outcome(result: &Result<String, WalkError>) -> String {
+    match result {
+        Ok(_) => "Ok".to_owned(),
+        Err(error) => format!("{error:?}"),
+    }
+}
+
+#[test]
+fn claude_request_attribution_memoized_walk_matches_reference() {
+    let mut outcomes: BTreeMap<String, usize> = BTreeMap::new();
+    for seed in 0..MEMOIZED_WALK_SEEDS {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let nodes = rng.gen_range(1..=30);
+        let records: Vec<Value> = (0..nodes)
+            .map(|position| random_chain_record(&mut rng, position, nodes))
+            .collect();
+        let index = chain_index(&records);
+        let parents: HashMap<String, Option<String>> = records
+            .iter()
+            .map(|record| {
+                (
+                    record["uuid"].as_str().expect("uuid").to_owned(),
+                    record["parentUuid"].as_str().map(str::to_owned),
+                )
+            })
+            .collect();
+        let max_steps = rng.gen_range(1..=12);
+
+        let mut starts: Vec<Option<String>> = (0..nodes)
+            .flat_map(|position| {
+                let uuid = format!("n{position}");
+                [Some(uuid.clone()), Some(uuid)]
+            })
+            .collect();
+        starts.push(Some("gone".to_owned()));
+        starts.push(None);
+        starts.shuffle(&mut rng);
+
+        let mut memo = TurnWalkMemo::new();
+        for start in &starts {
+            let reaches_memo = parent_chain(&parents, start.as_deref(), max_steps + 1)
+                .iter()
+                .any(|uuid| memo.contains_key(uuid.as_str()));
+            let expected = index.resolve_turn_unmemoized(start.as_deref(), max_steps);
+            let actual = index.resolve_turn(start.as_deref(), &mut memo, max_steps);
+            assert_eq!(
+                actual, expected,
+                "seed {seed}, start {start:?}, max_steps {max_steps}"
+            );
+            let source = if reaches_memo { "memo" } else { "walk" };
+            *outcomes
+                .entry(format!("{source} {}", walk_outcome(&actual)))
+                .or_default() += 1;
+        }
+    }
+    for outcome in [
+        "walk Ok",
+        "memo Ok",
+        "memo BoundExceeded",
+        "walk BoundExceeded",
+        "walk MissingParent",
+        "walk Cycle",
+        "walk ChainRoot",
+    ] {
+        assert!(
+            outcomes.get(outcome).copied().unwrap_or(0) > 0,
+            "no `{outcome}` walk in {outcomes:?}"
+        );
+    }
+}
+
+#[test]
+fn claude_request_attribution_memoized_walk_keeps_the_step_limit() {
+    let mut records = vec![prompt("node-0", None, "prompt-limit")];
+    for position in 1..=CLAUDE_TURN_WALK_MAX_STEPS {
+        records.push(link(
+            &format!("node-{position}"),
+            Some(&format!("node-{}", position - 1)),
+        ));
+    }
+    let index = chain_index(&records);
+    let last_in_bound = format!("node-{}", CLAUDE_TURN_WALK_MAX_STEPS - 1);
+    let first_over_bound = format!("node-{CLAUDE_TURN_WALK_MAX_STEPS}");
+    let middle = format!("node-{}", CLAUDE_TURN_WALK_MAX_STEPS / 2);
+    let in_bound = Ok("prompt-limit".to_owned());
+    let over_bound = Err(WalkError::BoundExceeded);
+
+    let walk_order: [(&str, &[&str]); 4] = [
+        ("cold", &[]),
+        ("middle suffix memoized", &[middle.as_str()]),
+        ("full in-bound chain memoized", &[last_in_bound.as_str()]),
+        ("over-bound walk first", &[first_over_bound.as_str()]),
+    ];
+    for (name, warm_up) in walk_order {
+        let mut memo = TurnWalkMemo::new();
+        for start in warm_up {
+            let _ = index.resolve_turn(Some(start), &mut memo, CLAUDE_TURN_WALK_MAX_STEPS);
+        }
+        assert_eq!(
+            index.resolve_turn(
+                Some(&first_over_bound),
+                &mut memo,
+                CLAUDE_TURN_WALK_MAX_STEPS
+            ),
+            over_bound,
+            "{name}: one record past the limit"
+        );
+        assert_eq!(
+            index.resolve_turn(Some(&last_in_bound), &mut memo, CLAUDE_TURN_WALK_MAX_STEPS),
+            in_bound,
+            "{name}: chain of exactly the limit"
+        );
+        assert_eq!(
+            index.resolve_turn(
+                Some(&first_over_bound),
+                &mut memo,
+                CLAUDE_TURN_WALK_MAX_STEPS
+            ),
+            over_bound,
+            "{name}: one record past the limit after the in-bound chain is memoized"
+        );
+    }
+
+    let mut memo = TurnWalkMemo::new();
+    assert_eq!(
+        index.resolve_turn(
+            Some(&first_over_bound),
+            &mut memo,
+            CLAUDE_TURN_WALK_MAX_STEPS
+        ),
+        over_bound
+    );
+    assert!(memo.is_empty(), "a failed walk memoizes nothing");
 }
