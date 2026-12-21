@@ -150,7 +150,10 @@ native. A consumer counts that pair as one request with the `final` usage. The
 vendored Control Plane contract in `fixtures/control_plane/` is separate and
 accepts only `harness = claude`. The `execution_observation_export` tests in
 `cli/src/services/agent_trace_export/mod.rs` check that the export reader output
-equals each file.
+equals each file. The `outbound_contract` sync tests also check every execution
+row against the vendored Control Plane contract. They accept only the named
+gaps listed in
+[Agent Trace export readers](agent-trace-export-readers.md#remote-contract-conformance-checker-test-only).
 
 ## Related context
 
