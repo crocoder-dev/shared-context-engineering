@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use serde_json::Value;
 
 use crate::services::agent_trace_db::{
@@ -10,7 +8,6 @@ use crate::services::agent_trace_db::{
 use crate::services::hooks::claude_transcript::model_call::{
     ClaudeModelCallFact, ClaudeModelCallSource,
 };
-use crate::services::hooks::claude_transcript::request_attribution::ClaudeTranscriptRequest;
 use crate::services::hooks::claude_transcript::{ClaudeTranscriptUsage, ClaudeUsageRecordOrigin};
 
 const API_MESSAGE_KIND: &str = "assistant_message";
@@ -54,11 +51,6 @@ pub(super) fn api_message_observations(
     hook_session_id: &str,
     observed_at_ms: i64,
 ) -> Vec<ExecutionObservationInsert> {
-    let requests: HashMap<&str, &ClaudeTranscriptRequest> = usage
-        .requests
-        .iter()
-        .map(|request| (request.message_id.as_str(), request))
-        .collect();
     let observation = |agent_id: Option<String>, payload| ExecutionObservationInsert {
         session_id: hook_session_id.to_string(),
         agent_id,
@@ -72,7 +64,7 @@ pub(super) fn api_message_observations(
         .filter(|entry| entry.origin == ClaudeUsageRecordOrigin::Native)
         .map(|entry| {
             let snapshot = &entry.snapshot;
-            let request = requests.get(snapshot.message_id.as_str());
+            let request = usage.requests.get(&snapshot.message_id);
             let completed = snapshot.stop_reason.is_some();
             observation(
                 entry.agent_id.clone(),
@@ -98,7 +90,7 @@ pub(super) fn api_message_observations(
 
     let linked = usage
         .requests
-        .iter()
+        .values()
         .filter(|request| request.origin == ClaudeUsageRecordOrigin::Native)
         .flat_map(|request| {
             request.attribution.iter().flatten().map(|prompt_id| {

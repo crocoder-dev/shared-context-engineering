@@ -54,8 +54,9 @@ Its generic core `read_usage_from<R: Read>` serves fixture tests.
 ## Request-to-turn attribution
 
 `claude_transcript::request_attribution` owns the request entries. The reader
-returns one `ClaudeTranscriptRequest` per `message_id` for the records that
-yield a snapshot, in first-seen order:
+returns a `HashMap` from `message_id` to one `ClaudeTranscriptRequest` for the
+records that yield a snapshot. The entries have no order: execution observation
+IDs are content hashes and downstream readers treat request links as a set.
 
 - `api_request_id` is the record `requestRef`. `provider_request_id` is the
   record `requestId`. The first non-empty value of each wins.

@@ -1486,8 +1486,8 @@ mod contract_tests {
         AgentTraceInsert, DiffTraceInsert, LOCAL_MESSAGE_ID_PREFIX, LOCAL_OBSERVATION_ID_PREFIX,
     };
     use crate::services::agent_trace_export::control_plane_contract::{
-        check_message_row, check_observation_row, check_part_row, take_proposed_part_metadata,
-        Kind, ProposedPartMetadata, Violation, ViolationKind,
+        check_message_row, check_observation_row, check_part_row, is_prefixed_session_id,
+        take_proposed_part_metadata, Kind, ProposedPartMetadata, Violation, ViolationKind,
     };
     use crate::services::agent_trace_export::{
         AgentTraceExportReader, AGENT_TRACE_EXPORT_BATCH_SIZE,
@@ -1496,6 +1496,7 @@ mod contract_tests {
         AuthenticatedControlPlaneClient, ControlPlaneError, CredentialStore,
     };
     use crate::services::auth::TokenResponse;
+    use crate::services::hooks::DIFF_TRACE_CODEX_SESSION_ID_PREFIX;
     use crate::services::observability::traits::NoopLogger;
     use crate::services::sync::progress::NoopProgressReporter;
     use crate::services::token_storage::StoredTokens;
@@ -2055,6 +2056,9 @@ mod contract_tests {
                     .is_some_and(|kind| EXECUTION_OBSERVATION_TYPES.contains(&kind))
             });
         let is_codex_execution = is_execution && observation["harness"] == "codex";
+        let has_codex_session_id = observation["sessionId"]
+            .as_str()
+            .is_some_and(|id| is_prefixed_session_id(id, DIFF_TRACE_CODEX_SESSION_ID_PREFIX));
         check_observation_row(observation)
             .into_iter()
             .filter(|violation| {
@@ -2062,8 +2066,10 @@ mod contract_tests {
                     ("payload.type", ViolationKind::UnknownObservationType(kind)) => {
                         EXECUTION_OBSERVATION_TYPES.contains(&kind.as_str())
                     }
-                    ("harness", ViolationKind::UnexpectedValue)
-                    | ("sessionId", ViolationKind::UnmatchedIdentity) => is_codex_execution,
+                    ("harness", ViolationKind::UnexpectedValue) => is_codex_execution,
+                    ("sessionId", ViolationKind::UnmatchedIdentity) => {
+                        is_codex_execution && has_codex_session_id
+                    }
                     _ => false,
                 };
                 !expected_gap
@@ -2182,6 +2188,27 @@ mod contract_tests {
         ];
         for (name, row, expected) in cases {
             assert_eq!(observation_violations(&row), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn codex_execution_session_id_gap_admits_only_valid_cx_identities() {
+        let codex_row = &fixture_rows(include_str!(
+            "../agent_trace_export/fixtures/execution_observations/codex.jsonl"
+        ))[0];
+        assert_eq!(observation_violations(codex_row), []);
+        for malformed in [
+            "01a27a12-49b7-7b02-907f-5969e746c4df",
+            "cx_",
+            "",
+            "xcx_01a27a12",
+        ] {
+            let row = with(codex_row, |row| row["sessionId"] = json!(malformed));
+            assert_eq!(
+                observation_violations(&row),
+                [violation("sessionId", ViolationKind::UnmatchedIdentity)],
+                "sessionId {malformed:?}"
+            );
         }
     }
 

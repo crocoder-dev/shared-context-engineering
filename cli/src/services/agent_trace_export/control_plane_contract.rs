@@ -346,6 +346,12 @@ pub(crate) fn check_observation_payload(payload: &Value) -> Vec<Violation> {
     checker.violations
 }
 
+pub(crate) fn is_prefixed_session_id(session_id: &str, prefix: &str) -> bool {
+    session_id
+        .strip_prefix(prefix)
+        .is_some_and(|raw_session_id| !raw_session_id.is_empty())
+}
+
 pub(crate) fn check_observation_identity(
     observation_type: &str,
     observation_id: &str,
@@ -418,9 +424,7 @@ impl<'c> Checker<'c> {
 
     fn session_id_at(&mut self, object: &Map<String, Value>) {
         if let Some(session_id) = self.string_at(object, "sessionId") {
-            if session_id.len() <= CLAUDE_SESSION_ID_PREFIX.len()
-                || !session_id.starts_with(CLAUDE_SESSION_ID_PREFIX)
-            {
+            if !is_prefixed_session_id(session_id, CLAUDE_SESSION_ID_PREFIX) {
                 self.push("sessionId", ViolationKind::UnmatchedIdentity);
             }
         }
