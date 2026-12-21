@@ -312,13 +312,21 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Context impact: `context/sce/claude-transcript-readers.md` (`attribution` is a `Result` that holds every distinct prompt ID or the first walk failure in record order; the `Attributed`/`Unattributed` wording is removed). `context/sce/agent-trace-capture-glossary.md` (the request-to-turn attribution entry links to the walk rule).
   - Context synchronization: synced
 
-- [ ] T10: `Consolidate the synthetic request attribution tests into a table` (status:todo)
+- [x] T10: `Consolidate the synthetic request attribution tests into a table` (status:done)
   - Task ID: T10
   - Scope: In — `request_attribution_tests.rs`: merge `missing_parent_is_reported`, `cycle_is_reported`, `root_without_prompt_record_is_a_chain_root`, `walk_bound_is_inclusive_and_reported_when_exceeded`, `turn_prompt_id_counts_only_on_user_records`, `nearest_prompt_record_wins_over_earlier_ones`, and `records_of_one_message_combine_their_results` into one table-driven test with one named row per case; merge fixture-only single-case tests into the correlation-matrix test when that test already asserts the same message. Out — production code; the prefix-rescan, timing, and malformed-metadata tests; new cases.
   - Dependencies: T09
   - Done when: AC12 holds; the test count drops; no assertion is lost.
-  - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_request_attribution`
-  - Context synchronization: pending
+  - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_request_attribution` passed (6 tests, down from 17). `nix develop -c ./scripts/run-cli-cargo.sh clippy --manifest-path cli/Cargo.toml --all-targets -- -D warnings` and `fmt -- --check` passed. As a mutation check, moving the inclusive walk-bound row to `CLAUDE_TURN_WALK_MAX_STEPS` links made `claude_request_attribution_synthetic_walk_cases` fail on the row `walk bound is inclusive`.
+  - Completed: 2026-12-21
+  - Files changed: `cli/src/services/hooks/claude_transcript/request_attribution_tests.rs`, `context/plans/sce-209-claude-turn-request-attribution.md`
+  - Result:
+    - `claude_request_attribution_synthetic_walk_cases` runs the table rows of `single_record_walk_cases` and `one_message_walk_cases`. There is one named `WalkCase` row per former case: missing parent, oversized chain record, cycle, chain root, inclusive walk bound, exceeded walk bound, `turnPromptId` only on `user`, nearest prompt wins, two prompts for one message, one unresolved record, and both first-failure orders. Each row asserts the full ordered list of `(message_id, attribution)`. The table has two functions because clippy `too_many_lines` rejects one.
+    - `oversized_chain_record_ends_in_missing_parent` was also a single-case synthetic walk test, so it became a table row. `requests_keep_first_seen_order` tests order, not a walk result, so it stays a separate test.
+    - The fixture-only tests `compact_boundary_in_fork…`, `parallel_blocks…`, `identical_prompt_texts…`, and `background_subagent…` were removed, together with `only_attribution`, `PARALLEL_BLOCK_MESSAGE`, and `INTERRUPTED_MESSAGE`. `fixtures_match_the_research_correlation_matrix` already asserts each of their messages: the prompt ID or `ChainRoot`, `started_at_ms`, and exactly one request per message ID.
+    - No production code changed.
+  - Context impact: none. The test structure is not described in durable context.
+  - Context synchronization: synced
 
 - [ ] T11: `Memoize successful turn walks with their distance` (status:todo)
   - Task ID: T11
