@@ -370,33 +370,24 @@ Persist this field in every plan; this is durable plan state, not chat state:
 
 ## Validation Report
 
-**Status:** failed  
+**Status:** validated  
 **Date:** 2026-12-21
 
 ### Commands run
 
 - `nix develop -c ./scripts/run-cli-cargo.sh fmt --manifest-path cli/Cargo.toml -- --check` -> exit 0 (formatting clean)
 - `nix develop -c ./scripts/run-cli-cargo.sh clippy --manifest-path cli/Cargo.toml --all-targets -- -D warnings` -> exit 0 (no warnings)
-- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml` -> exit 0 (1160 passed, 0 failed, 1 ignored; plus 2 and 1 passed in the other test targets)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml` -> exit 0 (1160 passed, 0 failed, 1 ignored; plus 2 and 1 passed in the other test targets; includes `claude_request_attribution` 7, `claude_execution` 12, `execution_observation` 7, `claude_model_usage` 30, `claude_transcript` 52, `outbound_contract` 2, `claude_invocation` 5)
 - `nix run .#pkl-check-generated` -> exit 0 (181 files)
 - `nix flake check` -> exit 0 (all checks passed for x86_64-linux)
-- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_request_attribution` -> exit 0 (7 passed)
-- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_execution` -> exit 0 (12 passed)
-- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml execution_observation` -> exit 0 (7 passed)
-- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_model_usage` -> exit 0 (30 passed)
-- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_request_attribution_native_timing_comes_from_the_referenced_api_request` -> exit 0 (1 passed)
-- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_request_attribution_malformed_metadata` -> exit 0 (1 passed)
-- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_transcript` -> exit 0 (52 passed)
-- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_request_attribution_memoized_walk_matches_reference` -> exit 0 (1 passed)
-- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml outbound_contract` -> exit 0 (2 passed)
-- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_invocation` -> exit 0 (5 passed)
-- `git diff 9775a4aa6 -- cli/src/services/agent_trace_export/fixtures/` -> exit 0 (empty)
+- `git diff 9775a4aa6 --stat -- cli/src/services/agent_trace_export/fixtures/` -> exit 0 (empty)
 - `rg -n 'RequestCollector|RequestRecordLinks|ClaudeTurnAttribution|ClaudeTurnWalkEnd|message_attribution|first_seen' cli/src context/sce` -> exit 1 (no match)
 - `rg -n 'struct PendingRequest' cli/src/services/hooks/claude_transcript/request_attribution.rs` -> exit 0 (one match, line 152)
 - `rg -n 'requests: HashMap<String, ClaudeTranscriptRequest>' cli/src/services/hooks/claude_transcript.rs` -> exit 0 (one match, line 138)
+- `rg -n 'Result<BTreeSet<String>, WalkError>' cli/src` -> exit 0 (`request_attribution.rs:24` and the test alias)
 - `rg -n 'starts_with\(EXECUTION_OBSERVATION_ID_PREFIX\)' cli/src/services/sync/sync.rs` -> exit 1 (no match, so no prefix skip)
 - `rg -n 'Unattributed|every walk end' context/sce` -> exit 1 (no match)
-- `git status --short` -> exit 0 (two untracked `context/tmp` log directories; see failed checks)
+- `git status --short` -> exit 0 (clean; the earlier `context/tmp` logs are gone)
 
 ### Success-criteria verification
 
@@ -406,19 +397,19 @@ Persist this field in every plan; this is durable plan state, not chat state:
 - [x] AC4: Codex and legacy capture unchanged -> `execution_observation` (7) and `claude_model_usage` (30) passed.
 - [x] AC5: Bounded real headless run -> not rerun; carried forward from the 2026-12-17 live run (Claude Code 2.1.351, SCE `0.4.0-pre-alpha-v19`, 3 prompts, 4 requests and 4 links matching the transcript). Later tasks changed no payload field, ID derivation, or export fixture.
 - [x] AC6: Supersession rule and ADR -> unchanged since the 2026-12-18 inspection; `claude_execution` passed.
-- [x] AC7: Synthetic supersession pair -> rows 10 and 11 follow the nine T04 rows; fixtures unchanged since `9775a4aa6`; `execution_observation` passed.
-- [x] AC8: Invalid `api-request` timestamp -> the named test passed; the T07 commit touched only `request_attribution_tests.rs` under `cli/src`.
-- [x] AC9: Malformed attribution metadata keeps usage capture -> `claude_request_attribution_malformed_metadata` passed (1); `claude_transcript` passed (52).
-- [x] AC10: One message-keyed map, unordered `HashMap` result, `Result` attribution -> removed type names and `first_seen` have no match; `PendingRequest` has one match; `requests: HashMap<String, ClaudeTranscriptRequest>` at claude_transcript.rs:138; `claude_request_attribution` (7) and `execution_observation` (7) passed.
-- [x] AC11: Memoized walk -> `TurnWalkMemo` is created once per `resolve_requests` call; `claude_request_attribution_memoized_walk_matches_reference` passed.
-- [x] AC12: Table-driven attribution tests -> the table of named walk cases is unchanged since the 2026-12-21 inspection; `8cce0db5` removed only the first-seen order test. `claude_request_attribution` passed.
-- [x] AC13: Execution rows checked against the Control Plane contract -> no `exec-` prefix skip in `sync.rs`; `outbound_contract` passed 2 tests; the full suite passed, including `codex_execution_session_id_gap_admits_only_valid_cx_identities`.
+- [x] AC7: Synthetic supersession pair -> fixtures unchanged since `9775a4aa6`; `execution_observation` passed.
+- [x] AC8: Invalid `api-request` timestamp -> `claude_request_attribution_native_timing_comes_from_the_referenced_api_request` passed.
+- [x] AC9: Malformed attribution metadata keeps usage capture -> `claude_request_attribution_malformed_metadata` passed; `claude_transcript` passed (52).
+- [x] AC10: One message-keyed map, unordered `HashMap` result, `Result` attribution -> removed type names and `first_seen` have no match; `PendingRequest` remains; `requests: HashMap<String, ClaudeTranscriptRequest>` at `claude_transcript.rs:138`; `attribution: Result<BTreeSet<String>, WalkError>` at `request_attribution.rs:24`; `claude_request_attribution` and `execution_observation` passed.
+- [x] AC11: Memoized walk -> `TurnWalkMemo` is created once per `resolve_requests` call (`request_attribution.rs:193`); `claude_request_attribution_memoized_walk_matches_reference` and `claude_request_attribution_memoized_walk_keeps_the_step_limit` passed.
+- [x] AC12: Table-driven attribution tests -> the table of named walk cases is unchanged since the 2026-12-21 inspection; `claude_request_attribution` passed.
+- [x] AC13: Execution rows checked against the Control Plane contract -> no `exec-` prefix skip in `sync.rs`; `outbound_contract` passed 2 tests; `codex_execution_session_id_gap_admits_only_valid_cx_identities` passed.
 - [x] AC14: Export contract and capture unchanged -> fixture diff against `9775a4aa6` is empty; `execution_observation`, `claude_execution`, `claude_model_usage`, and `claude_invocation` passed.
-- [x] AC15: Durable context -> `context/sce/claude-transcript-readers.md` states the lenient fields, the `Result` attribution with the first failure in record order, and the per-read memo; `Unattributed|every walk end` has no match.
+- [x] AC15: Durable context -> `context/sce/claude-transcript-readers.md` states the lenient fields, the `Result` attribution with the first failure in record order, and the per-read memo; the glossary links to the walk rule; `agent-trace-execution-observations.md` states the Control Plane contract check; `Unattributed|every walk end` has no match.
 
 ### Failed checks and follow-ups
 
-- Leftover temporary files: untracked SCE hook logs at `context/plans/context/tmp/sce-18_12_2026-cc_7fa2d5c1-b501-4525-9f42-c3623fb9e7f0.log` and `.claude/skills/sce-change-to-plan/context/tmp/sce-18_12_2026.log` (2026-12-18); evidence: `git status --short` lists both directories as untracked; required: delete them outside validation, or ignore these `context/tmp/` paths in `.gitignore`.
+- None.
 
 ### Residual risks
 
@@ -426,10 +417,4 @@ Persist this field in every plan; this is durable plan state, not chat state:
 - `claude.jsonl` and its README use the raw hook `session_id`, while production capture writes `cc_<session_id>`.
 - The vendored Control Plane contract rejects Codex execution rows (`harness` and `sessionId` identity); the tests accept these as named gaps. Release still depends on SCE-212.
 - The open question about registering `Interrupt` on Claude Code versions before 2.1.346 remains open.
-- The AC10 amendment to the plan is not committed.
-
-### Retry
-
-After repairs, rerun:
-
-`/validate context/plans/sce-209-claude-turn-request-attribution.md`
+- Empty untracked directories `context/plans/context/tmp/` and `.claude/skills/sce-change-to-plan/context/tmp/` remain on disk; they hold no files and git does not list them.
