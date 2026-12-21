@@ -62,8 +62,8 @@ How this plan is proven complete. Each criterion is observable and names the che
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_request_attribution_native_timing_comes_from_the_referenced_api_request`; `git diff -- cli/src` lists only `cli/src/services/hooks/claude_transcript/request_attribution_tests.rs`.
 - [x] AC9: A transcript record with malformed attribution metadata keeps its usage capture. When `id`, `uuid`, `parentUuid`, `isSidechain`, `promptId`, `turnPromptId`, or `requestRef` has an unexpected JSON type, the reader returns the same usage snapshots and invocation times as for the record without that field. The malformed field is treated as absent for attribution.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_request_attribution_malformed_metadata`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_transcript`
-- [x] AC10: Request collection uses one map keyed by message ID, and the reader still returns requests in first-seen order. `RequestCollector`, `RequestRecordLinks`, `ClaudeTurnAttribution`, and `message_attribution` no longer exist. `PendingRequest` remains. `ClaudeTranscriptRequest.attribution` is `Result<BTreeSet<String>, WalkError>`, built with `collect`, and it holds the first walk failure in record order when any record of the message does not resolve. This is the only intended behavior change.
-  - Validate: `rg -n 'RequestCollector|RequestRecordLinks|ClaudeTurnAttribution|ClaudeTurnWalkEnd|message_attribution' cli/src context/sce` returns no match; `rg -n 'struct PendingRequest' cli/src/services/hooks/claude_transcript/request_attribution.rs` returns one match; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_request_attribution`
+- [x] AC10: Request collection uses one map keyed by message ID, and the reader returns the requests as an unordered `HashMap<String, ClaudeTranscriptRequest>` keyed by message ID. No caller depends on request order, and no `first_seen` index remains. `RequestCollector`, `RequestRecordLinks`, `ClaudeTurnAttribution`, and `message_attribution` no longer exist. `PendingRequest` remains. `ClaudeTranscriptRequest.attribution` is `Result<BTreeSet<String>, WalkError>`, built with `collect`, and it holds the first walk failure in record order when any record of the message does not resolve. Besides the first-failure attribution, the only behavior change is that `request_turn_linked` rows of one capture are inserted in map order, so their local `sourceRowId` order can vary. Their `observationId` values, the exported payloads, and `claude.jsonl` are unchanged.
+  - Validate: `rg -n 'RequestCollector|RequestRecordLinks|ClaudeTurnAttribution|ClaudeTurnWalkEnd|message_attribution|first_seen' cli/src context/sce` returns no match; `rg -n 'struct PendingRequest' cli/src/services/hooks/claude_transcript/request_attribution.rs` returns one match; `rg -n 'requests: HashMap<String, ClaudeTranscriptRequest>' cli/src/services/hooks/claude_transcript.rs` returns one match; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_request_attribution`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml execution_observation`
 - [x] AC11: The turn walk memoizes each successful resolution with its prompt ID and its distance in records. One `read_usage_from` call owns the memo, and no state survives across hook executions. For random chain graphs with prompts, sidechain roots, missing parents, cycles, and chains near the step limit, and for random resolution orders, the memoized walk returns the same per-record result as the original unmemoized walk, including `BoundExceeded` at the same limit.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_request_attribution_memoized_walk_matches_reference`
 - [x] AC12: The request attribution tests have no repeated single-case tests. The synthetic walk cases (missing parent, cycle, chain root, walk bound, `turnPromptId` only on `user`, nearest prompt wins, combined records of one message) run as one table-driven test. Every case covered before T10 is still covered.
@@ -141,7 +141,7 @@ Persist this field in every plan; this is durable plan state, not chat state:
 - T06: the synthetic pair is appended after the nine T04 rows, so their `sourceRowId` values stay 1 to 9. The pair uses its own session ID and has no `request_turn_linked` row, so it does not change any T04 scenario. The `provisional` row is inserted before the `final` row, and the `final` counters are equal to or greater than the `provisional` counters, as a streamed message shows. The `msg_…`, `api_request_id`, `provider_request_id`, and session values use an obviously synthetic shape, following the `msg_streamed` example in `claude_execution_provisional_and_final_snapshots_share_one_request_key`.
 - Automatic compaction and Claude retries are unverified. A `model_call` with a source other than `compact` is stored with its native source and no further claim.
 - T08: before SCE-209, `UsageTranscriptRecord` had no attribution fields, so a record with, for example, `"parentUuid": 5` still yielded a usage snapshot. The typed `Option<String>`/`Option<bool>` fields that T02 added make serde reject the whole record. The fix reads these fields leniently (for example as `Option<Value>` and then `as_str`/`as_bool`), so a wrong type becomes an absent value. The usage fields keep their current parsing.
-- T09: first-seen order is needed. `claude_observation/execution.rs` inserts observations in request order, and the `claude.jsonl` `sourceRowId` values follow that order. `PendingRequest` keeps a `first_seen` index, the map is a `HashMap<String, PendingRequest>`, and `resolve` sorts by `first_seen`. No ordered-map crate is added.
+- T09: request order is not needed. Execution observation IDs are content hashes, and downstream readers treat request links as a set. `claude_observation/execution.rs` reads request details by message ID, so the reader returns a `HashMap<String, ClaudeTranscriptRequest>` and keeps no `first_seen` index (changed in `8cce0db5`; T09 first kept first-seen order). The `claude.jsonl` export test inserts its rows in its own order, so its `sourceRowId` values do not depend on the reader. No ordered-map crate is added.
 - T09: the walk failure type is renamed from `ClaudeTurnWalkEnd` to `WalkError` with the same four variants. "Short-circuit on the first failure" means the first failing record in record order of the message; the remaining records of that message are not walked.
 - T11: the memo maps a uuid to its prompt ID and its distance, where distance is the number of records from that uuid to the resolving record, both included. A walk that reaches a memoized uuid after `v` visited records succeeds when `v + distance <= CLAUDE_TURN_WALK_MAX_STEPS`, and otherwise ends with `BoundExceeded`, as the original walk does. Every uuid on a successful path is memoized. Failures are not memoized. A cycle cannot pass through a memoized suffix, because that suffix resolved.
 - T11: the property test uses the existing `rand` dependency with fixed seeds (`StdRng::seed_from_u64`) and keeps the original walk as a test-only reference. The internal walk takes the step limit as an argument so the test can use small limits; production passes `CLAUDE_TURN_WALK_MAX_STEPS`.
@@ -370,7 +370,7 @@ Persist this field in every plan; this is durable plan state, not chat state:
 
 ## Validation Report
 
-**Status:** validated  
+**Status:** failed  
 **Date:** 2026-12-21
 
 ### Commands run
@@ -380,49 +380,56 @@ Persist this field in every plan; this is durable plan state, not chat state:
 - `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml` -> exit 0 (1160 passed, 0 failed, 1 ignored; plus 2 and 1 passed in the other test targets)
 - `nix run .#pkl-check-generated` -> exit 0 (181 files)
 - `nix flake check` -> exit 0 (all checks passed for x86_64-linux)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_request_attribution` -> exit 0 (7 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_execution` -> exit 0 (12 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml execution_observation` -> exit 0 (7 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_model_usage` -> exit 0 (30 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_request_attribution_native_timing_comes_from_the_referenced_api_request` -> exit 0 (1 passed)
 - `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_request_attribution_malformed_metadata` -> exit 0 (1 passed)
-- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_transcript` -> exit 0 (53 passed)
-- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_request_attribution` -> exit 0 (8 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_transcript` -> exit 0 (52 passed)
 - `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_request_attribution_memoized_walk_matches_reference` -> exit 0 (1 passed)
 - `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml outbound_contract` -> exit 0 (2 passed)
-- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml execution_observation` -> exit 0 (7 passed)
-- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_execution` -> exit 0 (12 passed)
-- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_model_usage` -> exit 0 (30 passed)
 - `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_invocation` -> exit 0 (5 passed)
-- `rg -n 'RequestCollector|RequestRecordLinks|ClaudeTurnAttribution|ClaudeTurnWalkEnd|message_attribution' cli/src context/sce` -> exit 1 (no match)
-- `rg -n 'struct PendingRequest' cli/src/services/hooks/claude_transcript/request_attribution.rs` -> exit 0 (one match, line 152)
-- `rg -n 'starts_with\(EXECUTION_OBSERVATION_ID_PREFIX\)' cli/src/services/sync/sync.rs` -> exit 1 (no match, so no prefix skip)
 - `git diff 9775a4aa6 -- cli/src/services/agent_trace_export/fixtures/` -> exit 0 (empty)
+- `rg -n 'RequestCollector|RequestRecordLinks|ClaudeTurnAttribution|ClaudeTurnWalkEnd|message_attribution|first_seen' cli/src context/sce` -> exit 1 (no match)
+- `rg -n 'struct PendingRequest' cli/src/services/hooks/claude_transcript/request_attribution.rs` -> exit 0 (one match, line 152)
+- `rg -n 'requests: HashMap<String, ClaudeTranscriptRequest>' cli/src/services/hooks/claude_transcript.rs` -> exit 0 (one match, line 138)
+- `rg -n 'starts_with\(EXECUTION_OBSERVATION_ID_PREFIX\)' cli/src/services/sync/sync.rs` -> exit 1 (no match, so no prefix skip)
 - `rg -n 'Unattributed|every walk end' context/sce` -> exit 1 (no match)
-- Earlier AC1–AC8 evidence (2026-12-18 report and the 2026-12-17 AC5 live run) is carried forward; the `claude_request_attribution`, `claude_execution`, `execution_observation`, and `claude_model_usage` runs above pass again on the current tree.
+- `git status --short` -> exit 0 (two untracked `context/tmp` log directories; see failed checks)
 
 ### Success-criteria verification
 
-- [x] AC1: CL-E31 attribution on rebuilt 2.1.346 fixtures -> `claude_request_attribution` passed 8 tests; the correlation matrix covers CL-E31-A, B, B-subagent, C, E-fork, and I, and the prefix-rescan test passed.
+- [x] AC1: CL-E31 attribution on rebuilt 2.1.346 fixtures -> `claude_request_attribution` passed 7 tests, including the correlation matrix and the table of synthetic walk cases.
 - [x] AC2: Replay-safe capture -> `claude_execution` passed 12 tests.
 - [x] AC3: CL-E36 compaction and fork -> covered within the passing `claude_execution` run.
 - [x] AC4: Codex and legacy capture unchanged -> `execution_observation` (7) and `claude_model_usage` (30) passed.
-- [x] AC5: Bounded real headless run -> carried forward from the 2026-12-17 live run (Claude Code 2.1.351, SCE `0.4.0-pre-alpha-v19`, 3 prompts, 4 requests and 4 links matching the transcript). T08–T12 changed reader internals and tests only; the export fixtures are byte-identical.
+- [x] AC5: Bounded real headless run -> not rerun; carried forward from the 2026-12-17 live run (Claude Code 2.1.351, SCE `0.4.0-pre-alpha-v19`, 3 prompts, 4 requests and 4 links matching the transcript). Later tasks changed no payload field, ID derivation, or export fixture.
 - [x] AC6: Supersession rule and ADR -> unchanged since the 2026-12-18 inspection; `claude_execution` passed.
-- [x] AC7: Synthetic supersession pair -> fixtures unchanged since `9775a4aa6`; `execution_observation` passed.
-- [x] AC8: Invalid `api-request` timestamp -> verified on 2026-12-18; the timing test still passes inside `claude_request_attribution`.
-- [x] AC9: Malformed attribution metadata keeps usage capture -> `claude_request_attribution_malformed_metadata_keeps_usage_capture` passed; `claude_transcript` passed 53 tests.
-- [x] AC10: One message-keyed map with a `Result` attribution -> removed type names have no match; `PendingRequest` has one match; `ClaudeTranscriptRequest.attribution` is `Result<BTreeSet<String>, WalkError>` (request_attribution.rs:24) built with `collect`; `claude_request_attribution` passed, including `requests_keep_first_seen_order`.
-- [x] AC11: Memoized walk -> `TurnWalkMemo` is created once per `resolve_requests` call (request_attribution.rs:196); `claude_request_attribution_memoized_walk_matches_reference` passed, and `memoized_walk_keeps_the_step_limit` passed.
-- [x] AC12: Table-driven attribution tests -> inspected `request_attribution_tests.rs`: `claude_request_attribution_synthetic_walk_cases` runs named rows for missing parent, oversized record, cycle, chain root, inclusive and exceeded walk bound, `turnPromptId` only on `user`, nearest prompt wins, two prompts, one unresolved record, and both first-failure orders. Against `86be933e1` (T09), every removed single-case test is a table row or a message asserted by the correlation matrix (fork compact boundary, parallel blocks, identical prompt texts, background subagent). `claude_request_attribution` passed.
-- [x] AC13: Execution rows checked against the Control Plane contract -> no `exec-` prefix skip in `sync.rs`; `outbound_contract` passed 2 tests; `execution_rows_conform_to_the_control_plane_contract_except_the_named_gaps` passed in the full suite.
+- [x] AC7: Synthetic supersession pair -> rows 10 and 11 follow the nine T04 rows; fixtures unchanged since `9775a4aa6`; `execution_observation` passed.
+- [x] AC8: Invalid `api-request` timestamp -> the named test passed; the T07 commit touched only `request_attribution_tests.rs` under `cli/src`.
+- [x] AC9: Malformed attribution metadata keeps usage capture -> `claude_request_attribution_malformed_metadata` passed (1); `claude_transcript` passed (52).
+- [x] AC10: One message-keyed map, unordered `HashMap` result, `Result` attribution -> removed type names and `first_seen` have no match; `PendingRequest` has one match; `requests: HashMap<String, ClaudeTranscriptRequest>` at claude_transcript.rs:138; `claude_request_attribution` (7) and `execution_observation` (7) passed.
+- [x] AC11: Memoized walk -> `TurnWalkMemo` is created once per `resolve_requests` call; `claude_request_attribution_memoized_walk_matches_reference` passed.
+- [x] AC12: Table-driven attribution tests -> the table of named walk cases is unchanged since the 2026-12-21 inspection; `8cce0db5` removed only the first-seen order test. `claude_request_attribution` passed.
+- [x] AC13: Execution rows checked against the Control Plane contract -> no `exec-` prefix skip in `sync.rs`; `outbound_contract` passed 2 tests; the full suite passed, including `codex_execution_session_id_gap_admits_only_valid_cx_identities`.
 - [x] AC14: Export contract and capture unchanged -> fixture diff against `9775a4aa6` is empty; `execution_observation`, `claude_execution`, `claude_model_usage`, and `claude_invocation` passed.
-- [x] AC15: Durable context -> `context/sce/claude-transcript-readers.md` states the lenient attribution fields, the `Result` attribution with the first failure in record order, and the per-read memo; the glossary entry links to `claude-transcript-readers.md#request-to-turn-attribution`; `agent-trace-execution-observations.md` and `agent-trace-export-readers.md` state that `outbound_contract` checks every execution row and accepts only named gaps. `Unattributed|every walk end` has no match.
+- [x] AC15: Durable context -> `context/sce/claude-transcript-readers.md` states the lenient fields, the `Result` attribution with the first failure in record order, and the per-read memo; `Unattributed|every walk end` has no match.
 
 ### Failed checks and follow-ups
 
-- None.
+- Leftover temporary files: untracked SCE hook logs at `context/plans/context/tmp/sce-18_12_2026-cc_7fa2d5c1-b501-4525-9f42-c3623fb9e7f0.log` and `.claude/skills/sce-change-to-plan/context/tmp/sce-18_12_2026.log` (2026-12-18); evidence: `git status --short` lists both directories as untracked; required: delete them outside validation, or ignore these `context/tmp/` paths in `.gitignore`.
 
 ### Residual risks
 
-- AC5 was not rerun after T08–T12. They changed no payload field, ID derivation, or export fixture, so the 2026-12-17 live evidence still applies.
 - The live run delivered every `Stop`, so absent terminal events and missing links are confirmed only by fixture tests. No compaction or fork case was exercised live.
-- T12 finding (out of scope): `claude.jsonl` and its README use the raw hook `session_id`, while production capture writes `cc_<session_id>`.
+- `claude.jsonl` and its README use the raw hook `session_id`, while production capture writes `cc_<session_id>`.
 - The vendored Control Plane contract rejects Codex execution rows (`harness` and `sessionId` identity); the tests accept these as named gaps. Release still depends on SCE-212.
 - The open question about registering `Interrupt` on Claude Code versions before 2.1.346 remains open.
-- T12's changes (`cli/src/services/sync/sync.rs`, two `context/sce` files, and this plan) are staged but not committed.
+- The AC10 amendment to the plan is not committed.
+
+### Retry
+
+After repairs, rerun:
+
+`/validate context/plans/sce-209-claude-turn-request-attribution.md`
