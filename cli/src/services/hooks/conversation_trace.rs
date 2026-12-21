@@ -5,7 +5,7 @@ use serde_json::{to_string as serialize_to_json, Value};
 
 use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
 use crate::services::agent_trace_db::{
-    InsertMessageInsert, InsertPartInsert, MessageRole, PartType,
+    ExecutionObservationInsert, InsertMessageInsert, InsertPartInsert, MessageRole, PartType,
 };
 use crate::services::patch::{load_patch_from_json, parse_patch as parse_patch_from_text};
 
@@ -14,6 +14,7 @@ use super::claude_transforms::{
     claude_patch_evidence, transform_claude_event, ClaudePatchEnrichment, ClaudePatchEvidence,
     ConversationEvent,
 };
+use super::opencode_execution::{parse_opencode_execution_item, OpenCodeExecutionItemError};
 use super::runtime::{
     current_unix_time_ms, open_agent_trace_db_for_hook_runtime,
     prefixed_conversation_trace_session_id, read_hook_stdin, PayloadValidationError,
@@ -23,6 +24,7 @@ use super::tool_call_part::{pi_tool_call_event, unidentified_batch_item_count};
 
 const CONVERSATION_TRACE_MESSAGE_UPDATED: &str = "message";
 const CONVERSATION_TRACE_MESSAGE_PART_UPDATED: &str = "message.part";
+const CONVERSATION_TRACE_EXECUTION: &str = "execution";
 const CONVERSATION_TRACE_FAIL_OPEN_OUTPUT: &str =
     "conversation-trace hook intake failed open; error logged.";
 
@@ -31,6 +33,7 @@ pub struct ConversationTracePayload {
     pub attempted_count: usize,
     pub message_updated: ConversationTraceMessageBatch,
     pub message_part_updated: ConversationTracePartBatch,
+    pub execution: ConversationTraceExecutionBatch,
     pub skipped: Vec<SkippedConversationTracePayload>,
 }
 
@@ -48,6 +51,36 @@ pub struct ConversationTracePartBatch {
     diagnostic_session_id: Option<String>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Default)]
+pub struct ConversationTraceExecutionBatch {
+    pub inserts: Vec<ExecutionObservationInsert>,
+    pub skipped: Vec<SkippedConversationTracePayload>,
+    diagnostic_session_id: Option<String>,
+}
+
+impl ConversationTraceExecutionBatch {
+    fn push(
+        &mut self,
+        index: usize,
+        session_id: Option<String>,
+        parsed: std::result::Result<ExecutionObservationInsert, OpenCodeExecutionItemError>,
+    ) {
+        match parsed {
+            Ok(input) => {
+                if self.diagnostic_session_id.is_none() {
+                    self.diagnostic_session_id = session_id;
+                }
+                self.inserts.push(input);
+            }
+            Err(error) => self.skipped.push(SkippedConversationTracePayload {
+                index,
+                reason: error.to_string(),
+                session_id,
+            }),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SkippedConversationTracePayload {
     pub index: usize,
@@ -60,14 +93,19 @@ pub(crate) struct ConversationTracePersistenceSummary {
     attempted: usize,
     persisted_messages: usize,
     persisted_parts: usize,
+    persisted_executions: usize,
     skipped: usize,
 }
 
 impl ConversationTracePersistenceSummary {
     fn render(&self) -> String {
         format!(
-            "conversation-trace hook persisted mixed payload batch to AgentTraceDb: attempted={}, persisted_messages={}, persisted_parts={}, skipped={}.",
-            self.attempted, self.persisted_messages, self.persisted_parts, self.skipped
+            "conversation-trace hook persisted mixed payload batch to AgentTraceDb: attempted={}, persisted_messages={}, persisted_parts={}, skipped={}, persisted_executions={}.",
+            self.attempted,
+            self.persisted_messages,
+            self.persisted_parts,
+            self.skipped,
+            self.persisted_executions
         )
     }
 }
@@ -158,6 +196,7 @@ pub(crate) async fn persist_conversation_trace_request<
         logger,
         async |inserts| db.insert_messages(inserts).await,
         async |inserts| db.insert_parts(inserts).await,
+        async |inserts| db.insert_execution_observations(inserts).await,
     )
     .await;
 
@@ -307,15 +346,18 @@ pub(crate) async fn persist_conversation_trace_payload_to_agent_trace_db_with<
     L: crate::services::observability::traits::Logger,
     IM,
     IP,
+    IE,
 >(
     payload: ConversationTracePayload,
     logger: Option<&L>,
     insert_messages: IM,
     insert_parts: IP,
+    insert_executions: IE,
 ) -> ConversationTracePersistenceSummary
 where
     IM: std::ops::AsyncFnOnce(Vec<InsertMessageInsert>) -> Result<u64>,
     IP: std::ops::AsyncFnOnce(Vec<InsertPartInsert>) -> Result<u64>,
+    IE: std::ops::AsyncFnOnce(Vec<ExecutionObservationInsert>) -> Result<u64>,
 {
     log_skipped_conversation_trace_payloads(logger, "unsupported", &payload.skipped);
 
@@ -331,12 +373,22 @@ where
         insert_parts,
     )
     .await;
+    let execution_summary = persist_execution_batch_to_agent_trace_db_with(
+        payload.execution,
+        logger,
+        insert_executions,
+    )
+    .await;
 
     ConversationTracePersistenceSummary {
         attempted: payload.attempted_count,
         persisted_messages: message_summary.persisted,
         persisted_parts: part_summary.persisted,
-        skipped: payload.skipped.len() + message_summary.skipped + part_summary.skipped,
+        persisted_executions: execution_summary.persisted,
+        skipped: payload.skipped.len()
+            + message_summary.skipped
+            + part_summary.skipped
+            + execution_summary.skipped,
     }
 }
 
@@ -411,6 +463,49 @@ where
         0
     } else {
         match insert_parts(batch.inserts).await {
+            Ok(affected_rows) => usize::try_from(affected_rows)
+                .unwrap_or(usize::MAX)
+                .min(valid_count),
+            Err(error) => {
+                skipped += valid_count;
+                log_conversation_trace_batch_insert_failure(
+                    logger,
+                    EVENT_TYPE,
+                    valid_count,
+                    &error,
+                    session_id.as_deref(),
+                );
+                0
+            }
+        }
+    };
+
+    ConversationTraceEventPersistenceSummary { persisted, skipped }
+}
+
+pub(crate) async fn persist_execution_batch_to_agent_trace_db_with<
+    L: crate::services::observability::traits::Logger,
+    I,
+>(
+    batch: ConversationTraceExecutionBatch,
+    logger: Option<&L>,
+    insert_executions: I,
+) -> ConversationTraceEventPersistenceSummary
+where
+    I: std::ops::AsyncFnOnce(Vec<ExecutionObservationInsert>) -> Result<u64>,
+{
+    const EVENT_TYPE: &str = "execution";
+
+    let mut skipped = batch.skipped.len();
+
+    log_skipped_conversation_trace_payloads(logger, EVENT_TYPE, &batch.skipped);
+
+    let valid_count = batch.inserts.len();
+    let session_id = batch.diagnostic_session_id;
+    let persisted = if valid_count == 0 {
+        0
+    } else {
+        match insert_executions(batch.inserts).await {
             Ok(affected_rows) => usize::try_from(affected_rows)
                 .unwrap_or(usize::MAX)
                 .min(valid_count),
@@ -524,6 +619,7 @@ pub(crate) fn parse_conversation_trace_payloads(
     let mut message_skipped = Vec::new();
     let mut part_inserts = Vec::new();
     let mut part_skipped = Vec::new();
+    let mut execution = ConversationTraceExecutionBatch::default();
     let mut skipped = Vec::new();
     let mut message_diagnostic_session_id = None;
     let mut part_diagnostic_session_id = None;
@@ -582,10 +678,17 @@ pub(crate) fn parse_conversation_trace_payloads(
                     session_id: session_id.clone(),
                 }),
             },
+            CONVERSATION_TRACE_EXECUTION => {
+                execution.push(
+                    index,
+                    session_id,
+                    parse_opencode_execution_item(item, tool_name),
+                );
+            }
             _ => skipped.push(SkippedConversationTracePayload {
                 index,
                 reason: conversation_trace_validation_error(
-                    "field 'type' must be one of 'message' or 'message.part'",
+                    "field 'type' must be one of 'message', 'message.part' or 'execution'",
                 ),
                 session_id,
             }),
@@ -604,6 +707,7 @@ pub(crate) fn parse_conversation_trace_payloads(
             skipped: part_skipped,
             diagnostic_session_id: part_diagnostic_session_id,
         },
+        execution,
         skipped,
     }
 }
@@ -2197,6 +2301,459 @@ mod tests {
                 let log = hook(&mut fixture.db, event).await.expect(expected);
                 assert_eq!(log, [expected]);
             }
+        }
+    }
+
+    mod opencode_execution {
+        use super::*;
+        use crate::services::hooks::conversation_trace::{
+            normalized_conversation_trace_payload,
+            persist_conversation_trace_payload_to_agent_trace_db_with,
+        };
+
+        const PARENT: &str = "ses_d8ef80bd6ffeQM1E4MBv7Fe7bZ";
+        const CHILD: &str = "ses_d8ef8002dffexERRuE2b6CdcDz";
+        const PROMPT: &str = "msg_27107f4360018AimcfpYM67krP";
+        const STEP: &str = "msg_27107f587001tEg2OxfcyAwLa7";
+        const CHILD_STEP: &str = "msg_27107ffe20014F4rgviugREEfX";
+
+        fn model() -> Value {
+            json!({"id": "deepseek-v4.1-flash-free", "providerID": "opencode", "variant": "default"})
+        }
+
+        fn execution(session_id: &str, observation: &str, fields: Value) -> Value {
+            let mut item = json!({
+                "type": "execution",
+                "observation": observation,
+                "session_id": session_id,
+                "generated_at_unix_ms": 1_797_192_678_473_i64,
+            });
+            let Value::Object(fields) = fields else {
+                panic!("fields object");
+            };
+            for (key, value) in fields {
+                item[key] = value;
+            }
+            item
+        }
+
+        fn envelope(tool_name: &str, payloads: Vec<Value>) -> Value {
+            json!({"tool_name": tool_name, "payloads": Value::Array(payloads)})
+        }
+
+        async fn send(db: &mut RepositoryAgentTraceDb, batch: &Value) -> (String, Vec<String>) {
+            let request = parse_conversation_trace_request(&batch.to_string()).expect("request");
+            let logger = RecordingLogger::default();
+            let output = persist_conversation_trace_request(db, &request, Some(&logger))
+                .await
+                .expect("batch");
+            (output, logger.entries())
+        }
+
+        async fn executions(db: &RepositoryAgentTraceDb) -> Vec<(String, String, String, Value)> {
+            rows(
+                db,
+                "SELECT session_id, COALESCE(agent_id, ''), harness, payload \
+                 FROM agent_observations ORDER BY payload",
+            )
+            .await
+            .into_iter()
+            .map(|row| {
+                (
+                    row[0].clone(),
+                    row[1].clone(),
+                    row[2].clone(),
+                    serde_json::from_str(&row[3]).expect("payload JSON"),
+                )
+            })
+            .collect()
+        }
+
+        fn parsed_payloads(items: Vec<Value>) -> Vec<Value> {
+            let request = envelope("opencode", items);
+            let payload = normalized_conversation_trace_payload(
+                request.as_object().expect("envelope object"),
+            )
+            .expect("payload");
+            assert_eq!(payload.execution.skipped, []);
+            payload
+                .execution
+                .inserts
+                .into_iter()
+                .map(|insert| serde_json::to_value(insert.payload).expect("payload JSON"))
+                .collect()
+        }
+
+        fn step_request(native_id: &str, session_id: &str) -> Value {
+            json!({"harness": "opencode", "session_id": session_id, "source": "assistant_message", "native_id": native_id})
+        }
+
+        #[tokio::test]
+        async fn step_message_with_request_start_and_link_stores_the_message_and_both_rows() {
+            let mut fixture = Fixture::new().await;
+            let batch = envelope(
+                "opencode",
+                vec![
+                    json!({"type": "message", "session_id": PARENT, "message_id": STEP, "role": "assistant", "generated_at_unix_ms": 1_797_192_678_473_i64}),
+                    execution(
+                        PARENT,
+                        "step_started",
+                        json!({"assistant_message_id": STEP, "model": model()}),
+                    ),
+                    execution(
+                        PARENT,
+                        "request_turn_linked",
+                        json!({
+                            "assistant_message_id": STEP,
+                            "turn": {"session_id": PARENT, "first_user_message_id": PROMPT},
+                        }),
+                    ),
+                ],
+            );
+
+            let (output, log) = send(&mut fixture.db, &batch).await;
+
+            assert!(
+                output.contains(
+                    "persisted_messages=1, persisted_parts=0, skipped=0, persisted_executions=2"
+                ),
+                "{output}"
+            );
+            assert_eq!(log, Vec::<String>::new());
+            assert_eq!(
+                rows(
+                    &fixture.db,
+                    "SELECT session_id, message_id, role FROM messages"
+                )
+                .await,
+                [[
+                    format!("oc_{PARENT}"),
+                    STEP.to_string(),
+                    String::from("assistant")
+                ]]
+            );
+            let session = format!("oc_{PARENT}");
+            assert_eq!(
+                executions(&fixture.db).await,
+                [
+                    (
+                        session.clone(),
+                        String::new(),
+                        String::from("opencode"),
+                        json!({
+                            "type": "request_started",
+                            "request": step_request(STEP, PARENT),
+                            "kind": "step",
+                            "model_id": "opencode/deepseek-v4.1-flash-free",
+                        }),
+                    ),
+                    (
+                        session,
+                        String::new(),
+                        String::from("opencode"),
+                        json!({
+                            "type": "request_turn_linked",
+                            "request": step_request(STEP, PARENT),
+                            "turn": {"harness": "opencode", "session_id": PARENT, "first_user_message_id": PROMPT},
+                        }),
+                    ),
+                ]
+            );
+            let ids = rows(&fixture.db, "SELECT observation_id FROM agent_observations").await;
+            assert!(ids.iter().all(|id| id[0].starts_with("exec-")), "{ids:?}");
+        }
+
+        #[test]
+        fn step_terminal_events_map_to_outcome_error_and_usage() {
+            let ended = |fields: Value| {
+                let mut fields = fields;
+                fields["assistant_message_id"] = STEP.into();
+                fields["model"] = model();
+                fields["started"] = 1_797_192_676_747_i64.into();
+                fields
+            };
+            let payloads = parsed_payloads(vec![
+                execution(
+                    PARENT,
+                    "step_ended",
+                    ended(json!({
+                        "finish": "tool-calls",
+                        "tokens": {"input": 4303, "output": 152, "reasoning": 0, "cache": {"read": 768, "write": 0}},
+                    })),
+                ),
+                execution(
+                    PARENT,
+                    "step_ended",
+                    ended(json!({"finish": "error", "tokens": null})),
+                ),
+                execution(
+                    PARENT,
+                    "step_failed",
+                    ended(json!({
+                        "error": {"type": "aborted", "message": "Step interrupted"},
+                        "tokens": {"input": 4281, "output": 66, "reasoning": 147, "cache": {"read": 768, "write": 0}},
+                    })),
+                ),
+                execution(
+                    PARENT,
+                    "step_failed",
+                    ended(json!({
+                        "error": {"type": "api", "message": "Rate limit exceeded"},
+                        "tokens": null,
+                    })),
+                ),
+                execution(
+                    PARENT,
+                    "step_ended",
+                    ended(json!({"finish": "stop", "tokens": {"input": 0, "output": 7}})),
+                ),
+                execution(PARENT, "step_failed", json!({"assistant_message_id": STEP})),
+            ]);
+
+            let summary: Vec<_> = payloads
+                .iter()
+                .map(|payload| {
+                    (
+                        payload["outcome"].clone(),
+                        payload.get("error").cloned(),
+                        payload["usage"].clone(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                summary,
+                [
+                    (
+                        json!("completed"),
+                        None,
+                        json!({"state": "final", "input_tokens": 4303, "output_tokens": 152, "cache_read_tokens": 768, "cache_write_tokens": 0, "reasoning_tokens": 0}),
+                    ),
+                    (json!("failed"), None, json!({"state": "unreported"})),
+                    (
+                        json!("cancelled"),
+                        Some(json!("Step interrupted")),
+                        json!({"state": "final", "input_tokens": 4281, "output_tokens": 66, "cache_read_tokens": 768, "cache_write_tokens": 0, "reasoning_tokens": 147}),
+                    ),
+                    (
+                        json!("failed"),
+                        Some(json!("Rate limit exceeded")),
+                        json!({"state": "unreported"}),
+                    ),
+                    (
+                        json!("completed"),
+                        None,
+                        json!({"state": "final", "input_tokens": 0, "output_tokens": 7}),
+                    ),
+                    (json!("failed"), None, json!({"state": "unreported"})),
+                ]
+            );
+            for payload in &payloads[..5] {
+                assert_eq!(payload["kind"], "step");
+                assert_eq!(payload["model_id"], "opencode/deepseek-v4.1-flash-free");
+                assert_eq!(payload["started_at_ms"], 1_797_192_676_747_i64);
+                assert_eq!(payload.get("response_id"), None);
+            }
+            assert_eq!(payloads[5].get("model_id"), None);
+            assert_eq!(payloads[5].get("started_at_ms"), None);
+        }
+
+        #[test]
+        fn turn_items_map_to_opencode_turn_keys_and_outcomes() {
+            let payloads = parsed_payloads(vec![
+                execution(
+                    PARENT,
+                    "turn_started",
+                    json!({"first_user_message_id": PROMPT}),
+                ),
+                execution(
+                    PARENT,
+                    "turn_ended",
+                    json!({"first_user_message_id": PROMPT, "outcome": "completed"}),
+                ),
+                execution(
+                    PARENT,
+                    "turn_ended",
+                    json!({"first_user_message_id": PROMPT, "outcome": "interrupted"}),
+                ),
+            ]);
+            let turn = json!({"harness": "opencode", "session_id": PARENT, "first_user_message_id": PROMPT});
+
+            assert_eq!(
+                payloads,
+                [
+                    json!({"type": "turn_started", "turn": turn}),
+                    json!({"type": "turn_ended", "turn": turn, "outcome": "completed"}),
+                    json!({"type": "turn_ended", "turn": turn, "outcome": "interrupted"}),
+                ]
+            );
+        }
+
+        #[tokio::test]
+        async fn child_step_stores_the_child_agent_and_links_to_the_parent_turn() {
+            let mut fixture = Fixture::new().await;
+            let batch = envelope(
+                "opencode",
+                vec![execution(
+                    CHILD,
+                    "request_turn_linked",
+                    json!({
+                        "agent_id": CHILD,
+                        "assistant_message_id": CHILD_STEP,
+                        "turn": {"session_id": PARENT, "first_user_message_id": PROMPT},
+                    }),
+                )],
+            );
+
+            send(&mut fixture.db, &batch).await;
+
+            assert_eq!(
+                executions(&fixture.db).await,
+                [(
+                    format!("oc_{CHILD}"),
+                    CHILD.to_string(),
+                    String::from("opencode"),
+                    json!({
+                        "type": "request_turn_linked",
+                        "request": step_request(CHILD_STEP, CHILD),
+                        "turn": {"harness": "opencode", "session_id": PARENT, "first_user_message_id": PROMPT},
+                    }),
+                )]
+            );
+        }
+
+        #[tokio::test]
+        async fn replayed_envelope_adds_no_execution_row() {
+            let mut fixture = Fixture::new().await;
+            let batch = envelope(
+                "opencode",
+                vec![
+                    execution(
+                        PARENT,
+                        "turn_started",
+                        json!({"first_user_message_id": PROMPT}),
+                    ),
+                    execution(
+                        PARENT,
+                        "step_started",
+                        json!({"assistant_message_id": STEP, "model": model()}),
+                    ),
+                ],
+            );
+
+            let (first, _) = send(&mut fixture.db, &batch).await;
+            let (second, _) = send(&mut fixture.db, &batch).await;
+
+            assert!(first.contains("persisted_executions=2"), "{first}");
+            assert!(second.contains("persisted_executions=0"), "{second}");
+            assert_eq!(executions(&fixture.db).await.len(), 2);
+        }
+
+        #[tokio::test]
+        async fn rejected_execution_batch_keeps_the_conversation_rows() {
+            let fixture = Fixture::new().await;
+            let batch = envelope(
+                "opencode",
+                vec![
+                    json!({"type": "message", "session_id": PARENT, "message_id": STEP, "role": "assistant", "generated_at_unix_ms": 1}),
+                    json!({"type": "message.part", "session_id": PARENT, "message_id": STEP, "part_type": "text", "text": "hi", "generated_at_unix_ms": 1}),
+                    execution(
+                        PARENT,
+                        "step_started",
+                        json!({"assistant_message_id": STEP}),
+                    ),
+                ],
+            );
+            let payload = normalized_conversation_trace_payload(batch.as_object().expect("object"))
+                .expect("payload");
+            let logger = RecordingLogger::default();
+
+            let summary = persist_conversation_trace_payload_to_agent_trace_db_with(
+                payload,
+                Some(&logger),
+                async |inserts| fixture.db.insert_messages(inserts).await,
+                async |inserts| fixture.db.insert_parts(inserts).await,
+                async |_| Err(anyhow::anyhow!("execution insert rejected")),
+            )
+            .await;
+
+            assert_eq!(
+                summary.render(),
+                "conversation-trace hook persisted mixed payload batch to AgentTraceDb: attempted=3, persisted_messages=1, persisted_parts=1, skipped=1, persisted_executions=0."
+            );
+            assert_eq!(row_counts(&fixture.db).await, (1, 1));
+            assert_eq!(executions(&fixture.db).await, []);
+            assert_eq!(
+                logger.entries(),
+                ["warn agent_trace_db_batch_failed execution 1"]
+            );
+        }
+
+        #[tokio::test]
+        async fn pi_execution_items_are_skipped_and_store_nothing() {
+            let mut fixture = Fixture::new().await;
+            let batch = envelope(
+                "pi",
+                vec![
+                    json!({"type": "message", "session_id": "pi-s", "message_id": "m1", "role": "user", "generated_at_unix_ms": 1}),
+                    execution(
+                        "pi-s",
+                        "turn_started",
+                        json!({"first_user_message_id": "m1"}),
+                    ),
+                ],
+            );
+
+            let (output, log) = send(&mut fixture.db, &batch).await;
+
+            assert!(
+                output.contains(
+                    "persisted_messages=1, persisted_parts=0, skipped=1, persisted_executions=0"
+                ),
+                "{output}"
+            );
+            assert_eq!(log, ["warn payload_skipped execution 1"]);
+            assert_eq!(executions(&fixture.db).await, []);
+        }
+
+        #[tokio::test]
+        async fn invalid_execution_items_are_skipped_without_blocking_valid_ones() {
+            let mut fixture = Fixture::new().await;
+            let batch = envelope(
+                "opencode",
+                vec![
+                    execution(PARENT, "step_started", json!({"assistant_message_id": " "})),
+                    execution(
+                        PARENT,
+                        "request_turn_linked",
+                        json!({
+                            "assistant_message_id": STEP,
+                            "turn": {"session_id": PARENT, "first_user_message_id": ""},
+                        }),
+                    ),
+                    execution(PARENT, "step_paused", json!({"assistant_message_id": STEP})),
+                    execution(
+                        PARENT,
+                        "turn_started",
+                        json!({"first_user_message_id": PROMPT}),
+                    ),
+                ],
+            );
+
+            let (output, log) = send(&mut fixture.db, &batch).await;
+
+            assert!(
+                output.contains("skipped=3, persisted_executions=1"),
+                "{output}"
+            );
+            assert_eq!(
+                log,
+                [
+                    "warn payload_skipped execution 0",
+                    "warn payload_skipped execution 1",
+                    "warn payload_skipped execution 2",
+                ]
+            );
+            assert_eq!(executions(&fixture.db).await.len(), 1);
         }
     }
 }

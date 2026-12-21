@@ -66,7 +66,8 @@ Claude capture also states how a consumer joins Claude requests with the legacy
 - `TurnKey::OpenCode.first_user_message_id` is the native user `msg_…` id of
   the prompt that started the turn. `session_id` is the native `ses_…` id, and
   it is the turn's thread for the subagent lifecycle check.
-- No producer writes OpenCode keys yet.
+- `sce hooks conversation-trace` writes OpenCode keys from `execution` items.
+  See [OpenCode execution observations](opencode-execution-observations.md).
 - Key equality and hashing cover only the native identifiers. `response_id`,
   `model_id`, `kind`, usage, and timestamps are observation fields, not key
   fields.
@@ -183,8 +184,10 @@ follows:
 
 The SCE-proposed remote contract lives in
 `cli/src/services/agent_trace_export/fixtures/execution_observations/`. It holds
-a README with the field tables and the Claude mapping. It also holds three files
-of outbound rows: `codex.jsonl`, `claude.jsonl`, and `pi.jsonl`. The `claude.jsonl` rows use
+a README with the field tables and the Claude mapping. It also holds four files
+of outbound rows: `codex.jsonl`, `claude.jsonl`, `pi.jsonl`, and
+`opencode.jsonl`. The `opencode.jsonl` rows use native OC-E18 and OC-E21 values
+for OpenCode 2.5.1. The `claude.jsonl` rows use
 native values from the CL-E31 and CL-E36 fixtures for Claude Code 2.1.346, with
 one exception. Rows 10 and 11 are a synthetic `provisional` and `final`
 `request_ended` pair with one `request` key. They show the supersession rule
@@ -209,3 +212,4 @@ gaps listed in
 - [Agent Trace export readers](agent-trace-export-readers.md)
 - [Codex execution observation capture](codex-execution-observations.md)
 - [Claude execution observation capture](claude-execution-observations.md)
+- [OpenCode execution observation capture](opencode-execution-observations.md)

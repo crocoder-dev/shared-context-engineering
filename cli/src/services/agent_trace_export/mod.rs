@@ -1267,6 +1267,7 @@ mod execution_observation_export {
     const CODEX_FIXTURE: &str = include_str!("fixtures/execution_observations/codex.jsonl");
     const CLAUDE_FIXTURE: &str = include_str!("fixtures/execution_observations/claude.jsonl");
     const PI_FIXTURE: &str = include_str!("fixtures/execution_observations/pi.jsonl");
+    const OPENCODE_FIXTURE: &str = include_str!("fixtures/execution_observations/opencode.jsonl");
     const ID_MAX_CHARS: usize = 3_072;
     const LONG_MAX_CHARS: usize = 16_382;
 
@@ -1913,6 +1914,88 @@ mod execution_observation_export {
             .expect("insert execution observations");
 
         assert_eq!(exported_rows(&db).await, fixture_rows(CODEX_FIXTURE));
+    }
+
+    fn opencode_item(
+        session_id: &str,
+        observed_at_ms: i64,
+        observation: &str,
+        fields: Value,
+    ) -> Value {
+        let mut item = json!({
+            "type": "execution",
+            "observation": observation,
+            "session_id": session_id,
+            "generated_at_unix_ms": observed_at_ms,
+        });
+        let Value::Object(fields) = fields else {
+            panic!("fields object");
+        };
+        for (key, value) in fields {
+            item[key] = value;
+        }
+        item
+    }
+
+    fn opencode_rows() -> Vec<ExecutionObservationInsert> {
+        let parent = "ses_d8ef80bd6ffeQM1E4MBv7Fe7bZ";
+        let child = "ses_d8ef8002dffexERRuE2b6CdcDz";
+        let interrupted = "ses_d8ef43764ffeBY3L3e702TSQND";
+        let parent_turn = json!({"session_id": parent, "first_user_message_id": "msg_27107f4360018AimcfpYM67krP"});
+        let parent_step = "msg_27107f587001tEg2OxfcyAwLa7";
+        let child_step = "msg_27107ffe20014F4rgviugREEfX";
+        let interrupted_step = "msg_2710bca0d0010ojsZgZQ7OUUD5";
+        let model = json!({"id": "deepseek-v4.1-flash-free", "providerID": "opencode", "variant": "default"});
+        let envelope = json!({
+            "tool_name": "opencode",
+            "payloads": [
+                opencode_item(parent, 1_797_192_676_722, "turn_started", json!({"first_user_message_id": "msg_27107f4360018AimcfpYM67krP"})),
+                opencode_item(parent, 1_797_192_678_473, "step_started", json!({"assistant_message_id": parent_step, "model": model})),
+                opencode_item(parent, 1_797_192_678_474, "request_turn_linked", json!({"assistant_message_id": parent_step, "turn": parent_turn})),
+                opencode_item(parent, 1_797_192_679_402, "step_ended", json!({
+                    "assistant_message_id": parent_step,
+                    "model": model,
+                    "started": 1_797_192_676_747_i64,
+                    "finish": "tool-calls",
+                    "tokens": {"input": 4303, "output": 152, "reasoning": 0, "cache": {"read": 768, "write": 0}},
+                })),
+                opencode_item(child, 1_797_192_681_184, "request_turn_linked", json!({"agent_id": child, "assistant_message_id": child_step, "turn": parent_turn})),
+                opencode_item(child, 1_797_192_681_587, "step_ended", json!({
+                    "agent_id": child,
+                    "assistant_message_id": child_step,
+                    "model": model,
+                    "started": 1_797_192_679_397_i64,
+                    "finish": "tool-calls",
+                    "tokens": {"input": 3398, "output": 65, "reasoning": 0, "cache": {"read": 768, "write": 0}},
+                })),
+                opencode_item(parent, 1_797_192_689_029, "turn_ended", json!({"first_user_message_id": "msg_27107f4360018AimcfpYM67krP", "outcome": "completed"})),
+                opencode_item(interrupted, 1_797_192_934_186, "step_failed", json!({
+                    "assistant_message_id": interrupted_step,
+                    "model": model,
+                    "started": 1_797_192_927_761_i64,
+                    "error": {"type": "aborted", "message": "Step interrupted"},
+                    "tokens": {"input": 4281, "output": 66, "reasoning": 147, "cache": {"read": 768, "write": 0}},
+                })),
+                opencode_item(interrupted, 1_797_192_934_188, "turn_ended", json!({"first_user_message_id": "msg_2710bc8b4001RNKlhr7Hp1Vr3j", "outcome": "interrupted"})),
+            ],
+        });
+        let payload = crate::services::hooks::normalized_conversation_trace_payload(
+            envelope.as_object().expect("envelope object"),
+        )
+        .expect("OpenCode envelope");
+        assert_eq!(payload.execution.skipped, []);
+        payload.execution.inserts
+    }
+
+    #[tokio::test]
+    async fn every_opencode_execution_shape_exports_exactly_the_opencode_contract_fixture() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = open(&dir.path().join("agent-trace.db")).await;
+        db.insert_execution_observations(opencode_rows())
+            .await
+            .expect("insert execution observations");
+
+        assert_eq!(exported_rows(&db).await, fixture_rows(OPENCODE_FIXTURE));
     }
 
     #[tokio::test]
