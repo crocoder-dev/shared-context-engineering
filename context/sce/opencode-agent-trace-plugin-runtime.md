@@ -54,7 +54,8 @@ The plugin skips a repeated `session.text.ended` or `session.reasoning.ended` de
 - An `ordinal` is valid when `Number.isInteger(ordinal) && ordinal >= 0`. A record whose `ordinal` is absent or invalid is persisted on every delivery.
 - The plugin checks the identity before the `sce` call. It records the identity only after a call that returns no spawn error, no signal, and exit status 0. After any failure in [Failure behavior](#failure-behavior), a later delivery of the same part starts a new call. The plugin itself never retries a call.
 - Exit status 0 includes Rust fail-open intake, which stores no row. A redelivery after a fail-open intake is skipped. A timeout counts as a failure, although the child can commit the row before it is killed, so a redelivery after a timeout can store a duplicate row.
-- The identity set lives in the `setup` closure. It holds no message or reasoning text, has no eviction or size bound, and lasts for one plugin instance. A plugin reload, an OpenCode restart, or a second OpenCode process starts with an empty set, so deduplication is not durable and not cross-process. The Agent Trace DB has no unique constraint on `parts`.
+- The identity set is a FIFO cache of at most 4096 identities (`MAX_PERSISTED_BUS_PART_IDENTITIES`). After the plugin adds an identity and the set size exceeds 4096, the plugin deletes the oldest identity in insertion order. A skipped redelivery does not refresh the position of its identity. A redelivery of a part whose identity was evicted starts a new call and can store a duplicate row.
+- The identity set lives in the `setup` closure. It holds no message or reasoning text and lasts for one plugin instance. A plugin reload, an OpenCode restart, or a second OpenCode process starts with an empty set, so deduplication is not durable and not cross-process. The Agent Trace DB has no unique constraint on `parts`.
 
 ## Shutdown limitations
 

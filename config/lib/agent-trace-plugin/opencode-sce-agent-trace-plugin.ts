@@ -11,6 +11,7 @@ const QUESTION_TOOL = "question";
 const FILE_MUTATION_TOOLS = new Set(["write", "edit", "apply_patch"]);
 const QUESTION_TOOL_ANSWER_SEPARATOR = ", ";
 const SCE_SYNC_HOOK_TIMEOUT_MS = 2_000;
+const MAX_PERSISTED_BUS_PART_IDENTITIES = 4_096;
 
 type DiffTracePayload = {
 	sessionID: string;
@@ -442,6 +443,14 @@ export default {
 			);
 			if (persisted && identity !== undefined) {
 				persistedBusPartIdentities.add(identity);
+				if (
+					persistedBusPartIdentities.size > MAX_PERSISTED_BUS_PART_IDENTITIES
+				) {
+					const oldestIdentity = persistedBusPartIdentities.values().next();
+					if (!oldestIdentity.done) {
+						persistedBusPartIdentities.delete(oldestIdentity.value);
+					}
+				}
 			}
 		};
 

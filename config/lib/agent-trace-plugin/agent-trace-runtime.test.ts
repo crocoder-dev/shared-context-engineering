@@ -688,6 +688,34 @@ describe("SCE OpenCode agent-trace plugin bus replay deduplication", () => {
 		});
 	}
 
+	test("after 4097 persisted parts the oldest identity is evicted first and the newest stays cached", async () => {
+		const { emit } = await setupPlugin(repo);
+		const partEvent = (ordinal: number) =>
+			contentEvent("session.text.ended", { ordinal });
+
+		await Promise.all(
+			Array.from({ length: 4097 }, (_, ordinal) => emit(partEvent(ordinal))),
+		);
+		expect(hookCalls).toHaveLength(4097);
+
+		await emit(partEvent(4096));
+		await emit(partEvent(2));
+		expect(hookCalls).toHaveLength(4097);
+
+		await emit(partEvent(0));
+		expect(hookCalls).toHaveLength(4098);
+
+		await emit(partEvent(1));
+		expect(hookCalls).toHaveLength(4099);
+
+		await emit(partEvent(0));
+		await emit(partEvent(4096));
+		expect(hookCalls).toHaveLength(4099);
+
+		await emit(partEvent(2));
+		expect(hookCalls).toHaveLength(4100);
+	});
+
 	test("a new plugin instance does not know parts persisted by another instance", async () => {
 		const first = await setupPlugin(repo);
 		const second = await setupPlugin(repo);
