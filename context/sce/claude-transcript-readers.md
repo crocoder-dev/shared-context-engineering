@@ -66,8 +66,8 @@ yield a snapshot, in first-seen order:
   1970. In each case `api_request_id` is kept.
 - `agent_id` and `origin` match the snapshot. Fork copies are returned, so a
   caller must drop them.
-- `attribution` is a `ClaudeTurnAttribution`. The walk never matches by
-  timestamp or text.
+- `attribution` is a `Result<BTreeSet<String>, WalkError>`. The walk never
+  matches by timestamp or text.
 
 The reader treats each attribution field as absent when it has an unexpected
 JSON type. These fields are `id`, `uuid`, `parentUuid`, `promptId`,
@@ -77,7 +77,8 @@ record. The record still yields its usage snapshot, its invocation time, and
 its request entry.
 
 The walk starts at each record's `parentUuid` and follows `parentUuid` through
-a uuid index of every complete record in the file:
+a uuid index of every complete record in the file. A walk that does not resolve
+ends with one `WalkError`:
 
 1. A `user` record with `turnPromptId` is a prompt record. The walk returns its
    `turnPromptId`. `turnPromptId` on any other record type is ignored.
@@ -91,9 +92,11 @@ a uuid index of every complete record in the file:
    This links a subagent message to the prompt that spawned it. Otherwise the
    walk ends with `ChainRoot`, for example at a `compact_boundary`.
 
-A message is `Attributed` with every distinct prompt ID when all of its records
-resolve. It is `Unattributed` with every walk end when any record does not
-resolve. The walk runs after the whole file is read. Claude writes a parent
+The reader walks the records of a message in record order. When every record
+resolves, `attribution` is `Ok` with every distinct prompt ID. When a record
+does not resolve, `attribution` is `Err` with that record's `WalkError`, and the
+reader does not walk the remaining records of the message. A caller writes no
+link for an `Err` attribution. The walk runs after the whole file is read. Claude writes a parent
 record before its child (CL-E31), so a prefix of the transcript that ends at a prompt record yields the same
 attribution for each message it contains.
 

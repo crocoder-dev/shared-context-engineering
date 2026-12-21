@@ -10,9 +10,7 @@ use crate::services::agent_trace_db::{
 use crate::services::hooks::claude_transcript::model_call::{
     ClaudeModelCallFact, ClaudeModelCallSource,
 };
-use crate::services::hooks::claude_transcript::request_attribution::{
-    ClaudeTranscriptRequest, ClaudeTurnAttribution,
-};
+use crate::services::hooks::claude_transcript::request_attribution::ClaudeTranscriptRequest;
 use crate::services::hooks::claude_transcript::{ClaudeTranscriptUsage, ClaudeUsageRecordOrigin};
 
 const API_MESSAGE_KIND: &str = "assistant_message";
@@ -103,11 +101,7 @@ pub(super) fn api_message_observations(
         .iter()
         .filter(|request| request.origin == ClaudeUsageRecordOrigin::Native)
         .flat_map(|request| {
-            let prompt_ids = match &request.attribution {
-                ClaudeTurnAttribution::Attributed(prompt_ids) => prompt_ids.iter().collect(),
-                ClaudeTurnAttribution::Unattributed(_) => Vec::new(),
-            };
-            prompt_ids.into_iter().map(|prompt_id| {
+            request.attribution.iter().flatten().map(|prompt_id| {
                 observation(
                     request.agent_id.clone(),
                     AgentObservationPayload::RequestTurnLinked {

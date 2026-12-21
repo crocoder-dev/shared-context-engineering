@@ -4,9 +4,7 @@ use std::io::Cursor;
 use chrono::DateTime;
 use serde_json::{json, Value};
 
-use super::request_attribution::{
-    ClaudeTranscriptRequest, ClaudeTurnAttribution, ClaudeTurnWalkEnd, CLAUDE_TURN_WALK_MAX_STEPS,
-};
+use super::request_attribution::{ClaudeTranscriptRequest, WalkError, CLAUDE_TURN_WALK_MAX_STEPS};
 use super::{
     read_usage_from, ClaudeTranscriptKind, ClaudeUsageRecordOrigin,
     CLAUDE_TRANSCRIPT_MAX_RECORD_BYTES,
@@ -438,12 +436,10 @@ fn find<'a>(
         .unwrap_or_else(|| panic!("request {message_id} should be read"))
 }
 
-fn attributed(prompt_ids: &[&str]) -> ClaudeTurnAttribution {
-    ClaudeTurnAttribution::Attributed(prompt_ids.iter().map(|id| (*id).to_string()).collect())
-}
+type Attribution = Result<BTreeSet<String>, WalkError>;
 
-fn unattributed(ends: &[ClaudeTurnWalkEnd]) -> ClaudeTurnAttribution {
-    ClaudeTurnAttribution::Unattributed(ends.iter().copied().collect())
+fn prompt_set(prompt_ids: &[&str]) -> BTreeSet<String> {
+    prompt_ids.iter().map(|id| (*id).to_string()).collect()
 }
 
 fn rfc3339_ms(timestamp: &str) -> i64 {
@@ -473,8 +469,8 @@ fn claude_request_attribution_fixtures_match_the_research_correlation_matrix() {
             let request = find(&read, expected.message_id);
             let context = format!("{fixture} {}", expected.message_id);
             let attribution = match expected.prompt_id {
-                Some(prompt_id) => attributed(&[prompt_id]),
-                None => unattributed(&[ClaudeTurnWalkEnd::ChainRoot]),
+                Some(prompt_id) => Ok(prompt_set(&[prompt_id])),
+                None => Err(WalkError::ChainRoot),
             };
             assert_eq!(request.attribution, attribution, "{context}: attribution");
             assert_eq!(
@@ -513,14 +509,14 @@ fn claude_request_attribution_compact_boundary_in_fork_leaves_interrupted_copy_u
     let fork = fixture_requests("CL-E36-fork");
     assert_eq!(
         find(&fork, INTERRUPTED_MESSAGE).attribution,
-        unattributed(&[ClaudeTurnWalkEnd::ChainRoot])
+        Err(WalkError::ChainRoot)
     );
     assert_eq!(find(&fork, INTERRUPTED_MESSAGE).started_at_ms, None);
 
     let original = fixture_requests("CL-E36-original");
     assert_eq!(
         find(&original, INTERRUPTED_MESSAGE).attribution,
-        attributed(&["3add47e9-fe6e-4f62-ab37-fe467558665a"])
+        Ok(prompt_set(&["3add47e9-fe6e-4f62-ab37-fe467558665a"]))
     );
 }
 
@@ -534,7 +530,7 @@ fn claude_request_attribution_parallel_blocks_of_one_message_yield_one_request()
     assert_eq!(parallel.len(), 1);
     assert_eq!(
         parallel[0].attribution,
-        attributed(&["387f9f8a-d7eb-4c22-b0d2-da3368e0b6a0"])
+        Ok(prompt_set(&["387f9f8a-d7eb-4c22-b0d2-da3368e0b6a0"]))
     );
 }
 
@@ -543,11 +539,11 @@ fn claude_request_attribution_identical_prompt_texts_link_to_their_own_prompts()
     let read = fixture_requests("CL-E31-A");
     assert_eq!(
         find(&read, "msg_011Ci3dmDivyzQ5foJsqCrLn").attribution,
-        attributed(&["faabc810-5b19-436c-9105-fbaa7f1d9ce0"])
+        Ok(prompt_set(&["faabc810-5b19-436c-9105-fbaa7f1d9ce0"]))
     );
     assert_eq!(
         find(&read, "msg_011Ci3dmHB3X8AkyqDHVMq6t").attribution,
-        attributed(&["4c27b2dc-8dcd-4298-b7e1-902408d6188f"])
+        Ok(prompt_set(&["4c27b2dc-8dcd-4298-b7e1-902408d6188f"]))
     );
 }
 
@@ -558,7 +554,7 @@ fn claude_request_attribution_background_subagent_links_to_the_spawning_prompt()
     for request in &read {
         assert_eq!(
             request.attribution,
-            attributed(&["ee80230a-4969-4ce0-aa35-f71046ddfe0c"]),
+            Ok(prompt_set(&["ee80230a-4969-4ce0-aa35-f71046ddfe0c"])),
             "{} must not link to the task-notification turn",
             request.message_id
         );
@@ -644,7 +640,7 @@ fn jsonl(records: &[Value]) -> Vec<u8> {
     out
 }
 
-fn only_attribution(records: &[Value]) -> ClaudeTurnAttribution {
+fn only_attribution(records: &[Value]) -> Attribution {
     let read = requests(jsonl(records), ClaudeTranscriptKind::Main);
     assert_eq!(read.len(), 1);
     read[0].attribution.clone()
@@ -656,10 +652,7 @@ fn claude_request_attribution_missing_parent_is_reported() {
         prompt("p", None, "prompt-1"),
         assistant("a", Some("not-in-transcript"), "msg_1"),
     ];
-    assert_eq!(
-        only_attribution(&records),
-        unattributed(&[ClaudeTurnWalkEnd::MissingParent])
-    );
+    assert_eq!(only_attribution(&records), Err(WalkError::MissingParent));
 }
 
 #[test]
@@ -669,10 +662,7 @@ fn claude_request_attribution_cycle_is_reported() {
         link("y", Some("x")),
         assistant("a", Some("x"), "msg_1"),
     ];
-    assert_eq!(
-        only_attribution(&records),
-        unattributed(&[ClaudeTurnWalkEnd::Cycle])
-    );
+    assert_eq!(only_attribution(&records), Err(WalkError::Cycle));
 }
 
 #[test]
@@ -686,7 +676,7 @@ fn claude_request_attribution_root_without_prompt_record_is_a_chain_root() {
     for request in read {
         assert_eq!(
             request.attribution,
-            unattributed(&[ClaudeTurnWalkEnd::ChainRoot]),
+            Err(WalkError::ChainRoot),
             "{}",
             request.message_id
         );
@@ -708,13 +698,10 @@ fn chain_of_links(prompt_id: &str, links: usize) -> Vec<Value> {
 #[test]
 fn claude_request_attribution_walk_bound_is_inclusive_and_reported_when_exceeded() {
     let at_bound = chain_of_links("prompt-1", CLAUDE_TURN_WALK_MAX_STEPS - 1);
-    assert_eq!(only_attribution(&at_bound), attributed(&["prompt-1"]));
+    assert_eq!(only_attribution(&at_bound), Ok(prompt_set(&["prompt-1"])));
 
     let over_bound = chain_of_links("prompt-1", CLAUDE_TURN_WALK_MAX_STEPS);
-    assert_eq!(
-        only_attribution(&over_bound),
-        unattributed(&[ClaudeTurnWalkEnd::BoundExceeded])
-    );
+    assert_eq!(only_attribution(&over_bound), Err(WalkError::BoundExceeded));
 }
 
 #[test]
@@ -726,7 +713,7 @@ fn claude_request_attribution_turn_prompt_id_counts_only_on_user_records() {
         decoy,
         assistant("a", Some("d"), "msg_1"),
     ];
-    assert_eq!(only_attribution(&records), attributed(&["prompt-1"]));
+    assert_eq!(only_attribution(&records), Ok(prompt_set(&["prompt-1"])));
 }
 
 #[test]
@@ -737,7 +724,7 @@ fn claude_request_attribution_nearest_prompt_record_wins_over_earlier_ones() {
         prompt("p2", Some("t"), "prompt-2"),
         assistant("a", Some("p2"), "msg_1"),
     ];
-    assert_eq!(only_attribution(&records), attributed(&["prompt-2"]));
+    assert_eq!(only_attribution(&records), Ok(prompt_set(&["prompt-2"])));
 }
 
 #[test]
@@ -750,7 +737,7 @@ fn claude_request_attribution_records_of_one_message_combine_their_results() {
     ];
     assert_eq!(
         only_attribution(&split),
-        attributed(&["prompt-1", "prompt-2"])
+        Ok(prompt_set(&["prompt-1", "prompt-2"]))
     );
 
     let partly_unresolved = [
@@ -760,8 +747,44 @@ fn claude_request_attribution_records_of_one_message_combine_their_results() {
     ];
     assert_eq!(
         only_attribution(&partly_unresolved),
-        unattributed(&[ClaudeTurnWalkEnd::MissingParent])
+        Err(WalkError::MissingParent)
     );
+
+    let cycle_then_missing = [
+        link("x", Some("y")),
+        link("y", Some("x")),
+        assistant("a1", Some("x"), "msg_1"),
+        assistant("a2", Some("gone"), "msg_1"),
+    ];
+    assert_eq!(only_attribution(&cycle_then_missing), Err(WalkError::Cycle));
+
+    let missing_then_cycle = [
+        link("x", Some("y")),
+        link("y", Some("x")),
+        assistant("a1", Some("gone"), "msg_1"),
+        assistant("a2", Some("x"), "msg_1"),
+    ];
+    assert_eq!(
+        only_attribution(&missing_then_cycle),
+        Err(WalkError::MissingParent)
+    );
+}
+
+#[test]
+fn claude_request_attribution_requests_keep_first_seen_order() {
+    let first_seen = [
+        "msg_k", "msg_c", "msg_x", "msg_a", "msg_q", "msg_e", "msg_z", "msg_b",
+    ];
+    let mut records = vec![prompt("p", None, "prompt-1")];
+    for (index, message_id) in first_seen.iter().enumerate() {
+        records.push(assistant(&format!("a{index}"), Some("p"), message_id));
+    }
+    for (index, message_id) in first_seen.iter().rev().enumerate() {
+        records.push(assistant(&format!("r{index}"), Some("p"), message_id));
+    }
+    let read = requests(jsonl(&records), ClaudeTranscriptKind::Main);
+    let order: Vec<&str> = read.iter().map(|r| r.message_id.as_str()).collect();
+    assert_eq!(order, first_seen);
 }
 
 #[test]
@@ -773,10 +796,7 @@ fn claude_request_attribution_oversized_chain_record_ends_in_missing_parent() {
         oversized,
         assistant("a", Some("big"), "msg_1"),
     ];
-    assert_eq!(
-        only_attribution(&records),
-        unattributed(&[ClaudeTurnWalkEnd::MissingParent])
-    );
+    assert_eq!(only_attribution(&records), Err(WalkError::MissingParent));
 }
 
 #[test]

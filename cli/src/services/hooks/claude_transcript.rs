@@ -16,7 +16,7 @@ use crate::services::agent_trace_db::{ClaudeModelUsageCounters, ClaudeModelUsage
 pub mod request_attribution;
 
 use request_attribution::{
-    ClaudeTranscriptRequest, RequestCollector, RequestRecordLinks, TranscriptChainIndex,
+    record_request, resolve_requests, ClaudeTranscriptRequest, TranscriptChainIndex,
 };
 
 pub const CLAUDE_TRANSCRIPT_TAIL_WINDOW_BYTES: u64 = 4 * 1024 * 1024;
@@ -212,7 +212,7 @@ pub(crate) fn read_usage_from<R: Read>(
     let mut usage = ClaudeTranscriptUsage::default();
     let mut invocation_time_index = HashMap::new();
     let mut chain_index = TranscriptChainIndex::default();
-    let mut requests = RequestCollector::default();
+    let mut pending_requests = HashMap::new();
     let mut in_fork_context = kind == ClaudeTranscriptKind::Subagent;
 
     while let Some(outcome) =
@@ -237,11 +237,12 @@ pub(crate) fn read_usage_from<R: Read>(
             continue;
         }
         let invocation_at_ms = parsed.timestamp.as_ref().and_then(record_timestamp_ms);
-        let links = RequestRecordLinks::of(&parsed);
+        let parent_uuid = non_empty(parsed.parent_uuid.clone());
+        let request_ref = non_empty(parsed.request_ref.clone());
         let Some(snapshot) = usage_snapshot(parsed, kind) else {
             continue;
         };
-        requests.record(&snapshot, links);
+        record_request(&mut pending_requests, &snapshot, parent_uuid, request_ref);
         let native_invocation_at_ms =
             invocation_at_ms.filter(|_| snapshot.origin == ClaudeUsageRecordOrigin::Native);
         if let Some(invocation_at_ms) = native_invocation_at_ms {
@@ -257,7 +258,7 @@ pub(crate) fn read_usage_from<R: Read>(
         }
     }
 
-    usage.requests = requests.resolve(&chain_index);
+    usage.requests = resolve_requests(pending_requests, &chain_index);
     Ok(usage)
 }
 
