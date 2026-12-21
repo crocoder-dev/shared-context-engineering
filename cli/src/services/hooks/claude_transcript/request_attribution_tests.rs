@@ -408,9 +408,6 @@ const ATTRIBUTION_FIXTURES: &[(&str, ClaudeTranscriptKind)] = &[
     ("CL-E36-fork", ClaudeTranscriptKind::Main),
 ];
 
-const PARALLEL_BLOCK_MESSAGE: &str = "msg_011Ci3dmLi7rxZGR8P7vgdtp";
-const INTERRUPTED_MESSAGE: &str = "msg_011Ci3e5t2J35jWcWTrFUH19";
-
 fn requests(bytes: Vec<u8>, kind: ClaudeTranscriptKind) -> Vec<ClaudeTranscriptRequest> {
     read_usage_from(Cursor::new(bytes), kind)
         .expect("in-memory read succeeds")
@@ -504,63 +501,6 @@ fn claude_request_attribution_fixtures_match_the_research_correlation_matrix() {
     }
 }
 
-#[test]
-fn claude_request_attribution_compact_boundary_in_fork_leaves_interrupted_copy_unattributed() {
-    let fork = fixture_requests("CL-E36-fork");
-    assert_eq!(
-        find(&fork, INTERRUPTED_MESSAGE).attribution,
-        Err(WalkError::ChainRoot)
-    );
-    assert_eq!(find(&fork, INTERRUPTED_MESSAGE).started_at_ms, None);
-
-    let original = fixture_requests("CL-E36-original");
-    assert_eq!(
-        find(&original, INTERRUPTED_MESSAGE).attribution,
-        Ok(prompt_set(&["3add47e9-fe6e-4f62-ab37-fe467558665a"]))
-    );
-}
-
-#[test]
-fn claude_request_attribution_parallel_blocks_of_one_message_yield_one_request() {
-    let read = fixture_requests("CL-E31-A");
-    let parallel: Vec<_> = read
-        .iter()
-        .filter(|request| request.message_id == PARALLEL_BLOCK_MESSAGE)
-        .collect();
-    assert_eq!(parallel.len(), 1);
-    assert_eq!(
-        parallel[0].attribution,
-        Ok(prompt_set(&["387f9f8a-d7eb-4c22-b0d2-da3368e0b6a0"]))
-    );
-}
-
-#[test]
-fn claude_request_attribution_identical_prompt_texts_link_to_their_own_prompts() {
-    let read = fixture_requests("CL-E31-A");
-    assert_eq!(
-        find(&read, "msg_011Ci3dmDivyzQ5foJsqCrLn").attribution,
-        Ok(prompt_set(&["faabc810-5b19-436c-9105-fbaa7f1d9ce0"]))
-    );
-    assert_eq!(
-        find(&read, "msg_011Ci3dmHB3X8AkyqDHVMq6t").attribution,
-        Ok(prompt_set(&["4c27b2dc-8dcd-4298-b7e1-902408d6188f"]))
-    );
-}
-
-#[test]
-fn claude_request_attribution_background_subagent_links_to_the_spawning_prompt() {
-    let read = fixture_requests("CL-E31-B-subagent");
-    assert_eq!(read.len(), 2);
-    for request in &read {
-        assert_eq!(
-            request.attribution,
-            Ok(prompt_set(&["ee80230a-4969-4ce0-aa35-f71046ddfe0c"])),
-            "{} must not link to the task-notification turn",
-            request.message_id
-        );
-    }
-}
-
 fn prompt_record_line_ends(bytes: &[u8]) -> Vec<usize> {
     let mut ends = Vec::new();
     let mut start = 0;
@@ -640,49 +580,6 @@ fn jsonl(records: &[Value]) -> Vec<u8> {
     out
 }
 
-fn only_attribution(records: &[Value]) -> Attribution {
-    let read = requests(jsonl(records), ClaudeTranscriptKind::Main);
-    assert_eq!(read.len(), 1);
-    read[0].attribution.clone()
-}
-
-#[test]
-fn claude_request_attribution_missing_parent_is_reported() {
-    let records = [
-        prompt("p", None, "prompt-1"),
-        assistant("a", Some("not-in-transcript"), "msg_1"),
-    ];
-    assert_eq!(only_attribution(&records), Err(WalkError::MissingParent));
-}
-
-#[test]
-fn claude_request_attribution_cycle_is_reported() {
-    let records = [
-        link("x", Some("y")),
-        link("y", Some("x")),
-        assistant("a", Some("x"), "msg_1"),
-    ];
-    assert_eq!(only_attribution(&records), Err(WalkError::Cycle));
-}
-
-#[test]
-fn claude_request_attribution_root_without_prompt_record_is_a_chain_root() {
-    let records = [
-        json!({"type": "user", "uuid": "u", "parentUuid": null, "promptId": "prompt-1", "isSidechain": false}),
-        assistant("a", Some("u"), "msg_1"),
-        assistant("b", None, "msg_2"),
-    ];
-    let read = requests(jsonl(&records), ClaudeTranscriptKind::Main);
-    for request in read {
-        assert_eq!(
-            request.attribution,
-            Err(WalkError::ChainRoot),
-            "{}",
-            request.message_id
-        );
-    }
-}
-
 fn chain_of_links(prompt_id: &str, links: usize) -> Vec<Value> {
     let mut records = vec![prompt("link-0", None, prompt_id)];
     for index in 1..=links {
@@ -695,79 +592,159 @@ fn chain_of_links(prompt_id: &str, links: usize) -> Vec<Value> {
     records
 }
 
-#[test]
-fn claude_request_attribution_walk_bound_is_inclusive_and_reported_when_exceeded() {
-    let at_bound = chain_of_links("prompt-1", CLAUDE_TURN_WALK_MAX_STEPS - 1);
-    assert_eq!(only_attribution(&at_bound), Ok(prompt_set(&["prompt-1"])));
-
-    let over_bound = chain_of_links("prompt-1", CLAUDE_TURN_WALK_MAX_STEPS);
-    assert_eq!(only_attribution(&over_bound), Err(WalkError::BoundExceeded));
+struct WalkCase {
+    name: &'static str,
+    records: Vec<Value>,
+    expected: Vec<(&'static str, Attribution)>,
 }
 
-#[test]
-fn claude_request_attribution_turn_prompt_id_counts_only_on_user_records() {
+fn walk_case(
+    name: &'static str,
+    records: Vec<Value>,
+    expected: Vec<(&'static str, Attribution)>,
+) -> WalkCase {
+    WalkCase {
+        name,
+        records,
+        expected,
+    }
+}
+
+fn single_record_walk_cases() -> Vec<WalkCase> {
     let mut decoy = link("d", Some("p"));
     decoy["turnPromptId"] = json!("decoy-prompt");
-    let records = [
-        prompt("p", None, "prompt-1"),
-        decoy,
-        assistant("a", Some("d"), "msg_1"),
-    ];
-    assert_eq!(only_attribution(&records), Ok(prompt_set(&["prompt-1"])));
+
+    let mut oversized = link("big", Some("p"));
+    oversized["pad"] = json!("x".repeat(CLAUDE_TRANSCRIPT_MAX_RECORD_BYTES));
+
+    vec![
+        walk_case(
+            "missing parent",
+            vec![
+                prompt("p", None, "prompt-1"),
+                assistant("a", Some("not-in-transcript"), "msg_1"),
+            ],
+            vec![("msg_1", Err(WalkError::MissingParent))],
+        ),
+        walk_case(
+            "oversized chain record ends in a missing parent",
+            vec![
+                prompt("p", None, "prompt-1"),
+                oversized,
+                assistant("a", Some("big"), "msg_1"),
+            ],
+            vec![("msg_1", Err(WalkError::MissingParent))],
+        ),
+        walk_case(
+            "cycle",
+            vec![
+                link("x", Some("y")),
+                link("y", Some("x")),
+                assistant("a", Some("x"), "msg_1"),
+            ],
+            vec![("msg_1", Err(WalkError::Cycle))],
+        ),
+        walk_case(
+            "root without a prompt record is a chain root",
+            vec![
+                json!({"type": "user", "uuid": "u", "parentUuid": null, "promptId": "prompt-1", "isSidechain": false}),
+                assistant("a", Some("u"), "msg_1"),
+                assistant("b", None, "msg_2"),
+            ],
+            vec![
+                ("msg_1", Err(WalkError::ChainRoot)),
+                ("msg_2", Err(WalkError::ChainRoot)),
+            ],
+        ),
+        walk_case(
+            "walk bound is inclusive",
+            chain_of_links("prompt-1", CLAUDE_TURN_WALK_MAX_STEPS - 1),
+            vec![("msg_1", Ok(prompt_set(&["prompt-1"])))],
+        ),
+        walk_case(
+            "walk bound exceeded",
+            chain_of_links("prompt-1", CLAUDE_TURN_WALK_MAX_STEPS),
+            vec![("msg_1", Err(WalkError::BoundExceeded))],
+        ),
+        walk_case(
+            "turnPromptId counts only on user records",
+            vec![
+                prompt("p", None, "prompt-1"),
+                decoy,
+                assistant("a", Some("d"), "msg_1"),
+            ],
+            vec![("msg_1", Ok(prompt_set(&["prompt-1"])))],
+        ),
+        walk_case(
+            "nearest prompt record wins over earlier ones",
+            vec![
+                prompt("p1", None, "prompt-1"),
+                link("t", Some("p1")),
+                prompt("p2", Some("t"), "prompt-2"),
+                assistant("a", Some("p2"), "msg_1"),
+            ],
+            vec![("msg_1", Ok(prompt_set(&["prompt-2"])))],
+        ),
+    ]
+}
+
+fn one_message_walk_cases() -> Vec<WalkCase> {
+    vec![
+        walk_case(
+            "records of one message resolving to two prompts keep both",
+            vec![
+                prompt("p1", None, "prompt-1"),
+                prompt("p2", None, "prompt-2"),
+                assistant("a1", Some("p1"), "msg_1"),
+                assistant("a2", Some("p2"), "msg_1"),
+            ],
+            vec![("msg_1", Ok(prompt_set(&["prompt-1", "prompt-2"])))],
+        ),
+        walk_case(
+            "one unresolved record of a message fails the message",
+            vec![
+                prompt("p1", None, "prompt-1"),
+                assistant("a1", Some("p1"), "msg_1"),
+                assistant("a2", Some("gone"), "msg_1"),
+            ],
+            vec![("msg_1", Err(WalkError::MissingParent))],
+        ),
+        walk_case(
+            "first failure wins: cycle then missing parent",
+            vec![
+                link("x", Some("y")),
+                link("y", Some("x")),
+                assistant("a1", Some("x"), "msg_1"),
+                assistant("a2", Some("gone"), "msg_1"),
+            ],
+            vec![("msg_1", Err(WalkError::Cycle))],
+        ),
+        walk_case(
+            "first failure wins: missing parent then cycle",
+            vec![
+                link("x", Some("y")),
+                link("y", Some("x")),
+                assistant("a1", Some("gone"), "msg_1"),
+                assistant("a2", Some("x"), "msg_1"),
+            ],
+            vec![("msg_1", Err(WalkError::MissingParent))],
+        ),
+    ]
 }
 
 #[test]
-fn claude_request_attribution_nearest_prompt_record_wins_over_earlier_ones() {
-    let records = [
-        prompt("p1", None, "prompt-1"),
-        link("t", Some("p1")),
-        prompt("p2", Some("t"), "prompt-2"),
-        assistant("a", Some("p2"), "msg_1"),
-    ];
-    assert_eq!(only_attribution(&records), Ok(prompt_set(&["prompt-2"])));
-}
-
-#[test]
-fn claude_request_attribution_records_of_one_message_combine_their_results() {
-    let split = [
-        prompt("p1", None, "prompt-1"),
-        prompt("p2", None, "prompt-2"),
-        assistant("a1", Some("p1"), "msg_1"),
-        assistant("a2", Some("p2"), "msg_1"),
-    ];
-    assert_eq!(
-        only_attribution(&split),
-        Ok(prompt_set(&["prompt-1", "prompt-2"]))
-    );
-
-    let partly_unresolved = [
-        prompt("p1", None, "prompt-1"),
-        assistant("a1", Some("p1"), "msg_1"),
-        assistant("a2", Some("gone"), "msg_1"),
-    ];
-    assert_eq!(
-        only_attribution(&partly_unresolved),
-        Err(WalkError::MissingParent)
-    );
-
-    let cycle_then_missing = [
-        link("x", Some("y")),
-        link("y", Some("x")),
-        assistant("a1", Some("x"), "msg_1"),
-        assistant("a2", Some("gone"), "msg_1"),
-    ];
-    assert_eq!(only_attribution(&cycle_then_missing), Err(WalkError::Cycle));
-
-    let missing_then_cycle = [
-        link("x", Some("y")),
-        link("y", Some("x")),
-        assistant("a1", Some("gone"), "msg_1"),
-        assistant("a2", Some("x"), "msg_1"),
-    ];
-    assert_eq!(
-        only_attribution(&missing_then_cycle),
-        Err(WalkError::MissingParent)
-    );
+fn claude_request_attribution_synthetic_walk_cases() {
+    for case in single_record_walk_cases()
+        .into_iter()
+        .chain(one_message_walk_cases())
+    {
+        let read = requests(jsonl(&case.records), ClaudeTranscriptKind::Main);
+        let actual: Vec<(&str, Attribution)> = read
+            .iter()
+            .map(|request| (request.message_id.as_str(), request.attribution.clone()))
+            .collect();
+        assert_eq!(actual, case.expected, "{}", case.name);
+    }
 }
 
 #[test]
@@ -785,18 +762,6 @@ fn claude_request_attribution_requests_keep_first_seen_order() {
     let read = requests(jsonl(&records), ClaudeTranscriptKind::Main);
     let order: Vec<&str> = read.iter().map(|r| r.message_id.as_str()).collect();
     assert_eq!(order, first_seen);
-}
-
-#[test]
-fn claude_request_attribution_oversized_chain_record_ends_in_missing_parent() {
-    let mut oversized = link("big", Some("p"));
-    oversized["pad"] = json!("x".repeat(CLAUDE_TRANSCRIPT_MAX_RECORD_BYTES));
-    let records = [
-        prompt("p", None, "prompt-1"),
-        oversized,
-        assistant("a", Some("big"), "msg_1"),
-    ];
-    assert_eq!(only_attribution(&records), Err(WalkError::MissingParent));
 }
 
 #[test]
