@@ -412,13 +412,15 @@ const ATTRIBUTION_FIXTURES: &[(&str, ClaudeTranscriptKind)] = &[
     ("CL-E36-fork", ClaudeTranscriptKind::Main),
 ];
 
-fn requests(bytes: Vec<u8>, kind: ClaudeTranscriptKind) -> Vec<ClaudeTranscriptRequest> {
+type Requests = HashMap<String, ClaudeTranscriptRequest>;
+
+fn requests(bytes: Vec<u8>, kind: ClaudeTranscriptKind) -> Requests {
     read_usage_from(Cursor::new(bytes), kind)
         .expect("in-memory read succeeds")
         .requests
 }
 
-fn fixture_requests(fixture: &str) -> Vec<ClaudeTranscriptRequest> {
+fn fixture_requests(fixture: &str) -> Requests {
     let kind = ATTRIBUTION_FIXTURES
         .iter()
         .find(|(name, _)| *name == fixture)
@@ -427,13 +429,9 @@ fn fixture_requests(fixture: &str) -> Vec<ClaudeTranscriptRequest> {
     requests(claude_transcript_fixture(fixture), kind)
 }
 
-fn find<'a>(
-    requests: &'a [ClaudeTranscriptRequest],
-    message_id: &str,
-) -> &'a ClaudeTranscriptRequest {
+fn find<'a>(requests: &'a Requests, message_id: &str) -> &'a ClaudeTranscriptRequest {
     requests
-        .iter()
-        .find(|request| request.message_id == message_id)
+        .get(message_id)
         .unwrap_or_else(|| panic!("request {message_id} should be read"))
 }
 
@@ -457,7 +455,7 @@ fn claude_request_attribution_fixtures_match_the_research_correlation_matrix() {
             .iter()
             .filter(|expected| expected.fixture == *fixture)
             .collect();
-        let read_ids: BTreeSet<&str> = read.iter().map(|r| r.message_id.as_str()).collect();
+        let read_ids: BTreeSet<&str> = read.keys().map(String::as_str).collect();
         let expected_ids: BTreeSet<&str> = expected.iter().map(|e| e.message_id).collect();
         assert_eq!(read_ids, expected_ids, "{fixture}: message set");
         assert_eq!(
@@ -525,16 +523,13 @@ fn prompt_record_line_ends(bytes: &[u8]) -> Vec<usize> {
 fn claude_request_attribution_prefix_rescans_at_prompt_records_equal_the_full_file() {
     for (fixture, kind) in ATTRIBUTION_FIXTURES {
         let bytes = claude_transcript_fixture(fixture);
-        let full: BTreeMap<String, ClaudeTranscriptRequest> = requests(bytes.clone(), *kind)
-            .into_iter()
-            .map(|request| (request.message_id.clone(), request))
-            .collect();
+        let full = requests(bytes.clone(), *kind);
         let cuts = prompt_record_line_ends(&bytes);
         if *kind == ClaudeTranscriptKind::Main {
             assert!(!cuts.is_empty(), "{fixture}: has prompt records");
         }
         for cut in cuts {
-            for request in requests(bytes[..cut].to_vec(), *kind) {
+            for request in requests(bytes[..cut].to_vec(), *kind).into_values() {
                 assert_eq!(
                     Some(&request),
                     full.get(&request.message_id),
@@ -743,29 +738,13 @@ fn claude_request_attribution_synthetic_walk_cases() {
         .chain(one_message_walk_cases())
     {
         let read = requests(jsonl(&case.records), ClaudeTranscriptKind::Main);
-        let actual: Vec<(&str, Attribution)> = read
+        let actual: BTreeMap<&str, Attribution> = read
             .iter()
-            .map(|request| (request.message_id.as_str(), request.attribution.clone()))
+            .map(|(message_id, request)| (message_id.as_str(), request.attribution.clone()))
             .collect();
-        assert_eq!(actual, case.expected, "{}", case.name);
+        let expected: BTreeMap<&str, Attribution> = case.expected.into_iter().collect();
+        assert_eq!(actual, expected, "{}", case.name);
     }
-}
-
-#[test]
-fn claude_request_attribution_requests_keep_first_seen_order() {
-    let first_seen = [
-        "msg_k", "msg_c", "msg_x", "msg_a", "msg_q", "msg_e", "msg_z", "msg_b",
-    ];
-    let mut records = vec![prompt("p", None, "prompt-1")];
-    for (index, message_id) in first_seen.iter().enumerate() {
-        records.push(assistant(&format!("a{index}"), Some("p"), message_id));
-    }
-    for (index, message_id) in first_seen.iter().rev().enumerate() {
-        records.push(assistant(&format!("r{index}"), Some("p"), message_id));
-    }
-    let read = requests(jsonl(&records), ClaudeTranscriptKind::Main);
-    let order: Vec<&str> = read.iter().map(|r| r.message_id.as_str()).collect();
-    assert_eq!(order, first_seen);
 }
 
 #[test]

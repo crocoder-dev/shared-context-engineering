@@ -135,7 +135,7 @@ pub struct ClaudeTranscriptInvocationTime {
 pub struct ClaudeTranscriptUsage {
     pub snapshots: Vec<ClaudeTranscriptUsageSnapshot>,
     pub invocation_times: Vec<ClaudeTranscriptInvocationTime>,
-    pub requests: Vec<ClaudeTranscriptRequest>,
+    pub requests: HashMap<String, ClaudeTranscriptRequest>,
 }
 
 #[derive(Deserialize)]

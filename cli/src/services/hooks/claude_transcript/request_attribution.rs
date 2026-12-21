@@ -150,7 +150,6 @@ impl TranscriptChainIndex {
 }
 
 pub(super) struct PendingRequest {
-    first_seen: usize,
     agent_id: Option<String>,
     origin: ClaudeUsageRecordOrigin,
     message_id: String,
@@ -166,11 +165,9 @@ pub(super) fn record_request(
     request_ref: Option<String>,
 ) {
     let message_id = &snapshot.snapshot.message_id;
-    let first_seen = pending_requests.len();
     let pending = pending_requests
         .entry(message_id.clone())
         .or_insert_with(|| PendingRequest {
-            first_seen,
             agent_id: snapshot.agent_id.clone(),
             origin: snapshot.origin.clone(),
             message_id: message_id.clone(),
@@ -192,13 +189,11 @@ pub(super) fn record_request(
 pub(super) fn resolve_requests(
     pending_requests: HashMap<String, PendingRequest>,
     index: &TranscriptChainIndex,
-) -> Vec<ClaudeTranscriptRequest> {
+) -> HashMap<String, ClaudeTranscriptRequest> {
     let mut memo = TurnWalkMemo::new();
-    let mut pending_requests: Vec<PendingRequest> = pending_requests.into_values().collect();
-    pending_requests.sort_unstable_by_key(|pending| pending.first_seen);
     pending_requests
         .into_iter()
-        .map(|pending| {
+        .map(|(message_id, pending)| {
             let started_at_ms = pending
                 .api_request_id
                 .as_ref()
@@ -210,7 +205,7 @@ pub(super) fn resolve_requests(
                     index.resolve_turn(parent.as_deref(), &mut memo, CLAUDE_TURN_WALK_MAX_STEPS)
                 })
                 .collect();
-            ClaudeTranscriptRequest {
+            let request = ClaudeTranscriptRequest {
                 agent_id: pending.agent_id,
                 origin: pending.origin,
                 message_id: pending.message_id,
@@ -218,7 +213,8 @@ pub(super) fn resolve_requests(
                 provider_request_id: pending.provider_request_id,
                 started_at_ms,
                 attribution,
-            }
+            };
+            (message_id, request)
         })
         .collect()
 }
