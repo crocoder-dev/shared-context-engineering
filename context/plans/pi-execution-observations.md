@@ -1,0 +1,201 @@
+# Plan: pi-execution-observations
+
+## Change summary
+
+Make Pi the third producer of the typed execution observations that Codex and
+Claude already write to the `agent_observations` table. Pi turns, requests,
+request-to-turn links, inputs, compaction consumption, and supported lifecycle
+facts go through the existing `insert_execution_observations` and
+`insert_agent_observation` paths, the existing export readers, and the existing
+`agent_observations` sync stream. Separately, Pi tool calls are persisted as
+conversation tool parts under the existing conversation metadata contract.
+
+No table, migration, queue, background service, delivery mechanism, or export
+gate is added. Existing Pi conversation, diff, Bash policy, mutation-scope, and
+guarded user Bash behavior stays unchanged. Codex, Claude, and OpenCode stored
+JSON, observation IDs, and projections stay unchanged.
+
+Evidence: PI-E32, PI-E35, PI-E36, and PI-E20 for Pi `1.10.0`, which is the
+installed version. Its extension types declare every event and field this plan
+uses. Pi `1.10.0` has no permission event, no working-directory event, and no
+native subagent. The repository pins Pi types at `0.80.6`.
+
+### Rules
+
+- **Turn.** One SCE turn is one Pi execution: from the first `input`, or the
+  first `agent_start` when no `input` precedes it, to `agent_settled`.
+  `TurnKey::Pi { session_id, entry_id }` uses the raw Pi session ID and the
+  first persisted `user` or `custom_message` entry of the execution. A
+  continuation `agent_start` with `turnIndex` 0 stays in the same turn.
+- **Input membership.** The execution lifecycle decides membership. An `input`
+  that arrives while an execution is active belongs to that execution. Pairing
+  is in order: the n-th new `user` or `custom_message` entry of the execution
+  gets the n-th `input` of the execution, and its native `streamingBehavior` as
+  `delivery`. An entry with no paired `input` stores no `delivery`.
+- **Entry resolution.** The parent walk only resolves persisted entry IDs. At
+  each `turn_end`, the walk starts at `messageEntryId` and follows `parentId`
+  through `ctx.sessionManager.getEntry`. It stops at the previous
+  `messageEntryId` of the same execution, at the first `user` or
+  `custom_message` entry for the first `turn_end`, or after a fixed step bound.
+  No entry is walked twice in one execution. A walk that hits the bound
+  resolves nothing for that `turn_end`.
+- **Request.** `RequestKey::Pi { session_id, entry_id }` uses
+  `turn_end.messageEntryId`. `responseId` is an observation field. Each
+  request has one `request_turn_linked` to its execution's turn key.
+- **Usage.** `stopReason` `stop`, `length`, or `toolUse` with a `usage` object
+  stores `final` counters. `aborted` or `error` with a `usage` object stores
+  the raw counters as `provisional`; a zero there is not confirmed zero
+  consumption. No `usage` object stores `unreported`. Absent counters stay
+  absent.
+- **Unobserved executions.** An execution interrupted before its first
+  `turn_end` has no anchor. It stays unobserved: no turn, request, link, or
+  input row. SCE writes no synthetic identity for it.
+- **Terminal.** `agent_settled{aborted: false}` stores `turn_ended{completed}`,
+  and `aborted: true` stores `turn_ended{interrupted}`. A missing
+  `agent_settled`, or a last `agent_before_settle.outcome` of `error`, stores
+  no `turn_ended`.
+- **Reset.** `session_before_switch`, `session_shutdown`, and `session_start`
+  discard the active execution and its unpaired inputs.
+- **Forks.** In PI-E32 P6 (CLI fork) and P7 (RPC fork), each fork process
+  delivered exactly one `turn_end`. Its `messageEntryId` (`e52c3262`, `efd87bf8`)
+  is a new entry that is absent from the parent file. None of the copied
+  requests produced a `turn_end`. Copied history therefore never reaches the
+  producer. This rests on the live-delivery behavior, not on session-scoped
+  keys. T03 tests it, and T06 checks it on the installed Pi.
+- **Compaction.** A `compactionEntry` with `usage` stores one
+  `session_consumption_observed` keyed by
+  `ConsumptionKey::Pi { session_id, entry_id }`. It has no request key.
+- **Tool parts.** Pi `tool_call` stores a `tool_call/requested` part.
+  `tool_result` stores `tool_result/success`, or `tool_failure/error` when
+  `isError` is true. Each part has `tool_call_id` = native `toolCallId` and no
+  `agent_id` or `agent_type`. Tool parts do not depend on execution
+  attribution.
+- **Delivery.** The extension reuses its existing fire-and-forget `sce hooks`
+  spawn helper, which `conversation-trace` already uses. It sends one batch per
+  `turn_end` and one at `agent_settled`. Pi has no evidence of lost async
+  deliveries. T06 checks a single-prompt `--mode json` exit. If rows are lost
+  there, the loss is recorded as a limitation and no new mechanism is added in
+  this plan.
+- **Activation.** Release coordination. Every valid Pi row is exported. Compatible
+  Control Plane ingestion for Pi rows must be deployed before an SCE release
+  ships Pi capture.
+
+## Acceptance criteria
+
+How this plan is proven complete. Each criterion is observable and names the
+check that proves it. `/validate` runs these checks; no task in the stack
+performs final validation.
+
+- [ ] AC1: The Rust intake maps native Pi facts to the shared contract: requests with raw counters, `model_id` `provider/model`, `response_id`, `started_at_ms`, outcome, and the `final`/`provisional`/`unreported` usage rule; turns; links; inputs; compaction consumption; and `session_started`, `session_ended`, `model_changed`, and `compaction_ended` with native fields only. A replayed batch adds no row. A malformed batch writes nothing and fails open.
+  - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::hooks::pi_observation`
+- [ ] AC2: The extension groups PI-E32 sequences correctly. Multi-request, steering, follow-up, and continuation runs each produce one turn. Abort produces `interrupted`. SIGINT before the first `turn_end` produces no execution facts. Switch and resume reset state. A fork produces only its new request. Unpaired inputs are bounded and each walk covers only new entries.
+  - Validate: `nix run nixpkgs#bun -- test config/lib/pi-plugin`
+- [ ] AC3: Pi tool calls store `tool_call/requested` and `tool_result/success` or `tool_failure/error` parts that share the native `toolCallId`, with no agent fields. The normalized intake still rejects tool part types from `opencode`.
+  - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::hooks::conversation_trace`; `nix run nixpkgs#bun -- test config/lib/pi-plugin`
+- [ ] AC4: The export reader output for Pi rows equals `fixtures/execution_observations/pi.jsonl`. Pi rows pass the `outbound_contract` checks with only named Pi gaps. Existing fixtures are unchanged.
+  - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace_export`; `... test ... outbound_contract`; `git diff main -- cli/src/services/agent_trace_export/fixtures/control_plane/ cli/src/services/agent_trace_export/fixtures/shared_contract_v1/ cli/src/services/agent_trace_export/fixtures/execution_observations/codex.jsonl cli/src/services/agent_trace_export/fixtures/execution_observations/claude.jsonl` is empty.
+- [ ] AC5: Usage is counted once. `message_end` conversation batches are unchanged and carry no usage. No Pi code reads cumulative session statistics.
+  - Validate: the unchanged `message_end` tests in `config/lib/pi-plugin`; `rg -n "getSessionStats|get_session_stats" config/lib/pi-plugin cli/src/services/hooks/pi_observation` returns nothing.
+- [ ] AC6: Real Pi sessions produce the rows end to end. One RPC session with one multi-request prompt that uses a tool and receives one steer stores: one turn; at least two linked requests; one steering input; and matching tool parts. One aborted prompt stores `turn_ended{interrupted}` and a `cancelled` request with `provisional` usage. One fork stores only the fork's new request. One `--mode json` prompt stores its turn and request rows.
+  - Validate: the T06 lane of `config/lib/pi-plugin/real-pi-runtime-smoke/run.sh`, with isolated `PI_CODING_AGENT_DIR`, `XDG_STATE_HOME`, and scratch repository, `agent_trace.auto_sync` disabled, no `sce sync`, and `pi --version` and `sce version` recorded in the validation report. Provider failures are recorded as limitations. No scratch data is committed.
+
+### Full validation
+
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml`
+- `nix develop -c ./scripts/run-cli-cargo.sh clippy --manifest-path cli/Cargo.toml --all-targets -- -D warnings`
+- `nix develop -c ./scripts/run-cli-cargo.sh fmt --manifest-path cli/Cargo.toml -- --check`
+- `nix run nixpkgs#bun -- test config/lib`
+- `nix run .#pkl-check-generated`
+- `nix flake check`
+- `git diff main -- cli/migrations/` is empty; the full `git diff main` is inspected and unnecessary code or tests are removed.
+
+### Context sync
+
+- T01 — `context/sce/agent-trace-execution-observations.md`: Pi keys, `input_observed`, `session_consumption_observed`, projection, and `pi.jsonl`.
+- T01 — `context/sce/agent-trace-export-readers.md`: named Pi gaps in the `outbound_contract` tests.
+- T01 — `context/glossary.md`: SCE turn as one Pi execution; session consumption.
+- T02 — `context/sce/pi-execution-observations.md` (new): intake envelope, field mapping, usage rule, lifecycle mapping, unsupported Pi events.
+- T03 — `context/sce/pi-execution-observations.md`: execution grouping, input membership, bounded entry resolution, unobserved executions, reset, fork evidence, delivery.
+- T03 — `context/sce/pi-extension-runtime.md`: the execution slice, the Pi `1.10.0` type baseline, and the stale `0.80.6` statements.
+- T04 — `context/reports/harness-capabilities/sce-coverage-matrix.md`: Pi execution and lifecycle capture.
+- T05 — `context/sce/pi-extension-runtime.md` and `context/sce/agent-trace-export-readers.md`: Pi tool parts.
+- T06 — `context/sce/pi-execution-observations.md`: the smoke lane and the versions it ran against.
+
+## Task context synchronization lifecycle
+
+Persist this field in every plan; this is durable plan state, not chat state:
+
+- **Task context synchronization:** every task carries `pending | synced | blocked`.
+  A completed task must be `synced` before another task can start or the plan can
+  finish.
+- For `blocked`, record **Blocker**, **Required action**, and **Retry condition**
+  beside the status. Never infer `synced` from conversation history; write every
+  lifecycle transition to the plan file.
+
+## Constraints and non-goals
+
+- **In scope:** `cli/src/services/agent_trace_db/` (keys, two variants, projection); `cli/src/services/agent_trace_export/` (Pi fixture, named gaps); new `cli/src/services/hooks/pi_observation/` and hidden `sce hooks pi-observation` routing; `cli/src/services/hooks/conversation_trace.rs` and `tool_call_part.rs` (Pi tool parts); `config/lib/pi-plugin/` (extension, tests, smoke); `config/lib/package.json` and `bun.lock` if the type baseline must move to `1.10.0`.
+- **Out of scope:** Pi subagents and agent IDs; permission and working-directory mappings; tool stages that Pi does not expose; historical reconstruction; other harnesses; Control Plane accounting or pricing; the vendored `control_plane` contract.
+- **Constraints:** native identifiers only, with no synthetic IDs, origins, outcomes, or counters; Pi interpretation stays in the extension and `pi_observation`; typed Rust errors without `anyhow` in the new intake; no `dyn Trait`; delivery fails open; each behavior is tested once, at the layer that owns it.
+- **Non-goal:** a shared execution state machine; fact merging in SCE; export gating.
+
+## Assumptions
+
+- Two contract additions are needed. No existing variant represents an input absorbed into a running turn. No existing variant represents consumption that has no request. `compaction_ended` uses UUIDv7 IDs and is not replay-safe for usage.
+- Pi request `kind` is `assistant_message`, as for Claude. `outcome` maps `stop`, `length`, and `toolUse` to `completed`, `aborted` to `cancelled`, `error` to `failed`, and any other value to `unknown`.
+- `TurnOutcome` is not extended. An `error` settle writes no `turn_ended`, as Claude `StopFailure` does.
+- `/validate` runs the acceptance criteria after T06, which keeps validation last.
+
+## Task stack
+
+- [ ] T01: `Add Pi keys and input and consumption variants to the execution contract` (status:todo)
+  - Task ID: T01
+  - Scope: In — `RequestKey::Pi`, `TurnKey::Pi`, `ConsumptionKey::Pi`; `input_observed { turn, entry_id, delivery? }` and `session_consumption_observed { consumption, kind, model_id?, trigger?, usage }` as `exec-` variants; projection; `pi.jsonl` and README with unsupported Pi events and the release prerequisite; named Pi gaps. Out — producers.
+  - Dependencies: none
+  - Done when: AC4 holds for the contract rows; existing rows and IDs are byte-identical.
+  - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace`; `... test ... outbound_contract`.
+  - Context synchronization: pending
+
+- [ ] T02: `Add the sce hooks pi-observation intake` (status:todo)
+  - Task ID: T02
+  - Scope: In — hidden command routing; a `kind`-tagged envelope of native Pi facts; mapping in `cli/src/services/hooks/pi_observation/`; `pi_` session prefix; typed `PiObservationError`; one mapping test per fact kind from fixture values, plus replay. Out — extension.
+  - Dependencies: T01
+  - Done when: AC1 holds.
+  - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::hooks::pi_observation`.
+  - Context synchronization: pending
+
+- [ ] T03: `Group Pi executions and forward turn, request, and input facts` (status:todo)
+  - Task ID: T03
+  - Scope: In — one active execution per session; input membership, bounded entry resolution, terminal, reset, and fork rules; delivery through the existing spawn helper; PI-E32 sequence tests; the type baseline when needed. Out — lifecycle events; `message_end`.
+  - Dependencies: T02
+  - Done when: AC2 and AC5 hold.
+  - Verify: `nix run nixpkgs#bun -- test config/lib/pi-plugin`; `nix run .#pkl-check-generated`.
+  - Context synchronization: pending
+
+- [ ] T04: `Forward Pi lifecycle and compaction facts` (status:todo)
+  - Task ID: T04
+  - Scope: In — `session_start`, `session_shutdown`, `model_select`, and `session_compact` forwarding with native fields only. Out — `session_before_compact`, `session_compact_failed`, permissions, working directory.
+  - Dependencies: T03
+  - Done when: the extension sends these facts and nothing for unsupported events.
+  - Verify: `nix run nixpkgs#bun -- test config/lib/pi-plugin`.
+  - Context synchronization: pending
+
+- [ ] T05: `Persist Pi tool-call parts with native IDs and stages` (status:todo)
+  - Task ID: T05
+  - Scope: In — accept `tool_call`, `tool_result`, and `tool_failure` parts from the `pi` producer through the existing `tool_call_part` builders; send them from the existing Pi `tool_call` and `tool_result` handlers. Out — execution observations; agent fields; `opencode` tool parts.
+  - Dependencies: none
+  - Done when: AC3 holds; existing conversation-trace and extension tests pass unchanged.
+  - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::hooks::conversation_trace`; `nix run nixpkgs#bun -- test config/lib/pi-plugin`.
+  - Context synchronization: pending
+
+- [ ] T06: `Add a Pi execution-observation lane to the real-runtime smoke` (status:todo)
+  - Task ID: T06
+  - Scope: In — an RPC and `--mode json` lane in `config/lib/pi-plugin/real-pi-runtime-smoke/` that covers the AC6 scenarios and asserts `agent_observations` and part counts. Out — committed session data; CI wiring that needs credentials.
+  - Dependencies: T04, T05
+  - Done when: the lane fails on a missing AC6 count, prints the versions and counts on success, and reports missing credentials as a limitation.
+  - Verify: `bash -n config/lib/pi-plugin/real-pi-runtime-smoke/run.sh`; one local run.
+  - Context synchronization: pending
+
+## Open questions
+
+None. The update request resolves every earlier question.
