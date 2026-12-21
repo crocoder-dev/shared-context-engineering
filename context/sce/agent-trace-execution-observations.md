@@ -33,8 +33,11 @@ Claude capture also states how a consumer joins Claude requests with the legacy
 | `RequestKey::Pi` | `harness`, `session_id`, `entry_id` | One Pi request. |
 | `TurnKey::Pi` | `harness`, `session_id`, `entry_id` | One Pi execution. |
 | `ConsumptionKey::Pi` | `harness`, `session_id`, `entry_id` | One Pi consumption without a request, such as a compaction. |
+| `RequestKey::OpenCode` | `harness`, `session_id`, `source`, `native_id` | One OpenCode request. |
+| `TurnKey::OpenCode` | `harness`, `session_id`, `first_user_message_id` | One OpenCode turn. |
 
-- The keys are serde enums tagged by `harness` (`codex`, `claude`, or `pi`).
+- The keys are serde enums tagged by `harness` (`codex`, `claude`, `pi`, or
+  `opencode`). The row `harness` has the same value.
 - A Pi key holds the raw Pi session ID, without the `pi_` prefix, and a native
   session entry ID. For `RequestKey::Pi`, the entry is `turn_end.messageEntryId`.
   For `TurnKey::Pi`, the entry is the first persisted `user` or
@@ -54,6 +57,16 @@ Claude capture also states how a consumer joins Claude requests with the legacy
   transcript `turnPromptId` of the prompt record. It is a UUID, so the key holds
   no session or thread. A Claude turn key has no thread, so the subagent
   lifecycle check that compares a turn thread with `agent_id` does not apply.
+- `RequestKey::OpenCode.source` is `OpenCodeRequestSource`:
+  `assistant_message`, where `native_id` is a step `assistantMessageID`, or
+  `compaction_input`, where `native_id` is a `compaction.started.inputID`. Both
+  ids are `msg_…`, so two keys with an equal `native_id` and a different
+  `source` are different requests. OpenCode has no attempt number, so the key
+  has no attempt.
+- `TurnKey::OpenCode.first_user_message_id` is the native user `msg_…` id of
+  the prompt that started the turn. `session_id` is the native `ses_…` id, and
+  it is the turn's thread for the subagent lifecycle check.
+- No producer writes OpenCode keys yet.
 - Key equality and hashing cover only the native identifiers. `response_id`,
   `model_id`, `kind`, usage, and timestamps are observation fields, not key
   fields.
@@ -153,7 +166,8 @@ follows:
   `entry_id` follow the same rule. Otherwise the export reader withholds
   the row through the logged withhold path. SCE never truncates or rewrites an
   identifier.
-- Claude `native_id` and `prompt_id` follow the same rule.
+- Claude `native_id` and `prompt_id` follow the same rule. OpenCode
+  `session_id`, `native_id`, and `first_user_message_id` follow it too.
 - `response_id`, `model_id`, `api_request_id`, `provider_request_id`,
   `delivery`, and `trigger` are omitted when they are empty or over the ID
   bound; they never cause the row to

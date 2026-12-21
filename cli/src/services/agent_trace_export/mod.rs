@@ -2093,6 +2093,55 @@ mod execution_observation_export {
             ]
         );
     }
+
+    #[tokio::test]
+    async fn opencode_execution_projection_withholds_empty_native_ids_and_omits_invalid_timing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = open(&dir.path().join("agent-trace.db")).await;
+        let request = |session_id: &str, native_id: &str| json!({"harness":"opencode","session_id":session_id,"source":"assistant_message","native_id":native_id});
+        let turn = |session_id: &str, first_user_message_id: &str| json!({"harness":"opencode","session_id":session_id,"first_user_message_id":first_user_message_id});
+        let ended = |started_at_ms: Value| {
+            json!({"type":"request_ended","request":request("ses_a","msg_b"),"kind":"step","outcome":"completed",
+                   "started_at_ms":started_at_ms,"usage":{"state":"unreported"}})
+        };
+        let withheld = [
+            json!({"type":"turn_started","turn":turn("ses_a","")}),
+            json!({"type":"turn_started","turn":turn("","msg_u")}),
+            json!({"type":"request_turn_linked","request":request("","msg_b"),"turn":turn("ses_a","msg_u")}),
+            json!({"type":"request_started","request":request("ses_a",""),"kind":"step"}),
+        ];
+        let kept = [
+            json!({"type":"request_turn_linked","request":request("ses_a","msg_b"),"turn":turn("ses_parent","msg_u")}),
+            ended(json!(0)),
+            ended(json!(9_007_199_254_740_991_i64)),
+            ended(json!(-1)),
+            ended(json!(9_007_199_254_740_992_i64)),
+        ];
+        for (index, payload) in withheld.iter().chain(&kept).enumerate() {
+            insert_raw(&db, &format!("o{index}"), payload).await;
+        }
+
+        let exported: Vec<Value> = exported_rows(&db)
+            .await
+            .into_iter()
+            .map(|row| {
+                serde_json::from_str(row["payload"].as_str().expect("payload")).expect("JSON")
+            })
+            .collect();
+
+        let without_start = json!({"type":"request_ended","request":request("ses_a","msg_b"),"kind":"step",
+                                    "outcome":"completed","usage":{"state":"unreported"}});
+        assert_eq!(
+            exported,
+            vec![
+                kept[0].clone(),
+                kept[1].clone(),
+                kept[2].clone(),
+                without_start.clone(),
+                without_start
+            ]
+        );
+    }
 }
 
 #[cfg(test)]

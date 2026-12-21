@@ -985,8 +985,8 @@ async fn claude_model_invocation_time_leaves_usage_snapshots_and_selection_uncha
 use std::collections::HashSet;
 
 use super::{
-    ClaudeRequestSource, ConsumptionKey, ExecutionObservationInsert, RequestKey, RequestOutcome,
-    RequestUsage, TokenCounters, TurnKey, TurnOutcome,
+    ClaudeRequestSource, ConsumptionKey, ExecutionObservationInsert, OpenCodeRequestSource,
+    RequestKey, RequestOutcome, RequestUsage, TokenCounters, TurnKey, TurnOutcome,
 };
 
 const THREAD: &str = "01a27a12-49b7-7b02-907f-5969e746c4df";
@@ -1389,6 +1389,221 @@ async fn pi_execution_observations_store_pi_harness_rows_and_reject_empty_native
         .map(|(_, harness, _, _)| harness)
         .collect();
     assert_eq!(harnesses, ["pi", "pi"]);
+}
+
+const OPENCODE_SESSION: &str = "ses_1f2e3d4c5b6aFfEeDdCcBbAa09";
+const OPENCODE_USER_MESSAGE: &str = "msg_1f2e3d4c6001AbCdEfGhIjKl01";
+const OPENCODE_STEP_MESSAGE: &str = "msg_1f2e3d4c7002MnOpQrStUvWx02";
+
+fn opencode_request(
+    session_id: &str,
+    source: OpenCodeRequestSource,
+    native_id: &str,
+) -> RequestKey {
+    RequestKey::OpenCode {
+        session_id: session_id.to_string(),
+        source,
+        native_id: native_id.to_string(),
+    }
+}
+
+fn opencode_turn(session_id: &str, first_user_message_id: &str) -> TurnKey {
+    TurnKey::OpenCode {
+        session_id: session_id.to_string(),
+        first_user_message_id: first_user_message_id.to_string(),
+    }
+}
+
+fn opencode_step_ended(request: RequestKey, started_at_ms: Option<i64>) -> AgentObservationPayload {
+    AgentObservationPayload::RequestEnded {
+        request,
+        kind: String::from("step"),
+        model_id: Some(String::from("opencode/big-pickle")),
+        outcome: RequestOutcome::Completed,
+        response_id: None,
+        api_request_id: None,
+        provider_request_id: None,
+        started_at_ms,
+        error: None,
+        usage: RequestUsage::Final(TokenCounters {
+            input_tokens: Some(5017),
+            reasoning_tokens: Some(0),
+            ..TokenCounters::default()
+        }),
+    }
+}
+
+fn opencode_execution_insert(payload: AgentObservationPayload) -> ExecutionObservationInsert {
+    ExecutionObservationInsert {
+        session_id: format!("oc_{OPENCODE_SESSION}"),
+        agent_id: None,
+        observed_at_ms: 10,
+        payload,
+    }
+}
+
+#[test]
+fn opencode_execution_keys_serialize_with_the_opencode_harness_tag_and_native_ids() {
+    let step = opencode_request(
+        OPENCODE_SESSION,
+        OpenCodeRequestSource::AssistantMessage,
+        OPENCODE_STEP_MESSAGE,
+    );
+    let ended = opencode_step_ended(step.clone(), Some(1_797_343_321_992));
+    let without_start = opencode_step_ended(step, None);
+    let link = AgentObservationPayload::RequestTurnLinked {
+        request: opencode_request(
+            OPENCODE_SESSION,
+            OpenCodeRequestSource::CompactionInput,
+            OPENCODE_USER_MESSAGE,
+        ),
+        turn: opencode_turn(OPENCODE_SESSION, OPENCODE_USER_MESSAGE),
+    };
+
+    assert_eq!(
+        serde_json::to_string(&ended).expect("serialize"),
+        concat!(
+            r#"{"type":"request_ended","request":{"harness":"opencode","session_id":"ses_1f2e3d4c5b6aFfEeDdCcBbAa09","#,
+            r#""source":"assistant_message","native_id":"msg_1f2e3d4c7002MnOpQrStUvWx02"},"#,
+            r#""kind":"step","model_id":"opencode/big-pickle","outcome":"completed","#,
+            r#""started_at_ms":1797343321992,"usage":{"state":"final","input_tokens":5017,"reasoning_tokens":0}}"#
+        )
+    );
+    assert!(!serde_json::to_string(&without_start)
+        .expect("serialize")
+        .contains("started_at_ms"));
+    assert_eq!(
+        serde_json::to_string(&link).expect("serialize"),
+        concat!(
+            r#"{"type":"request_turn_linked","request":{"harness":"opencode","session_id":"ses_1f2e3d4c5b6aFfEeDdCcBbAa09","#,
+            r#""source":"compaction_input","native_id":"msg_1f2e3d4c6001AbCdEfGhIjKl01"},"#,
+            r#""turn":{"harness":"opencode","session_id":"ses_1f2e3d4c5b6aFfEeDdCcBbAa09","#,
+            r#""first_user_message_id":"msg_1f2e3d4c6001AbCdEfGhIjKl01"}}"#
+        )
+    );
+    for payload in [ended, without_start, link] {
+        let stored = serde_json::to_string(&payload).expect("serialize");
+        assert_eq!(
+            serde_json::from_str::<AgentObservationPayload>(&stored).expect("deserialize"),
+            payload
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opencode_request_keys_with_equal_native_ids_and_different_sources_are_distinct() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db = usage_db(&dir).await;
+    let step = opencode_request(
+        OPENCODE_SESSION,
+        OpenCodeRequestSource::AssistantMessage,
+        OPENCODE_STEP_MESSAGE,
+    );
+    let compaction = opencode_request(
+        OPENCODE_SESSION,
+        OpenCodeRequestSource::CompactionInput,
+        OPENCODE_STEP_MESSAGE,
+    );
+    assert_ne!(step, compaction);
+
+    let started = |request: RequestKey| {
+        opencode_execution_insert(AgentObservationPayload::RequestStarted {
+            request,
+            kind: String::from("step"),
+            model_id: None,
+        })
+    };
+    let inserted = db
+        .insert_execution_observations(vec![started(step), started(compaction)])
+        .await
+        .expect("insert");
+
+    assert_eq!(inserted, 2);
+    let ids: HashSet<String> = execution_rows(&db)
+        .await
+        .into_iter()
+        .map(|(observation_id, ..)| observation_id)
+        .collect();
+    assert_eq!(ids.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opencode_execution_observations_store_opencode_harness_rows_and_reject_empty_native_ids() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db = usage_db(&dir).await;
+    let turn_started = AgentObservationPayload::TurnStarted {
+        turn: opencode_turn(OPENCODE_SESSION, OPENCODE_USER_MESSAGE),
+    };
+    let step = opencode_request(
+        OPENCODE_SESSION,
+        OpenCodeRequestSource::AssistantMessage,
+        OPENCODE_STEP_MESSAGE,
+    );
+    let link = AgentObservationPayload::RequestTurnLinked {
+        request: step.clone(),
+        turn: opencode_turn(OPENCODE_SESSION, OPENCODE_USER_MESSAGE),
+    };
+    let ended = opencode_step_ended(step, Some(1_797_343_321_992));
+
+    for rejected in [
+        AgentObservationPayload::TurnEnded {
+            turn: opencode_turn("", OPENCODE_USER_MESSAGE),
+            outcome: TurnOutcome::Completed,
+        },
+        AgentObservationPayload::TurnEnded {
+            turn: opencode_turn(OPENCODE_SESSION, ""),
+            outcome: TurnOutcome::Interrupted,
+        },
+        AgentObservationPayload::RequestTurnLinked {
+            request: opencode_request(
+                "",
+                OpenCodeRequestSource::AssistantMessage,
+                OPENCODE_STEP_MESSAGE,
+            ),
+            turn: opencode_turn(OPENCODE_SESSION, OPENCODE_USER_MESSAGE),
+        },
+        opencode_step_ended(
+            opencode_request(OPENCODE_SESSION, OpenCodeRequestSource::CompactionInput, ""),
+            None,
+        ),
+    ] {
+        let result = db
+            .insert_execution_observations(vec![
+                opencode_execution_insert(turn_started.clone()),
+                opencode_execution_insert(rejected),
+            ])
+            .await;
+        assert!(result.is_err());
+    }
+    assert!(execution_rows(&db).await.is_empty());
+
+    let inserts = || {
+        vec![
+            opencode_execution_insert(turn_started.clone()),
+            opencode_execution_insert(link.clone()),
+            opencode_execution_insert(ended.clone()),
+            opencode_execution_insert(link.clone()),
+        ]
+    };
+    let inserted = db
+        .insert_execution_observations(inserts())
+        .await
+        .expect("insert");
+    let replayed = db
+        .insert_execution_observations(inserts())
+        .await
+        .expect("replay");
+
+    assert_eq!((inserted, replayed), (3, 0));
+    let rows = execution_rows(&db).await;
+    assert_eq!(rows.len(), 3);
+    for (observation_id, harness, _, stored) in rows {
+        assert_eq!(harness, "opencode");
+        assert_eq!(
+            observation_id,
+            expected_usage_id(&stored).replacen("claude-usage-", "exec-", 1)
+        );
+    }
 }
 
 #[test]

@@ -155,6 +155,7 @@ const CLAUDE_MODEL_INVOCATION_TIME_OBSERVATION_ID_PREFIX: &str = "claude-invocat
 const CLAUDE_HARNESS: &str = "claude";
 const CODEX_HARNESS: &str = "codex";
 const PI_HARNESS: &str = "pi";
+const OPENCODE_HARNESS: &str = "opencode";
 pub(crate) const EXECUTION_OBSERVATION_ID_PREFIX: &str = "exec-";
 const LIFECYCLE_OBSERVATION_ID_PREFIX: &str = "life-";
 
@@ -622,6 +623,12 @@ pub enum RequestKey {
         session_id: String,
         entry_id: String,
     },
+    #[serde(rename = "opencode")]
+    OpenCode {
+        session_id: String,
+        source: OpenCodeRequestSource,
+        native_id: String,
+    },
 }
 
 /// Which Claude record supplies a request's `native_id`: an API message's
@@ -634,12 +641,20 @@ pub enum ClaudeRequestSource {
     ModelCall,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenCodeRequestSource {
+    AssistantMessage,
+    CompactionInput,
+}
+
 impl RequestKey {
     pub fn harness(&self) -> &'static str {
         match self {
             Self::Codex { .. } => CODEX_HARNESS,
             Self::Claude { .. } => CLAUDE_HARNESS,
             Self::Pi { .. } => PI_HARNESS,
+            Self::OpenCode { .. } => OPENCODE_HARNESS,
         }
     }
 
@@ -655,6 +670,11 @@ impl RequestKey {
                 session_id,
                 entry_id,
             } => vec![session_id, entry_id],
+            Self::OpenCode {
+                session_id,
+                native_id,
+                ..
+            } => vec![session_id, native_id],
         }
     }
 }
@@ -673,6 +693,11 @@ pub enum TurnKey {
         session_id: String,
         entry_id: String,
     },
+    #[serde(rename = "opencode")]
+    OpenCode {
+        session_id: String,
+        first_user_message_id: String,
+    },
 }
 
 impl TurnKey {
@@ -681,6 +706,7 @@ impl TurnKey {
             Self::Codex { .. } => CODEX_HARNESS,
             Self::Claude { .. } => CLAUDE_HARNESS,
             Self::Pi { .. } => PI_HARNESS,
+            Self::OpenCode { .. } => OPENCODE_HARNESS,
         }
     }
 
@@ -692,6 +718,10 @@ impl TurnKey {
                 session_id,
                 entry_id,
             } => vec![session_id, entry_id],
+            Self::OpenCode {
+                session_id,
+                first_user_message_id,
+            } => vec![session_id, first_user_message_id],
         }
     }
 
@@ -699,6 +729,7 @@ impl TurnKey {
         match self {
             Self::Codex { thread_id, .. } => Some(thread_id),
             Self::Claude { .. } | Self::Pi { .. } => None,
+            Self::OpenCode { session_id, .. } => Some(session_id),
         }
     }
 }
