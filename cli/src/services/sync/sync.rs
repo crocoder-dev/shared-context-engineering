@@ -1483,12 +1483,11 @@ mod contract_tests {
     use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
     use crate::services::agent_trace_db::transaction_tests::{message, open, part};
     use crate::services::agent_trace_db::{
-        AgentTraceInsert, DiffTraceInsert, EXECUTION_OBSERVATION_ID_PREFIX,
-        LOCAL_MESSAGE_ID_PREFIX, LOCAL_OBSERVATION_ID_PREFIX,
+        AgentTraceInsert, DiffTraceInsert, LOCAL_MESSAGE_ID_PREFIX, LOCAL_OBSERVATION_ID_PREFIX,
     };
     use crate::services::agent_trace_export::control_plane_contract::{
         check_message_row, check_observation_row, check_part_row, take_proposed_part_metadata,
-        ProposedPartMetadata,
+        Kind, ProposedPartMetadata, Violation, ViolationKind,
     };
     use crate::services::agent_trace_export::{
         AgentTraceExportReader, AGENT_TRACE_EXPORT_BATCH_SIZE,
@@ -2029,21 +2028,160 @@ mod contract_tests {
             }
         }
         for observation in &outbound.observations {
-            // Execution rows are checked against the SCE-proposed execution contract by the
-            // `execution_observation_export` tests; the vendored Control Plane contract does
-            // not list execution types yet.
-            if observation["observationId"]
-                .as_str()
-                .is_some_and(|id| id.starts_with(EXECUTION_OBSERVATION_ID_PREFIX))
-            {
-                continue;
-            }
-            for violation in check_observation_row(observation) {
+            for violation in observation_violations(observation) {
                 outbound.violations.push(format!(
                     "observation {}: {violation:?}",
                     observation["observationId"]
                 ));
             }
+        }
+    }
+
+    const EXECUTION_OBSERVATION_TYPES: [&str; 5] = [
+        "turn_started",
+        "turn_ended",
+        "request_started",
+        "request_ended",
+        "request_turn_linked",
+    ];
+
+    fn observation_violations(observation: &Value) -> Vec<Violation> {
+        let is_execution = observation["payload"]
+            .as_str()
+            .and_then(|payload| serde_json::from_str::<Value>(payload).ok())
+            .is_some_and(|payload| {
+                payload["type"]
+                    .as_str()
+                    .is_some_and(|kind| EXECUTION_OBSERVATION_TYPES.contains(&kind))
+            });
+        let is_codex_execution = is_execution && observation["harness"] == "codex";
+        check_observation_row(observation)
+            .into_iter()
+            .filter(|violation| {
+                let expected_gap = match (violation.path.as_str(), &violation.kind) {
+                    ("payload.type", ViolationKind::UnknownObservationType(kind)) => {
+                        EXECUTION_OBSERVATION_TYPES.contains(&kind.as_str())
+                    }
+                    ("harness", ViolationKind::UnexpectedValue)
+                    | ("sessionId", ViolationKind::UnmatchedIdentity) => is_codex_execution,
+                    _ => false,
+                };
+                !expected_gap
+            })
+            .collect()
+    }
+
+    fn fixture_rows(fixture: &str) -> Vec<Value> {
+        fixture
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("fixture row"))
+            .collect()
+    }
+
+    fn with(row: &Value, change: impl FnOnce(&mut Value)) -> Value {
+        let mut row = row.clone();
+        change(&mut row);
+        row
+    }
+
+    fn violation(path: &str, kind: ViolationKind) -> Violation {
+        Violation {
+            path: path.to_owned(),
+            kind,
+        }
+    }
+
+    #[test]
+    fn execution_rows_conform_to_the_control_plane_contract_except_the_named_gaps() {
+        let captured_claude_rows: Vec<Value> = fixture_rows(include_str!(
+            "../agent_trace_export/fixtures/execution_observations/claude.jsonl"
+        ))
+        .iter()
+        .map(|row| {
+            with(row, |row| {
+                row["sessionId"] = json!(format!("cc_{}", row["sessionId"].as_str().unwrap()));
+            })
+        })
+        .collect();
+        let codex_rows = fixture_rows(include_str!(
+            "../agent_trace_export/fixtures/execution_observations/codex.jsonl"
+        ));
+        assert!(!captured_claude_rows.is_empty() && !codex_rows.is_empty());
+        for row in captured_claude_rows.iter().chain(&codex_rows) {
+            assert_eq!(observation_violations(row), [], "{row}");
+        }
+
+        let claude_row = &captured_claude_rows[0];
+        let codex_row = &codex_rows[0];
+        let missing_session_id = || {
+            vec![violation(
+                "row",
+                ViolationKind::RowKeys {
+                    missing: vec!["sessionId".to_owned()],
+                    unlisted: Vec::new(),
+                },
+            )]
+        };
+        let unknown_type = || {
+            violation(
+                "payload.type",
+                ViolationKind::UnknownObservationType("turn_paused".to_owned()),
+            )
+        };
+        let cases: [(&str, Value, Vec<Violation>); 7] = [
+            (
+                "claude row without sessionId",
+                with(claude_row, |row| {
+                    row.as_object_mut().expect("row").remove("sessionId");
+                }),
+                missing_session_id(),
+            ),
+            (
+                "codex row without sessionId",
+                with(codex_row, |row| {
+                    row.as_object_mut().expect("row").remove("sessionId");
+                }),
+                missing_session_id(),
+            ),
+            (
+                "claude row with an unprefixed sessionId",
+                with(claude_row, |row| row["sessionId"] = json!("bf9cb259")),
+                vec![violation("sessionId", ViolationKind::UnmatchedIdentity)],
+            ),
+            (
+                "string observedAtMs",
+                with(claude_row, |row| row["observedAtMs"] = json!("1")),
+                vec![violation(
+                    "observedAtMs",
+                    ViolationKind::WrongKind(Kind::Integer),
+                )],
+            ),
+            (
+                "non-object payload",
+                with(claude_row, |row| row["payload"] = json!("[]")),
+                vec![violation("payload", ViolationKind::NotJsonObject)],
+            ),
+            (
+                "unknown non-execution type",
+                with(claude_row, |row| {
+                    row["payload"] = json!(r#"{"type":"turn_paused"}"#);
+                }),
+                vec![unknown_type()],
+            ),
+            (
+                "codex row with a non-execution type",
+                with(codex_row, |row| {
+                    row["payload"] = json!(r#"{"type":"turn_paused"}"#);
+                }),
+                vec![
+                    violation("sessionId", ViolationKind::UnmatchedIdentity),
+                    violation("harness", ViolationKind::UnexpectedValue),
+                    unknown_type(),
+                ],
+            ),
+        ];
+        for (name, row, expected) in cases {
+            assert_eq!(observation_violations(&row), expected, "{name}");
         }
     }
 
