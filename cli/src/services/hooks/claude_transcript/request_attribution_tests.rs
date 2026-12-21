@@ -811,3 +811,53 @@ fn claude_request_attribution_native_timing_comes_from_the_referenced_api_reques
     assert_eq!(invalid.api_request_id.as_deref(), Some("api-2"));
     assert_eq!(invalid.started_at_ms, None);
 }
+
+#[test]
+fn claude_request_attribution_malformed_metadata_keeps_usage_capture() {
+    const FIELDS: &[&str] = &[
+        "id",
+        "uuid",
+        "parentUuid",
+        "isSidechain",
+        "promptId",
+        "turnPromptId",
+        "requestRef",
+    ];
+    let mut assistant_record = assistant("a", Some("p"), "msg_1");
+    assistant_record["requestRef"] = json!("api-1");
+    assistant_record["isSidechain"] = json!(false);
+    assistant_record["timestamp"] = json!("2026-12-15T14:00:09.000Z");
+    let records = [
+        prompt("p", None, "prompt-1"),
+        json!({"type": "api-request", "id": "api-1", "timestamp": "2026-12-15T14:00:01.500Z"}),
+        assistant_record,
+    ];
+    let read = |records: &[Value]| {
+        read_usage_from(Cursor::new(jsonl(records)), ClaudeTranscriptKind::Main)
+            .expect("in-memory read succeeds")
+    };
+
+    for target in 0..records.len() {
+        for field in FIELDS {
+            let mut without_field = records.clone();
+            without_field[target]
+                .as_object_mut()
+                .expect("record is an object")
+                .remove(*field);
+            let expected = read(&without_field);
+            assert_eq!(expected.snapshots.len(), 1);
+            assert_eq!(expected.invocation_times.len(), 1);
+            assert_eq!(expected.requests.len(), 1);
+
+            for malformed in [json!(7), json!({"unexpected": true}), json!(["unexpected"])] {
+                let mut with_malformed = records.clone();
+                with_malformed[target][*field] = malformed.clone();
+                assert_eq!(
+                    read(&with_malformed),
+                    expected,
+                    "record {target}, {field} = {malformed}"
+                );
+            }
+        }
+    }
+}
