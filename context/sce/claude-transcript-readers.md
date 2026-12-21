@@ -85,8 +85,9 @@ ends with one `WalkError`:
 2. A uuid that is not in the index (a missing or oversized record) ends the walk
    with `MissingParent`.
 3. A uuid that the walk already visited ends it with `Cycle`.
-4. After `CLAUDE_TURN_WALK_MAX_STEPS` (10 000) visited records, the walk ends
-   with `BoundExceeded`.
+4. A walk resolves only when its full chain, from the first visited record to
+   the resolving record, has at most `CLAUDE_TURN_WALK_MAX_STEPS` (10 000)
+   records. A longer chain ends the walk with `BoundExceeded`.
 5. A record without `parentUuid` is the chain root. When the root has
    `isSidechain: true` and a `promptId`, the walk returns that `promptId`.
    This links a subagent message to the prompt that spawned it. Otherwise the
@@ -96,7 +97,15 @@ The reader walks the records of a message in record order. When every record
 resolves, `attribution` is `Ok` with every distinct prompt ID. When a record
 does not resolve, `attribution` is `Err` with that record's `WalkError`, and the
 reader does not walk the remaining records of the message. A caller writes no
-link for an `Err` attribution. The walk runs after the whole file is read. Claude writes a parent
+link for an `Err` attribution. The walk runs after the whole file is read.
+
+One read memoizes each successful walk. The memo maps every uuid on the
+resolved path to its prompt ID and its distance, which is the number of records
+from that uuid to the resolving record, both included. A walk that reaches a
+memoized uuid adds that distance to the records it already visited and applies
+the step limit to the sum. The reader does not memoize failures, and the memo
+does not outlive the read. A memoized walk therefore returns the same result as
+an unmemoized walk. Claude writes a parent
 record before its child (CL-E31), so a prefix of the transcript that ends at a prompt record yields the same
 attribution for each message it contains.
 

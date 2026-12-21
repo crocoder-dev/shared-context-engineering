@@ -328,13 +328,22 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Context impact: none. The test structure is not described in durable context.
   - Context synchronization: synced
 
-- [ ] T11: `Memoize successful turn walks with their distance` (status:todo)
+- [x] T11: `Memoize successful turn walks with their distance` (status:done)
   - Task ID: T11
   - Scope: In — `TranscriptChainIndex::resolve_turn` and `PendingRequest` resolution in `request_attribution.rs`: a per-read memo from uuid to prompt ID and distance, applied as stated in the T11 assumptions; a test-only reference copy of the original walk; the property test `claude_request_attribution_memoized_walk_matches_reference` over seeded random graphs and shuffled resolution orders. Out — memoizing failures; any cache outside one read; the `model_call` walk.
   - Dependencies: T10
   - Done when: AC11 holds; the table-driven and fixture tests pass unchanged; a chain of `CLAUDE_TURN_WALK_MAX_STEPS` records still resolves and one more record still ends with `BoundExceeded`, whether or not a suffix is memoized.
-  - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_request_attribution`; `nix develop -c ./scripts/run-cli-cargo.sh clippy --manifest-path cli/Cargo.toml --all-targets -- -D warnings`
-  - Context synchronization: pending
+  - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_request_attribution` passed (8 tests, including `claude_request_attribution_memoized_walk_matches_reference` and `claude_request_attribution_memoized_walk_keeps_the_step_limit`). `nix develop -c ./scripts/run-cli-cargo.sh clippy --manifest-path cli/Cargo.toml --all-targets -- -D warnings` and `fmt -- --check` passed. `claude_transcript` (53), `claude_execution` (12), `execution_observation` (7, including the `claude.jsonl` and `codex.jsonl` export fixture tests), and `claude_model_usage` (30) passed. As mutation checks, changing the memo bound check from `>` to `>=` or reducing each memoized distance by one made both new tests fail.
+  - Completed: 2026-12-21
+  - Files changed: `cli/src/services/hooks/claude_transcript/request_attribution.rs`, `cli/src/services/hooks/claude_transcript/request_attribution_tests.rs`, `context/plans/sce-209-claude-turn-request-attribution.md`
+  - Result:
+    - `TranscriptChainIndex::resolve_turn` takes a `TurnWalkMemo` (`HashMap<&str, (&str, usize)>` that maps a uuid to its prompt ID and distance) and a `max_steps` limit. When the walk reaches a memoized uuid after `v` visited records, it succeeds if `v + distance <= max_steps` and otherwise returns `BoundExceeded`. After a success, every uuid on the visited path is memoized with its distance to the resolving record. Failures are not memoized. `resolve_requests` creates one memo per call and passes `CLAUDE_TURN_WALK_MAX_STEPS`.
+    - The original walk stays as the `#[cfg(test)]` reference `resolve_turn_unmemoized`, with a step-limit argument.
+    - `claude_request_attribution_memoized_walk_matches_reference` builds 500 seeded random chain indexes. They contain prompts, non-`user` records with `turnPromptId`, sidechain roots with and without `promptId`, missing parents, and cycles, with step limits from 1 to 12. The test resolves every node twice, in shuffled order, with one shared memo, and compares each result with the reference walk. It also asserts that the run covers every outcome, including `Ok` and `BoundExceeded` through a memoized suffix.
+    - `claude_request_attribution_memoized_walk_keeps_the_step_limit` checks a chain of `CLAUDE_TURN_WALK_MAX_STEPS + 1` records in four memo states: cold, a middle suffix memoized, the full in-bound chain memoized, and an over-bound walk first. The limit chain resolves and one more record ends with `BoundExceeded`. A failed walk leaves the memo empty.
+    - Per user instruction, the change adds no code comments.
+  - Context impact: `context/sce/claude-transcript-readers.md` (the walk memoizes each successful resolution with its distance within one read, and the step limit applies to the full chain length).
+  - Context synchronization: synced
 
 - [ ] T12: `Check execution observations against the Control Plane contract in sync tests` (status:todo)
   - Task ID: T12
