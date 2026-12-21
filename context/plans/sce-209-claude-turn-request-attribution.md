@@ -296,13 +296,21 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Context impact: `context/sce/claude-transcript-readers.md` (an attribution field with an unexpected JSON type is treated as absent, and the record still yields its usage snapshot and invocation time).
   - Context synchronization: synced
 
-- [ ] T09: `Collect Claude requests in one message-keyed map with a Result attribution` (status:todo)
+- [x] T09: `Collect Claude requests in one message-keyed map with a Result attribution` (status:done)
   - Task ID: T09
   - Scope: In — `request_attribution.rs`: replace `RequestCollector` (`Vec` plus index `HashMap`) with one `HashMap<String, PendingRequest>` that keeps first-seen order through a `first_seen` index; remove `RequestRecordLinks` and `message_attribution`; keep `PendingRequest`; rename `ClaudeTurnWalkEnd` to `WalkError`; make `ClaudeTranscriptRequest.attribution` a `Result<BTreeSet<String>, WalkError>` built with `collect`, which stops at the first failing record; the call site in `claude_transcript.rs`; the consumer in `claude_observation/execution.rs`; the minimum test updates for the new type. Out — memoization (T11); test consolidation (T10); comments that restate the code, which are removed here.
   - Dependencies: T08
   - Done when: AC10 holds; requests keep first-seen order; a message with several failing records reports the first failure; `claude.jsonl` and `codex.jsonl` exports are unchanged.
-  - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_request_attribution`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_execution`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml execution_observation`
-  - Context synchronization: pending
+  - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_request_attribution` passed (17 tests). `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml claude_execution` passed (12 tests). `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml execution_observation` passed (7 tests, including the `claude.jsonl` and `codex.jsonl` export fixture tests). `claude_transcript` passed (62 tests) and `claude_model_usage` passed (30 tests). The `fmt --check` and `clippy --all-targets -D warnings` runs passed. As a mutation check, sorting by a constant key made `claude_request_attribution_requests_keep_first_seen_order` fail.
+  - Completed: 2026-12-21
+  - Files changed: `cli/src/services/hooks/claude_transcript/request_attribution.rs`, `cli/src/services/hooks/claude_transcript.rs`, `cli/src/services/hooks/claude_observation/execution.rs`, `cli/src/services/hooks/claude_transcript/request_attribution_tests.rs`, `context/plans/sce-209-claude-turn-request-attribution.md`
+  - Result:
+    - `read_usage_from` collects into one `HashMap<String, PendingRequest>` through `record_request`, which sets `first_seen` to the map size at the first insert of each message ID. `resolve_requests` sorts by `first_seen` and builds `attribution` by collecting the per-record walks into `Result<BTreeSet<String>, WalkError>`, which stops at the first failing record.
+    - `RequestCollector`, `RequestRecordLinks`, `ClaudeTurnAttribution`, and `message_attribution` were removed, and `ClaudeTurnWalkEnd` became `WalkError` with the same four variants. The call site reads `parentUuid` and `requestRef` before the snapshot consumes the record. `execution.rs` writes links from `Ok` prompt IDs only.
+    - Tests: the helpers now build `Ok` and `Err` values. `records_of_one_message_combine_their_results` adds cycle-then-missing and missing-then-cycle messages, which report `Cycle` and `MissingParent`. The new test `claude_request_attribution_requests_keep_first_seen_order` interleaves 8 message IDs and checks first-seen order.
+    - The export fixtures did not change.
+  - Context impact: `context/sce/claude-transcript-readers.md` (`attribution` is a `Result` that holds every distinct prompt ID or the first walk failure in record order; the `Attributed`/`Unattributed` wording is removed). `context/sce/agent-trace-capture-glossary.md` (the request-to-turn attribution entry links to the walk rule).
+  - Context synchronization: synced
 
 - [ ] T10: `Consolidate the synthetic request attribution tests into a table` (status:todo)
   - Task ID: T10
