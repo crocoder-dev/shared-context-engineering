@@ -217,13 +217,23 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Context impact: The Pi extension now produces execution observations: grouping, input membership, bounded entry resolution, unobserved executions, reset, fork behavior, and delivery. Affects `context/sce/pi-execution-observations.md`, which still says the extension sends no batches, and `context/sce/pi-extension-runtime.md`, which needs a new slice and the type-baseline statements.
   - Context synchronization: synced
 
-- [ ] T04: `Forward Pi lifecycle and compaction facts` (status:todo)
+- [x] T04: `Forward Pi lifecycle and compaction facts` (status:done)
   - Task ID: T04
   - Scope: In — `session_start`, `session_shutdown`, `model_select`, and `session_compact` forwarding with native fields only. Out — `session_before_compact`, `session_compact_failed`, permissions, working directory.
   - Dependencies: T03
   - Done when: the extension sends these facts and nothing for unsupported events.
   - Verify: `nix run nixpkgs#bun -- test config/lib/pi-plugin`.
-  - Context synchronization: pending
+  - Completed: 2026-12-22
+  - Files changed: `config/lib/pi-plugin/sce-pi-extension.ts`, `config/lib/pi-plugin/sce-pi-extension.test.ts`.
+  - Result: The extension sends one single-fact batch for each `session_start`, `session_shutdown`, `model_select`, and `session_compact` event, through the shared fire-and-forget `runSceHook`. These facts do not depend on an active execution.
+    - `session_start` and `session_shutdown` send `reason`. They also still discard the active execution.
+    - `model_select` sends `provider` and `id` of `model` and `previousModel`, and `source`.
+    - `session_compact` sends `reason`, the compaction entry `id`, and the six usage counters when the entry has `usage`. The summary, cost, session file paths, and model configuration are not sent.
+    - `session_before_compact` and `session_compact_failed` have no handler. `session_before_switch` only resets the execution.
+  - Verify outcome: `nix run nixpkgs#bun -- test config/lib/pi-plugin` passed (64 passed, 0 failed). The new tests cover each fact's exact payload, the session ID across a fork, an unchanged turn when a compaction or model change occurs during an execution, and no batch for five unsupported or reset-only events. `tsc` against the pinned `0.80.6` types, `biome check pi-plugin`, and `nix run .#pkl-check-generated` (181 files) are clean.
+  - Deviations/assumptions: `compactionEntry.usage` is a Pi `1.10.0` field that the pinned types do not declare, so it is read through a narrow local type. The execution-sequence test helper now ignores lifecycle batches, because `session_start` and `session_shutdown` send their own. No real Pi run was made; T06 owns it.
+  - Context impact: Domain. The Pi extension now produces lifecycle and compaction facts. Affects `context/reports/harness-capabilities/sce-coverage-matrix.md`, `context/sce/pi-execution-observations.md`, which says these facts are not sent, and `context/sce/pi-extension-runtime.md`.
+  - Context synchronization: synced
 
 - [ ] T05: `Persist Pi tool-call parts with native IDs and stages` (status:todo)
   - Task ID: T05

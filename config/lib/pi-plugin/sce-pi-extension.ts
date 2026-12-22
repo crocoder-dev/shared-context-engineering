@@ -730,6 +730,8 @@ type PiObservedMessage = {
 	usage?: PiObservedUsage;
 };
 
+type PiObservedModel = { provider?: string; id?: string };
+
 export type PiObservationFact =
 	| { kind: "execution_started"; turnEntryId: string }
 	| {
@@ -744,7 +746,20 @@ export type PiObservationFact =
 			messageEntryId: string;
 			message: PiObservedMessage;
 	  }
-	| { kind: "agent_settled"; turnEntryId: string; aborted: boolean };
+	| { kind: "agent_settled"; turnEntryId: string; aborted: boolean }
+	| {
+			kind: "session_compact";
+			reason?: string;
+			compactionEntry: { id: string; usage?: PiObservedUsage };
+	  }
+	| { kind: "session_start"; reason?: string }
+	| { kind: "session_shutdown"; reason?: string }
+	| {
+			kind: "model_select";
+			model: PiObservedModel;
+			previousModel?: PiObservedModel;
+			source?: string;
+	  };
 
 export type PiObservationBatch = {
 	sessionId: string;
@@ -847,9 +862,34 @@ function optionalString(value: unknown): string | undefined {
 	return typeof value === "string" ? value : undefined;
 }
 
+function observedUsage(usage: unknown): PiObservedUsage | undefined {
+	if (!usage || typeof usage !== "object") {
+		return undefined;
+	}
+	const native = usage as Record<string, unknown>;
+	const observed: PiObservedUsage = {};
+	for (const key of USAGE_COUNTER_KEYS) {
+		const counter = native[key];
+		if (typeof counter === "number") {
+			observed[key] = counter;
+		}
+	}
+	return observed;
+}
+
+function observedModel(model: {
+	provider: unknown;
+	id: unknown;
+}): PiObservedModel {
+	return {
+		provider: optionalString(model.provider),
+		id: optionalString(model.id),
+	};
+}
+
 function observedMessage(message: unknown): PiObservedMessage {
 	const native = (message ?? {}) as Record<string, unknown>;
-	const observed: PiObservedMessage = {
+	return {
 		provider: optionalString(native.provider),
 		model: optionalString(native.model),
 		responseId:
@@ -857,19 +897,8 @@ function observedMessage(message: unknown): PiObservedMessage {
 		stopReason: optionalString(native.stopReason),
 		timestamp:
 			typeof native.timestamp === "number" ? native.timestamp : undefined,
+		usage: observedUsage(native.usage),
 	};
-	if (native.usage && typeof native.usage === "object") {
-		const nativeUsage = native.usage as Record<string, unknown>;
-		const usage: PiObservedUsage = {};
-		for (const key of USAGE_COUNTER_KEYS) {
-			const counter = nativeUsage[key];
-			if (typeof counter === "number") {
-				usage[key] = counter;
-			}
-		}
-		observed.usage = usage;
-	}
-	return observed;
 }
 
 /**
@@ -1067,7 +1096,7 @@ function executionContextFor(
 /**
  * Pi 1.10.0 events and fields that the pinned 0.80.6 extension types do not
  * declare: `agent_before_settle` with its `outcome`, `turn_end.messageEntryId`,
- * and `agent_settled.aborted`.
+ * `agent_settled.aborted`, and `session_compact.compactionEntry.usage`.
  */
 type PiSettleEventRegistrar = {
 	on(
@@ -1083,13 +1112,26 @@ type PiTurnEndEntryFields = { messageEntryId?: unknown };
 
 type PiSettledFields = { aborted?: unknown };
 
+type PiCompactionUsageFields = { usage?: unknown };
+
 export default function sceExtension(pi: ExtensionAPI): void {
 	const pendingFileMutations = new Map<string, PendingFileMutation>();
 	const piToolVersionPromise = resolvePiToolVersion();
 	const terminalDelivery = createTerminalDeliveryTracker();
-	const executions = createPiExecutionTracker((cwd, batch) => {
+	const sendObservations: PiObservationSendFn = (cwd, batch) => {
 		void runSceHook(cwd, "pi-observation", batch);
-	});
+	};
+	const executions = createPiExecutionTracker(sendObservations);
+
+	function sendSessionFact(
+		ctx: PiExecutionHandlerContext,
+		fact: PiObservationFact,
+	): void {
+		sendObservations(ctx.cwd, {
+			sessionId: ctx.sessionManager.getSessionId(),
+			facts: [fact],
+		});
+	}
 
 	pi.on("input", (event, ctx) => {
 		executions.input(
@@ -1131,12 +1173,41 @@ export default function sceExtension(pi: ExtensionAPI): void {
 		return undefined;
 	});
 
-	pi.on("session_shutdown", () => {
+	pi.on("session_shutdown", (event, ctx) => {
 		executions.reset();
+		sendSessionFact(ctx, {
+			kind: "session_shutdown",
+			reason: optionalString(event.reason),
+		});
 	});
 
-	pi.on("session_start", () => {
+	pi.on("session_start", (event, ctx) => {
 		executions.reset();
+		sendSessionFact(ctx, {
+			kind: "session_start",
+			reason: optionalString(event.reason),
+		});
+	});
+
+	pi.on("model_select", (event, ctx) => {
+		sendSessionFact(ctx, {
+			kind: "model_select",
+			model: observedModel(event.model),
+			previousModel: event.previousModel && observedModel(event.previousModel),
+			source: optionalString(event.source),
+		});
+	});
+
+	pi.on("session_compact", (event, ctx) => {
+		const entry = event.compactionEntry;
+		sendSessionFact(ctx, {
+			kind: "session_compact",
+			reason: optionalString(event.reason),
+			compactionEntry: {
+				id: entry.id,
+				usage: observedUsage((entry as PiCompactionUsageFields).usage),
+			},
+		});
 	});
 
 	pi.on("tool_call", (event) => {

@@ -25,7 +25,7 @@ built from `1658d8d2`); cells for paths that run did not exercise (`question`,
 | OpenCode, before the port (`49ca7816`) | 2.5.1 (`@opencode/cli`) vs 1.15.4 (`opencode-ai`) | **no**: all three plugins rejected (`PluginModule.LoadError`), WARN log only; doctor still `ok` | **nothing** (0 rows in every table); Bash policy and fail-closed mutation scopes silently off | [OC-E30](fixtures/opencode/OC-E30/) |
 | OpenCode, after the port (`1658d8d2`) | 2.5.1; 1.x no longer supported | yes; a load failure is still only a WARN log line, and doctor checks manifest ordering only | user prompt, assistant text and reasoning per step, question and patch parts, `diff_traces` (model + `tool_version`), `mutation_trace_*` for `shell`/`edit`/`write`/`apply_patch`; final assistant text kept in `--standalone` runs ([OC-E37](fixtures/opencode/OC-E37/)); **0 observations** | [OC-E30P](fixtures/opencode/OC-E30P/) |
 | OpenCode (legacy, pre-port plugins) | 1.18.31 (`opencode-ai`, also installed) | yes | messages and text/reasoning parts, `diff_traces`; **patch parts never persist** (envelope lacks `tool_name`) | [OC-E30L](fixtures/opencode/OC-E30L/) |
-| Pi | 1.10.0 vs 0.80.6 | only when the project is **trusted**; untrusted headless runs skip it silently while doctor reports `ready` | text/reasoning/patch parts, `diff_traces` (`tool_version` empty), `mutation_trace_*`, external-mutation guard; **0 observations** | [PI-E30](fixtures/pi/PI-E30/) |
+| Pi | 1.10.0 vs 0.80.6 | only when the project is **trusted**; untrusted headless runs skip it silently while doctor reports `ready` | text/reasoning/patch parts, `diff_traces` (`tool_version` empty), `mutation_trace_*`, external-mutation guard; **0 observations** in PI-E30. Since the `pi-execution-observations` plan, `sce hooks pi-observation` also writes execution, compaction consumption, and lifecycle observations | [PI-E30](fixtures/pi/PI-E30/) |
 
 ## Coverage by data family
 
@@ -42,7 +42,7 @@ Local = persisted in the repository Agent Trace DB. Export = sent by `sce sync`
 | Edit patches | `diff_traces` (Write/Edit; MultiEdit/NotebookEdit skipped) + `cc:patch:` parts | `diff_traces` (`apply_patch` only) | `diff_traces` + `patch` parts (`edit`, `write`, `apply_patch`) | `diff_traces` + `patch` parts |
 | Mutation scopes and provenance | every non-read-only tool incl. MCP; local only | `Bash`, `apply_patch`; MCP untracked; local only | `shell`, `edit`, `write`, `apply_patch`, fail-closed start; MCP and Code Mode inner tools untracked; local only | `bash`, `edit`, `write` incl. codemode-nested; MCP untracked; local only |
 | Commit attribution (`agent_traces`) | export | export | export | export |
-| Model / usage / lifecycle observations | 20 `claude_*` types, export | 5 execution types (`turn_started`, `turn_ended`, `request_started`, `request_ended`, `request_turn_linked`), export | none | none |
+| Model / usage / lifecycle observations | 20 `claude_*` types, export | 5 execution types (`turn_started`, `turn_ended`, `request_started`, `request_ended`, `request_turn_linked`), export | none | 6 execution types (`turn_started`, `turn_ended`, `request_ended`, `request_turn_linked`, `input_observed`, `session_consumption_observed`) and 4 lifecycle types (`session_started`, `session_ended`, `model_changed`, `compaction_ended`), export |
 | Bash policy | PreToolUse, fail-open | PreToolUse, fail-open (mutation-scope re-check fails closed) | `execute.before` throw on `shell`, fail-open (mutation-scope start fails closed) | `tool_call`, fail-open; **not enforced when untrusted** |
 
 **Downstream compatibility.** The vendored Control Plane contract
@@ -62,17 +62,29 @@ The Codex turn, model, usage, compaction, and subagent-usage cells describe the
 execution observation capture in
 [codex-execution-observations.md](../../sce/codex-execution-observations.md).
 Dispatcher tests cover that capture, but no live Codex run has confirmed it yet.
+The Pi session lifecycle, turn, model, usage, and compaction cells describe the
+capture in [pi-execution-observations.md](../../sce/pi-execution-observations.md).
+Extension and intake tests cover that capture, but no live Pi run has confirmed
+it yet. These partial Pi cells have specific limits:
+
+- `turn.end_event` and `turn.failed_visible`: an execution that settles with an
+  error writes no `turn_ended`. Only its request has the `failed` outcome.
+- `model.invocation_timing`: only the native message `timestamp` is stored, as
+  `started_at_ms`. Pi retries are invisible, so `model.errors_retries` covers
+  only the failed outcome.
+- `session.fork`: the fork's session start and its new requests are stored, but
+  no link to the parent session is.
 
 | Capability | Claude | Codex | OpenCode | Pi |
 |---|---|---|---|---|
 | `session.id` | C/C/C | C/C/C | C/C/C | C/C/C |
-| `session.start_event` | C/C/C | M/M/M | M/M/M | M/M/M |
-| `session.end_event_normal` | C/C/C | P/M/M | M/M/M | M/M/M |
-| `session.end_reason` | C/C/C | M/M/M | M/M/M | M/M/M |
+| `session.start_event` | C/C/C | M/M/M | M/M/M | C/C/C |
+| `session.end_event_normal` | C/C/C | P/M/M | M/M/M | C/C/C |
+| `session.end_reason` | C/C/C | M/M/M | M/M/M | C/C/C |
 | `session.end_on_sigint` | C/C/C | P/M/M | M/M/M | M/M/M |
 | `session.end_on_sigkill` | M/M/M | –/–/– | M/M/M | M/M/M |
 | `session.resume_same_id` | C/C/C | C/C/C | C/C/C | P/P/P |
-| `session.fork` | P/P/P | M/M/M | M/M/M | M/M/M |
+| `session.fork` | P/P/P | M/M/M | M/M/M | P/P/P |
 | `session.clear_reset` | ?/?/? | ?/?/? | M/M/M | M/M/M |
 | `session.title` | P/P/P | M/M/M | M/M/M | M/M/M |
 | `session.cwd` | C/C/C | P/M/M | M/M/M | P/M/M |
@@ -82,29 +94,29 @@ Dispatcher tests cover that capture, but no live Codex run has confirmed it yet.
 | `session.timestamps` | P/P/P | P/P/P | P/P/P | P/P/P |
 | `turn.prompt_submit_event` | C/C/C | C/C/C | C/C/C | P/P/P |
 | `turn.prompt_text` | C/C/C | C/C/C | C/C/C | P/P/P |
-| `turn.turn_id` | P/P/P | C/C/C | P/P/P | M/M/M |
-| `turn.end_event` | C/C/C | C/C/C | M/M/M | M/M/M |
-| `turn.interrupted_visible` | M/M/M | C/C/C | M/M/M | M/M/M |
-| `turn.failed_visible` | C/C/C | M/M/M | M/M/M | M/M/M |
+| `turn.turn_id` | P/P/P | C/C/C | P/P/P | C/C/C |
+| `turn.end_event` | C/C/C | C/C/C | M/M/M | P/P/P |
+| `turn.interrupted_visible` | M/M/M | C/C/C | M/M/M | C/C/C |
+| `turn.failed_visible` | C/C/C | M/M/M | M/M/M | P/P/P |
 | `turn.tool_to_turn_link` | C/C/C | P/P/M | M/M/M | M/M/M |
 | `turn.workflow_to_turn_link` | C/C/C | P/P/P | ?/?/? | P/P/P |
 | `model.id_session` | P/P/P | P/P/P | P/P/P | P/P/P |
-| `model.id_per_invocation` | C/C/C | C/C/C | M/M/M | M/M/M |
-| `model.provider` | M/M/M | M/M/M | P/P/P | P/P/P |
-| `model.switch_attribution` | P/P/P | P/P/P | P/P/P | P/P/P |
+| `model.id_per_invocation` | C/C/C | C/C/C | M/M/M | C/C/C |
+| `model.provider` | M/M/M | M/M/M | P/P/P | C/C/C |
+| `model.switch_attribution` | P/P/P | P/P/P | P/P/P | C/C/C |
 | `model.subagent_model` | C/C/C | M/M/M | M/M/M | M/M/M |
 | `model.effort` | C/C/C | M/M/M | M/M/M | M/M/M |
 | `model.context_window` | M/M/M | M/M/M | M/M/M | M/M/M |
-| `model.invocation_timing` | P/P/P | P/P/P | M/M/M | M/M/M |
-| `model.errors_retries` | ?/?/? | C/C/C | M/M/M | M/M/M |
-| `usage.input_tokens` | C/C/C | C/C/C | M/M/M | M/M/M |
-| `usage.output_tokens` | C/C/C | C/C/C | M/M/M | M/M/M |
-| `usage.cache_read` | C/C/C | C/C/C | M/M/M | M/M/M |
-| `usage.cache_creation` | C/C/C | P/P/P | M/M/M | M/M/M |
-| `usage.reasoning_tokens` | M/M/M | C/C/C | M/M/M | M/M/M |
+| `model.invocation_timing` | P/P/P | P/P/P | M/M/M | P/P/P |
+| `model.errors_retries` | ?/?/? | C/C/C | M/M/M | P/P/P |
+| `usage.input_tokens` | C/C/C | C/C/C | M/M/M | C/C/C |
+| `usage.output_tokens` | C/C/C | C/C/C | M/M/M | C/C/C |
+| `usage.cache_read` | C/C/C | C/C/C | M/M/M | C/C/C |
+| `usage.cache_creation` | C/C/C | P/P/P | M/M/M | C/C/C |
+| `usage.reasoning_tokens` | M/M/M | C/C/C | M/M/M | C/C/C |
 | `usage.cost` | M/M/M | –/–/– | M/M/M | M/M/M |
-| `usage.semantics_incremental` | C/C/C | C/C/C | M/M/M | M/M/M |
-| `usage.dedup_key` | C/C/C | C/C/C | M/M/M | M/M/M |
+| `usage.semantics_incremental` | C/C/C | C/C/C | M/M/M | C/C/C |
+| `usage.dedup_key` | C/C/C | C/C/C | M/M/M | C/C/C |
 | `conv.user_message` | C/C/C | C/C/C | C/C/C | C/C/C |
 | `conv.assistant_message` | P/P/P | P/P/P | P/P/P | C/C/C |
 | `conv.message_ids` | P/P/P | P/P/P | P/P/P | P/P/P |
@@ -153,8 +165,8 @@ Dispatcher tests cover that capture, but no live Codex run has confirmed it yet.
 | `skill.identity_source` | C/C/C | M/M/M | M/M/M | P/P/P |
 | `skill.reference_vs_execution` | C/–/– | M/M/M | M/M/M | M/M/M |
 | `skill.sce_workflow_measurable` | C/C/C | P/P/P | M/M/M | P/P/P |
-| `ctx.compaction_manual` | C/C/C | M/M/M | M/M/M | M/M/M |
-| `ctx.compaction_auto` | C/C/C | P/P/P | M/M/M | M/M/M |
+| `ctx.compaction_manual` | C/C/C | M/M/M | M/M/M | C/C/C |
+| `ctx.compaction_auto` | C/C/C | P/P/P | M/M/M | C/C/C |
 | `ctx.compaction_summary` | C/C/C | M/M/M | M/M/M | M/M/M |
 | `ctx.instructions_loaded` | M/M/M | M/M/M | M/M/M | M/M/M |
 | `ctx.config_change` | C/C/C | –/–/– | M/M/M | M/M/M |
