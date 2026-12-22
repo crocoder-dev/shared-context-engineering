@@ -221,11 +221,6 @@ pub(super) async fn admit_or_recover<L: crate::services::observability::traits::
     logger: Option<&L>,
     seam: &impl std::ops::AsyncFn(&Path, &str, Option<&L>) -> Result<String>,
 ) -> Result<Admission> {
-    match reconcile_stale_owners(git_dir, repository_root, logger, seam).await? {
-        RecoveryResolution::Cleared => {}
-        RecoveryResolution::Unresolved => return Ok(Admission::Denied),
-    }
-
     match state::admit_tracked_attempt(git_dir, key, tool_name).await? {
         AdmitDecision::Admitted(allocated) => Ok(Admission::Admitted(allocated)),
         AdmitDecision::RecoveryBlocked
@@ -236,28 +231,6 @@ pub(super) async fn admit_or_recover<L: crate::services::observability::traits::
                 RecoveryResolution::Cleared => readmit_after_flush(git_dir, key, tool_name).await,
                 RecoveryResolution::Unresolved => Ok(Admission::Denied),
             }
-        }
-    }
-}
-
-pub(super) async fn reconcile_stale_owners<L: crate::services::observability::traits::Logger>(
-    git_dir: &Path,
-    repository_root: &Path,
-    logger: Option<&L>,
-    seam: &impl std::ops::AsyncFn(&Path, &str, Option<&L>) -> Result<String>,
-) -> Result<RecoveryResolution> {
-    loop {
-        let dead_scope_ids = state::find_definitely_dead_attempts(git_dir).await?;
-        if dead_scope_ids.is_empty() {
-            return Ok(RecoveryResolution::Cleared);
-        }
-
-        let generation = state::begin_terminal_cleanup(git_dir, &dead_scope_ids).await?;
-        if matches!(
-            resolve_recovery(git_dir, repository_root, generation, logger, seam).await?,
-            RecoveryResolution::Unresolved
-        ) {
-            return Ok(RecoveryResolution::Unresolved);
         }
     }
 }

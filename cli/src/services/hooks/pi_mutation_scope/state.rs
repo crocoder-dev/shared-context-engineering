@@ -8,9 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::services::hooks::mutation_scope_lock::AdapterLockSpec;
 
 use super::{format_pi_scope_id, AttemptKey};
-use crate::services::hooks::mutation_scope_owner::{
-    current_process_owner, is_definitely_dead, ProcessOwner,
-};
+use crate::services::hooks::mutation_scope_owner::{current_process_owner, ProcessOwner};
 
 const SCE_STATE_DIR: &str = "sce";
 const ADAPTER_STATE_FILE: &str = "pi-mutation-scope-state.json";
@@ -326,25 +324,6 @@ pub(crate) async fn admit_tracked_attempt(
                 reused: false,
             },
         )))
-    })
-    .await
-}
-
-pub(crate) async fn find_definitely_dead_attempts(git_dir: &Path) -> Result<Vec<String>> {
-    with_locked_state(git_dir, |state| {
-        Ok(StateTransaction::Unchanged(
-            state
-                .attempts
-                .iter()
-                .filter(|attempt| {
-                    matches!(
-                        attempt.phase,
-                        AttemptPhase::PendingStart | AttemptPhase::Executed
-                    ) && is_definitely_dead(&attempt.owner)
-                })
-                .map(|attempt| attempt.scope_id.clone())
-                .collect(),
-        ))
     })
     .await
 }

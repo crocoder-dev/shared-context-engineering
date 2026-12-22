@@ -206,6 +206,10 @@ so the calling adapter keeps its attempt for a later retry. The other
 Before a `start`, the ingress abandons the worktree's
 [orphaned scopes](mutation-scope-orphans.md).
 
+The `sce hooks mutation-scope` command also removes the abandoned scope's adapter
+attempt, so abandoning by hand leaves no attempt behind. In-process adapter calls
+do not, because adapters remove their own attempts.
+
 Turning `abandon` into a `RuntimeBoundary` variant, or capturing a Git snapshot
 on behalf of abandonment, is a deliberate non-goal.
 

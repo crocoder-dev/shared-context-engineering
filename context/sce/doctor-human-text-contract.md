@@ -18,7 +18,7 @@ telemetry state.
 A warning row expands into `Reason: <reason>`, the summary, the hook-impact line,
 and a `To fix:` step list. The `Repository` domain contains `Git repository`, `Post-commit Agent
 Trace auto-sync`, and `Git hooks`, plus a `[WARN] Mutation scopes` row only when
-[orphaned mutation scopes](../cli/mutation-scope-orphans.md) exist.
+[orphaned, stale or uncheckable mutation scopes](../cli/mutation-scope-orphans.md) exist.
 
 When snapshot-ref reconciliation is recommended (or its maintenance state is
 unusable), plain `sce doctor` additionally renders an additive `Snapshot ref

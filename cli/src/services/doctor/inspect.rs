@@ -18,7 +18,8 @@ use crate::services::hooks::mutation_scope_health::{
     MutationScopeAdapterHealth, MutationScopeHealthStatus, Repairability,
 };
 use crate::services::hooks::mutation_scope_orphans::{
-    inspect_orphaned_scopes, OrphanedMutationScope,
+    inspect_active_scopes, OrphanedMutationScope, StaleMutationScope, StaleReason,
+    UnreadableAdapterState,
 };
 use crate::services::hooks::{
     claude_mutation_scope, codex_mutation_scope, mutation_scope, opencode_mutation_scope,
@@ -168,7 +169,7 @@ async fn build_report_without_service_owned_problem_checks(
     .await;
     let orphaned_mutation_scopes = match detected_repository_root.as_deref() {
         Some(root) if git_available && !bare_repository => {
-            inspect_orphaned_mutation_scopes(root, &mut problems).await
+            inspect_active_mutation_scopes(root, &mut problems).await
         }
         _ => Vec::new(),
     };
@@ -278,14 +279,29 @@ async fn inspect_mutation_scope_health(
     rows
 }
 
-async fn inspect_orphaned_mutation_scopes(
+async fn inspect_active_mutation_scopes(
     repository_root: &Path,
     problems: &mut Vec<DoctorProblem>,
 ) -> Vec<OrphanedMutationScope> {
-    match inspect_orphaned_scopes(repository_root).await {
-        Ok(orphans) => {
-            problems.extend(orphans.iter().map(orphaned_scope_problem));
-            orphans
+    match inspect_active_scopes(repository_root).await {
+        Ok(inspection) => {
+            problems.extend(inspection.orphaned.iter().map(orphaned_scope_problem));
+            problems.extend(
+                inspection
+                    .stale
+                    .iter()
+                    .map(|scope| stale_scope_problem(repository_root, scope)),
+            );
+            if !inspection.unreadable.is_empty() {
+                let git_dir = resolve_git_dir(repository_root).await.ok();
+                problems.extend(
+                    inspection
+                        .unreadable
+                        .iter()
+                        .map(|adapter| unreadable_adapter_problem(git_dir.as_deref(), adapter)),
+                );
+            }
+            inspection.orphaned
         }
         Err(error) => {
             let explained_by_db_problem = problems.iter().any(|problem| {
@@ -297,59 +313,136 @@ async fn inspect_orphaned_mutation_scopes(
                 )
             });
             if !explained_by_db_problem {
-                problems.push(orphan_inspection_problem(&error));
+                problems.push(active_scope_problem(
+                    ProblemKind::MutationScopeInspectionFailed,
+                    None,
+                    format!(
+                        "Active mutation scopes could not be inspected, so leftover ones are not \
+                         being cleaned up: {error:#}."
+                    ),
+                    String::from(
+                        "Rerun 'sce doctor' when no other SCE process is using the Agent Trace DB.",
+                    ),
+                ));
             }
             Vec::new()
         }
     }
 }
 
-fn orphan_inspection_problem(error: &anyhow::Error) -> DoctorProblem {
+fn active_scope_problem(
+    kind: ProblemKind,
+    target: Option<IntegrationTarget>,
+    summary: String,
+    remediation: String,
+) -> DoctorProblem {
+    let (fixability, next_action) = if kind == ProblemKind::MutationScopeOrphaned {
+        (ProblemFixability::AutoFixable, "doctor_fix")
+    } else {
+        (ProblemFixability::ManualOnly, "manual_steps")
+    };
     DoctorProblem {
         health: HealthProblem {
-            kind: ProblemKind::MutationScopeInspectionFailed,
+            kind,
             category: ProblemCategory::MutationScopeHealth,
             severity: ProblemSeverity::Warning,
-            fixability: ProblemFixability::ManualOnly,
-            summary: format!("Orphaned mutation scopes could not be inspected: {error:#}."),
-            remediation: String::from(
-                "Rerun 'sce doctor' when no other SCE process is using the Agent Trace DB.",
-            ),
-            next_action: "manual_steps",
+            fixability,
+            summary,
+            remediation,
+            next_action,
         },
         scope: None,
-        mutation_scope_target: None,
+        mutation_scope_target: target,
     }
 }
 
-fn orphaned_scope_problem(orphan: &OrphanedMutationScope) -> DoctorProblem {
-    let target = match orphan.actor_kind {
+fn target_of(actor_kind: ActorKind) -> IntegrationTarget {
+    match actor_kind {
         ActorKind::ClaudeCode => IntegrationTarget::ClaudeCode,
         ActorKind::Codex => IntegrationTarget::Codex,
         ActorKind::OpenCode => IntegrationTarget::OpenCode,
         ActorKind::Pi => IntegrationTarget::Pi,
-    };
-    DoctorProblem {
-        health: HealthProblem {
-            kind: ProblemKind::MutationScopeOrphaned,
-            category: ProblemCategory::MutationScopeHealth,
-            severity: ProblemSeverity::Warning,
-            fixability: ProblemFixability::AutoFixable,
-            summary: format!(
-                "{} mutation scope '{}' is still active, but no live tool execution owns it. Edits \
-                 made while it stays active can lose their AI attribution.",
-                integration_target_label(target),
-                orphan.scope_id.0
-            ),
-            remediation: String::from(
-                "Run 'sce doctor --fix' to abandon it. The next tracked tool call in this \
-                 worktree also abandons it automatically.",
-            ),
-            next_action: "doctor_fix",
-        },
-        scope: None,
-        mutation_scope_target: Some(target),
     }
+}
+
+fn orphaned_scope_problem(orphan: &OrphanedMutationScope) -> DoctorProblem {
+    let target = target_of(orphan.actor_kind);
+    active_scope_problem(
+        ProblemKind::MutationScopeOrphaned,
+        Some(target),
+        format!(
+            "{} mutation scope '{}' is still active, but its adapter no longer tracks a tool call \
+             for it, so nothing will close it. Edits made while it stays active can lose their AI \
+             attribution.",
+            integration_target_label(target),
+            orphan.scope_id.0
+        ),
+        String::from(
+            "Run 'sce doctor --fix' to abandon it. The next tracked tool call in this worktree \
+             also abandons it automatically.",
+        ),
+    )
+}
+
+fn stale_scope_problem(repository_root: &Path, scope: &StaleMutationScope) -> DoctorProblem {
+    let target = target_of(scope.actor_kind);
+    let label = integration_target_label(target);
+    let reason = match scope.reason {
+        StaleReason::HarnessExited => {
+            format!("the {label} process that opened it has exited")
+        }
+        StaleReason::OpenForOverAnHour => String::from("it has been open for more than an hour"),
+    };
+    active_scope_problem(
+        ProblemKind::MutationScopeStale,
+        Some(target),
+        format!(
+            "{label} mutation scope '{}' may be stale: {reason}. Its command could still be \
+             running, so SCE does not abandon it automatically. Edits made while it stays active \
+             can lose their AI attribution.",
+            scope.scope_id.0
+        ),
+        format!(
+            "Once you have confirmed that the command is no longer running, abandon the scope \
+             with: {}",
+            manual_abandon_command(repository_root, &scope.scope_id.0)
+        ),
+    )
+}
+
+fn manual_abandon_command(repository_root: &Path, scope_id: &str) -> String {
+    format!(
+        "(cd {} && printf '%s' {} | sce hooks mutation-scope)",
+        shell_quote(&repository_root.display().to_string()),
+        shell_quote(&mutation_scope::abandon_payload(scope_id))
+    )
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', r"'\''"))
+}
+
+fn unreadable_adapter_problem(
+    git_dir: Option<&Path>,
+    adapter: &UnreadableAdapterState,
+) -> DoctorProblem {
+    let target = target_of(adapter.actor_kind);
+    let location = git_dir.map_or_else(
+        || String::from("the adapter state file"),
+        |git_dir| format!("'{}'", mutation_scope_state_path(target, git_dir).display()),
+    );
+    active_scope_problem(
+        ProblemKind::MutationScopeInspectionFailed,
+        Some(target),
+        format!(
+            "{} has {} active mutation scope(s) that could not be checked because its adapter \
+             state is unreadable, so leftover ones are not being cleaned up: {:#}.",
+            integration_target_label(target),
+            adapter.active_scopes,
+            adapter.error
+        ),
+        format!("Inspect {location} and restore it to a readable state, then rerun 'sce doctor'."),
+    )
 }
 
 pub(super) async fn repair_orphaned_mutation_scopes_with_seam(
@@ -564,8 +657,8 @@ async fn push_mutation_scope_health_problem(
                     ProblemFixability::AutoFixable,
                     "doctor_fix",
                     format!(
-                        "Run 'sce doctor --fix' to recover this state: the owning process for \
-                         the blocking attempt(s) has been positively proven dead, so automatic \
+                        "Run 'sce doctor --fix' to recover this state: the blocking attempt(s) \
+                         belong to tool calls that have ended or never started, so automatic \
                          recovery is safe. The persisted state is at '{}'.",
                         mutation_scope_state_path(target, git_dir).display()
                     ),

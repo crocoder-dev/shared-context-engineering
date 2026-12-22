@@ -2,11 +2,13 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
-use super::{find_orphaned_scopes, OrphanedMutationScope};
+use super::{
+    classify_active_scopes, inspect_active_scopes_in, OrphanedMutationScope, StaleMutationScope,
+    StaleReason,
+};
 use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
 use crate::services::hooks::mutation_scope::run_mutation_scope_from_payload_with;
 use crate::services::hooks::mutation_scope_owner::process_owner_for;
-use crate::services::hooks::opencode_mutation_scope::state::AdmitDecision;
 use crate::services::hooks::{
     claude_mutation_scope, codex_mutation_scope, opencode_mutation_scope, pi_mutation_scope,
 };
@@ -67,9 +69,28 @@ impl Repo {
     }
 
     async fn orphans(&self) -> Vec<OrphanedMutationScope> {
-        find_orphaned_scopes(&self.work, &mut self.db().await)
+        classify_active_scopes(&self.work, &mut self.db().await)
             .await
-            .expect("orphans load")
+            .expect("scopes load")
+            .orphaned
+    }
+
+    async fn stale(&self) -> Vec<StaleMutationScope> {
+        inspect_active_scopes_in(&self.work, &mut self.db().await)
+            .await
+            .expect("scopes load")
+            .stale
+    }
+
+    async fn backdate(&self, scope_id: &str, created_at: &str) {
+        self.db()
+            .await
+            .execute(
+                "UPDATE mutation_trace_scopes SET created_at = ?1 WHERE scope_id = ?2",
+                (created_at, scope_id),
+            )
+            .await
+            .expect("backdate");
     }
 
     async fn status(&self, scope_id: &str) -> String {
@@ -128,19 +149,7 @@ async fn untracked_scope_is_an_orphan_for_every_harness_and_the_next_start_aband
 #[tokio::test]
 async fn scopes_tracked_by_their_adapter_are_never_orphans() {
     let repo = Repo::new();
-    let claude = claude_mutation_scope::state::allocate_attempt(
-        &repo.git_dir,
-        &claude_mutation_scope::AttemptKey {
-            session_id: "live".into(),
-            agent_id: None,
-            tool_use_id: "t1".into(),
-        },
-        "Bash",
-    )
-    .await
-    .expect("allocate")
-    .attempt
-    .scope_id;
+    let claude = track(&repo, ActorKind::ClaudeCode).await;
     repo.start(&claude, "claude_code").await;
 
     assert!(repo.orphans().await.is_empty());
@@ -164,7 +173,18 @@ async fn unreadable_adapter_state_protects_only_that_adapters_scopes() {
     for (scope_id, actor, _) in ADAPTER_SCOPES {
         repo.start(scope_id, actor).await;
     }
-    assert!(repo.orphans().await.is_empty());
+    let active = classify_active_scopes(&repo.work, &mut repo.db().await)
+        .await
+        .expect("scopes load");
+    assert!(active.orphaned.is_empty());
+    assert_eq!(
+        active
+            .unreadable
+            .iter()
+            .map(|adapter| (adapter.actor_kind, adapter.active_scopes))
+            .collect::<Vec<_>>(),
+        ADAPTER_SCOPES.map(|(_, _, actor_kind)| (actor_kind, 1))
+    );
 
     std::fs::remove_file(&state_paths[0]).expect("remove");
     assert_eq!(
@@ -173,39 +193,139 @@ async fn unreadable_adapter_state_protects_only_that_adapters_scopes() {
     );
 }
 
-#[tokio::test]
-async fn a_tracked_scope_is_an_orphan_only_once_its_owning_process_is_dead() {
-    let repo = Repo::new();
-    let decision = opencode_mutation_scope::state::admit_tracked_attempt(
-        &repo.git_dir,
-        &opencode_mutation_scope::AttemptKey {
-            session_id: "live".into(),
-            call_id: "c1".into(),
-        },
-        "bash",
-    )
-    .await
-    .expect("admission");
-    let AdmitDecision::Admitted(admitted) = decision else {
-        panic!("expected admission, got {decision:?}");
-    };
-    let scope_id = admitted.attempt.scope_id;
-    repo.start(&scope_id, "opencode").await;
-    assert!(repo.orphans().await.is_empty());
+async fn track(repo: &Repo, actor_kind: ActorKind) -> String {
+    let git_dir = &repo.git_dir;
+    match actor_kind {
+        ActorKind::ClaudeCode => {
+            claude_mutation_scope::state::allocate_attempt(
+                git_dir,
+                &claude_mutation_scope::AttemptKey {
+                    session_id: "tracked".into(),
+                    agent_id: None,
+                    tool_use_id: "t1".into(),
+                },
+                "Bash",
+            )
+            .await
+            .expect("allocate")
+            .attempt
+            .scope_id
+        }
+        ActorKind::Codex => {
+            let decision = codex_mutation_scope::state::admit_tracked_attempt(
+                git_dir,
+                &codex_mutation_scope::AttemptKey {
+                    session_id: "tracked".into(),
+                    agent_id: None,
+                    tool_use_id: "t1".into(),
+                },
+                "turn",
+                "Bash",
+            )
+            .await
+            .expect("admission");
+            let codex_mutation_scope::state::AdmitDecision::Admitted(admitted) = decision else {
+                panic!("expected admission, got {decision:?}");
+            };
+            admitted.attempt.scope_id
+        }
+        ActorKind::OpenCode => {
+            let decision = opencode_mutation_scope::state::admit_tracked_attempt(
+                git_dir,
+                &opencode_mutation_scope::AttemptKey {
+                    session_id: "tracked".into(),
+                    call_id: "c1".into(),
+                },
+                "bash",
+            )
+            .await
+            .expect("admission");
+            let opencode_mutation_scope::state::AdmitDecision::Admitted(admitted) = decision else {
+                panic!("expected admission, got {decision:?}");
+            };
+            let scope_id = admitted.attempt.scope_id;
+            opencode_mutation_scope::state::mark_active(git_dir, &scope_id)
+                .await
+                .expect("mark active");
+            scope_id
+        }
+        ActorKind::Pi => {
+            let decision = pi_mutation_scope::state::admit_tracked_attempt(
+                git_dir,
+                &pi_mutation_scope::AttemptKey {
+                    session_id: "tracked".into(),
+                    tool_call_id: "c1".into(),
+                },
+                "bash",
+            )
+            .await
+            .expect("admission");
+            let pi_mutation_scope::state::AdmitDecision::Admitted(admitted) = decision else {
+                panic!("expected admission, got {decision:?}");
+            };
+            admitted.attempt.scope_id
+        }
+    }
+}
 
+fn kill_recorded_owner(state_path: &Path) {
     let mut child = std::process::Command::new("true").spawn().expect("spawn");
     let dead = process_owner_for(i32::try_from(child.id()).expect("pid"));
     child.wait().expect("reap");
-    let path = opencode_mutation_scope::state::state_path(&repo.git_dir);
     let mut state: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("json");
+        serde_json::from_slice(&std::fs::read(state_path).expect("read")).expect("json");
     state["attempts"][0]["owner"] = serde_json::to_value(dead).expect("owner");
-    std::fs::write(&path, state.to_string()).expect("write");
+    std::fs::write(state_path, state.to_string()).expect("write");
+}
 
-    assert_eq!(
-        repo.orphans().await,
-        vec![orphan(&scope_id, ActorKind::OpenCode)]
-    );
+#[tokio::test]
+async fn a_tracked_scope_whose_harness_exited_is_stale_and_survives_the_next_start() {
+    for (actor, actor_kind) in [("opencode", ActorKind::OpenCode), ("pi", ActorKind::Pi)] {
+        let repo = Repo::new();
+        let scope_id = track(&repo, actor_kind).await;
+        repo.start(&scope_id, actor).await;
+        assert!(repo.stale().await.is_empty(), "{actor}");
+
+        kill_recorded_owner(&match actor_kind {
+            ActorKind::Pi => pi_mutation_scope::state::state_path(&repo.git_dir),
+            _ => opencode_mutation_scope::state::state_path(&repo.git_dir),
+        });
+
+        assert!(repo.orphans().await.is_empty(), "{actor}");
+        assert_eq!(
+            repo.stale().await,
+            vec![StaleMutationScope {
+                scope_id: ScopeId(scope_id.clone()),
+                actor_kind,
+                reason: StaleReason::HarnessExited,
+            }]
+        );
+        repo.start("external|unrelated", "codex").await;
+        assert_eq!(repo.status(&scope_id).await, "active", "{actor}");
+    }
+}
+
+#[tokio::test]
+async fn a_long_open_tracked_scope_is_stale_for_every_harness_and_never_expires() {
+    for (_, actor, actor_kind) in ADAPTER_SCOPES {
+        let repo = Repo::new();
+        let scope_id = track(&repo, actor_kind).await;
+        repo.start(&scope_id, actor).await;
+        assert!(repo.stale().await.is_empty(), "{actor}");
+
+        repo.backdate(&scope_id, "2020-01-01T00:00:00.000Z").await;
+
+        assert_eq!(
+            repo.stale().await,
+            vec![StaleMutationScope {
+                scope_id: ScopeId(scope_id.clone()),
+                actor_kind,
+                reason: StaleReason::OpenForOverAnHour,
+            }]
+        );
+        repo.start("external|unrelated", "codex").await;
+        assert_eq!(repo.status(&scope_id).await, "active", "{actor}");
+    }
 }
 
 #[tokio::test]
