@@ -3,7 +3,10 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde_json::json;
 
-use crate::services::bash_policy::bash_policy_block_reason;
+use crate::services::bash_policy::{
+    evaluate_in_directory, format_policy_block_message, PolicyEvaluation,
+};
+use crate::services::config;
 
 use super::CodexHookEvent;
 
@@ -16,13 +19,39 @@ pub(crate) fn evaluate_codex_bash_policy(
     repository_root: &Path,
     command: &str,
 ) -> Result<CodexBashPolicyDecision> {
-    let block_reason = bash_policy_block_reason(repository_root, command)
+    let cwd = std::env::current_dir()
+        .ok()
+        .filter(|path| path.starts_with(repository_root));
+    evaluate_at(
+        repository_root,
+        cwd.as_deref().unwrap_or(repository_root),
+        command,
+    )
+}
+
+fn evaluate_at(
+    repository_root: &Path,
+    cwd: &Path,
+    command: &str,
+) -> Result<CodexBashPolicyDecision> {
+    let policy_config = config::resolve_bash_policy_runtime_config(repository_root)
         .context("Failed to resolve bash policy configuration for Codex PreToolUse Bash.")?;
 
-    Ok(match block_reason {
-        None => CodexBashPolicyDecision::Allowed,
-        Some(reason) => CodexBashPolicyDecision::Blocked(codex_bash_policy_deny_response(&reason)?),
-    })
+    decision_from_evaluation(evaluate_in_directory(
+        command,
+        policy_config.as_ref(),
+        Some(repository_root),
+        cwd,
+    ))
+}
+
+fn decision_from_evaluation(evaluation: PolicyEvaluation) -> Result<CodexBashPolicyDecision> {
+    match evaluation {
+        PolicyEvaluation::Allowed { .. } => Ok(CodexBashPolicyDecision::Allowed),
+        PolicyEvaluation::Blocked { policy, .. } => Ok(CodexBashPolicyDecision::Blocked(
+            codex_bash_policy_deny_response(&format_policy_block_message(&policy))?,
+        )),
+    }
 }
 
 fn codex_bash_policy_deny_response(reason: &str) -> Result<String> {
@@ -52,7 +81,11 @@ pub(super) fn handle(repository_root: &Path, event: &CodexHookEvent) -> Result<S
     let command = bash_command_from_event(event)?;
 
     Ok(
-        match evaluate_codex_bash_policy(repository_root, command)? {
+        match evaluate_at(
+            repository_root,
+            event.cwd.as_deref().map_or(repository_root, Path::new),
+            command,
+        )? {
             CodexBashPolicyDecision::Allowed => String::new(),
             CodexBashPolicyDecision::Blocked(response) => response,
         },
