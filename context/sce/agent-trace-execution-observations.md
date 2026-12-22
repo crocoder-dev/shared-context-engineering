@@ -2,11 +2,14 @@
 
 Execution observations record agent execution facts in the repository Agent
 Trace DB `agent_observations` table. They cover turn start, turn end,
-request-attempt start, request-attempt end, and the link from a request attempt
-to its turn. Each native hook delivery is one independent fact. SCE does not
+request-attempt start, request-attempt end, the link from a request attempt
+to its turn, input entries that belong to a turn, and token consumption that
+has no request. Each native hook delivery is one independent fact. SCE does not
 merge facts or keep a request lifecycle; the downstream consumer resolves facts
 and computes aggregates. See the
-[typed execution observations decision](../decisions/2026-12-15-typed-execution-observations-with-content-addressed-identity.md).
+[typed execution observations decision](../decisions/2026-12-15-typed-execution-observations-with-content-addressed-identity.md)
+and the
+[input and session-consumption variants decision](../decisions/2026-12-22-input-and-session-consumption-execution-variants-with-pi-keys.md).
 
 The types live in `cli/src/services/agent_trace_db/mod.rs`. The remote
 projection lives in `cli/src/services/agent_trace_db/remote_observation.rs`.
@@ -15,7 +18,8 @@ Two hooks produce them: `sce hooks codex`, described in
 `sce hooks claude-observation`, described in
 [Claude execution observation capture](claude-execution-observations.md). The
 Claude capture also states how a consumer joins Claude requests with the legacy
-`claude_model_usage` rows.
+`claude_model_usage` rows. No Pi producer writes these rows yet. The contract
+already defines the Pi keys and the Pi fixture.
 
 ## Keys
 
@@ -25,8 +29,19 @@ Claude capture also states how a consumer joins Claude requests with the legacy
 | `RequestKey::Claude` | `harness`, `source`, `native_id` | One Claude request. |
 | `TurnKey::Codex` | `harness`, `thread_id`, `turn_id` | One turn. |
 | `TurnKey::Claude` | `harness`, `prompt_id` | One Claude turn. |
+| `RequestKey::Pi` | `harness`, `session_id`, `entry_id` | One Pi request. |
+| `TurnKey::Pi` | `harness`, `session_id`, `entry_id` | One Pi execution. |
+| `ConsumptionKey::Pi` | `harness`, `session_id`, `entry_id` | One Pi consumption without a request, such as a compaction. |
 
-- Both keys are serde enums tagged by `harness` (`codex` or `claude`).
+- The keys are serde enums tagged by `harness` (`codex`, `claude`, or `pi`).
+- A Pi key holds the raw Pi session ID, without the `pi_` prefix, and a native
+  session entry ID. For `RequestKey::Pi`, the entry is `turn_end.messageEntryId`.
+  For `TurnKey::Pi`, the entry is the first persisted `user` or
+  `custom_message` entry of the execution. For `ConsumptionKey::Pi`, the entry
+  is the compaction entry. Pi retries are invisible, so the request key has no
+  attempt.
+- An SCE turn for Pi is one Pi execution: from the first `input`, or the first
+  `agent_start` when no `input` precedes it, to `agent_settled`.
 - The logical Codex request is a `RequestKey::Codex` without `attempt_number`.
   No separate type exists. A consumer groups attempts by
   `(harness, thread_id, request_id)`.
@@ -51,8 +66,19 @@ Claude capture also states how a consumer joins Claude requests with the legacy
 | `request_started` | `request`, `kind`, `model_id?` |
 | `request_ended` | `request`, `kind`, `model_id?`, `outcome` (`RequestOutcome`: `completed`, `failed`, `cancelled`, or `unknown`), `response_id?`, `api_request_id?`, `provider_request_id?`, `started_at_ms?`, `error?`, `usage` |
 | `request_turn_linked` | `request`, `turn` |
+| `input_observed` | `turn`, `entry_id`, `delivery?` |
+| `session_consumption_observed` | `consumption` (`ConsumptionKey`), `kind`, `model_id?`, `trigger?`, `usage` |
 
 - The variant names are harness-neutral. The harness lives in the typed key.
+- `input_observed` records one persisted input entry that belongs to a turn,
+  including an input absorbed into a running turn. `delivery` is the native
+  delivery mode, such as Pi `streamingBehavior` (`steer` or `followUp`). It is
+  absent when the input has no delivery mode.
+- `session_consumption_observed` records session consumption: token usage
+  that no request key covers, such as a Pi compaction. `kind` is the native
+  consumption kind, such as `compaction`, and `trigger` is the native trigger,
+  such as `manual` or `threshold`. `usage` is `RequestUsage`. A consumer counts
+  it once per `consumption` key and never attributes it to a request.
 - `kind` is the native request kind string, such as `sampling` or
   `foreground_compaction`. SCE stores it unchanged and does not enumerate kinds.
 - `usage` is `RequestUsage`, tagged by `state`: `final` and `provisional` hold
@@ -122,12 +148,14 @@ keep `harness = claude` and their existing IDs.
 follows:
 
 - `thread_id`, `request_id`, `turn_id`, and `kind` must be non-empty and
-  within the ID bound. Otherwise the export reader withholds
+  within the ID bound. Pi `session_id` and `entry_id` and the `input_observed`
+  `entry_id` follow the same rule. Otherwise the export reader withholds
   the row through the logged withhold path. SCE never truncates or rewrites an
   identifier.
 - Claude `native_id` and `prompt_id` follow the same rule.
-- `response_id`, `model_id`, `api_request_id`, and `provider_request_id` are
-  omitted when they are empty or over the ID bound; they never cause the row to
+- `response_id`, `model_id`, `api_request_id`, `provider_request_id`,
+  `delivery`, and `trigger` are omitted when they are empty or over the ID
+  bound; they never cause the row to
   be withheld. `started_at_ms` is omitted when it is not a non-negative safe
   integer. `error` is omitted when it
   is over the Long bound.
@@ -140,13 +168,18 @@ follows:
 
 The SCE-proposed remote contract lives in
 `cli/src/services/agent_trace_export/fixtures/execution_observations/`. It holds
-a README with the field tables and the Claude mapping. It also holds two files
-of outbound rows: `codex.jsonl` and `claude.jsonl`. The `claude.jsonl` rows use
+a README with the field tables and the Claude mapping. It also holds three files
+of outbound rows: `codex.jsonl`, `claude.jsonl`, and `pi.jsonl`. The `claude.jsonl` rows use
 native values from the CL-E31 and CL-E36 fixtures for Claude Code 2.1.346, with
 one exception. Rows 10 and 11 are a synthetic `provisional` and `final`
 `request_ended` pair with one `request` key. They show the supersession rule
 for consumer contract tests, and the fixture README marks their values as not
 native. A consumer counts that pair as one request with the `final` usage. The
+`pi.jsonl` rows use native values from the PI-E32, PI-E35, and PI-E20 runs on
+Pi `1.10.0`: a steered execution, an aborted execution, a CLI fork request, and
+a manual compaction consumption. The fixture README holds the Pi mapping, the
+unsupported Pi events, and the release prerequisite: Control Plane ingestion
+for Pi rows must be deployed before an SCE release ships Pi capture. The
 vendored Control Plane contract in `fixtures/control_plane/` is separate and
 accepts only `harness = claude`. The `execution_observation_export` tests in
 `cli/src/services/agent_trace_export/mod.rs` check that the export reader output

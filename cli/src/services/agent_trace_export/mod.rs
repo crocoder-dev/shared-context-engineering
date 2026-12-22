@@ -1259,13 +1259,14 @@ mod execution_observation_export {
     use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
     use crate::services::agent_trace_db::transaction_tests::open;
     use crate::services::agent_trace_db::{
-        AgentObservationPayload, ClaudeRequestSource, ExecutionObservationInsert, RequestKey,
-        RequestOutcome, RequestUsage, TokenCounters, TurnKey, TurnOutcome,
+        AgentObservationPayload, ClaudeRequestSource, ConsumptionKey, ExecutionObservationInsert,
+        RequestKey, RequestOutcome, RequestUsage, TokenCounters, TurnKey, TurnOutcome,
     };
     use crate::services::observability::traits::NoopLogger;
 
     const CODEX_FIXTURE: &str = include_str!("fixtures/execution_observations/codex.jsonl");
     const CLAUDE_FIXTURE: &str = include_str!("fixtures/execution_observations/claude.jsonl");
+    const PI_FIXTURE: &str = include_str!("fixtures/execution_observations/pi.jsonl");
     const ID_MAX_CHARS: usize = 3_072;
     const LONG_MAX_CHARS: usize = 16_382;
 
@@ -1635,6 +1636,248 @@ mod execution_observation_export {
         ]
     }
 
+    fn pi_request(session_id: &str, entry_id: &str) -> RequestKey {
+        RequestKey::Pi {
+            session_id: text(session_id),
+            entry_id: text(entry_id),
+        }
+    }
+
+    fn pi_turn(session_id: &str, entry_id: &str) -> TurnKey {
+        TurnKey::Pi {
+            session_id: text(session_id),
+            entry_id: text(entry_id),
+        }
+    }
+
+    fn pi_insert(
+        session_id: &str,
+        observed_at_ms: i64,
+        payload: AgentObservationPayload,
+    ) -> ExecutionObservationInsert {
+        ExecutionObservationInsert {
+            session_id: format!("pi_{session_id}"),
+            agent_id: None,
+            observed_at_ms,
+            payload,
+        }
+    }
+
+    fn pi_counters(
+        [input, output, cache_read, cache_write, total]: [u64; 5],
+        reasoning: Option<u64>,
+    ) -> TokenCounters {
+        TokenCounters {
+            input_tokens: Some(input),
+            output_tokens: Some(output),
+            cache_read_tokens: Some(cache_read),
+            cache_write_tokens: Some(cache_write),
+            reasoning_tokens: reasoning,
+            total_tokens: Some(total),
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn pi_rows() -> Vec<ExecutionObservationInsert> {
+        let session = "01a27a07-a668-74c2-8b1c-75757ab62ccd";
+        let fork = "01a27a09-a604-73d1-9788-8a18501a5ef7";
+        let compacted = "01a2710c-8403-70e3-8dec-17354e16c608";
+        let steered = pi_turn(session, "e222544b");
+        let aborted = pi_turn(session, "4da380c2");
+        let forked = pi_turn(fork, "8a84ce8e");
+        let ended = |session_id: &str,
+                     entry_id: &str,
+                     outcome,
+                     response_id: Option<&str>,
+                     started_at_ms,
+                     usage| AgentObservationPayload::RequestEnded {
+            request: pi_request(session_id, entry_id),
+            kind: text("assistant_message"),
+            model_id: Some(text("openai-codex/gpt-5.6-luna")),
+            outcome,
+            response_id: response_id.map(text),
+            api_request_id: None,
+            provider_request_id: None,
+            started_at_ms: Some(started_at_ms),
+            error: None,
+            usage,
+        };
+        let linked =
+            |request: RequestKey, turn: &TurnKey| AgentObservationPayload::RequestTurnLinked {
+                request,
+                turn: turn.clone(),
+            };
+        let input = |turn: &TurnKey, entry_id: &str, delivery: Option<&str>| {
+            AgentObservationPayload::InputObserved {
+                turn: turn.clone(),
+                entry_id: text(entry_id),
+                delivery: delivery.map(text),
+            }
+        };
+        vec![
+            pi_insert(
+                session,
+                1_797_343_660_430,
+                AgentObservationPayload::TurnStarted {
+                    turn: steered.clone(),
+                },
+            ),
+            pi_insert(
+                session,
+                1_797_343_660_431,
+                input(&steered, "e222544b", None),
+            ),
+            pi_insert(
+                session,
+                1_797_343_662_207,
+                ended(
+                    session,
+                    "d8cb7761",
+                    RequestOutcome::Completed,
+                    Some("resp_057cc735f7939493016b2149ad186487d2ad2245d72e83a4c5"),
+                    1_797_343_660_431,
+                    RequestUsage::Final(pi_counters([28, 26, 1_409, 0, 1_463], Some(0))),
+                ),
+            ),
+            pi_insert(
+                session,
+                1_797_343_662_208,
+                linked(pi_request(session, "d8cb7761"), &steered),
+            ),
+            pi_insert(
+                session,
+                1_797_343_683_379,
+                input(&steered, "8424db2b", Some("steer")),
+            ),
+            pi_insert(
+                session,
+                1_797_343_683_380,
+                ended(
+                    session,
+                    "18993daa",
+                    RequestOutcome::Completed,
+                    Some("resp_057cc735f7939493016b2149c292b087d2a54ce33deb83a09a"),
+                    1_797_343_682_226,
+                    RequestUsage::Final(pi_counters([61, 7, 1_434, 0, 1_502], Some(0))),
+                ),
+            ),
+            pi_insert(
+                session,
+                1_797_343_683_381,
+                linked(pi_request(session, "18993daa"), &steered),
+            ),
+            pi_insert(
+                session,
+                1_797_343_683_390,
+                AgentObservationPayload::TurnEnded {
+                    turn: steered,
+                    outcome: TurnOutcome::Completed,
+                },
+            ),
+            pi_insert(
+                session,
+                1_797_343_705_044,
+                AgentObservationPayload::TurnStarted {
+                    turn: aborted.clone(),
+                },
+            ),
+            pi_insert(
+                session,
+                1_797_343_705_045,
+                input(&aborted, "4da380c2", None),
+            ),
+            pi_insert(
+                session,
+                1_797_343_705_046,
+                ended(
+                    session,
+                    "23426073",
+                    RequestOutcome::Completed,
+                    Some("resp_057cc735f7939493016b2149d7de9c87d28be5a4dcaa10feb3"),
+                    1_797_343_703_586,
+                    RequestUsage::Final(pi_counters([29, 36, 1_589, 0, 1_654], Some(8))),
+                ),
+            ),
+            pi_insert(
+                session,
+                1_797_343_705_047,
+                linked(pi_request(session, "23426073"), &aborted),
+            ),
+            pi_insert(
+                session,
+                1_797_343_708_592,
+                ended(
+                    session,
+                    "63634d6e",
+                    RequestOutcome::Cancelled,
+                    None,
+                    1_797_343_708_590,
+                    RequestUsage::Provisional(pi_counters([0, 0, 0, 0, 0], None)),
+                ),
+            ),
+            pi_insert(
+                session,
+                1_797_343_708_593,
+                linked(pi_request(session, "63634d6e"), &aborted),
+            ),
+            pi_insert(
+                session,
+                1_797_343_708_600,
+                AgentObservationPayload::TurnEnded {
+                    turn: aborted,
+                    outcome: TurnOutcome::Interrupted,
+                },
+            ),
+            pi_insert(
+                fork,
+                1_797_343_784_505,
+                AgentObservationPayload::TurnStarted {
+                    turn: forked.clone(),
+                },
+            ),
+            pi_insert(fork, 1_797_343_784_506, input(&forked, "8a84ce8e", None)),
+            pi_insert(
+                fork,
+                1_797_343_784_507,
+                ended(
+                    fork,
+                    "e52c3262",
+                    RequestOutcome::Completed,
+                    Some("resp_057cc735f7939493016b214a276aa887d2a21ce4e1879cc1bb"),
+                    1_797_343_782_490,
+                    RequestUsage::Final(pi_counters([1_716, 16, 0, 0, 1_732], Some(8))),
+                ),
+            ),
+            pi_insert(
+                fork,
+                1_797_343_784_508,
+                linked(pi_request(fork, "e52c3262"), &forked),
+            ),
+            pi_insert(
+                fork,
+                1_797_343_784_520,
+                AgentObservationPayload::TurnEnded {
+                    turn: forked,
+                    outcome: TurnOutcome::Completed,
+                },
+            ),
+            pi_insert(
+                compacted,
+                1_797_192_984_190,
+                AgentObservationPayload::SessionConsumptionObserved {
+                    consumption: ConsumptionKey::Pi {
+                        session_id: text(compacted),
+                        entry_id: text("ec9240af"),
+                    },
+                    kind: text("compaction"),
+                    model_id: None,
+                    trigger: Some(text("manual")),
+                    usage: RequestUsage::Final(pi_counters([245, 87, 0, 0, 332], Some(33))),
+                },
+            ),
+        ]
+    }
+
     fn fixture_rows(fixture: &str) -> Vec<Value> {
         fixture
             .lines()
@@ -1681,6 +1924,70 @@ mod execution_observation_export {
             .expect("insert execution observations");
 
         assert_eq!(exported_rows(&db).await, fixture_rows(CLAUDE_FIXTURE));
+    }
+
+    #[tokio::test]
+    async fn every_pi_execution_shape_exports_exactly_the_pi_contract_fixture() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = open(&dir.path().join("agent-trace.db")).await;
+        db.insert_execution_observations(pi_rows())
+            .await
+            .expect("insert execution observations");
+        let replayed = db
+            .insert_execution_observations(pi_rows())
+            .await
+            .expect("replay execution observations");
+
+        assert_eq!(replayed, 0);
+        assert_eq!(exported_rows(&db).await, fixture_rows(PI_FIXTURE));
+    }
+
+    #[tokio::test]
+    async fn pi_execution_projection_withholds_invalid_native_ids_and_omits_invalid_optional_fields(
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = open(&dir.path().join("agent-trace.db")).await;
+        let over_id_bound = "i".repeat(ID_MAX_CHARS + 1);
+        let key = |entry_id: &str| json!({"harness":"pi","session_id":"s","entry_id":entry_id});
+        let input = |entry_id: &str, delivery: &str| json!({"type":"input_observed","turn":key("t"),"entry_id":entry_id,"delivery":delivery});
+        let consumption = |kind: &str, text: &str, total: u64| {
+            json!({"type":"session_consumption_observed","consumption":key("c"),"kind":kind,
+                   "model_id":text,"trigger":text,"usage":{"state":"final","output_tokens":3,"total_tokens":total}})
+        };
+        let withheld = [
+            json!({"type":"input_observed","turn":key(""),"entry_id":"e"}),
+            input(&over_id_bound, "steer"),
+            json!({"type":"session_consumption_observed","consumption":key(&over_id_bound),"kind":"compaction","usage":{"state":"unreported"}}),
+            consumption("", "manual", 3),
+        ];
+        let kept = [
+            input("e", "followUp"),
+            input("e", &over_id_bound),
+            consumption("compaction", "manual", 3),
+            consumption("compaction", "", 9_007_199_254_740_992),
+        ];
+        for (index, payload) in withheld.iter().chain(&kept).enumerate() {
+            insert_raw(&db, &format!("o{index}"), payload).await;
+        }
+
+        let exported: Vec<Value> = exported_rows(&db)
+            .await
+            .into_iter()
+            .map(|row| {
+                serde_json::from_str(row["payload"].as_str().expect("payload")).expect("JSON")
+            })
+            .collect();
+
+        assert_eq!(
+            exported,
+            vec![
+                kept[0].clone(),
+                json!({"type":"input_observed","turn":key("t"),"entry_id":"e"}),
+                kept[2].clone(),
+                json!({"type":"session_consumption_observed","consumption":key("c"),"kind":"compaction",
+                       "usage":{"state":"final","output_tokens":3}}),
+            ]
+        );
     }
 
     #[tokio::test]

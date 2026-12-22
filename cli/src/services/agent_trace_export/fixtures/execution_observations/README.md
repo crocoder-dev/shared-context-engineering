@@ -11,17 +11,18 @@ code reads them.
 |---|---|
 | `codex.jsonl` | Outbound `agent_observations` rows that the export reader produces for Codex execution observations. One row per line, with `payload` as a JSON string. Values come from the CX-E34 research run on Codex `0.177.4`. |
 | `claude.jsonl` | Outbound `agent_observations` rows that the export reader produces for Claude execution observations, in the same format. Native values come from the CL-E31 and CL-E36 research runs on Claude Code `2.1.346`, as committed in `cli/src/services/hooks/fixtures/claude/2.1.346/`. |
+| `pi.jsonl` | Outbound `agent_observations` rows that the export reader produces for Pi execution observations, in the same format. Native values come from the PI-E32, PI-E35, and PI-E20 research runs on Pi `1.10.0`, as committed in `context/reports/harness-capabilities/fixtures/pi/`. |
 
-In both files, `observedAtMs` values are illustrative capture times.
+In all files, `observedAtMs` values are illustrative capture times.
 
 ## Row columns
 
 | Column | Rule |
 |---|---|
 | `observationId` | `exec-<sha256>`: lowercase hex SHA-256 of the stored `payload` string. A replayed native event produces the same ID and writes no new row. |
-| `sessionId` | Codex: `cx_<session_id>`. Claude: the hook `session_id`, unchanged. |
+| `sessionId` | Codex: `cx_<session_id>`. Claude: the hook `session_id`, unchanged. Pi: `pi_<session_id>`. |
 | `agentId` | The native `agent_id` for child execution, otherwise `null`. For Claude, this is the subagent `agentId`. |
-| `harness` | `codex` or `claude`, taken from the payload key. |
+| `harness` | `codex`, `claude`, or `pi`, taken from the payload key. |
 | `observedAtMs` | SCE capture time of the first insert. It is never native execution time. |
 
 ## Keys
@@ -32,6 +33,11 @@ In both files, `observedAtMs` values are illustrative capture times.
 | `RequestKey` (`claude`) | `harness`, `source`, `native_id` | One Claude request. Claude retries are invisible, so the key has no attempt. |
 | `TurnKey` (`codex`) | `harness`, `thread_id`, `turn_id` | One turn. |
 | `TurnKey` (`claude`) | `harness`, `prompt_id` | One Claude turn. `prompt_id` is the hook `prompt_id`, which equals the transcript `turnPromptId`. |
+| `RequestKey` (`pi`) | `harness`, `session_id`, `entry_id` | One Pi request. `entry_id` is the `turn_end.messageEntryId` of the assistant entry. Pi retries are invisible, so the key has no attempt. |
+| `TurnKey` (`pi`) | `harness`, `session_id`, `entry_id` | One Pi execution, from the first `input` to `agent_settled`. `entry_id` is the first persisted `user` or `custom_message` entry of the execution. |
+| `ConsumptionKey` (`pi`) | `harness`, `session_id`, `entry_id` | Token consumption that has no request, such as a compaction. `entry_id` is the `compaction` entry ID. |
+
+Each Pi key holds the raw Pi session ID, without the `pi_` prefix.
 
 The Claude `source` is one of these values:
 
@@ -49,6 +55,19 @@ The Claude `source` is one of these values:
 | `request_started` | `request`, `kind`, `model_id?` |
 | `request_ended` | `request`, `kind`, `model_id?`, `outcome` (`completed`, `failed`, `cancelled`, or `unknown`), `response_id?`, `api_request_id?`, `provider_request_id?`, `started_at_ms?`, `error?`, `usage` |
 | `request_turn_linked` | `request`, `turn` |
+| `input_observed` | `turn`, `entry_id`, `delivery?` |
+| `session_consumption_observed` | `consumption`, `kind`, `model_id?`, `trigger?`, `usage` |
+
+`input_observed` records one persisted `user` or `custom_message` entry that
+belongs to a turn, including an input absorbed into a running turn. `delivery`
+is the native delivery mode of the paired input, such as Pi `streamingBehavior`
+(`steer` or `followUp`). It is absent when no paired input has a delivery mode.
+
+`session_consumption_observed` records token consumption that no request key
+covers. `kind` is the native consumption kind, such as `compaction`. `trigger`
+is the native trigger, such as `manual` or `threshold`. `usage` follows the
+`usage` rules below. A consumer counts it once per `consumption` key and does
+not attribute it to a request.
 
 `kind` is the native request kind string, such as `sampling` or
 `foreground_compaction`, stored unchanged.
@@ -68,7 +87,7 @@ unchanged.
 | `state` | Fields |
 |---|---|
 | `final` | Token counters reported when the attempt ended. |
-| `provisional` | Token counters that a later report may replace. A `final` row with the same `request` key supersedes every `provisional` row. When a key has only `provisional` rows, their order is not guaranteed, and the consumer counts one request whose usage is an estimate. Codex never emits this state. Claude emits it for a snapshot without `stop_reason`. |
+| `provisional` | Token counters that a later report may replace. A `final` row with the same `request` key supersedes every `provisional` row. When a key has only `provisional` rows, their order is not guaranteed, and the consumer counts one request whose usage is an estimate. Codex never emits this state. Claude emits it for a snapshot without `stop_reason`. Pi emits it for an aborted or failed request. |
 | `unreported` | No counters. This makes no claim that the attempt was free. |
 
 The token counters are `input_tokens`, `output_tokens`, `cache_read_tokens`,
@@ -108,10 +127,43 @@ are illustrative. The two rows are a `provisional` and a `final` `request_ended`
 snapshot with one `request` key and no link. A consumer counts one request with
 the `final` usage, as the `request_ended` rule per request key states.
 
+## Pi mapping
+
+| Field | Rule |
+|---|---|
+| `turn_started` / `turn_ended` | One turn per Pi execution. `turn_ended` is `completed` on `agent_settled{aborted: false}` and `interrupted` on `agent_settled{aborted: true}`. An execution without `agent_settled`, or whose last `agent_before_settle.outcome` is `error`, has no `turn_ended`. |
+| `kind` | `assistant_message`. This is an SCE label, because Pi has no native kind. |
+| `model_id` | The assistant message `provider/model`, such as `openai-codex/gpt-5.6-luna`. |
+| `outcome` | `completed` for `stopReason` `stop`, `length`, or `toolUse`; `cancelled` for `aborted`; `failed` for `error`; otherwise `unknown`. |
+| `usage.state` | `final` for `stop`, `length`, or `toolUse` with a `usage` object; `provisional` for `aborted` or `error` with a `usage` object, where a `0` is not confirmed zero consumption; `unreported` without a `usage` object. |
+| Counters | `input` → `input_tokens`, `output` → `output_tokens`, `cacheRead` → `cache_read_tokens`, `cacheWrite` → `cache_write_tokens`, `reasoning` → `reasoning_tokens`, `totalTokens` → `total_tokens`. An absent counter stays absent. |
+| `response_id` | The assistant message `responseId`, when present. |
+| `started_at_ms` | The assistant message `timestamp`. |
+| `request_turn_linked` | One row per request, linked to its execution's turn. |
+| `input_observed` | One row per new `user` or `custom_message` entry of the execution. |
+| `session_consumption_observed` | One row per `compaction` entry with `usage`, with `kind: compaction` and the native compaction reason as `trigger`. It has no `model_id`, because the entry has no model. |
+| Unobserved executions | An execution interrupted before its first `turn_end` has no anchor and writes no row. |
+| Fork copies | Copied history produces no `turn_end` in the fork process, so it writes no row. |
+
+The rows in `pi.jsonl` cover the PI-E32 P1 steered execution, with two linked
+requests, the initial input, and the steering input; the P1 aborted execution,
+with a completed tool request, a `cancelled` request with `provisional` zero
+counters, and `turn_ended{interrupted}`; the P6 CLI fork's single new request;
+and the PI-E20 manual compaction consumption. The PI-E32 capture does not keep
+`streamingBehavior`. The steering row's `delivery: steer` is the value that the
+Pi `1.10.0` `InputEvent` type declares for the RPC `steer` command.
+
+Pi `1.10.0` has no permission event, no working-directory event, no native
+subagent, and no model or response ID on compaction. `session_before_compact`
+and `session_compact_failed` write no execution row.
+
+Control Plane ingestion that accepts Pi rows must be deployed before an SCE
+release ships Pi capture. SCE exports every valid Pi row and does not gate it.
+
 ## Projection rules
 
-- `thread_id`, `request_id`, `turn_id`, Claude `native_id` and `prompt_id`, and `kind` must be non-empty and within the ID bound. Otherwise the row is withheld. SCE never truncates or rewrites an identifier.
-- `response_id`, `model_id`, `api_request_id`, and `provider_request_id` are optional metadata. Each is omitted when it is empty or over the ID bound, and never causes the row to be withheld. `error` is omitted when it is over the Long bound.
+- `thread_id`, `request_id`, `turn_id`, Claude `native_id` and `prompt_id`, Pi `session_id` and `entry_id`, the `input_observed` `entry_id`, and `kind` must be non-empty and within the ID bound. Otherwise the row is withheld. SCE never truncates or rewrites an identifier.
+- `response_id`, `model_id`, `api_request_id`, `provider_request_id`, `delivery`, and `trigger` are optional metadata. Each is omitted when it is empty or over the ID bound, and never causes the row to be withheld. `error` is omitted when it is over the Long bound.
 - `started_at_ms` is omitted when it is not a non-negative safe integer.
 - A counter that is not a non-negative safe integer is omitted. It is never replaced by `0`.
 - A valid row of every execution type is exported. Rows are never withheld because the Control Plane does not support their type yet.

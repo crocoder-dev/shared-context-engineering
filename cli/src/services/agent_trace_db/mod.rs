@@ -154,6 +154,7 @@ const CLAUDE_MODEL_USAGE_OBSERVATION_ID_PREFIX: &str = "claude-usage-";
 const CLAUDE_MODEL_INVOCATION_TIME_OBSERVATION_ID_PREFIX: &str = "claude-invocation-time-";
 const CLAUDE_HARNESS: &str = "claude";
 const CODEX_HARNESS: &str = "codex";
+const PI_HARNESS: &str = "pi";
 pub(crate) const EXECUTION_OBSERVATION_ID_PREFIX: &str = "exec-";
 const LIFECYCLE_OBSERVATION_ID_PREFIX: &str = "life-";
 
@@ -402,6 +403,21 @@ pub enum AgentObservationPayload {
         request: RequestKey,
         turn: TurnKey,
     },
+    InputObserved {
+        turn: TurnKey,
+        entry_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delivery: Option<String>,
+    },
+    SessionConsumptionObserved {
+        consumption: ConsumptionKey,
+        kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trigger: Option<String>,
+        usage: RequestUsage,
+    },
     SessionStarted {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<String>,
@@ -512,7 +528,10 @@ impl AgentObservationPayload {
 
     pub fn execution_harness(&self) -> Option<&'static str> {
         match self {
-            Self::TurnStarted { turn } | Self::TurnEnded { turn, .. } => Some(turn.harness()),
+            Self::TurnStarted { turn }
+            | Self::TurnEnded { turn, .. }
+            | Self::InputObserved { turn, .. } => Some(turn.harness()),
+            Self::SessionConsumptionObserved { consumption, .. } => Some(consumption.harness()),
             Self::RequestStarted { request, .. }
             | Self::RequestEnded { request, .. }
             | Self::RequestTurnLinked { request, .. } => Some(request.harness()),
@@ -569,6 +588,18 @@ impl AgentObservationPayload {
                 identifiers.extend(turn.identifiers());
                 identifiers
             }
+            Self::InputObserved { turn, entry_id, .. } => {
+                let mut identifiers = turn.identifiers();
+                identifiers.push(entry_id);
+                identifiers
+            }
+            Self::SessionConsumptionObserved {
+                consumption, kind, ..
+            } => {
+                let mut identifiers = consumption.identifiers();
+                identifiers.push(kind);
+                identifiers
+            }
             _ => return None,
         };
         Some(identifiers)
@@ -587,6 +618,10 @@ pub enum RequestKey {
         source: ClaudeRequestSource,
         native_id: String,
     },
+    Pi {
+        session_id: String,
+        entry_id: String,
+    },
 }
 
 /// Which Claude record supplies a request's `native_id`: an API message's
@@ -604,6 +639,7 @@ impl RequestKey {
         match self {
             Self::Codex { .. } => CODEX_HARNESS,
             Self::Claude { .. } => CLAUDE_HARNESS,
+            Self::Pi { .. } => PI_HARNESS,
         }
     }
 
@@ -615,6 +651,10 @@ impl RequestKey {
                 ..
             } => vec![thread_id, request_id],
             Self::Claude { native_id, .. } => vec![native_id],
+            Self::Pi {
+                session_id,
+                entry_id,
+            } => vec![session_id, entry_id],
         }
     }
 }
@@ -622,8 +662,17 @@ impl RequestKey {
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(tag = "harness", rename_all = "snake_case")]
 pub enum TurnKey {
-    Codex { thread_id: String, turn_id: String },
-    Claude { prompt_id: String },
+    Codex {
+        thread_id: String,
+        turn_id: String,
+    },
+    Claude {
+        prompt_id: String,
+    },
+    Pi {
+        session_id: String,
+        entry_id: String,
+    },
 }
 
 impl TurnKey {
@@ -631,6 +680,7 @@ impl TurnKey {
         match self {
             Self::Codex { .. } => CODEX_HARNESS,
             Self::Claude { .. } => CLAUDE_HARNESS,
+            Self::Pi { .. } => PI_HARNESS,
         }
     }
 
@@ -638,13 +688,45 @@ impl TurnKey {
         match self {
             Self::Codex { thread_id, turn_id } => vec![thread_id, turn_id],
             Self::Claude { prompt_id } => vec![prompt_id],
+            Self::Pi {
+                session_id,
+                entry_id,
+            } => vec![session_id, entry_id],
         }
     }
 
     fn thread_id(&self) -> Option<&str> {
         match self {
             Self::Codex { thread_id, .. } => Some(thread_id),
-            Self::Claude { .. } => None,
+            Self::Claude { .. } | Self::Pi { .. } => None,
+        }
+    }
+}
+
+/// Identifies token consumption that no request key covers, such as a Pi
+/// compaction entry.
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(tag = "harness", rename_all = "snake_case")]
+pub enum ConsumptionKey {
+    Pi {
+        session_id: String,
+        entry_id: String,
+    },
+}
+
+impl ConsumptionKey {
+    pub fn harness(&self) -> &'static str {
+        match self {
+            Self::Pi { .. } => PI_HARNESS,
+        }
+    }
+
+    fn identifiers(&self) -> Vec<&str> {
+        match self {
+            Self::Pi {
+                session_id,
+                entry_id,
+            } => vec![session_id, entry_id],
         }
     }
 }

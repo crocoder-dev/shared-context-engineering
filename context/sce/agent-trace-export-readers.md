@@ -121,8 +121,9 @@ The `#[cfg(test)]` module `agent_trace_export::control_plane_contract` checks on
 
 The `outbound_contract` tests in `services::sync` apply the checker to the real `POST /agent-trace/ingestion/batch` bodies. They seed a database through the production Claude capture paths from the 2.1.337 fixtures, add historical local-only rows and over-bound payloads, and run the `sce sync` stream loop (`run_sync_async`) against a scripted control plane. The tests check the SCE-proposed part metadata of each part, row conformance, part-to-message pairing, batch keys, stream names, the batch size, cursor chaining, and the exclusion of historical and withheld rows. Every observation row, including each execution observation row, goes through `check_observation_row`. The vendored contract predates execution observations, so the tests accept only these named gaps:
 
-- `payload.type` `UnknownObservationType` for `turn_started`, `turn_ended`, `request_started`, `request_ended`, and `request_turn_linked`.
+- `payload.type` `UnknownObservationType` for `turn_started`, `turn_ended`, `request_started`, `request_ended`, `request_turn_linked`, `input_observed`, and `session_consumption_observed`.
 - For a Codex execution row only: `harness` `UnexpectedValue`, and `sessionId` `UnmatchedIdentity` when the session ID is a valid `cx_` identity (the `cx_` prefix plus a non-empty raw ID, checked by `is_prefixed_session_id`). A malformed Codex session ID still fails.
+- For a Pi execution row only: `harness` `UnexpectedValue`, and `sessionId` `UnmatchedIdentity` when the session ID is a valid `pi_` identity. A malformed Pi session ID, or a Pi row under the `cx_` prefix, still fails. The `pi.jsonl` fixture rows pass with only these gaps.
 
 Any other violation fails the test. Claude execution rows must pass every envelope rule, including the `cc_` session prefix. The [Claude capture smoke script](claude-hook-payload-fixtures.md#runtime-validation) runs the same checks against real Claude Code captures.
 
