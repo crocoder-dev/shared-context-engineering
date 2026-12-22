@@ -13,7 +13,7 @@ use crate::services::mutation_trace::runtime::{
 };
 use crate::services::mutation_trace::types::{ActorKind, EventId, ScopeId};
 
-use super::mutation_scope_orphans::find_orphaned_scopes;
+use super::mutation_scope_orphans::{classify_active_scopes, forget_abandoned_attempt};
 
 const MUTATION_SCOPE_DB_CONTEXT: &str = "Failed to open Agent Trace DB for mutation-scope runtime.";
 
@@ -253,7 +253,13 @@ pub(crate) async fn run_mutation_scope_subcommand<
     logger: Option<&L>,
 ) -> Result<String> {
     let stdin_payload = super::read_hook_stdin()?;
-    run_mutation_scope_from_payload(repository_root, &stdin_payload, logger).await
+    let output = run_mutation_scope_from_payload(repository_root, &stdin_payload, logger).await?;
+    if let MutationScopePayload::Abandon { scope_id } =
+        parse_mutation_scope_payload(&stdin_payload)?
+    {
+        forget_abandoned_attempt(repository_root, &ScopeId(scope_id)).await?;
+    }
+    Ok(output)
 }
 
 pub(crate) async fn run_mutation_scope_from_payload<
@@ -302,8 +308,6 @@ pub(crate) fn abandon_payload(scope_id: &str) -> String {
     json!({ OPERATION_FIELD: "abandon", SCOPE_ID_FIELD: scope_id }).to_string()
 }
 
-/// A leftover active scope would make every later interval contended, or exclusive to the wrong
-/// session. Reconciliation failures never block the start itself.
 async fn reconcile_orphans_before_start<L: crate::services::observability::traits::Logger, O, E>(
     repository_root: &Path,
     starting_scope_id: &str,
@@ -314,20 +318,23 @@ async fn reconcile_orphans_before_start<L: crate::services::observability::trait
     O: std::ops::AsyncFn(&Path, &'static str) -> Result<RepositoryAgentTraceDb> + Copy,
     E: Write,
 {
-    let found = async {
+    let classified = async {
         let mut db = open_db(repository_root, MUTATION_SCOPE_DB_CONTEXT).await?;
-        find_orphaned_scopes(repository_root, &mut db).await
+        classify_active_scopes(repository_root, &mut db).await
     }
     .await;
-    let orphans = match found {
-        Ok(orphans) => orphans,
+    let active = match classified {
+        Ok(active) => active,
         Err(error) => {
             log_orphan_reconciliation(logger, "inspection_failed", "", Some(&error));
             return;
         }
     };
 
-    for orphan in orphans {
+    for adapter in &active.unreadable {
+        log_orphan_reconciliation(logger, "adapter_state_unreadable", "", Some(&adapter.error));
+    }
+    for orphan in active.orphaned {
         let scope_id = orphan.scope_id.0;
         if scope_id == starting_scope_id {
             continue;
@@ -462,8 +469,6 @@ where
             let scope = ScopeId(scope_id);
             let mut result = abandon(repository_root, &scope).await;
             if blocked_by_inherited_taint(&result) {
-                // An interrupted hook left its fence armed. Only an observed boundary can clear
-                // it, and until then abandonment writes nothing.
                 classify_coordinate(
                     coordinate_boundary(repository_root, &RuntimeBoundary::Flush).await,
                     logger,

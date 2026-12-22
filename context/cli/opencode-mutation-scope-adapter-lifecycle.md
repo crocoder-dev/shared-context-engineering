@@ -131,6 +131,10 @@ it changes none of the ordinary hook lifecycle above and none of
   currently `PendingStart` attempt has a recorded owner the shared
   `mutation_scope_owner::is_definitely_dead` proves dead; otherwise
   `ManualOnly` (no owner recorded, a live owner, or unprovable liveness).
+  This is safe only for `PendingStart`: the plugin runs the tool after the start
+  hook succeeds, so no command was launched. A dead-owner `Active` attempt may
+  have a surviving command and is only reported as a
+  [stale scope](mutation-scope-orphans.md).
 - `repair_blocked(git_dir, repository_root, logger, seam)` acquires the
   adapter-boundary lock (`state::BOUNDARY_LOCK`), normalizes an orphaned `Flushing`, then — in one
   adapter-state lock (`state::STATE_LOCK`) transaction — re-reads state fresh and re-evaluates

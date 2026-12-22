@@ -6,7 +6,6 @@ use crate::services::hooks::mutation_scope_health::{
 use crate::services::mutation_trace::types::ActorKind;
 
 use super::state::{self, AttemptPhase, RecoveryState};
-use crate::services::hooks::mutation_scope_owner::is_definitely_dead;
 
 pub(crate) async fn classify_health(git_dir: &Path) -> MutationScopeAdapterHealth {
     let state = match state::read_state(git_dir).await {
@@ -25,12 +24,6 @@ pub(crate) async fn classify_health(git_dir: &Path) -> MutationScopeAdapterHealt
         .attempts
         .iter()
         .any(|attempt| attempt.phase == AttemptPhase::PendingAbandon);
-    let has_dead_owner_live_attempt = state.attempts.iter().any(|attempt| {
-        matches!(
-            attempt.phase,
-            AttemptPhase::PendingStart | AttemptPhase::Executed
-        ) && is_definitely_dead(&attempt.owner)
-    });
 
     match state.recovery {
         RecoveryState::Clear if has_pending_abandon => MutationScopeAdapterHealth::new(
@@ -38,15 +31,10 @@ pub(crate) async fn classify_health(git_dir: &Path) -> MutationScopeAdapterHealt
             MutationScopeHealthStatus::Invalid,
             "Persisted state has a PendingAbandon attempt with recovery already Clear, a combination the adapter's recovery-flush state machine cannot legitimately produce (a PendingAbandon attempt is only ever created and removed as part of the same recovery-flush generation that arms and then clears RecoveryState).",
         ),
-        RecoveryState::Clear if has_dead_owner_live_attempt => MutationScopeAdapterHealth::new(
-            ActorKind::Pi,
-            MutationScopeHealthStatus::Recovering,
-            "A tracked PendingStart/Executed attempt's recorded owner process is positively dead. The D10 stale-owner sweep (reconcile_stale_owners) runs unconditionally on every future tracked Start from any session, before that session's own admission is even considered, and automatically retires the dead-owner attempt through the ordinary flush/abandon/flush recovery sequence.",
-        ),
         RecoveryState::Clear => MutationScopeAdapterHealth::new(
             ActorKind::Pi,
             MutationScopeHealthStatus::Healthy,
-            "No persisted recovery condition blocks mutation-capable admission. A live or unprovably-dead PendingStart/Executed attempt never blocks an unrelated tracked admission on this adapter.",
+            "No persisted recovery condition blocks mutation-capable admission. A PendingStart/Executed attempt never blocks an unrelated tracked admission on this adapter, whether or not its owner process is still alive.",
         ),
         RecoveryState::Pending { .. } => MutationScopeAdapterHealth::new(
             ActorKind::Pi,

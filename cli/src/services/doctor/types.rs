@@ -489,6 +489,7 @@ pub(super) fn problem_kind(kind: ProblemKind) -> &'static str {
         ProblemKind::MutationScopeHealthBlocked => "mutation_scope_health_blocked",
         ProblemKind::MutationScopeHealthInvalid => "mutation_scope_health_invalid",
         ProblemKind::MutationScopeOrphaned => "mutation_scope_orphaned",
+        ProblemKind::MutationScopeStale => "mutation_scope_stale",
         ProblemKind::MutationScopeInspectionFailed => "mutation_scope_inspection_failed",
         ProblemKind::SceLoginRequired => "sce_login_required",
         ProblemKind::SceLoginUnavailable => "sce_login_unavailable",

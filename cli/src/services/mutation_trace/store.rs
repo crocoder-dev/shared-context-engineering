@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 
@@ -172,6 +173,10 @@ const SELECT_WORKTREE_SQL: &str =
 const SELECT_SCOPES_BY_WORKTREE_AND_STATUS_SQL: &str =
     "SELECT scope_id, worktree_id, actor_kind, status
      FROM mutation_trace_scopes WHERE worktree_id = ?1 AND status = ?2";
+const SELECT_SCOPE_IDS_BY_STATUS_CREATED_BEFORE_SQL: &str = "SELECT scope_id
+     FROM mutation_trace_scopes
+     WHERE worktree_id = ?1 AND status = ?2
+       AND created_at < strftime('%Y-%m-%dT%H:%M:%fZ', ?3, 'unixepoch')";
 const SELECT_SCOPE_BY_ID_SQL: &str = "SELECT scope_id, worktree_id, actor_kind, status
      FROM mutation_trace_scopes WHERE scope_id = ?1";
 const SELECT_SCOPE_PROVENANCE_SQL: &str =
@@ -988,6 +993,28 @@ impl<'a> MutationTraceStore<'a> {
                     encode_scope_status(ScopeStatus::Active),
                 ),
                 scope_row_from_turso,
+            )
+            .await?;
+
+        Ok(rows.into_iter().collect())
+    }
+
+    pub async fn load_active_scope_ids_opened_before(
+        &self,
+        worktree: &WorktreeId,
+        cutoff: SystemTime,
+    ) -> Result<BTreeSet<ScopeId>> {
+        let cutoff = i64::try_from(cutoff.duration_since(UNIX_EPOCH)?.as_secs())?;
+        let rows = self
+            .db
+            .query_map(
+                SELECT_SCOPE_IDS_BY_STATUS_CREATED_BEFORE_SQL,
+                (
+                    worktree.0.as_str(),
+                    encode_scope_status(ScopeStatus::Active),
+                    cutoff,
+                ),
+                |row| Ok(ScopeId(row.get::<String>(0)?)),
             )
             .await?;
 

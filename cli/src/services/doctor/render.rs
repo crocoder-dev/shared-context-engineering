@@ -223,7 +223,9 @@ fn render_repository_section(
     let mutation_scope_details = problem_details(report, |kind| {
         matches!(
             kind,
-            ProblemKind::MutationScopeOrphaned | ProblemKind::MutationScopeInspectionFailed
+            ProblemKind::MutationScopeOrphaned
+                | ProblemKind::MutationScopeStale
+                | ProblemKind::MutationScopeInspectionFailed
         )
     });
     if !mutation_scope_details.is_empty() {

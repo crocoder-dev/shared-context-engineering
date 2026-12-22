@@ -68,6 +68,7 @@ pub enum HealthProblemKind {
     MutationScopeHealthBlocked,
     MutationScopeHealthInvalid,
     MutationScopeOrphaned,
+    MutationScopeStale,
     MutationScopeInspectionFailed,
     SceLoginRequired,
     SceLoginUnavailable,

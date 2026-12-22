@@ -366,8 +366,6 @@ async fn handle_tool_terminal<L: crate::services::observability::traits::Logger>
     Ok(String::new())
 }
 
-/// A call blocked by another hook, or whose permission was never granted, is reported only by its
-/// batch. Calls that already received their own terminal event have no attempt left to retire.
 async fn retire_unterminated_batch_calls<L: crate::services::observability::traits::Logger>(
     tool_calls: &[ClaudeToolIdentity],
     logger: Option<&L>,
@@ -679,8 +677,6 @@ async fn resolve_checkout_git_dir(
     resolve_git_dir(repository_root_str).await
 }
 
-/// Claude runs the `sce policy bash` hook in parallel with this one and sends no terminal event
-/// for a call that hook denies, so a scope opened here would outlive the blocked call.
 fn bash_policy_denial<L: crate::services::observability::traits::Logger>(
     execution: &ClaudeToolExecution,
     repository_root: &Path,
@@ -860,8 +856,6 @@ pub(super) async fn establish_start<L: crate::services::observability::traits::L
 
     seam(repository_root, &start_payload, logger).await?;
     if let Err(error) = state::mark_active(git_dir, scope_id).await {
-        // A concurrent session sweep can retire the attempt before its start commits. The tool is
-        // denied either way, so nothing else would ever terminate the scope.
         seam(repository_root, &abandon_payload(scope_id), logger).await?;
         return Err(error);
     }
