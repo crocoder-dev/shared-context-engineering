@@ -211,9 +211,18 @@ Pi `1.10.0` has no permission event, no working-directory event, and no native
 subagent. The extension has no handler, and the intake has no fact kind, for
 `session_before_compact` or `session_compact_failed`.
 
+## Real-runtime smoke
+
+The `execution-observations` lane of the
+[Pi real-runtime smoke](pi-real-runtime-smoke.md) checks this capture end to end
+with real sessions: a steered prompt, an aborted prompt, a fork, and a
+single-prompt `--mode json` exit. It last passed with Pi `1.10.0` and SCE
+`0.4.0-pre-alpha-v19`.
+
 ## Related context
 
 - [Agent Trace execution observations](agent-trace-execution-observations.md)
 - [Agent Trace shared lifecycle observations](agent-trace-shared-lifecycle-observations.md)
 - [Pi extension runtime](pi-extension-runtime.md)
 - [Agent Trace hooks command routing](agent-trace-hooks-command-routing.md)
+- [Pi real-runtime smoke](pi-real-runtime-smoke.md)

@@ -1272,6 +1272,51 @@ describe("pinned Pi capture-replay smoke (T01 lifecycle fixtures, Linux)", () =>
 	});
 });
 
+test("message_end sends the exact conversation batch without usage", async () => {
+	const { api, handlers } = makeApi();
+	sceExtension(api as never);
+	await emitAll(
+		handlers.get("message_end") ?? [],
+		{
+			type: "message_end",
+			message: {
+				role: "assistant",
+				responseId: "resp_1",
+				content: [
+					{ type: "thinking", thinking: "plan" },
+					{ type: "text", text: "done" },
+				],
+				usage: { input: 28, output: 26, totalTokens: 54, cost: { total: 1 } },
+			},
+		},
+		ctxFor("/repo"),
+	);
+
+	expect(spawnCalls.map((call) => call.args)).toEqual([
+		["hooks", "conversation-trace"],
+	]);
+	const batch = spawnCalls[0].child.stdin.writes.join("");
+	const shared = {
+		session_id: "ses_1",
+		message_id: "resp_1",
+		generated_at_unix_ms: expect.any(Number),
+	};
+	expect(JSON.parse(batch)).toEqual({
+		tool_name: "pi",
+		payloads: [
+			{ ...shared, type: "message", role: "assistant" },
+			{
+				...shared,
+				type: "message.part",
+				part_type: "reasoning",
+				text: "plan",
+			},
+			{ ...shared, type: "message.part", part_type: "text", text: "done" },
+		],
+	});
+	expect(batch).not.toContain("usage");
+});
+
 describe("Pi tool-call parts", () => {
 	async function replayParts(fixtureFile: string, sessionId: string) {
 		const lines = loadCaptureLines(fixtureFile);
