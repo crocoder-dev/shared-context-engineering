@@ -101,6 +101,8 @@ impl AgentObservationPayload {
             | Self::RequestStarted { .. }
             | Self::RequestEnded { .. }
             | Self::RequestTurnLinked { .. }
+            | Self::InputObserved { .. }
+            | Self::SessionConsumptionObserved { .. }
             | Self::SessionStarted { .. }
             | Self::SessionEnded { .. }
             | Self::ModelChanged { .. }
@@ -141,6 +143,17 @@ impl AgentObservationPayload {
                 *provider_request_id = id_string(provider_request_id.as_ref());
                 *started_at_ms = started_at_ms.filter(|ms| (0..=JS_MAX_SAFE_INTEGER).contains(ms));
                 *error = long_string(error.as_ref());
+                usage.project_remote();
+            }
+            Self::InputObserved { delivery, .. } => *delivery = id_string(delivery.as_ref()),
+            Self::SessionConsumptionObserved {
+                model_id,
+                trigger,
+                usage,
+                ..
+            } => {
+                *model_id = id_string(model_id.as_ref());
+                *trigger = id_string(trigger.as_ref());
                 usage.project_remote();
             }
             Self::ClaudeStop {

@@ -985,8 +985,8 @@ async fn claude_model_invocation_time_leaves_usage_snapshots_and_selection_uncha
 use std::collections::HashSet;
 
 use super::{
-    ClaudeRequestSource, ExecutionObservationInsert, RequestKey, RequestOutcome, RequestUsage,
-    TokenCounters, TurnKey, TurnOutcome,
+    ClaudeRequestSource, ConsumptionKey, ExecutionObservationInsert, RequestKey, RequestOutcome,
+    RequestUsage, TokenCounters, TurnKey, TurnOutcome,
 };
 
 const THREAD: &str = "01a27a12-49b7-7b02-907f-5969e746c4df";
@@ -1317,6 +1317,78 @@ async fn claude_execution_observations_store_claude_harness_rows_and_reject_empt
             expected_usage_id(&stored).replacen("claude-usage-", "exec-", 1)
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pi_execution_observations_store_pi_harness_rows_and_reject_empty_native_ids() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db = usage_db(&dir).await;
+    let pi_key = |session_id: &str, entry_id: &str| (session_id.to_owned(), entry_id.to_owned());
+    let turn = |(session_id, entry_id): (String, String)| TurnKey::Pi {
+        session_id,
+        entry_id,
+    };
+    let consumption = |(session_id, entry_id): (String, String), kind: &str| {
+        AgentObservationPayload::SessionConsumptionObserved {
+            consumption: ConsumptionKey::Pi {
+                session_id,
+                entry_id,
+            },
+            kind: kind.to_owned(),
+            model_id: None,
+            trigger: None,
+            usage: RequestUsage::Unreported,
+        }
+    };
+    let input = |turn_key, entry_id: &str| AgentObservationPayload::InputObserved {
+        turn: turn(turn_key),
+        entry_id: entry_id.to_owned(),
+        delivery: None,
+    };
+    let pi_insert = |payload| ExecutionObservationInsert {
+        session_id: String::from("pi_01a27a07-a668-74c2-8b1c-75757ab62ccd"),
+        agent_id: None,
+        observed_at_ms: 10,
+        payload,
+    };
+    let valid_input = input(pi_key("s", "e222544b"), "8424db2b");
+    let valid_consumption = consumption(pi_key("s", "ec9240af"), "compaction");
+
+    for rejected in [
+        input(pi_key("s", "e222544b"), ""),
+        input(pi_key("", "e222544b"), "8424db2b"),
+        consumption(pi_key("s", ""), "compaction"),
+        consumption(pi_key("s", "ec9240af"), ""),
+        AgentObservationPayload::RequestTurnLinked {
+            request: RequestKey::Pi {
+                session_id: String::from("s"),
+                entry_id: String::new(),
+            },
+            turn: turn(pi_key("s", "e222544b")),
+        },
+    ] {
+        let result = db
+            .insert_execution_observations(vec![
+                pi_insert(valid_input.clone()),
+                pi_insert(rejected),
+            ])
+            .await;
+        assert!(result.is_err());
+    }
+    assert!(execution_rows(&db).await.is_empty());
+
+    let inserted = db
+        .insert_execution_observations(vec![pi_insert(valid_input), pi_insert(valid_consumption)])
+        .await
+        .expect("insert");
+
+    assert_eq!(inserted, 2);
+    let harnesses: Vec<String> = execution_rows(&db)
+        .await
+        .into_iter()
+        .map(|(_, harness, _, _)| harness)
+        .collect();
+    assert_eq!(harnesses, ["pi", "pi"]);
 }
 
 #[test]

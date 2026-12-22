@@ -1496,7 +1496,9 @@ mod contract_tests {
         AuthenticatedControlPlaneClient, ControlPlaneError, CredentialStore,
     };
     use crate::services::auth::TokenResponse;
-    use crate::services::hooks::DIFF_TRACE_CODEX_SESSION_ID_PREFIX;
+    use crate::services::hooks::{
+        DIFF_TRACE_CODEX_SESSION_ID_PREFIX, DIFF_TRACE_PI_SESSION_ID_PREFIX,
+    };
     use crate::services::observability::traits::NoopLogger;
     use crate::services::sync::progress::NoopProgressReporter;
     use crate::services::token_storage::StoredTokens;
@@ -2038,12 +2040,14 @@ mod contract_tests {
         }
     }
 
-    const EXECUTION_OBSERVATION_TYPES: [&str; 5] = [
+    const EXECUTION_OBSERVATION_TYPES: [&str; 7] = [
         "turn_started",
         "turn_ended",
         "request_started",
         "request_ended",
         "request_turn_linked",
+        "input_observed",
+        "session_consumption_observed",
     ];
 
     fn observation_violations(observation: &Value) -> Vec<Violation> {
@@ -2055,10 +2059,16 @@ mod contract_tests {
                     .as_str()
                     .is_some_and(|kind| EXECUTION_OBSERVATION_TYPES.contains(&kind))
             });
-        let is_codex_execution = is_execution && observation["harness"] == "codex";
-        let has_codex_session_id = observation["sessionId"]
-            .as_str()
-            .is_some_and(|id| is_prefixed_session_id(id, DIFF_TRACE_CODEX_SESSION_ID_PREFIX));
+        let unvendored_session_prefix = match observation["harness"].as_str() {
+            Some("codex") if is_execution => Some(DIFF_TRACE_CODEX_SESSION_ID_PREFIX),
+            Some("pi") if is_execution => Some(DIFF_TRACE_PI_SESSION_ID_PREFIX),
+            _ => None,
+        };
+        let has_unvendored_session_id = unvendored_session_prefix.is_some_and(|prefix| {
+            observation["sessionId"]
+                .as_str()
+                .is_some_and(|id| is_prefixed_session_id(id, prefix))
+        });
         check_observation_row(observation)
             .into_iter()
             .filter(|violation| {
@@ -2066,10 +2076,10 @@ mod contract_tests {
                     ("payload.type", ViolationKind::UnknownObservationType(kind)) => {
                         EXECUTION_OBSERVATION_TYPES.contains(&kind.as_str())
                     }
-                    ("harness", ViolationKind::UnexpectedValue) => is_codex_execution,
-                    ("sessionId", ViolationKind::UnmatchedIdentity) => {
-                        is_codex_execution && has_codex_session_id
+                    ("harness", ViolationKind::UnexpectedValue) => {
+                        unvendored_session_prefix.is_some()
                     }
+                    ("sessionId", ViolationKind::UnmatchedIdentity) => has_unvendored_session_id,
                     _ => false,
                 };
                 !expected_gap
@@ -2098,6 +2108,7 @@ mod contract_tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn execution_rows_conform_to_the_control_plane_contract_except_the_named_gaps() {
         let captured_claude_rows: Vec<Value> = fixture_rows(include_str!(
             "../agent_trace_export/fixtures/execution_observations/claude.jsonl"
@@ -2112,13 +2123,21 @@ mod contract_tests {
         let codex_rows = fixture_rows(include_str!(
             "../agent_trace_export/fixtures/execution_observations/codex.jsonl"
         ));
-        assert!(!captured_claude_rows.is_empty() && !codex_rows.is_empty());
-        for row in captured_claude_rows.iter().chain(&codex_rows) {
+        let pi_rows = fixture_rows(include_str!(
+            "../agent_trace_export/fixtures/execution_observations/pi.jsonl"
+        ));
+        assert!(!captured_claude_rows.is_empty() && !codex_rows.is_empty() && !pi_rows.is_empty());
+        for row in captured_claude_rows
+            .iter()
+            .chain(&codex_rows)
+            .chain(&pi_rows)
+        {
             assert_eq!(observation_violations(row), [], "{row}");
         }
 
         let claude_row = &captured_claude_rows[0];
         let codex_row = &codex_rows[0];
+        let pi_row = &pi_rows[0];
         let missing_session_id = || {
             vec![violation(
                 "row",
@@ -2134,7 +2153,7 @@ mod contract_tests {
                 ViolationKind::UnknownObservationType("turn_paused".to_owned()),
             )
         };
-        let cases: [(&str, Value, Vec<Violation>); 7] = [
+        let cases: [(&str, Value, Vec<Violation>); 9] = [
             (
                 "claude row without sessionId",
                 with(claude_row, |row| {
@@ -2185,6 +2204,24 @@ mod contract_tests {
                     unknown_type(),
                 ],
             ),
+            (
+                "pi row with a non-execution type",
+                with(pi_row, |row| {
+                    row["payload"] = json!(r#"{"type":"turn_paused"}"#);
+                }),
+                vec![
+                    violation("sessionId", ViolationKind::UnmatchedIdentity),
+                    violation("harness", ViolationKind::UnexpectedValue),
+                    unknown_type(),
+                ],
+            ),
+            (
+                "pi execution row under the codex session prefix",
+                with(pi_row, |row| {
+                    row["sessionId"] = json!("cx_01a27a07-a668-74c2-8b1c-75757ab62ccd");
+                }),
+                vec![violation("sessionId", ViolationKind::UnmatchedIdentity)],
+            ),
         ];
         for (name, row, expected) in cases {
             assert_eq!(observation_violations(&row), expected, "{name}");
@@ -2192,23 +2229,42 @@ mod contract_tests {
     }
 
     #[test]
-    fn codex_execution_session_id_gap_admits_only_valid_cx_identities() {
+    fn execution_session_id_gaps_admit_only_valid_cx_and_pi_identities() {
         let codex_row = &fixture_rows(include_str!(
             "../agent_trace_export/fixtures/execution_observations/codex.jsonl"
         ))[0];
-        assert_eq!(observation_violations(codex_row), []);
-        for malformed in [
-            "01a27a12-49b7-7b02-907f-5969e746c4df",
-            "cx_",
-            "",
-            "xcx_01a27a12",
+        let pi_row = &fixture_rows(include_str!(
+            "../agent_trace_export/fixtures/execution_observations/pi.jsonl"
+        ))[0];
+        for (row, malformed_ids) in [
+            (
+                codex_row,
+                [
+                    "01a27a12-49b7-7b02-907f-5969e746c4df",
+                    "cx_",
+                    "",
+                    "xcx_01a27a12",
+                ],
+            ),
+            (
+                pi_row,
+                [
+                    "01a27a07-a668-74c2-8b1c-75757ab62ccd",
+                    "pi_",
+                    "",
+                    "xpi_01a27a07",
+                ],
+            ),
         ] {
-            let row = with(codex_row, |row| row["sessionId"] = json!(malformed));
-            assert_eq!(
-                observation_violations(&row),
-                [violation("sessionId", ViolationKind::UnmatchedIdentity)],
-                "sessionId {malformed:?}"
-            );
+            assert_eq!(observation_violations(row), []);
+            for malformed in malformed_ids {
+                let row = with(row, |row| row["sessionId"] = json!(malformed));
+                assert_eq!(
+                    observation_violations(&row),
+                    [violation("sessionId", ViolationKind::UnmatchedIdentity)],
+                    "sessionId {malformed:?}"
+                );
+            }
         }
     }
 

@@ -148,13 +148,19 @@ Persist this field in every plan; this is durable plan state, not chat state:
 
 ## Task stack
 
-- [ ] T01: `Add Pi keys and input and consumption variants to the execution contract` (status:todo)
+- [x] T01: `Add Pi keys and input and consumption variants to the execution contract` (status:done)
   - Task ID: T01
   - Scope: In — `RequestKey::Pi`, `TurnKey::Pi`, `ConsumptionKey::Pi`; `input_observed { turn, entry_id, delivery? }` and `session_consumption_observed { consumption, kind, model_id?, trigger?, usage }` as `exec-` variants; projection; `pi.jsonl` and README with unsupported Pi events and the release prerequisite; named Pi gaps. Out — producers.
   - Dependencies: none
   - Done when: AC4 holds for the contract rows; existing rows and IDs are byte-identical.
   - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace`; `... test ... outbound_contract`.
-  - Context synchronization: pending
+  - Completed: 2026-12-22
+  - Files changed: `cli/src/services/agent_trace_db/mod.rs`, `cli/src/services/agent_trace_db/remote_observation.rs`, `cli/src/services/agent_trace_db/agent_observation_tests.rs`, `cli/src/services/agent_trace_export/mod.rs`, `cli/src/services/agent_trace_export/fixtures/execution_observations/pi.jsonl` (new), `cli/src/services/agent_trace_export/fixtures/execution_observations/README.md`, `cli/src/services/sync/sync.rs`, `cli/src/services/hooks/claude_observation.rs` (exhaustive match arms only).
+  - Result: Added `RequestKey::Pi` and `TurnKey::Pi` (`session_id`, `entry_id`), a new `harness`-tagged `ConsumptionKey` with `Pi`, and the `InputObserved` and `SessionConsumptionObserved` payload variants. Both variants go through `insert_execution_observations` with `exec-` content-addressed IDs and the empty-identifier rejection. The projection withholds rows with invalid `session_id`, `entry_id`, or `kind`, and omits invalid `delivery`, `model_id`, `trigger`, and counters. `pi.jsonl` holds 21 rows from native PI-E32, PI-E35, and PI-E20 values: the steered execution, the aborted execution, the P6 fork request, and the manual compaction consumption. It was generated independently in Python and equals the export reader output. The README covers the Pi keys, the Pi mapping, unsupported Pi events, and the release prerequisite. The `outbound_contract` sync checks accept the two new types as unknown types. For Pi execution rows they also accept `harness` `UnexpectedValue` and `sessionId` `UnmatchedIdentity` when the ID is a valid `pi_` identity.
+  - Verify outcome: `... test ... agent_trace` passed (244 passed); `... test ... outbound_contract` passed (2 passed); the `services::sync` contract tests passed (21 passed, 1 ignored smoke); the full CLI test suite passed (1163 passed); `clippy --all-targets -D warnings` and `fmt --check` are clean. `git diff main` on the existing `control_plane/`, `shared_contract_v1/`, `codex.jsonl`, and `claude.jsonl` fixtures is empty.
+  - Deviations/assumptions: `delivery` and `trigger` are stored as native strings. `session_consumption_observed.usage` reuses `RequestUsage`. The PI-E32 capture does not keep `streamingBehavior`, so the fixture's `delivery: steer` comes from the Pi `1.10.0` `InputEvent` type for the RPC `steer` command; the README states this. The unchanged Codex session-ID gap test was generalized to cover the `pi_` prefix.
+  - Context impact: Shared execution contract and export conformance: new Pi keys and two new `exec-` variants with their projection; a new `pi.jsonl` contract fixture; named Pi gaps in the `outbound_contract` tests. Affects `context/sce/agent-trace-execution-observations.md`, `context/sce/agent-trace-export-readers.md`, and `context/glossary.md`.
+  - Context synchronization: synced
 
 - [ ] T02: `Add the sce hooks pi-observation intake` (status:todo)
   - Task ID: T02
