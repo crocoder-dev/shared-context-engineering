@@ -91,10 +91,33 @@ type ConversationTraceExecutionItem = {
 	agent_id?: string;
 } & ExecutionObservation;
 
+type LifecycleObservation =
+	| { observation: "subagent_started"; agent_type?: string }
+	| { observation: "compaction_started"; reason?: string }
+	| { observation: "compaction_ended"; reason?: string }
+	| {
+			observation: "model_changed";
+			model?: NativeModel;
+			previous?: NativeModel;
+	  }
+	| {
+			observation: "permission_requested" | "permission_denied";
+			action: string;
+			tool_call_id?: string;
+	  };
+
+type ConversationTraceLifecycleItem = {
+	type: "lifecycle";
+	session_id: string;
+	generated_at_unix_ms: number;
+	agent_id?: string;
+} & LifecycleObservation;
+
 type ConversationTraceItem =
 	| ConversationTraceMessageItem
 	| ConversationTracePartItem
-	| ConversationTraceExecutionItem;
+	| ConversationTraceExecutionItem
+	| ConversationTraceLifecycleItem;
 
 type ConversationTracePayload = {
 	tool_name: typeof TOOL_NAME;
@@ -168,6 +191,12 @@ type SessionCorrelation = {
 };
 
 type ChildSession = { parentTurn?: TurnRef };
+
+type PermissionRequest = {
+	sessionId: string;
+	action: string;
+	toolCallId?: string;
+};
 
 type InFlightStep = {
 	turn?: TurnRef;
@@ -244,7 +273,7 @@ function errorMessage(error: unknown): string {
 
 function runSceConversationTraceSync(
 	repoRoot: string,
-	recordKind: "step" | "text" | "reasoning" | "execution",
+	recordKind: "step" | "text" | "reasoning" | "execution" | "lifecycle",
 	sessionId: string,
 	payload: ConversationTracePayload,
 ): boolean {
@@ -321,6 +350,20 @@ function executionItem(
 ): ConversationTraceExecutionItem {
 	return {
 		type: "execution",
+		session_id: sessionId,
+		generated_at_unix_ms: Date.now(),
+		agent_id: agentId,
+		...observation,
+	};
+}
+
+function lifecycleItem(
+	sessionId: string,
+	agentId: string | undefined,
+	observation: LifecycleObservation,
+): ConversationTraceLifecycleItem {
+	return {
+		type: "lifecycle",
 		session_id: sessionId,
 		generated_at_unix_ms: Date.now(),
 		agent_id: agentId,
@@ -513,6 +556,7 @@ export default {
 		const childSessions: Map<string, ChildSession> = new Map();
 		const inFlightSteps: Map<string, InFlightStep> = new Map();
 		const ignoredTitleSteps: Map<string, true> = new Map();
+		const permissionRequests: Map<string, PermissionRequest> = new Map();
 
 		const sessionCorrelation = (sessionId: string): SessionCorrelation => {
 			const existing = sessionCorrelations.get(sessionId);
@@ -615,15 +659,115 @@ export default {
 			rememberBounded(childSessions, childSessionId, { parentTurn });
 		};
 
-		const recordSessionCreated = (data: unknown) => {
-			const created = asRecord(data);
+		const persistLifecycleItem = (
+			sessionId: string,
+			item: ConversationTraceLifecycleItem,
+		) => {
+			runSceConversationTraceSync(repoRoot, "lifecycle", sessionId, {
+				tool_name: TOOL_NAME,
+				payloads: [item],
+			});
+		};
+
+		const recordSessionCreated = (event: BusEvent) => {
+			const created = asRecord(event.data);
 			if (
-				created &&
-				nonEmpty(created.sessionID) &&
-				nonEmpty(created.parentID) &&
-				!childSessions.has(created.sessionID)
+				!created ||
+				!nonEmpty(created.sessionID) ||
+				!nonEmpty(created.parentID) ||
+				!isFreshDurableEvent(event)
 			) {
-				rememberBounded(childSessions, created.sessionID, {});
+				return;
+			}
+			const childSessionId = created.sessionID;
+			if (!childSessions.has(childSessionId)) {
+				rememberBounded(childSessions, childSessionId, {});
+			}
+			persistLifecycleItem(
+				created.parentID,
+				lifecycleItem(created.parentID, childSessionId, {
+					observation: "subagent_started",
+					agent_type: nonEmpty(created.agent) ? created.agent : undefined,
+				}),
+			);
+		};
+
+		const recordCompactionEvent = (event: BusEvent) => {
+			const data = asRecord(event.data);
+			const sessionId = data?.sessionID;
+			if (!nonEmpty(sessionId) || !isFreshDurableEvent(event)) {
+				return;
+			}
+			persistLifecycleItem(
+				sessionId,
+				lifecycleItem(sessionId, childAgentId(sessionId), {
+					observation:
+						event.type === "session.compaction.started"
+							? "compaction_started"
+							: "compaction_ended",
+					reason: nonEmpty(data?.reason) ? data.reason : undefined,
+				}),
+			);
+		};
+
+		const recordModelSelected = (event: BusEvent) => {
+			const data = asRecord(event.data);
+			const sessionId = data?.sessionID;
+			if (!nonEmpty(sessionId) || !isFreshDurableEvent(event)) {
+				return;
+			}
+			persistLifecycleItem(
+				sessionId,
+				lifecycleItem(sessionId, childAgentId(sessionId), {
+					observation: "model_changed",
+					model: nativeModel(data?.model),
+					previous: nativeModel(data?.previous),
+				}),
+			);
+		};
+
+		const permissionItem = (
+			observation: "permission_requested" | "permission_denied",
+			request: PermissionRequest,
+		): ConversationTraceLifecycleItem =>
+			lifecycleItem(request.sessionId, childAgentId(request.sessionId), {
+				observation,
+				action: request.action,
+				tool_call_id: request.toolCallId,
+			});
+
+		const recordPermissionAsked = (data: unknown) => {
+			const asked = asRecord(data);
+			if (!asked || !nonEmpty(asked.sessionID) || !nonEmpty(asked.action)) {
+				return;
+			}
+			const toolCallId = asRecord(asked.source)?.id;
+			const request = {
+				sessionId: asked.sessionID,
+				action: asked.action,
+				toolCallId: nonEmpty(toolCallId) ? toolCallId : undefined,
+			};
+			if (nonEmpty(asked.id)) {
+				rememberBounded(permissionRequests, asked.id, request);
+			}
+			persistLifecycleItem(
+				request.sessionId,
+				permissionItem("permission_requested", request),
+			);
+		};
+
+		const recordPermissionReplied = (data: unknown) => {
+			const replied = asRecord(data);
+			if (!replied || !nonEmpty(replied.requestID)) {
+				return;
+			}
+			const request = permissionRequests.get(replied.requestID);
+			permissionRequests.delete(replied.requestID);
+			if (request !== undefined && replied.reply === "reject") {
+				persistLifecycleItem(
+					request.sessionId,
+					permissionItem("permission_denied", request),
+				);
 			}
 		};
 
@@ -869,7 +1013,18 @@ export default {
 					) {
 						recordExecutionEvent(event);
 					} else if (event.type === "session.created") {
-						recordSessionCreated(event.data);
+						recordSessionCreated(event);
+					} else if (
+						event.type === "session.compaction.started" ||
+						event.type === "session.compaction.ended"
+					) {
+						recordCompactionEvent(event);
+					} else if (event.type === "session.model.selected") {
+						recordModelSelected(event);
+					} else if (event.type === "permission.asked") {
+						recordPermissionAsked(event.data);
+					} else if (event.type === "permission.replied") {
+						recordPermissionReplied(event.data);
 					} else if (event.type === "session.text.ended") {
 						recordAssistantContent(event.data as ContentEndedData, "text");
 					} else if (event.type === "session.reasoning.ended") {

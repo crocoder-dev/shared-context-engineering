@@ -12,15 +12,16 @@ Current TypeScript runtime source: `config/lib/agent-trace-plugin/opencode-sce-a
 | `question` part | `ctx.tool.hook("execute.after")` for tool `question` with `status: "completed"`: `input.questions[].question` paired by index with `result.metadata.answers` (joined with `", "`) |
 | `patch` parts + diff trace | `execute.after` for `edit` / `write` / `apply_patch` with `status: "completed"` |
 | `execution` items (turns, steps, links) | `prompt`, `compaction`, and `experimental.idle` session hooks; `execute.after` for tool `subagent`; bus `session.created`, `session.execution.*`, and `session.step.*`; see [Turn and step correlation](#turn-and-step-correlation) |
+| `lifecycle` items (subagent, compaction, model, permission) | bus `session.created` with `parentID`, `session.compaction.started` / `ended`, `session.model.selected`, `permission.asked`, and `permission.replied`; see [Lifecycle capture](#lifecycle-capture) |
 
 - The title agent's steps (`agent: "title"`) are ignored.
 - Bus events are read from `ctx.event.subscribe()` (an async iterable over all bus events) in one background loop that processes events sequentially.
-- The loop persists each assistant step, text, reasoning, and execution record with a synchronous `sce` child and does not `await` persistence. An awaited child stops the iterator from pulling later events, and a `--standalone` OpenCode process can exit before it consumes the last step's records.
+- The loop persists each assistant step, text, reasoning, execution, and lifecycle record with a synchronous `sce` child and does not `await` persistence. An awaited child stops the iterator from pulling later events, and a `--standalone` OpenCode process can exit before it consumes the last step's records.
 - The 1.x surfaces (`message.updated`, `message.part.updated`, `summary.diffs`, `session.created/updated` version tracking) are not delivered by 2.x and are not used.
 
 ## Conversation-trace handoff
 
-- Envelope: `{ "tool_name": "opencode", "payloads": [{ "type": "message" | "message.part", ... }] }` to `sce hooks conversation-trace`. `tool_name` is present on every envelope (the 1.x patch envelope omitted it and was rejected by Rust).
+- Envelope: `{ "tool_name": "opencode", "payloads": [{ "type": "message" | "message.part" | "execution" | "lifecycle", ... }] }` to `sce hooks conversation-trace`. `tool_name` is present on every envelope (the 1.x patch envelope omitted it and was rejected by Rust).
 - Every part is sent together with its parent `message` item in one envelope. Rust message inserts are idempotent (`ON CONFLICT DO NOTHING`), and hooks and bus events are not ordered against each other, so a part never depends on an earlier message delivery.
 - Patch parts attach to the assistant message (`messageID` from the tool hook) that made the edit.
 
@@ -35,14 +36,14 @@ Current TypeScript runtime source: `config/lib/agent-trace-plugin/opencode-sce-a
 
 - All `sce` invocations fail open: stdout and stderr are ignored, and a missing CLI logs one install hint.
 - Hook records (prompt, `question` parts, `patch` parts, diff trace) use an asynchronous child that the hook awaits. The promise resolves on `error` or `close`, so OpenCode waits for intake before it continues (2.x applies no hook timeout).
-- Bus-event records (assistant step, text, reasoning, execution) use `spawnSync` with a 2 000 ms timeout and the same arguments and newline-terminated JSON envelope on stdin. A spawn error, non-zero exit, timeout, or thrown exception skips only that record; the event loop continues with later events. Each record blocks the plugin host's event loop until the child exits or the timeout expires.
+- Bus-event records (assistant step, text, reasoning, execution, lifecycle) use `spawnSync` with a 2 000 ms timeout and the same arguments and newline-terminated JSON envelope on stdin. A spawn error, non-zero exit, timeout, or thrown exception skips only that record; the event loop continues with later events. Each record blocks the plugin host's event loop until the child exits or the timeout expires.
 - Each failed bus-event persistence attempt logs exactly one `console.warn`. The plugin checks the failure in this order and logs only the first match:
   1. ENOENT: the install hint only.
   2. Any other spawn error, including ETIMEDOUT: the error code and message. The SIGTERM that accompanies a timeout is not logged separately.
   3. A signal termination: the signal.
   4. A non-zero exit: the exit status.
   5. A thrown exception: the exception message.
-- A bus-event failure warning names the record kind (`step`, `text`, `reasoning`, or `execution`) and the session id. It must never contain message text, reasoning text, or the stdin envelope.
+- A bus-event failure warning names the record kind (`step`, `text`, `reasoning`, `execution`, or `lifecycle`) and the session id. It must never contain message text, reasoning text, or the stdin envelope.
 - A failure of the bus-event loop itself (the iterator or a handler) is logged with `console.warn` and ends the loop.
 - `sce` runs with `cwd` = `ctx.location.directory`, never the OpenCode service process cwd.
 
@@ -73,7 +74,7 @@ Each map is a FIFO cache of at most 4096 entries (`MAX_CORRELATION_ENTRIES`). Wh
 
 ### Replay guard
 
-An `execution.*` or `step.*` event whose `durable.seq` is at or below the high-water mark of its `durable.aggregateID` changes no state and sends no execution item. A stale `step.started` still sends its assistant `message` item. A guarded event above the mark advances it. Events without `durable` are not guarded. The guard assumes that `durable.seq` increases per session, as in every captured fixture. Content-addressed execution IDs in Rust keep any repeated fact at one row.
+An `execution.*`, `step.*`, `compaction.*`, or `model.selected` event, or a `session.created` with `parentID`, whose `durable.seq` is at or below the high-water mark of its `durable.aggregateID` changes no state and sends no execution or lifecycle item. A stale `step.started` still sends its assistant `message` item. A guarded event above the mark advances it. Events without `durable` are not guarded. The guard assumes that `durable.seq` increases per session, as in every captured fixture. Content-addressed execution IDs in Rust keep any repeated fact at one row.
 
 ### Rules
 
@@ -105,6 +106,21 @@ stateDiagram-v2
 - The background-continuation rule rests on one OC-E18 run.
 
 Replay tests use plugin-input sequences in `config/lib/agent-trace-plugin/fixtures/opencode/`, taken from OC-E18, OC-E20, OC-E21, OC-E27, and OC-E29. The OC-E29 prompt, execution, and step-start records are rebuilt from that capture's `opencode.db` rows; see the fixture README.
+
+## Lifecycle capture
+
+The plugin sends each [OpenCode lifecycle item](opencode-lifecycle-observations.md) in its own synchronous envelope with record kind `lifecycle`. Lifecycle events add no execution item.
+
+- A `session.created` with `parentID` registers the child session and sends `subagent_started` on the parent session, with `agent_id = <child ses>` and `agent_type = data.agent`. A `session.created` without `parentID` sends nothing.
+- `session.compaction.started` and `session.compaction.ended` send only the native `reason`. The plugin never forwards the compaction `inputID`, `model`, `tokens`, or `text` in a lifecycle item.
+- `session.model.selected` sends `model` and `previous` as `{id, providerID}`.
+- `permission.asked` sends `permission_requested` with `action` and `source.id`. The plugin also stores `{session, action, source.id}` under the permission `id`.
+- `permission.replied` removes the stored request. It sends `permission_denied` from the stored fields only for `reply: "reject"`. An unknown or already-consumed `requestID` sends nothing.
+- Items of a known child session carry `agent_id = <child ses>`.
+- The permission request map is a FIFO cache of at most 4096 entries (`MAX_CORRELATION_ENTRIES`), like the correlation maps. A reply to an evicted request sends nothing.
+- Permission events carry no `durable`, so the replay guard does not cover them. A redelivered `permission.asked` sends a second `permission_requested`.
+
+Replay tests use the OC-E18, OC-E20, OC-E23, OC-E27, and OC-E28 sequences in `config/lib/agent-trace-plugin/fixtures/opencode/`.
 
 ## Shutdown limitations
 

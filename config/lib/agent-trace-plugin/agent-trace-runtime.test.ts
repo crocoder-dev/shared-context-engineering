@@ -1396,4 +1396,256 @@ describe("SCE OpenCode agent-trace plugin turn and step correlation", () => {
 			expect(sequence()).toEqual([`step_ended ${S} msg_0`]);
 		});
 	});
+
+	describe("lifecycle observations", () => {
+		function lifecycleCalls(): HookCall[] {
+			return hookCalls.filter((call) =>
+				items(call).some((item) => item.type === "lifecycle"),
+			);
+		}
+
+		function lifecycleItems(): Item[] {
+			return lifecycleCalls().flatMap(items);
+		}
+
+		function withoutTime(item: Item): Item {
+			const { generated_at_unix_ms: _, ...rest } = item;
+			return rest;
+		}
+
+		test("OC-E20: the model switch and the manual compaction each send one lifecycle item, without compaction text, model, or tokens", async () => {
+			const plugin = await setupPlugin(repo);
+			await replay(plugin, fixture("OC-E20"));
+
+			const S = "ses_d8eef9d63ffeDHpBrz3NL7olXe";
+			for (const call of lifecycleCalls()) {
+				expect(call.mode).toBe("sync");
+				expect(call.payload.tool_name).toBe("opencode");
+				expect(items(call)).toHaveLength(1);
+			}
+			expect(lifecycleItems().map(withoutTime)).toEqual([
+				{
+					type: "lifecycle",
+					session_id: S,
+					observation: "model_changed",
+					model: { id: "big-pickle", providerID: "opencode" },
+					previous: { id: "deepseek-v4.1-flash-free", providerID: "opencode" },
+				},
+				{
+					type: "lifecycle",
+					session_id: S,
+					observation: "compaction_started",
+					reason: "manual",
+				},
+				{
+					type: "lifecycle",
+					session_id: S,
+					observation: "compaction_ended",
+					reason: "manual",
+				},
+			]);
+			const sent = JSON.stringify(lifecycleItems());
+			expect(sent).not.toContain("KIWI");
+			expect(sent).not.toContain("5017");
+			expect(sent).not.toContain("msg_2711085cb0010274HZULdS6Cfp");
+		});
+
+		test("OC-E27: a root session.created sends nothing; the compaction sends a start and an end", async () => {
+			const plugin = await setupPlugin(repo);
+			await replay(plugin, fixture("OC-E27"));
+
+			expect(
+				lifecycleItems().map((item) => [item.observation, item.reason]),
+			).toEqual([
+				["compaction_started", "manual"],
+				["compaction_ended", "manual"],
+			]);
+		});
+
+		test("OC-E18: a child session.created sends one subagent_started on the parent session with the child id and agent", async () => {
+			const plugin = await setupPlugin(repo);
+			await replay(plugin, fixture("OC-E18"));
+
+			expect(lifecycleItems().map(withoutTime)).toEqual([
+				{
+					type: "lifecycle",
+					session_id: "ses_d8ef80bd6ffeQM1E4MBv7Fe7bZ",
+					agent_id: "ses_d8ef8002dffexERRuE2b6CdcDz",
+					observation: "subagent_started",
+					agent_type: "general",
+				},
+			]);
+		});
+
+		test("OC-E23: a model selection sends the selected and previous models", async () => {
+			const plugin = await setupPlugin(repo);
+			await replay(plugin, fixture("OC-E23"));
+
+			expect(lifecycleItems().map(withoutTime)).toEqual([
+				{
+					type: "lifecycle",
+					session_id: "ses_d8ef7520bffeyhLb13uSYQEA5H",
+					observation: "model_changed",
+					model: { id: "deepseek-v4.1-flash-free", providerID: "opencode" },
+					previous: { id: "big-pickle", providerID: "opencode" },
+				},
+			]);
+		});
+
+		test("OC-E28: every permission request is sent, and only the rejected one is denied", async () => {
+			const plugin = await setupPlugin(repo);
+			await replay(plugin, fixture("OC-E28"));
+
+			const rejected = {
+				type: "lifecycle",
+				session_id: "ses_d8ef6c6c7ffeh0eq9cheC4ti0i",
+				action: "edit",
+				tool_call_id: "call_adb94838dffe4f3590f3a47f",
+			};
+			const allowed = {
+				type: "lifecycle",
+				session_id: "ses_d8ef6b15bffeReq8VRH6RUwljX",
+				action: "edit",
+				tool_call_id: "call_fdd51f584883494da2509735",
+			};
+			expect(lifecycleItems().map(withoutTime)).toEqual([
+				{ ...rejected, observation: "permission_requested" },
+				{ ...rejected, observation: "permission_denied" },
+				{ ...allowed, observation: "permission_requested" },
+			]);
+		});
+
+		test("an unmatched or repeated reject reply sends nothing", async () => {
+			const plugin = await setupPlugin(repo);
+			const S = "ses_perm";
+			await plugin.emit({
+				type: "permission.replied",
+				data: { sessionID: S, requestID: "per_unknown", reply: "reject" },
+			});
+			await plugin.emit({
+				type: "permission.asked",
+				data: { id: "per_1", sessionID: S, action: "bash" },
+			});
+			for (let index = 0; index < 2; index++) {
+				await plugin.emit({
+					type: "permission.replied",
+					data: { sessionID: S, requestID: "per_1", reply: "reject" },
+				});
+			}
+
+			expect(lifecycleItems().map(withoutTime)).toEqual([
+				{
+					type: "lifecycle",
+					session_id: S,
+					observation: "permission_requested",
+					action: "bash",
+				},
+				{
+					type: "lifecycle",
+					session_id: S,
+					observation: "permission_denied",
+					action: "bash",
+				},
+			]);
+		});
+
+		test("a redelivered or lower-seq lifecycle event sends nothing", async () => {
+			const plugin = await setupPlugin(repo);
+			const S = "ses_l";
+			const created = bus("session.created", "ses_lc", 0, {
+				parentID: S,
+				agent: "general",
+			});
+			await plugin.emit(created);
+			await plugin.emit(bus("session.execution.started", "ses_lc", 1));
+			await plugin.emit(created);
+			const compaction = bus("session.compaction.started", S, 5, {
+				reason: "manual",
+			});
+			await plugin.emit(compaction);
+			await plugin.emit(compaction);
+			await plugin.emit(
+				bus("session.model.selected", S, 4, {
+					model: MODEL,
+					previous: MODEL,
+				}),
+			);
+			await plugin.emit(
+				bus("session.compaction.ended", S, 3, { reason: "manual" }),
+			);
+
+			expect(lifecycleItems().map((item) => item.observation)).toEqual([
+				"subagent_started",
+				"compaction_started",
+			]);
+		});
+
+		test("lifecycle items of a known child session carry the child agent id", async () => {
+			const plugin = await setupPlugin(repo);
+			await plugin.emit(
+				bus("session.created", "ses_kid", 0, {
+					parentID: "ses_dad",
+					agent: "explore",
+				}),
+			);
+			await plugin.emit(
+				bus("session.compaction.started", "ses_kid", 1, { reason: "auto" }),
+			);
+			await plugin.emit({
+				type: "permission.asked",
+				data: {
+					id: "per_kid",
+					sessionID: "ses_kid",
+					action: "edit",
+					source: { messageID: "msg_k", id: "call_k" },
+				},
+			});
+
+			expect(
+				lifecycleItems().map((item) => [
+					item.observation,
+					item.session_id,
+					item.agent_id,
+				]),
+			).toEqual([
+				["subagent_started", "ses_dad", "ses_kid"],
+				["compaction_started", "ses_kid", "ses_kid"],
+				["permission_requested", "ses_kid", "ses_kid"],
+			]);
+		});
+
+		test("lifecycle events add no execution item", async () => {
+			const plugin = await setupPlugin(repo);
+			for (const name of ["OC-E23", "OC-E28"]) {
+				await replay(plugin, fixture(name));
+			}
+
+			expect(executionItems()).toEqual([]);
+		});
+
+		test("the permission request map evicts its oldest request first", async () => {
+			const plugin = await setupPlugin(repo);
+			const S = "ses_pb";
+			await Promise.all(
+				Array.from({ length: 4_097 }, (_, index) =>
+					plugin.emit({
+						type: "permission.asked",
+						data: { id: `per_${index}`, sessionID: S, action: "edit" },
+					}),
+				),
+			);
+			hookCalls = [];
+
+			for (const requestID of ["per_0", "per_1"]) {
+				await plugin.emit({
+					type: "permission.replied",
+					data: { sessionID: S, requestID, reply: "reject" },
+				});
+			}
+
+			expect(lifecycleItems().map((item) => item.observation)).toEqual([
+				"permission_denied",
+			]);
+		});
+	});
 });

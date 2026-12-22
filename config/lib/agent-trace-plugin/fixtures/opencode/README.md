@@ -10,10 +10,17 @@ Each line is one record, in capture order:
   the registration name: `prompt`, `compaction`, `experimental.idle`, or
   `execute.after` (only the `subagent` tool).
 - `{"source": "event", "event": {id, type, durable?, data}}`: one bus event.
-  Only `session.created`, `session.execution.*`, and `session.step.*` are kept.
+  Only these bus events are kept: `session.created`, `session.execution.*`,
+  `session.step.*`, `session.compaction.*`, `session.model.selected`,
+  `permission.asked`, and `permission.replied`.
 
-Payloads keep only the native fields the plugin reads. `seq` is the research
-capture sequence number. It is not the bus `durable.seq`.
+Payloads keep only the native fields the plugin reads. One exception:
+`session.compaction.ended` keeps its native `model`, `tokens`, and `text`, so
+that the tests can prove that the plugin does not forward them in lifecycle
+items.
+
+`seq` is the research capture sequence number. It is not the bus
+`durable.seq`.
 
 `OC-E29.jsonl` is partly reconstructed. The research capture of OC-E29 holds
 only its `session.step.ended` bus events. Records with

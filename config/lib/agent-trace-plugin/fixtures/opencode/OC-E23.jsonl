@@ -1,0 +1,1 @@
+{"source":"event","seq":18,"event":{"id":"evt_27108af72001hC7Fz8sq6Sq6qN","type":"session.model.selected","durable":{"aggregateID":"ses_d8ef7520bffeyhLb13uSYQEA5H","seq":36},"data":{"sessionID":"ses_d8ef7520bffeyhLb13uSYQEA5H","model":{"id":"deepseek-v4.1-flash-free","providerID":"opencode"},"previous":{"id":"big-pickle","providerID":"opencode","variant":"default"}}}}

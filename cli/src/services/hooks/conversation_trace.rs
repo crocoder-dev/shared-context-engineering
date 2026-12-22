@@ -5,7 +5,8 @@ use serde_json::{to_string as serialize_to_json, Value};
 
 use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
 use crate::services::agent_trace_db::{
-    ExecutionObservationInsert, InsertMessageInsert, InsertPartInsert, MessageRole, PartType,
+    AgentObservation, ExecutionObservationInsert, InsertMessageInsert, InsertPartInsert,
+    MessageRole, PartType,
 };
 use crate::services::patch::{load_patch_from_json, parse_patch as parse_patch_from_text};
 
@@ -15,6 +16,7 @@ use super::claude_transforms::{
     ConversationEvent,
 };
 use super::opencode_execution::{parse_opencode_execution_item, OpenCodeExecutionItemError};
+use super::opencode_lifecycle::{parse_opencode_lifecycle_item, OpenCodeLifecycleItemError};
 use super::runtime::{
     current_unix_time_ms, open_agent_trace_db_for_hook_runtime,
     prefixed_conversation_trace_session_id, read_hook_stdin, PayloadValidationError,
@@ -25,6 +27,7 @@ use super::tool_call_part::{pi_tool_call_event, unidentified_batch_item_count};
 const CONVERSATION_TRACE_MESSAGE_UPDATED: &str = "message";
 const CONVERSATION_TRACE_MESSAGE_PART_UPDATED: &str = "message.part";
 const CONVERSATION_TRACE_EXECUTION: &str = "execution";
+const CONVERSATION_TRACE_LIFECYCLE: &str = "lifecycle";
 const CONVERSATION_TRACE_FAIL_OPEN_OUTPUT: &str =
     "conversation-trace hook intake failed open; error logged.";
 
@@ -34,6 +37,7 @@ pub struct ConversationTracePayload {
     pub message_updated: ConversationTraceMessageBatch,
     pub message_part_updated: ConversationTracePartBatch,
     pub execution: ConversationTraceExecutionBatch,
+    pub lifecycle: ConversationTraceLifecycleBatch,
     pub skipped: Vec<SkippedConversationTracePayload>,
 }
 
@@ -81,6 +85,34 @@ impl ConversationTraceExecutionBatch {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Default)]
+pub struct ConversationTraceLifecycleBatch {
+    pub inserts: Vec<AgentObservation>,
+    pub skipped: Vec<SkippedConversationTracePayload>,
+}
+
+impl ConversationTraceLifecycleBatch {
+    fn push(
+        &mut self,
+        index: usize,
+        session_id: Option<String>,
+        parsed: std::result::Result<AgentObservation, OpenCodeLifecycleItemError>,
+    ) {
+        match parsed {
+            Ok(input) => self.inserts.push(input),
+            Err(error) => self.skipped.push(SkippedConversationTracePayload {
+                index,
+                reason: error.to_string(),
+                session_id,
+            }),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.inserts.is_empty() && self.skipped.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SkippedConversationTracePayload {
     pub index: usize,
@@ -94,13 +126,18 @@ pub(crate) struct ConversationTracePersistenceSummary {
     persisted_messages: usize,
     persisted_parts: usize,
     persisted_executions: usize,
+    persisted_lifecycle: Option<usize>,
     skipped: usize,
 }
 
 impl ConversationTracePersistenceSummary {
     fn render(&self) -> String {
+        let lifecycle = self
+            .persisted_lifecycle
+            .map(|persisted| format!(", persisted_lifecycle={persisted}"))
+            .unwrap_or_default();
         format!(
-            "conversation-trace hook persisted mixed payload batch to AgentTraceDb: attempted={}, persisted_messages={}, persisted_parts={}, skipped={}, persisted_executions={}.",
+            "conversation-trace hook persisted mixed payload batch to AgentTraceDb: attempted={}, persisted_messages={}, persisted_parts={}, skipped={}, persisted_executions={}{lifecycle}.",
             self.attempted,
             self.persisted_messages,
             self.persisted_parts,
@@ -197,6 +234,7 @@ pub(crate) async fn persist_conversation_trace_request<
         async |inserts| db.insert_messages(inserts).await,
         async |inserts| db.insert_parts(inserts).await,
         async |inserts| db.insert_execution_observations(inserts).await,
+        async |observation| db.insert_agent_observation(observation).await,
     )
     .await;
 
@@ -347,17 +385,20 @@ pub(crate) async fn persist_conversation_trace_payload_to_agent_trace_db_with<
     IM,
     IP,
     IE,
+    IL,
 >(
     payload: ConversationTracePayload,
     logger: Option<&L>,
     insert_messages: IM,
     insert_parts: IP,
     insert_executions: IE,
+    insert_lifecycle: IL,
 ) -> ConversationTracePersistenceSummary
 where
     IM: std::ops::AsyncFnOnce(Vec<InsertMessageInsert>) -> Result<u64>,
     IP: std::ops::AsyncFnOnce(Vec<InsertPartInsert>) -> Result<u64>,
     IE: std::ops::AsyncFnOnce(Vec<ExecutionObservationInsert>) -> Result<u64>,
+    IL: std::ops::AsyncFnMut(AgentObservation) -> Result<u64>,
 {
     log_skipped_conversation_trace_payloads(logger, "unsupported", &payload.skipped);
 
@@ -379,17 +420,69 @@ where
         insert_executions,
     )
     .await;
+    let lifecycle_summary = if payload.lifecycle.is_empty() {
+        None
+    } else {
+        Some(
+            persist_lifecycle_batch_to_agent_trace_db_with(
+                payload.lifecycle,
+                logger,
+                insert_lifecycle,
+            )
+            .await,
+        )
+    };
 
     ConversationTracePersistenceSummary {
         attempted: payload.attempted_count,
         persisted_messages: message_summary.persisted,
         persisted_parts: part_summary.persisted,
         persisted_executions: execution_summary.persisted,
+        persisted_lifecycle: lifecycle_summary.as_ref().map(|summary| summary.persisted),
         skipped: payload.skipped.len()
             + message_summary.skipped
             + part_summary.skipped
-            + execution_summary.skipped,
+            + execution_summary.skipped
+            + lifecycle_summary.map_or(0, |summary| summary.skipped),
     }
+}
+
+async fn persist_lifecycle_batch_to_agent_trace_db_with<
+    L: crate::services::observability::traits::Logger,
+    I,
+>(
+    batch: ConversationTraceLifecycleBatch,
+    logger: Option<&L>,
+    mut insert_lifecycle: I,
+) -> ConversationTraceEventPersistenceSummary
+where
+    I: std::ops::AsyncFnMut(AgentObservation) -> Result<u64>,
+{
+    const EVENT_TYPE: &str = "lifecycle";
+
+    let mut skipped = batch.skipped.len();
+    let mut persisted = 0;
+
+    log_skipped_conversation_trace_payloads(logger, EVENT_TYPE, &batch.skipped);
+
+    for observation in batch.inserts {
+        let session_id = observation.session_id.clone();
+        match insert_lifecycle(observation).await {
+            Ok(affected_rows) => persisted += usize::from(affected_rows > 0),
+            Err(error) => {
+                skipped += 1;
+                log_conversation_trace_batch_insert_failure(
+                    logger,
+                    EVENT_TYPE,
+                    1,
+                    &error,
+                    Some(&session_id),
+                );
+            }
+        }
+    }
+
+    ConversationTraceEventPersistenceSummary { persisted, skipped }
 }
 
 pub(crate) struct ConversationTraceEventPersistenceSummary {
@@ -620,6 +713,7 @@ pub(crate) fn parse_conversation_trace_payloads(
     let mut part_inserts = Vec::new();
     let mut part_skipped = Vec::new();
     let mut execution = ConversationTraceExecutionBatch::default();
+    let mut lifecycle = ConversationTraceLifecycleBatch::default();
     let mut skipped = Vec::new();
     let mut message_diagnostic_session_id = None;
     let mut part_diagnostic_session_id = None;
@@ -685,10 +779,17 @@ pub(crate) fn parse_conversation_trace_payloads(
                     parse_opencode_execution_item(item, tool_name),
                 );
             }
+            CONVERSATION_TRACE_LIFECYCLE => {
+                lifecycle.push(
+                    index,
+                    session_id,
+                    parse_opencode_lifecycle_item(item, tool_name),
+                );
+            }
             _ => skipped.push(SkippedConversationTracePayload {
                 index,
                 reason: conversation_trace_validation_error(
-                    "field 'type' must be one of 'message', 'message.part' or 'execution'",
+                    "field 'type' must be one of 'message', 'message.part', 'execution' or 'lifecycle'",
                 ),
                 session_id,
             }),
@@ -708,6 +809,7 @@ pub(crate) fn parse_conversation_trace_payloads(
             diagnostic_session_id: part_diagnostic_session_id,
         },
         execution,
+        lifecycle,
         skipped,
     }
 }
@@ -2673,6 +2775,7 @@ mod tests {
                 async |inserts| fixture.db.insert_messages(inserts).await,
                 async |inserts| fixture.db.insert_parts(inserts).await,
                 async |_| Err(anyhow::anyhow!("execution insert rejected")),
+                async |observation| fixture.db.insert_agent_observation(observation).await,
             )
             .await;
 
@@ -2754,6 +2857,348 @@ mod tests {
                 ]
             );
             assert_eq!(executions(&fixture.db).await.len(), 1);
+        }
+    }
+
+    mod opencode_lifecycle {
+        use super::*;
+        use crate::services::agent_trace_db::SubagentIdentityError;
+        use crate::services::hooks::conversation_trace::normalized_conversation_trace_payload;
+
+        const PARENT: &str = "ses_d8ef80bd6ffeQM1E4MBv7Fe7bZ";
+        const CHILD: &str = "ses_d8ef8002dffexERRuE2b6CdcDz";
+        const COMPACTED: &str = "ses_d8eef9d63ffeDHpBrz3NL7olXe";
+        const PERMISSION_SESSION: &str = "ses_d8ef6c6c7ffeh0eq9cheC4ti0i";
+        const TOOL_CALL: &str = "call_adb94838dffe4f3590f3a47f";
+
+        fn lifecycle(session_id: &str, observation: &str, fields: Value) -> Value {
+            let mut item = json!({
+                "type": "lifecycle",
+                "observation": observation,
+                "session_id": session_id,
+                "generated_at_unix_ms": 1_797_193_237_967_i64,
+            });
+            let Value::Object(fields) = fields else {
+                panic!("fields object");
+            };
+            for (key, value) in fields {
+                item[key] = value;
+            }
+            item
+        }
+
+        fn envelope(tool_name: &str, payloads: Vec<Value>) -> Value {
+            json!({"tool_name": tool_name, "payloads": Value::Array(payloads)})
+        }
+
+        async fn send(db: &mut RepositoryAgentTraceDb, batch: &Value) -> (String, Vec<String>) {
+            let request = parse_conversation_trace_request(&batch.to_string()).expect("request");
+            let logger = RecordingLogger::default();
+            let output = persist_conversation_trace_request(db, &request, Some(&logger))
+                .await
+                .expect("batch");
+            (output, logger.entries())
+        }
+
+        async fn observations(
+            db: &RepositoryAgentTraceDb,
+        ) -> Vec<(String, Option<String>, String, Value)> {
+            rows(
+                db,
+                "SELECT session_id, COALESCE(agent_id, '<null>'), harness, payload \
+                 FROM agent_observations ORDER BY observed_at_ms, payload",
+            )
+            .await
+            .into_iter()
+            .map(|row| {
+                (
+                    row[0].clone(),
+                    (row[1] != "<null>").then(|| row[1].clone()),
+                    row[2].clone(),
+                    serde_json::from_str(&row[3]).expect("payload JSON"),
+                )
+            })
+            .collect()
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn manual_compaction_stores_start_and_end_with_the_trigger_only() {
+            let mut fixture = Fixture::new().await;
+            let batch = envelope(
+                "opencode",
+                vec![
+                    lifecycle(
+                        COMPACTED,
+                        "compaction_started",
+                        json!({"reason": "manual", "inputID": "msg_2711085cb0010274HZULdS6Cfp"}),
+                    ),
+                    lifecycle(
+                        COMPACTED,
+                        "compaction_ended",
+                        json!({
+                            "reason": "manual",
+                            "model": {"id": "big-pickle", "providerID": "opencode"},
+                            "text": "## Objective\n- remember KIWI",
+                            "tokens": {"input": 5017, "output": 200, "reasoning": 0, "cache": {"read": 768, "write": 0}},
+                        }),
+                    ),
+                ],
+            );
+
+            let (output, log) = send(&mut fixture.db, &batch).await;
+
+            assert!(
+                output.ends_with("skipped=0, persisted_executions=0, persisted_lifecycle=2."),
+                "{output}"
+            );
+            assert_eq!(log, Vec::<String>::new());
+            let session = format!("oc_{COMPACTED}");
+            assert_eq!(
+                observations(&fixture.db).await,
+                [
+                    (
+                        session.clone(),
+                        None,
+                        "opencode".to_string(),
+                        json!({"type": "compaction_ended", "trigger": "manual"})
+                    ),
+                    (
+                        session,
+                        None,
+                        "opencode".to_string(),
+                        json!({"type": "compaction_started", "trigger": "manual"})
+                    ),
+                ]
+            );
+            let stored = rows(&fixture.db, "SELECT payload FROM agent_observations").await;
+            assert!(
+                stored
+                    .iter()
+                    .all(|row| !row[0].contains("KIWI") && !row[0].contains("5017")),
+                "{stored:?}"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn child_session_created_stores_subagent_started_on_the_parent_session() {
+            let mut fixture = Fixture::new().await;
+            let mut item = lifecycle(PARENT, "subagent_started", json!({"agent_type": "general"}));
+            item["agent_id"] = json!(CHILD);
+
+            let (output, log) = send(&mut fixture.db, &envelope("opencode", vec![item])).await;
+
+            assert!(output.ends_with("persisted_lifecycle=1."), "{output}");
+            assert_eq!(log, Vec::<String>::new());
+            assert_eq!(
+                observations(&fixture.db).await,
+                [(
+                    format!("oc_{PARENT}"),
+                    Some(CHILD.to_string()),
+                    "opencode".to_string(),
+                    json!({"type": "subagent_started", "agent_type": "general"})
+                )]
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn subagent_without_a_child_id_is_rejected_by_the_identity_check_and_logged() {
+            let mut fixture = Fixture::new().await;
+            let mut blank = lifecycle(PARENT, "subagent_started", json!({"agent_type": "general"}));
+            blank["agent_id"] = json!(" ");
+            let missing = lifecycle(PARENT, "subagent_started", json!({"agent_type": "general"}));
+            let batch = envelope("opencode", vec![blank, missing]);
+
+            let payload = normalized_conversation_trace_payload(batch.as_object().expect("object"))
+                .expect("payload");
+            assert_eq!(payload.lifecycle.skipped, []);
+            for observation in payload.lifecycle.inserts {
+                let error = fixture
+                    .db
+                    .insert_agent_observation(observation)
+                    .await
+                    .expect_err("identity rejected");
+                assert_eq!(
+                    error.downcast_ref::<SubagentIdentityError>(),
+                    Some(&SubagentIdentityError::MissingAgentId)
+                );
+            }
+
+            let (output, log) = send(&mut fixture.db, &batch).await;
+
+            assert!(
+                output.ends_with("skipped=2, persisted_executions=0, persisted_lifecycle=0."),
+                "{output}"
+            );
+            assert_eq!(
+                log,
+                [
+                    "warn agent_trace_db_batch_failed lifecycle 1",
+                    "warn agent_trace_db_batch_failed lifecycle 1",
+                ]
+            );
+            assert_eq!(observations(&fixture.db).await, []);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn model_selection_stores_provider_qualified_models_without_a_source() {
+            let mut fixture = Fixture::new().await;
+            let batch = envelope(
+                "opencode",
+                vec![lifecycle(
+                    "ses_d8ef7520bffeyhLb13uSYQEA5H",
+                    "model_changed",
+                    json!({
+                        "model": {"id": "deepseek-v4.1-flash-free", "providerID": "opencode"},
+                        "previous": {"id": "big-pickle", "providerID": "opencode", "variant": "default"},
+                    }),
+                )],
+            );
+
+            send(&mut fixture.db, &batch).await;
+
+            assert_eq!(
+                observations(&fixture.db).await,
+                [(
+                    "oc_ses_d8ef7520bffeyhLb13uSYQEA5H".to_string(),
+                    None,
+                    "opencode".to_string(),
+                    json!({
+                        "type": "model_changed",
+                        "from_model": "opencode/big-pickle",
+                        "to_model": "opencode/deepseek-v4.1-flash-free",
+                    })
+                )]
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn permission_request_and_denial_store_the_action_and_tool_call() {
+            let mut fixture = Fixture::new().await;
+            let fields = json!({"action": "edit", "tool_call_id": TOOL_CALL});
+            let mut child_request = lifecycle(CHILD, "permission_requested", fields.clone());
+            child_request["agent_id"] = json!(CHILD);
+            let batch = envelope(
+                "opencode",
+                vec![
+                    lifecycle(PERMISSION_SESSION, "permission_requested", fields.clone()),
+                    lifecycle(PERMISSION_SESSION, "permission_denied", fields),
+                    child_request,
+                ],
+            );
+
+            send(&mut fixture.db, &batch).await;
+
+            let session = format!("oc_{PERMISSION_SESSION}");
+            let mut stored = observations(&fixture.db).await;
+            stored.sort_by(|left, right| {
+                left.0
+                    .cmp(&right.0)
+                    .then(left.3.to_string().cmp(&right.3.to_string()))
+            });
+            assert_eq!(
+                stored,
+                [
+                    (
+                        session.clone(),
+                        None,
+                        "opencode".to_string(),
+                        json!({"type": "permission_denied", "tool_name": "edit", "tool_call_id": TOOL_CALL})
+                    ),
+                    (
+                        session,
+                        None,
+                        "opencode".to_string(),
+                        json!({"type": "permission_requested", "tool_name": "edit", "tool_call_id": TOOL_CALL})
+                    ),
+                    (
+                        format!("oc_{CHILD}"),
+                        Some(CHILD.to_string()),
+                        "opencode".to_string(),
+                        json!({"type": "permission_requested", "tool_name": "edit", "tool_call_id": TOOL_CALL})
+                    ),
+                ]
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn invalid_and_non_opencode_lifecycle_items_are_skipped_without_blocking_valid_ones()
+        {
+            let mut fixture = Fixture::new().await;
+            let mut blank_agent =
+                lifecycle(COMPACTED, "compaction_started", json!({"reason": "manual"}));
+            blank_agent["agent_id"] = json!("");
+            let batch = envelope(
+                "opencode",
+                vec![
+                    lifecycle(
+                        PERMISSION_SESSION,
+                        "permission_requested",
+                        json!({"action": " "}),
+                    ),
+                    lifecycle(" ", "compaction_started", json!({"reason": "manual"})),
+                    lifecycle(COMPACTED, "session_ended", json!({})),
+                    blank_agent,
+                    lifecycle(COMPACTED, "compaction_started", json!({"reason": "manual"})),
+                ],
+            );
+
+            let (output, log) = send(&mut fixture.db, &batch).await;
+
+            assert!(
+                output.ends_with("skipped=4, persisted_executions=0, persisted_lifecycle=1."),
+                "{output}"
+            );
+            assert_eq!(
+                log,
+                [
+                    "warn payload_skipped lifecycle 0",
+                    "warn payload_skipped lifecycle 1",
+                    "warn payload_skipped lifecycle 2",
+                    "warn payload_skipped lifecycle 3",
+                ]
+            );
+            assert_eq!(observations(&fixture.db).await.len(), 1);
+
+            let pi = envelope(
+                "pi",
+                vec![lifecycle(
+                    COMPACTED,
+                    "compaction_started",
+                    json!({"reason": "manual"}),
+                )],
+            );
+            let (output, log) = send(&mut fixture.db, &pi).await;
+
+            assert!(
+                output.ends_with("skipped=1, persisted_executions=0, persisted_lifecycle=0."),
+                "{output}"
+            );
+            assert_eq!(log, ["warn payload_skipped lifecycle 0"]);
+            assert_eq!(observations(&fixture.db).await.len(), 1);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn lifecycle_items_add_no_execution_row() {
+            let mut fixture = Fixture::new().await;
+            let batch = envelope(
+                "opencode",
+                vec![
+                    lifecycle(COMPACTED, "compaction_started", json!({"reason": "manual"})),
+                    lifecycle(COMPACTED, "compaction_ended", json!({"reason": "manual"})),
+                ],
+            );
+
+            send(&mut fixture.db, &batch).await;
+
+            let execution_rows = rows(
+                &fixture.db,
+                "SELECT observation_id FROM agent_observations \
+                 WHERE observation_id LIKE 'exec-%' \
+                    OR json_extract(payload, '$.type') LIKE 'request_%' \
+                    OR json_extract(payload, '$.type') LIKE 'turn_%'",
+            )
+            .await;
+            assert_eq!(execution_rows, Vec::<Vec<String>>::new());
         }
     }
 }

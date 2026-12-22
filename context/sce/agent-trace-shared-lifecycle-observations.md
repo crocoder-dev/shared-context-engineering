@@ -9,8 +9,10 @@ See the
 
 The types live in `cli/src/services/agent_trace_db/mod.rs`. The remote
 projection lives in `cli/src/services/agent_trace_db/remote_observation.rs`.
-`sce hooks codex` writes seven of the ten variants;
-see [Codex lifecycle observations](codex-lifecycle-observations.md).
+Three producers exist. `sce hooks codex` writes seven of the ten variants; see
+[Codex lifecycle observations](codex-lifecycle-observations.md). The OpenCode
+`lifecycle` items of `sce hooks conversation-trace` write six; see
+[OpenCode lifecycle observations](opencode-lifecycle-observations.md).
 `sce hooks pi-observation` writes `session_started`, `session_ended`,
 `model_changed`, and `compaction_ended`; see
 [Pi execution observation capture](pi-execution-observations.md). The legacy Claude lifecycle variants in
@@ -101,7 +103,7 @@ flowchart TD
 |---|---|---|
 | Codex (`sce hooks codex`) | Seven lifecycle variants and the `SubagentStop` subagent text part | Implemented. Codex has no native event for `model_changed`, `permission_denied`, or `working_directory_changed`. |
 | Claude (SCE-209) | Lifecycle variants | Not migrated. The legacy Claude variants stay native. Claude tool, patch, and subagent response parts already fill the `tool_call_id`, `agent_id`, and `agent_type` part columns. |
-| OpenCode (SCE-210) | Lifecycle variants and part metadata | No producer. |
+| OpenCode (SCE-210) | Lifecycle variants and part metadata | Lifecycle implemented: `subagent_started`, `compaction_started`, `compaction_ended`, `model_changed`, `permission_requested`, and `permission_denied`, all without `turn`. OpenCode 2.5.1 has no native event for `subagent_ended`, `session_ended`, `working_directory_changed`, or a headless `session_started`. Part metadata: no producer. |
 | Pi (SCE-211) | Lifecycle variants and part metadata | The `sce hooks pi-observation` intake maps `session_start`, `session_shutdown`, `model_select`, and `session_compact` to four variants. Pi `1.10.0` has no native event for the permission, working-directory, or subagent variants. No part metadata producer. |
 | Control Plane (SCE-212) | Ingestion of the shared observation types and part metadata keys | Consumes the SCE-proposed contract in `cli/src/services/agent_trace_export/fixtures/shared_contract_v1/`. |
 
@@ -116,3 +118,4 @@ See [shared contract fixtures](agent-trace-export-readers.md#shared-contract-fix
 - [Agent Trace execution observations](agent-trace-execution-observations.md)
 - [Agent Trace export readers](agent-trace-export-readers.md)
 - [Codex lifecycle observations](codex-lifecycle-observations.md)
+- [OpenCode lifecycle observations](opencode-lifecycle-observations.md)
