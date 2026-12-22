@@ -39,6 +39,12 @@ type ConversationTracePartItem = {
 	part_type: "text" | "reasoning" | "patch" | "question";
 	text: string;
 	generated_at_unix_ms: number;
+} & PartMetadata;
+
+type PartMetadata = {
+	tool_call_id?: string;
+	agent_id?: string;
+	agent_type?: string;
 };
 
 type TurnRef = {
@@ -190,7 +196,7 @@ type SessionCorrelation = {
 	backgroundPending: boolean;
 };
 
-type ChildSession = { parentTurn?: TurnRef };
+type ChildSession = { parentTurn?: TurnRef; agentType?: string };
 
 type PermissionRequest = {
 	sessionId: string;
@@ -399,6 +405,7 @@ function partItem(
 	messageId: string,
 	partType: ConversationTracePartItem["part_type"],
 	text: string,
+	metadata: PartMetadata = {},
 ): ConversationTracePartItem {
 	return {
 		type: "message.part",
@@ -407,6 +414,7 @@ function partItem(
 		part_type: partType,
 		text,
 		generated_at_unix_ms: Date.now(),
+		...metadata,
 	};
 }
 
@@ -595,6 +603,13 @@ export default {
 		const childAgentId = (sessionId: string): string | undefined =>
 			childSessions.has(sessionId) ? sessionId : undefined;
 
+		const childPartMetadata = (sessionId: string): PartMetadata => {
+			const child = childSessions.get(sessionId);
+			return child === undefined
+				? {}
+				: { agent_id: sessionId, agent_type: child.agentType };
+		};
+
 		const persistExecutionItems = (
 			sessionId: string,
 			payloads: ConversationTraceExecutionItem[],
@@ -653,10 +668,14 @@ export default {
 			if (!nonEmpty(event.sessionID) || !nonEmpty(childSessionId)) {
 				return;
 			}
+			const known = childSessions.get(childSessionId);
 			const parentTurn =
 				sessionCorrelations.get(event.sessionID)?.activeTurn ??
-				childSessions.get(childSessionId)?.parentTurn;
-			rememberBounded(childSessions, childSessionId, { parentTurn });
+				known?.parentTurn;
+			const agent = asRecord(event.input)?.agent;
+			const agentType =
+				known?.agentType ?? (nonEmpty(agent) ? agent : undefined);
+			rememberBounded(childSessions, childSessionId, { parentTurn, agentType });
 		};
 
 		const persistLifecycleItem = (
@@ -680,14 +699,18 @@ export default {
 				return;
 			}
 			const childSessionId = created.sessionID;
-			if (!childSessions.has(childSessionId)) {
-				rememberBounded(childSessions, childSessionId, {});
+			const agentType = nonEmpty(created.agent) ? created.agent : undefined;
+			const known = childSessions.get(childSessionId);
+			if (known === undefined) {
+				rememberBounded(childSessions, childSessionId, { agentType });
+			} else {
+				known.agentType ??= agentType;
 			}
 			persistLifecycleItem(
 				created.parentID,
 				lifecycleItem(created.parentID, childSessionId, {
 					observation: "subagent_started",
-					agent_type: nonEmpty(created.agent) ? created.agent : undefined,
+					agent_type: agentType,
 				}),
 			);
 		};
@@ -980,6 +1003,7 @@ export default {
 						data.assistantMessageID,
 						partType,
 						data.text,
+						childPartMetadata(data.sessionID),
 					),
 				]),
 			);
@@ -1046,7 +1070,15 @@ export default {
 			recordPrompt(event.sessionID, event.messageID);
 			const text = event.prompt?.text;
 			const parts = nonEmpty(text)
-				? [partItem(event.sessionID, event.messageID, "text", text)]
+				? [
+						partItem(
+							event.sessionID,
+							event.messageID,
+							"text",
+							text,
+							childPartMetadata(event.sessionID),
+						),
+					]
 				: [];
 			await runSceHook(
 				repoRoot,
@@ -1110,6 +1142,10 @@ export default {
 				return;
 			}
 			const { sessionID, messageID, id: callId } = event;
+			const toolPartMetadata: PartMetadata = {
+				tool_call_id: callId,
+				...childPartMetadata(sessionID),
+			};
 
 			if (event.tool === QUESTION_TOOL && event.status === "completed") {
 				const answers = extractQuestionToolAnswers(event);
@@ -1123,6 +1159,7 @@ export default {
 								messageID,
 								"question",
 								JSON.stringify(answers),
+								toolPartMetadata,
 							),
 						]),
 					);
@@ -1154,7 +1191,7 @@ export default {
 						messageID,
 						"assistant",
 						patches.map((patch) =>
-							partItem(sessionID, messageID, "patch", patch),
+							partItem(sessionID, messageID, "patch", patch, toolPartMetadata),
 						),
 					),
 				);

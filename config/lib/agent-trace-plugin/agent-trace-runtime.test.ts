@@ -1301,6 +1301,210 @@ describe("SCE OpenCode agent-trace plugin turn and step correlation", () => {
 		});
 	});
 
+	describe("part metadata", () => {
+		const P = "ses_d8ef80bd6ffeQM1E4MBv7Fe7bZ";
+		const C = "ses_d8ef8002dffexERRuE2b6CdcDz";
+		const CHILD_PROMPT = "msg_27107ffd5002tTQz30FqQBnErG";
+		const PARENT_STEP = "msg_271081c10001sSW3Nrl1DnuPLj";
+		const CHILD_STEP = "msg_271081391001HO7JIIF3y8lBkb";
+		const PATCH =
+			"Index: a.txt\n===================================================================\n--- a.txt\n+++ a.txt\n@@ -1,1 +1,1 @@\n-hello\n+bye\n";
+
+		function partItems(): Item[] {
+			return hookCalls
+				.filter((call) => call.subcommand === "conversation-trace")
+				.flatMap((call) =>
+					items(call).filter((item) => item.type === "message.part"),
+				);
+		}
+
+		function metadataOf(item: Item) {
+			return {
+				tool_call_id: item.tool_call_id,
+				agent_id: item.agent_id,
+				agent_type: item.agent_type,
+			};
+		}
+
+		const NO_METADATA = {
+			tool_call_id: undefined,
+			agent_id: undefined,
+			agent_type: undefined,
+		};
+
+		const content = (
+			type: "session.text.ended" | "session.reasoning.ended",
+			session: string,
+			step: string,
+			text: string,
+		) =>
+			bus(type, session, undefined, {
+				assistantMessageID: step,
+				text,
+				ordinal: 0,
+			});
+
+		const editAfter = (session: string, step: string, callId: string) => ({
+			tool: "edit",
+			sessionID: session,
+			messageID: step,
+			id: callId,
+			status: "completed",
+			result: { metadata: { files: [{ file: "a.txt", patch: PATCH }] } },
+		});
+
+		const questionAfter = (session: string, step: string, callId: string) => ({
+			tool: "question",
+			sessionID: session,
+			messageID: step,
+			id: callId,
+			status: "completed",
+			input: { questions: [{ question: "Pick?" }] },
+			result: { metadata: { answers: [["a"]] } },
+		});
+
+		test("OC-E18: child text and reasoning parts carry the child id and agent type; root parts and the early child prompt part carry none", async () => {
+			const plugin = await setupPlugin(repo);
+			const withPromptText = fixture("OC-E18").map((record) =>
+				"hook" in record && record.hook === "prompt"
+					? {
+							...record,
+							payload: {
+								...(record.payload as Item),
+								prompt: { text: "prompt text" },
+							},
+						}
+					: record,
+			);
+			await replay(plugin, withPromptText);
+			await plugin.emit(
+				content("session.text.ended", C, CHILD_STEP, "child text"),
+			);
+			await plugin.emit(
+				content("session.reasoning.ended", C, CHILD_STEP, "child thought"),
+			);
+			await plugin.emit(
+				content("session.text.ended", P, PARENT_STEP, "root text"),
+			);
+
+			const parts = partItems();
+			expect(
+				parts.map((item) => [item.session_id, item.text, metadataOf(item)]),
+			).toEqual([
+				[P, "prompt text", NO_METADATA],
+				[C, "prompt text", NO_METADATA],
+				[
+					C,
+					"child text",
+					{ tool_call_id: undefined, agent_id: C, agent_type: "general" },
+				],
+				[
+					C,
+					"child thought",
+					{ tool_call_id: undefined, agent_id: C, agent_type: "general" },
+				],
+				[P, "root text", NO_METADATA],
+			]);
+			expect(parts[1].message_id).toBe(CHILD_PROMPT);
+		});
+
+		test("question and patch parts carry the native tool call id, and only a child session adds its agent", async () => {
+			const plugin = await setupPlugin(repo);
+			await plugin.emit(
+				bus("session.created", "ses_child", 0, {
+					parentID: "ses_parent",
+					agent: "explore",
+				}),
+			);
+			hookCalls = [];
+
+			await plugin.after(editAfter("ses_parent", "msg_p", "call_patch_p"));
+			await plugin.after(questionAfter("ses_parent", "msg_p", "call_q_p"));
+			await plugin.after(editAfter("ses_child", "msg_c", "call_patch_c"));
+			await plugin.after(questionAfter("ses_child", "msg_c", "call_q_c"));
+
+			expect(
+				partItems().map((item) => [item.part_type, metadataOf(item)]),
+			).toEqual([
+				["patch", { ...NO_METADATA, tool_call_id: "call_patch_p" }],
+				["question", { ...NO_METADATA, tool_call_id: "call_q_p" }],
+				[
+					"patch",
+					{
+						tool_call_id: "call_patch_c",
+						agent_id: "ses_child",
+						agent_type: "explore",
+					},
+				],
+				[
+					"question",
+					{
+						tool_call_id: "call_q_c",
+						agent_id: "ses_child",
+						agent_type: "explore",
+					},
+				],
+			]);
+		});
+
+		test("the subagent tool agent is kept when session.created later names another agent", async () => {
+			const plugin = await setupPlugin(repo);
+			await plugin.after({
+				tool: "subagent",
+				sessionID: "ses_parent",
+				messageID: "msg_p",
+				id: "call_sub",
+				input: { agent: "general" },
+				status: "completed",
+				result: { output: { sessionID: "ses_child" } },
+			});
+			await plugin.emit(
+				bus("session.created", "ses_child", 0, {
+					parentID: "ses_parent",
+					agent: "explore",
+				}),
+			);
+			hookCalls = [];
+
+			await plugin.emit(
+				content("session.text.ended", "ses_child", "msg_c", "child text"),
+			);
+
+			expect(partItems().map(metadataOf)).toEqual([
+				{
+					tool_call_id: undefined,
+					agent_id: "ses_child",
+					agent_type: "general",
+				},
+			]);
+		});
+
+		test("a child known without any agent name carries its id and no agent type", async () => {
+			const plugin = await setupPlugin(repo);
+			await plugin.after({
+				tool: "subagent",
+				sessionID: "ses_parent",
+				messageID: "msg_p",
+				id: "call_sub",
+				status: "completed",
+				result: { output: { sessionID: "ses_child" } },
+			});
+			hookCalls = [];
+
+			await plugin.emit(
+				content("session.text.ended", "ses_child", "msg_c", "child text"),
+			);
+
+			const [part] = partItems();
+			expect(metadataOf(part)).toEqual({
+				tool_call_id: undefined,
+				agent_id: "ses_child",
+				agent_type: undefined,
+			});
+			expect(part).not.toHaveProperty("agent_type");
+		});
+	});
+
 	describe("bounded correlation state", () => {
 		const OVERFLOW = 4_097;
 

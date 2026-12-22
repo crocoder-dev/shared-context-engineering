@@ -25,6 +25,21 @@ Current TypeScript runtime source: `config/lib/agent-trace-plugin/opencode-sce-a
 - Every part is sent together with its parent `message` item in one envelope. Rust message inserts are idempotent (`ON CONFLICT DO NOTHING`), and hooks and bus events are not ordered against each other, so a part never depends on an earlier message delivery.
 - Patch parts attach to the assistant message (`messageID` from the tool hook) that made the edit.
 
+### Part metadata
+
+`message.part` items carry the optional shared part metadata fields `tool_call_id`, `agent_id`, and `agent_type` only when native evidence exists. Rust stores them in the matching `parts` columns (see [agent-trace-db-schema.md](agent-trace-db-schema.md)).
+
+| Field | Source | Parts |
+|---|---|---|
+| `tool_call_id` | the tool hook `id` of the `execute.after` event | `question` and `patch` parts |
+| `agent_id` | the child `ses`, when the session is a known child (see [Turn and step correlation](#turn-and-step-correlation)) | every part of a known child session |
+| `agent_type` | the `subagent` tool `input.agent`, else `session.created.data.agent`; the first known value is kept | every part of a known child session with a known agent |
+
+- A root-session part carries no `agent_id` or `agent_type`.
+- The child `session.prompt` hook arrives before the `subagent` tool `execute.after` and before `session.created` (OC-E18 event 39). The child prompt part is therefore sent before the child is known and carries no agent metadata.
+- Text and reasoning parts carry no `tool_call_id`.
+- The metadata does not change the part text, the message row, or the bus part identity.
+
 ## Diff trace
 
 - Patch source, in order: `result.metadata.files[].patch` (present for `edit`; unified `Index:` format), else a before/after fallback for `write`: `execute.before` reads the target file (`input.path`, resolved against the location directory), `execute.after` reads it again and runs `git diff --no-index` over temp copies, relabelling paths to the repo-relative path (`--- /dev/null` on create) — the same approach as the Pi extension.
@@ -66,7 +81,7 @@ The plugin derives the [execution observation](opencode-execution-observations.m
 | State | Key | Content |
 |---|---|---|
 | session correlation | `ses` | `durable.seq` high-water mark, pending first prompt, active turn, execution running, next execution is compaction, background pending |
-| child sessions | child `ses` | the parent turn captured when the child became known, or none |
+| child sessions | child `ses` | the parent turn captured when the child became known, or none; the child agent type, or none |
 | in-flight steps | `[ses, assistantMessageID]` | turn, native `model{id, providerID}`, native `started` |
 | ignored title steps | `[ses, assistantMessageID]` | steps whose `step.started` had `agent: "title"` |
 

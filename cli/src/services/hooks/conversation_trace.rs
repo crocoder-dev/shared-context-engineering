@@ -6,7 +6,7 @@ use serde_json::{to_string as serialize_to_json, Value};
 use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
 use crate::services::agent_trace_db::{
     AgentObservation, ExecutionObservationInsert, InsertMessageInsert, InsertPartInsert,
-    MessageRole, PartType,
+    MessageRole, PartType, ToolCallId,
 };
 use crate::services::patch::{load_patch_from_json, parse_patch as parse_patch_from_text};
 
@@ -927,10 +927,19 @@ pub(crate) fn parse_message_part_updated_item(
             "generated_at_unix_ms",
             conversation_trace_validation_error,
         )?,
-        tool_call_id: None,
-        agent_id: None,
-        agent_type: None,
+        tool_call_id: optional_part_metadata(payload, "tool_call_id").map(ToolCallId::new),
+        agent_id: optional_part_metadata(payload, "agent_id"),
+        agent_type: optional_part_metadata(payload, "agent_type"),
     })
+}
+
+/// Part metadata is optional enrichment: a blank or non-string value is
+/// dropped rather than rejecting the part, so the part text is still stored.
+fn optional_part_metadata(
+    payload: &serde_json::Map<String, Value>,
+    field_name: &str,
+) -> Option<String> {
+    non_empty_string(payload.get(field_name)).map(str::to_owned)
 }
 
 pub(crate) fn parse_message_role(payload: &serde_json::Map<String, Value>) -> Result<MessageRole> {
@@ -3199,6 +3208,219 @@ mod tests {
             )
             .await;
             assert_eq!(execution_rows, Vec::<Vec<String>>::new());
+        }
+    }
+
+    mod opencode_part_metadata {
+        use super::*;
+        use crate::services::hooks::conversation_trace::parse_message_part_updated_item;
+
+        const ROOT: &str = "ses_d8ef80bd6ffeQM1E4MBv7Fe7bZ";
+        const CHILD: &str = "ses_d8ef8002dffexERRuE2b6CdcDz";
+        const ROOT_STEP: &str = "msg_27107f587001tEg2OxfcyAwLa7";
+        const CHILD_STEP: &str = "msg_27107ffe20014F4rgviugREEfX";
+        const CHILD_PROMPT: &str = "msg_27107ffd5002tTQz30FqQBnErG";
+        const PATCH_CALL: &str = "call_244da0fa0bfd4a7d8be9cdcd";
+        const QUESTION_CALL: &str = "call_6f1c0b2a9e";
+        const NONE: [&str; 3] = ["<null>"; 3];
+        const PATCH: &str = "Index: a.txt\n===================================================================\n--- a.txt\n+++ a.txt\n@@ -1,1 +1,1 @@\n-hello\n+bye\n";
+
+        fn part(session_id: &str, message_id: &str, part_type: &str, text: &str) -> Value {
+            json!({
+                "type": "message.part",
+                "session_id": session_id,
+                "message_id": message_id,
+                "part_type": part_type,
+                "text": text,
+                "generated_at_unix_ms": 1_797_192_678_473_i64,
+            })
+        }
+
+        fn with(mut item: Value, fields: Value) -> Value {
+            let Value::Object(fields) = fields else {
+                panic!("fields object");
+            };
+            for (key, value) in fields {
+                item[key] = value;
+            }
+            item
+        }
+
+        async fn send(db: &mut RepositoryAgentTraceDb, tool_name: &str, payloads: Vec<Value>) {
+            let batch = json!({"tool_name": tool_name, "payloads": payloads});
+            let request = parse_conversation_trace_request(&batch.to_string()).expect("request");
+            persist_conversation_trace_request(db, &request, None::<&NoopLogger>)
+                .await
+                .expect("batch");
+        }
+
+        async fn part_rows(db: &RepositoryAgentTraceDb) -> Vec<[String; 6]> {
+            rows(
+                db,
+                "SELECT session_id, message_id, type, COALESCE(tool_call_id, '<null>'), \
+                 COALESCE(agent_id, '<null>'), COALESCE(agent_type, '<null>') \
+                 FROM parts ORDER BY id",
+            )
+            .await
+            .into_iter()
+            .map(|row| row.try_into().expect("six columns"))
+            .collect()
+        }
+
+        fn row(
+            session_id: &str,
+            message_id: &str,
+            part_type: &str,
+            metadata: [&str; 3],
+        ) -> [String; 6] {
+            [
+                session_id,
+                message_id,
+                part_type,
+                metadata[0],
+                metadata[1],
+                metadata[2],
+            ]
+            .map(str::to_owned)
+        }
+
+        #[tokio::test]
+        async fn tool_parts_store_the_tool_call_id_and_child_parts_store_the_child_agent() {
+            let mut fixture = Fixture::new().await;
+            let answers = r#"[{"question":"Pick?","answer":"a, b"}]"#;
+            let child = json!({"agent_id": CHILD, "agent_type": "general"});
+
+            send(
+                &mut fixture.db,
+                "opencode",
+                vec![
+                    with(
+                        part(ROOT, ROOT_STEP, "patch", PATCH),
+                        json!({"tool_call_id": PATCH_CALL}),
+                    ),
+                    with(
+                        part(ROOT, ROOT_STEP, "question", answers),
+                        json!({"tool_call_id": QUESTION_CALL}),
+                    ),
+                    part(ROOT, ROOT_STEP, "text", "root text"),
+                    part(CHILD, CHILD_PROMPT, "text", "child prompt"),
+                    with(part(CHILD, CHILD_STEP, "text", "child text"), child.clone()),
+                    with(part(CHILD, CHILD_STEP, "reasoning", "child thought"), child),
+                    with(
+                        part(CHILD, CHILD_STEP, "patch", PATCH),
+                        json!({"tool_call_id": PATCH_CALL, "agent_id": CHILD, "agent_type": "general"}),
+                    ),
+                ],
+            )
+            .await;
+
+            let root = format!("oc_{ROOT}");
+            let child = format!("oc_{CHILD}");
+            assert_eq!(
+                part_rows(&fixture.db).await,
+                [
+                    row(&root, ROOT_STEP, "patch", [PATCH_CALL, "<null>", "<null>"]),
+                    row(
+                        &root,
+                        ROOT_STEP,
+                        "question",
+                        [QUESTION_CALL, "<null>", "<null>"]
+                    ),
+                    row(&root, ROOT_STEP, "text", NONE),
+                    row(&child, CHILD_PROMPT, "text", NONE),
+                    row(&child, CHILD_STEP, "text", ["<null>", CHILD, "general"]),
+                    row(
+                        &child,
+                        CHILD_STEP,
+                        "reasoning",
+                        ["<null>", CHILD, "general"]
+                    ),
+                    row(&child, CHILD_STEP, "patch", [PATCH_CALL, CHILD, "general"]),
+                ]
+            );
+            assert_eq!(
+                rows(
+                    &fixture.db,
+                    "SELECT text FROM parts WHERE type IN ('text', 'reasoning', 'question') ORDER BY id"
+                )
+                .await,
+                [
+                    [answers],
+                    ["root text"],
+                    ["child prompt"],
+                    ["child text"],
+                    ["child thought"]
+                ]
+            );
+        }
+
+        #[test]
+        fn a_part_item_without_metadata_parses_as_before() {
+            let item = part(ROOT, ROOT_STEP, "text", "hi");
+
+            let parsed =
+                parse_message_part_updated_item(item.as_object().expect("object")).expect("part");
+
+            assert_eq!(parsed.tool_call_id, None);
+            assert_eq!(parsed.agent_id, None);
+            assert_eq!(parsed.agent_type, None);
+            assert_eq!(parsed.text, "hi");
+            assert_eq!(parsed.session_id, ROOT);
+            assert_eq!(parsed.message_id, ROOT_STEP);
+        }
+
+        #[tokio::test]
+        async fn blank_or_non_string_metadata_is_dropped_and_the_part_is_still_stored() {
+            let mut fixture = Fixture::new().await;
+
+            send(
+                &mut fixture.db,
+                "opencode",
+                vec![
+                    with(
+                        part(CHILD, CHILD_STEP, "text", "kept"),
+                        json!({"tool_call_id": 7, "agent_id": " ", "agent_type": null}),
+                    ),
+                    with(
+                        part(CHILD, CHILD_STEP, "reasoning", "also kept"),
+                        json!({"tool_call_id": "", "agent_id": {"id": CHILD}, "agent_type": ["general"]}),
+                    ),
+                ],
+            )
+            .await;
+
+            let child = format!("oc_{CHILD}");
+            assert_eq!(
+                part_rows(&fixture.db).await,
+                [
+                    row(&child, CHILD_STEP, "text", ["<null>"; 3]),
+                    row(&child, CHILD_STEP, "reasoning", ["<null>"; 3]),
+                ]
+            );
+        }
+
+        #[tokio::test]
+        async fn a_pi_envelope_without_metadata_stores_unchanged_rows() {
+            let mut fixture = Fixture::new().await;
+
+            send(
+                &mut fixture.db,
+                "pi",
+                vec![
+                    json!({"type": "message", "session_id": "pi-1", "message_id": "m1", "role": "assistant", "generated_at_unix_ms": 1}),
+                    part("pi-1", "m1", "text", "hello"),
+                    part("pi-1", "m1", "patch", PATCH),
+                ],
+            )
+            .await;
+
+            assert_eq!(
+                part_rows(&fixture.db).await,
+                [
+                    row("pi_pi-1", "m1", "text", ["<null>"; 3]),
+                    row("pi_pi-1", "m1", "patch", ["<null>"; 3]),
+                ]
+            );
         }
     }
 }
