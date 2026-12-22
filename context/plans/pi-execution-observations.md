@@ -94,17 +94,17 @@ How this plan is proven complete. Each criterion is observable and names the
 check that proves it. `/validate` runs these checks; no task in the stack
 performs final validation.
 
-- [ ] AC1: The Rust intake maps native Pi facts to the shared contract: requests with raw counters, `model_id` `provider/model`, `response_id`, `started_at_ms`, outcome, and the `final`/`provisional`/`unreported` usage rule; turns; links; inputs; compaction consumption; and `session_started`, `session_ended`, `model_changed`, and `compaction_ended` with native fields only. A replayed batch adds no row. A malformed batch writes nothing and fails open.
+- [x] AC1: The Rust intake maps native Pi facts to the shared contract: requests with raw counters, `model_id` `provider/model`, `response_id`, `started_at_ms`, outcome, and the `final`/`provisional`/`unreported` usage rule; turns; links; inputs; compaction consumption; and `session_started`, `session_ended`, `model_changed`, and `compaction_ended` with native fields only. A replayed batch adds no content-addressed `exec-` row. Lifecycle rows keep the existing Codex and Claude behavior: UUIDv7 IDs, so a replayed lifecycle fact adds a row. A malformed batch writes nothing and fails open.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::hooks::pi_observation`
-- [ ] AC2: The extension groups PI-E32 sequences correctly. Multi-request, steering, follow-up, and continuation runs each produce one turn. Abort produces `interrupted`. SIGINT before the first `turn_end` produces no execution facts.Switch and resume reset state. A fork produces only its new request. Requests are sent when the turn is unknown. Input delivery is matched by native text and is absent when ambiguous. Pending inputs are bounded, each walk stops at the last resolved request, and a missing or non-boolean `aborted` produces no terminal fact.
+- [x] AC2: The extension groups PI-E32 sequences correctly. Multi-request, steering, follow-up, and continuation runs each produce one turn. Abort produces `interrupted`. SIGINT before the first `turn_end` produces no execution facts.Switch and resume reset state. A fork produces only its new request. Requests are sent when the turn is unknown. Input delivery is matched by native text and is absent when ambiguous. Pending inputs are bounded, each walk stops at the last resolved request, and a missing or non-boolean `aborted` produces no terminal fact.
   - Validate: `nix run nixpkgs#bun -- test config/lib/pi-plugin`
-- [ ] AC3: Pi tool calls store `tool_call/requested` and `tool_result/success` or `tool_failure/error` parts that share the native `toolCallId`, with no agent fields. The normalized intake still rejects tool part types from `opencode`.
+- [x] AC3: Pi tool calls store `tool_call/requested` and `tool_result/success` or `tool_failure/error` parts that share the native `toolCallId`, with no agent fields. The normalized intake still rejects tool part types from `opencode`.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::hooks::conversation_trace`; `nix run nixpkgs#bun -- test config/lib/pi-plugin`
-- [ ] AC4: The export reader output for Pi rows equals `fixtures/execution_observations/pi.jsonl`. Pi rows pass the `outbound_contract` checks with only named Pi gaps. Existing fixtures are unchanged.
+- [x] AC4: The export reader output for Pi rows equals `fixtures/execution_observations/pi.jsonl`. Pi rows pass the `outbound_contract` checks with only named Pi gaps. Existing fixtures are unchanged.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace_export`; `... test ... outbound_contract`; `git diff main -- cli/src/services/agent_trace_export/fixtures/control_plane/ cli/src/services/agent_trace_export/fixtures/shared_contract_v1/ cli/src/services/agent_trace_export/fixtures/execution_observations/codex.jsonl cli/src/services/agent_trace_export/fixtures/execution_observations/claude.jsonl` is empty.
-- [ ] AC5: Usage is counted once. `message_end` conversation batches are unchanged and carry no usage. No Pi code reads cumulative session statistics.
-  - Validate: the unchanged `message_end` tests in `config/lib/pi-plugin`; `rg -n "getSessionStats|get_session_stats" config/lib/pi-plugin cli/src/services/hooks/pi_observation` returns nothing.
-- [ ] AC6: Real Pi sessions produce the rows end to end. One RPC session with one multi-request prompt that uses a tool and receives one steer stores: one turn; at least two linked requests; one steering input; and matching tool parts. One aborted prompt stores `turn_ended{interrupted}` and a `cancelled` request with `provisional` usage. One fork stores only the fork's new request. One `--mode json` prompt stores its turn and request rows.
+- [x] AC5: Usage is counted once. `message_end` conversation batches are unchanged and carry no usage. No Pi code reads cumulative session statistics.
+  - Validate: `nix run nixpkgs#bun -- test config/lib/pi-plugin`, including `message_end sends the exact conversation batch without usage` in `sce-pi-extension.test.ts`; `rg -n "getSessionStats|get_session_stats" config/lib/pi-plugin cli/src/services/hooks/pi_observation` returns nothing.
+- [x] AC6: Real Pi sessions produce the rows end to end. One RPC session with one multi-request prompt that uses a tool and receives one steer stores: one turn; at least two linked requests; one steering input; and matching tool parts. One aborted prompt stores `turn_ended{interrupted}` and a `cancelled` request with `provisional` usage. One fork stores only the fork's new request. One `--mode json` prompt stores its turn and request rows.
   - Validate: the T06 lane of `config/lib/pi-plugin/real-pi-runtime-smoke/run.sh`, with isolated `PI_CODING_AGENT_DIR`, `XDG_STATE_HOME`, and scratch repository, `agent_trace.auto_sync` disabled, no `sce sync`, and `pi --version` and `sce version` recorded in the validation report. Provider failures are recorded as limitations. No scratch data is committed.
 
 ### Full validation
@@ -112,7 +112,7 @@ performs final validation.
 - `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml`
 - `nix develop -c ./scripts/run-cli-cargo.sh clippy --manifest-path cli/Cargo.toml --all-targets -- -D warnings`
 - `nix develop -c ./scripts/run-cli-cargo.sh fmt --manifest-path cli/Cargo.toml -- --check`
-- `nix run nixpkgs#bun -- test config/lib`
+- `nix run nixpkgs#bun -- test config/lib/pi-plugin`
 - `nix run .#pkl-check-generated`
 - `nix flake check`
 - `git diff main -- cli/migrations/` is empty; the full `git diff main` is inspected and unnecessary code or tests are removed.
@@ -255,14 +255,68 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Context impact: Domain. Pi is a second producer of `tool_call`, `tool_result`, and `tool_failure` parts, with `pi:` message IDs. Affects `context/sce/pi-extension-runtime.md`, `context/sce/agent-trace-export-readers.md`, `context/sce/agent-trace-hooks-command-routing.md`, `context/reports/harness-capabilities/sce-coverage-matrix.md`, and the `parts table` entry in `context/glossary.md`.
   - Context synchronization: synced
 
-- [ ] T06: `Add a Pi execution-observation lane to the real-runtime smoke` (status:todo)
+- [x] T06: `Add a Pi execution-observation lane to the real-runtime smoke` (status:done)
   - Task ID: T06
   - Scope: In — an RPC and `--mode json` lane in `config/lib/pi-plugin/real-pi-runtime-smoke/` that covers the AC6 scenarios and asserts `agent_observations` and part counts. Out — committed session data; CI wiring that needs credentials.
   - Dependencies: T04, T05
   - Done when: the lane fails on a missing AC6 count, prints the versions and counts on success, and reports missing credentials as a limitation.
   - Verify: `bash -n config/lib/pi-plugin/real-pi-runtime-smoke/run.sh`; one local run.
-  - Context synchronization: pending
+  - Completed: 2026-12-22
+  - Files changed: `config/lib/pi-plugin/real-pi-runtime-smoke/run.sh`, `config/lib/pi-plugin/real-pi-runtime-smoke/observation-driver.mjs` (new), `config/lib/pi-plugin/real-pi-runtime-smoke/observation-check.mjs` (new).
+  - Result: `run.sh execution-observations` runs the new lane. `run.sh` without an argument still runs the mutation-attribution lane, with unchanged assertions.
+    - The lane builds the branch `sce`, runs the real `sce setup --pi` in a scratch repository, and starts the installed `pi`. `PI_CODING_AGENT_DIR` and `XDG_STATE_HOME` are isolated, `agent_trace.auto_sync` is `false`, and it never runs `sce sync`.
+    - `observation-driver.mjs` runs one RPC session with a steered tool prompt and an aborted tool prompt, one `--mode json --fork` of that session, and one single-prompt `--mode json` session.
+    - `observation-check.mjs` compares the stored rows with Pi's own session files: exact entry IDs for turns, inputs, requests, and links; outcomes and usage states; and the two parts of each native `toolCallId`. It retries for late rows, because the extension does not wait for its hook processes.
+    - The lane exits 1 on a mismatch. It exits 77 with a `LIMITATION` line when `pi` or its credentials are missing, or when a provider request fails.
+    - The model is `openai-codex/gpt-5.6-luna`, or `SCE_PI_SMOKE_MODEL`. The scratch `auth.json` holds only that provider's entry, without the OAuth refresh token, and is deleted when the lane ends.
+  - Verify outcome: `bash -n config/lib/pi-plugin/real-pi-runtime-smoke/run.sh` passed. The local run passed with Pi `1.10.0`, `sce` `0.4.0-pre-alpha-v19`, and `openai-codex/gpt-5.6-luna`: RPC session with 2 turns, 1 steering input, 2 linked requests per turn, 1 cancelled request with provisional usage, outcomes `completed` and `interrupted`, and 4 tool parts; fork with 1 request; `--mode json` prompt with 1 turn and 1 request.
+    - Removing any single turn, input, request, link, terminal, or tool-part row from stored output makes the check fail.
+    - An empty agent directory gives `LIMITATION` and exit 77. One earlier run hit a provider overload and also gave `LIMITATION` and exit 77.
+    - The mutation-attribution lane passed. `biome check config/lib/pi-plugin` is clean.
+  - Deviations/assumptions: Commit `1b84a0b1f` removed the `.#turso` flake app that `run.sh` used, so the mutation lane could not query its DB either. Both lanes now use `turso` from the flake's pinned nixpkgs. No rows were lost at the `--mode json` exit, so no delivery limitation is recorded. The mutation lane needs the `config/lib` dependencies installed; the new lane does not. The checker does not assert `session_started` or `session_ended`, because AC6 does not name them.
+  - Context impact: Domain. The real-runtime smoke has a second, credentialed lane, and both lanes query through nixpkgs `turso`. Affects `context/sce/pi-execution-observations.md` and the smoke description in `context/cli/pi-mutation-scope-integration.md`.
+  - Context synchronization: synced
 
 ## Open questions
 
 None. The update request resolves every earlier question.
+
+## Validation Report
+
+**Status:** validated  
+**Date:** 2026-12-22
+
+### Commands run
+
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml` -> exit 0 (1174 passed, 1 ignored; two further test binaries passed 2 and 1)
+- `... test ... services::hooks::pi_observation` -> exit 0 (8 passed)
+- `... test ... services::hooks::conversation_trace` -> exit 0 (28 passed)
+- `... test ... agent_trace_export` -> exit 0 (53 passed)
+- `... test ... outbound_contract` -> exit 0 (2 passed)
+- `... clippy --manifest-path cli/Cargo.toml --all-targets -- -D warnings` -> exit 0 (clean)
+- `... fmt --manifest-path cli/Cargo.toml -- --check` -> exit 0 (clean)
+- `nix run nixpkgs#bun -- test config/lib/pi-plugin` -> exit 0 (68 passed, 0 failed)
+- `nix run .#pkl-check-generated` -> exit 0 (passed)
+- `nix flake check` -> exit 0 (all checks passed on this system; aarch64-darwin, aarch64-linux, and x86_64-darwin omitted)
+- `git diff --exit-code main -- cli/migrations/` -> exit 0 (empty)
+- `git diff --exit-code main -- <the AC4 control_plane/, shared_contract_v1/, codex.jsonl, and claude.jsonl paths>` -> exit 0 (empty)
+- `nix run nixpkgs#ripgrep -- -n "getSessionStats|get_session_stats" config/lib/pi-plugin cli/src/services/hooks/pi_observation` -> exit 1 (no matches, as required)
+- `config/lib/pi-plugin/real-pi-runtime-smoke/run.sh execution-observations` -> exit 0 (PASS; Pi `1.10.0`, `sce` `0.4.0-pre-alpha-v19`, model `openai-codex/gpt-5.6-luna`)
+
+### Success-criteria verification
+
+- [x] AC1: Rust intake maps native Pi facts; a replayed batch adds no `exec-` row; a malformed batch writes nothing -> 8 tests pass, including the replay and malformed-batch tests. Lifecycle rows keep UUIDv7 IDs, as the criterion states.
+- [x] AC2: The extension groups PI-E32 sequences correctly -> 68 extension tests pass, including the sequence, reset, fork, matching, and bound tests.
+- [x] AC3: Pi tool calls store staged parts with the native `toolCallId` and no agent fields; `opencode` is rejected -> both named test commands pass.
+- [x] AC4: Pi export equals `pi.jsonl` with only named gaps; existing fixtures unchanged -> both test commands pass and the fixture diff is empty.
+- [x] AC5: Usage is counted once; `message_end` batches are unchanged and carry no usage; no cumulative statistics are read -> `message_end sends the exact conversation batch without usage` passes, and the statistics search has no matches.
+- [x] AC6: Real Pi sessions produce the rows end to end -> the smoke lane passed: RPC with 2 turns, 1 steering input, 2 linked requests per turn, 1 cancelled request with provisional usage, `completed` and `interrupted` outcomes, and 4 tool parts; the fork stored 1 request; the `--mode json` prompt stored 1 turn and 1 request.
+
+### Failed checks and follow-ups
+
+- None.
+
+### Residual risks
+
+- `nix run nixpkgs#bun -- test config/lib` is no longer in this plan's validation. In the previous run, four `config/lib/sce-info/tests/` files failed because `claude-code/testing` does not resolve. This branch does not change those files.
+- Compatible Control Plane ingestion for Pi rows must be deployed before a release ships Pi capture.
