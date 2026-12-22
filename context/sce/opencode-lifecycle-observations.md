@@ -24,8 +24,10 @@ and OC-E28 under `context/reports/harness-capabilities/fixtures/opencode/`.
 
 - Every row has `harness = opencode`. `observed_at_ms` is the plugin capture
   time.
-- No row stores `permission_mode`, compaction `text`, compaction `model` or
-  `tokens`, or the native compaction `inputID`.
+- No lifecycle row stores `permission_mode`, compaction `text`, compaction
+  `model` or `tokens`, or the native compaction `inputID`. The compaction
+  `inputID`, `model`, and `tokens` are stored in the
+  [compaction request](opencode-execution-observations.md#compaction-requests).
 - A `session.created` without `parentID` stores nothing.
 - A `permission.replied` with any other reply, such as `once`, stores nothing.
   A reply without a matching `permission.asked` stores nothing.

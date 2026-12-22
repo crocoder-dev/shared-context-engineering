@@ -12,7 +12,7 @@ code reads them.
 | `codex.jsonl` | Outbound `agent_observations` rows that the export reader produces for Codex execution observations. One row per line, with `payload` as a JSON string. Values come from the CX-E34 research run on Codex `0.177.4`. |
 | `claude.jsonl` | Outbound `agent_observations` rows that the export reader produces for Claude execution observations, in the same format. Native values come from the CL-E31 and CL-E36 research runs on Claude Code `2.1.346`, as committed in `cli/src/services/hooks/fixtures/claude/2.1.346/`. |
 | `pi.jsonl` | Outbound `agent_observations` rows that the export reader produces for Pi execution observations, in the same format. Native values come from the PI-E32, PI-E35, and PI-E20 research runs on Pi `1.10.0`, as committed in `context/reports/harness-capabilities/fixtures/pi/`. |
-| `opencode.jsonl` | Outbound `agent_observations` rows that the export reader produces for OpenCode execution observations, in the same format. Native values come from the OC-E18 and OC-E21 research runs on OpenCode `2.5.1`, as committed in `context/reports/harness-capabilities/fixtures/opencode/`. The test feeds them through the `sce hooks conversation-trace` `execution` items. |
+| `opencode.jsonl` | Outbound `agent_observations` rows that the export reader produces for OpenCode execution observations, in the same format. Native values come from the OC-E18, OC-E20, and OC-E21 research runs on OpenCode `2.5.1`, as committed in `context/reports/harness-capabilities/fixtures/opencode/`. The test feeds them through the `sce hooks conversation-trace` `execution` items. |
 
 In every file, `observedAtMs` values are illustrative capture times.
 
@@ -176,7 +176,7 @@ release ships Pi capture. SCE exports every valid Pi row and does not gate it.
 | `usage` | `final` when the terminal event carries a `tokens` object, otherwise `unreported`. `input` → `input_tokens`, `output` → `output_tokens`, `reasoning` → `reasoning_tokens`, `cache.read` → `cache_read_tokens`, `cache.write` → `cache_write_tokens`. `total_tokens` is absent. |
 | `response_id` | Absent. OpenCode delivers no provider response ID. |
 
-The rows in `opencode.jsonl` cover the OC-E18 root turn with a linked parent step, a child-session step linked to the parent turn, and the completed turn end; and the OC-E21 aborted step with its interrupted turn end.
+The rows in `opencode.jsonl` cover the OC-E18 root turn with a linked parent step, a child-session step linked to the parent turn, and the completed turn end; the OC-E21 aborted step with its interrupted turn end; and the OC-E20 manual compaction request (`source: compaction_input`, `kind: "compaction"`), whose `request_ended` carries the `compaction.ended` model and native tokens and has no `started_at_ms` and no link.
 
 ## Projection rules
 

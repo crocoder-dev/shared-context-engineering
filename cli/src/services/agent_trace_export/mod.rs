@@ -1945,6 +1945,8 @@ mod execution_observation_export {
         let parent_step = "msg_27107f587001tEg2OxfcyAwLa7";
         let child_step = "msg_27107ffe20014F4rgviugREEfX";
         let interrupted_step = "msg_2710bca0d0010ojsZgZQ7OUUD5";
+        let compacted = "ses_d8eef9d63ffeDHpBrz3NL7olXe";
+        let compaction_input = "msg_2711085cb0010274HZULdS6Cfp";
         let model = json!({"id": "deepseek-v4.1-flash-free", "providerID": "opencode", "variant": "default"});
         let envelope = json!({
             "tool_name": "opencode",
@@ -1977,6 +1979,12 @@ mod execution_observation_export {
                     "tokens": {"input": 4281, "output": 66, "reasoning": 147, "cache": {"read": 768, "write": 0}},
                 })),
                 opencode_item(interrupted, 1_797_192_934_188, "turn_ended", json!({"first_user_message_id": "msg_2710bc8b4001RNKlhr7Hp1Vr3j", "outcome": "interrupted"})),
+                opencode_item(compacted, 1_797_193_237_967, "compaction_request_started", json!({"input_id": compaction_input})),
+                opencode_item(compacted, 1_797_193_240_238, "compaction_request_ended", json!({
+                    "input_id": compaction_input,
+                    "model": {"id": "big-pickle", "providerID": "opencode", "variant": "default"},
+                    "tokens": {"input": 5017, "output": 200, "reasoning": 0, "cache": {"read": 768, "write": 0}},
+                })),
             ],
         });
         let payload = crate::services::hooks::normalized_conversation_trace_payload(

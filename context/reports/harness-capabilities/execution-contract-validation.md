@@ -40,8 +40,9 @@ runtime evidence.
   - "Sum of request usage = turn/session usage" fails: Codex exec
     `turn.completed.usage` is thread-cumulative (it contradicts
     [CX-E29](fixtures/codex/CX-E29/)) and excludes compaction.
-  - OpenCode session totals include title and compaction requests that have no
-    request record.
+  - OpenCode session totals include title requests that have no request
+    record. A manual compaction has no step record, but `compaction.ended`
+    carries its own `tokens` (OC-E20, OC-E27).
   - Pi session stats and Claude cumulative cost include history copied by a
     fork.
   - "Each request has final usage" fails for interrupted requests: Claude
@@ -70,7 +71,7 @@ runtime evidence.
   provisional/final usage explicitly. Record turn start and turn end as
   optional, separately keyed facts. Make the request-to-turn link a separate,
   rescan-stable fact with an explicit `unattributed` outcome. Record
-  session-level-only consumption (titles, OpenCode compaction) as its own fact,
+  session-level-only consumption (OpenCode titles) as its own fact,
   never spread over requests. Treat missing counters as unknown, not zero.
   Mark fork-copied records instead of counting them.
 
@@ -283,7 +284,10 @@ Detail: [CL-E36](fixtures/claude/CL-E36/), [CX-E36](fixtures/codex/CX-E36/),
 
 - Codex reports compaction as a request.
 - Claude reports it only in a side file.
-- OpenCode reports compaction and titles only as cumulative session deltas.
+- OpenCode reports compaction with its own usage: `session.compaction.ended`
+  carries `model` and `tokens` (OC-E20, OC-E27), and
+  `session.compaction.started.inputID` identifies it. OpenCode reports titles
+  only as cumulative session deltas.
 - Pi reports compaction as an entry with usage but no request id.
 
 ## 5. Request identity matrix
@@ -336,7 +340,7 @@ in any run.
 
 | Consumption | Claude | Codex | OpenCode | Pi |
 |---|---|---|---|---|
-| Manual compaction | request in `model-calls/*.record` (`came.requestId`, usage), no `msg_` | `foreground_compaction` request (CX-E20) | session-level delta; `compaction.ended.model` | `compaction` entry with usage, no request id |
+| Manual compaction | request in `model-calls/*.record` (`came.requestId`, usage), no `msg_` | `foreground_compaction` request (CX-E20) | `compaction.ended{model, tokens}`, identified by `compaction.started.inputID`; no step (OC-E20, OC-E27) | `compaction` entry with usage, no request id |
 | Automatic compaction | not reproduced | `foreground_compaction` request, verified (X6) | not reproduced | entry with usage (PI-E20, lowered `reserveTokens`) |
 | Title generation | not observed | not observed | session-level delta only | not applicable |
 | Subagents | ordinary messages in `subagents/agent-*.jsonl` | ordinary requests with `agent_id` | ordinary steps in the child session | not applicable |
@@ -357,7 +361,7 @@ Each disproves a candidate rule of the proposed contract.
 | C7 | a message id maps to one usage snapshot | Claude fork copy of an interrupted message: output 2 → 0, two SCE rows | CL-E36 |
 | C8 | usage is final when observed | stream-json and interrupted Claude transcript records are provisional | CL-E35 |
 | C9 | Σ request usage = turn usage | Codex exec turn usage includes earlier turns and forked history | CX-E34 X5a, X5b |
-| C10 | Σ request usage = session usage | OpenCode titles and compaction; Codex `thread_token_usage` vs `token_count`; Pi fork stats | OC-E36, CX-E34 X6, PI-E35 |
+| C10 | Σ request usage = session usage | OpenCode titles (compaction reports its own `compaction.ended.tokens`, OC-E20, OC-E27); Codex `thread_token_usage` vs `token_count`; Pi fork stats | OC-E36, CX-E34 X6, PI-E35 |
 | C11 | missing counter = 0 | OpenCode session totals report 0 for a 429 step whose tokens are `null` | OC-E35 |
 | C12 | a fork adds only new requests | Pi and Claude copy entries with the original ids; Claude and Pi aggregates count them again | PI-E32 P6, CL-E31 E |
 | C13 | events delivered to a plugin are persisted | OpenCode standalone exit lost the final text in SCE (13/20) with an awaited async child; synchronous persistence kept all records (20/20) | OC-E33, OC-E37 |
@@ -426,7 +430,8 @@ static dispatch, typed errors).
    - Codex hooks have capture time only.
 7. **Add `SessionConsumptionObserved`** for consumption that has no request
    record:
-   - OpenCode title and compaction deltas.
+   - OpenCode title deltas. OpenCode compaction is a request with its own
+     `compaction.ended.tokens` (OC-E20, OC-E27).
    - Pi compaction entries.
    - Claude compaction `model_call` records, if they are not modeled as a
      request with `RequestKey::ClaudeAux { request_id }`.

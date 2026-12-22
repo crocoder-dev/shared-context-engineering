@@ -9,6 +9,7 @@ use crate::services::agent_trace_db::{
 use super::runtime::{prefixed_conversation_trace_session_id, OPENCODE_TOOL_NAME};
 
 const STEP_REQUEST_KIND: &str = "step";
+const COMPACTION_REQUEST_KIND: &str = "compaction";
 const ABORTED_STEP_ERROR_TYPE: &str = "aborted";
 const ERROR_STEP_FINISH: &str = "error";
 
@@ -103,6 +104,20 @@ enum NativeObservation {
     },
     RequestTurnLinked {
         assistant_message_id: String,
+        turn: NativeTurn,
+    },
+    CompactionRequestStarted {
+        input_id: String,
+    },
+    CompactionRequestEnded {
+        input_id: String,
+        #[serde(default)]
+        model: Option<NativeModel>,
+        #[serde(default)]
+        tokens: Option<NativeTokens>,
+    },
+    CompactionRequestTurnLinked {
+        input_id: String,
         turn: NativeTurn,
     },
 }
@@ -260,6 +275,29 @@ fn observation_payload(
                 turn: turn_key(&turn.session_id, turn.first_user_message_id)?,
             }
         }
+        NativeObservation::CompactionRequestStarted { input_id } => {
+            AgentObservationPayload::RequestStarted {
+                request: compaction_request_key(session_id, input_id)?,
+                kind: COMPACTION_REQUEST_KIND.to_string(),
+                model_id: None,
+            }
+        }
+        NativeObservation::CompactionRequestEnded {
+            input_id,
+            model,
+            tokens,
+        } => compaction_request_ended(
+            compaction_request_key(session_id, input_id)?,
+            model.as_ref(),
+            tokens,
+        ),
+        NativeObservation::CompactionRequestTurnLinked { input_id, turn } => {
+            require_non_empty("turn.session_id", &turn.session_id)?;
+            AgentObservationPayload::RequestTurnLinked {
+                request: compaction_request_key(session_id, input_id)?,
+                turn: turn_key(&turn.session_id, turn.first_user_message_id)?,
+            }
+        }
     })
 }
 
@@ -281,10 +319,33 @@ fn step_request_ended(
         provider_request_id: None,
         started_at_ms: started,
         error,
-        usage: tokens.map_or(RequestUsage::Unreported, |tokens| {
-            RequestUsage::Final(tokens.into_counters())
-        }),
+        usage: request_usage(tokens),
     }
+}
+
+fn compaction_request_ended(
+    request: RequestKey,
+    model: Option<&NativeModel>,
+    tokens: Option<NativeTokens>,
+) -> AgentObservationPayload {
+    AgentObservationPayload::RequestEnded {
+        request,
+        kind: COMPACTION_REQUEST_KIND.to_string(),
+        model_id: model.and_then(NativeModel::model_id),
+        outcome: RequestOutcome::Completed,
+        response_id: None,
+        api_request_id: None,
+        provider_request_id: None,
+        started_at_ms: None,
+        error: None,
+        usage: request_usage(tokens),
+    }
+}
+
+fn request_usage(tokens: Option<NativeTokens>) -> RequestUsage {
+    tokens.map_or(RequestUsage::Unreported, |tokens| {
+        RequestUsage::Final(tokens.into_counters())
+    })
 }
 
 impl NativeTokens {
@@ -323,6 +384,18 @@ fn step_request_key(
         session_id: session_id.to_string(),
         source: OpenCodeRequestSource::AssistantMessage,
         native_id: assistant_message_id,
+    })
+}
+
+fn compaction_request_key(
+    session_id: &str,
+    input_id: String,
+) -> Result<RequestKey, OpenCodeExecutionItemError> {
+    require_non_empty("input_id", &input_id)?;
+    Ok(RequestKey::OpenCode {
+        session_id: session_id.to_string(),
+        source: OpenCodeRequestSource::CompactionInput,
+        native_id: input_id,
     })
 }
 

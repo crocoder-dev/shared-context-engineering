@@ -186,8 +186,8 @@ The SCE-proposed remote contract lives in
 `cli/src/services/agent_trace_export/fixtures/execution_observations/`. It holds
 a README with the field tables and the Claude mapping. It also holds four files
 of outbound rows: `codex.jsonl`, `claude.jsonl`, `pi.jsonl`, and
-`opencode.jsonl`. The `opencode.jsonl` rows use native OC-E18 and OC-E21 values
-for OpenCode 2.5.1. The `claude.jsonl` rows use
+`opencode.jsonl`. The `opencode.jsonl` rows use native OC-E18, OC-E20, and OC-E21
+values for OpenCode 2.5.1. The `claude.jsonl` rows use
 native values from the CL-E31 and CL-E36 fixtures for Claude Code 2.1.346, with
 one exception. Rows 10 and 11 are a synthetic `provisional` and `final`
 `request_ended` pair with one `request` key. They show the supersession rule

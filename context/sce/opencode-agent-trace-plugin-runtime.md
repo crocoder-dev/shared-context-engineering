@@ -11,7 +11,7 @@ Current TypeScript runtime source: `config/lib/agent-trace-plugin/opencode-sce-a
 | assistant `text` / `reasoning` part | bus `session.text.ended` / `session.reasoning.ended` (`assistantMessageID`, full `text`) |
 | `question` part | `ctx.tool.hook("execute.after")` for tool `question` with `status: "completed"`: `input.questions[].question` paired by index with `result.metadata.answers` (joined with `", "`) |
 | `patch` parts + diff trace | `execute.after` for `edit` / `write` / `apply_patch` with `status: "completed"` |
-| `execution` items (turns, steps, links) | `prompt`, `compaction`, and `experimental.idle` session hooks; `execute.after` for tool `subagent`; bus `session.created`, `session.execution.*`, and `session.step.*`; see [Turn and step correlation](#turn-and-step-correlation) |
+| `execution` items (turns, steps, compaction requests, links) | `prompt`, `compaction`, and `experimental.idle` session hooks; `execute.after` for tool `subagent`; bus `session.created`, `session.execution.*`, `session.step.*`, and `session.compaction.*`; see [Turn and step correlation](#turn-and-step-correlation) |
 | `lifecycle` items (subagent, compaction, model, permission) | bus `session.created` with `parentID`, `session.compaction.started` / `ended`, `session.model.selected`, `permission.asked`, and `permission.replied`; see [Lifecycle capture](#lifecycle-capture) |
 
 - The title agent's steps (`agent: "title"`) are ignored.
@@ -80,7 +80,7 @@ The plugin derives the [execution observation](opencode-execution-observations.m
 
 | State | Key | Content |
 |---|---|---|
-| session correlation | `ses` | `durable.seq` high-water mark, pending first prompt, active turn, execution running, next execution is compaction, background pending |
+| session correlation | `ses` | `durable.seq` high-water mark, pending first prompt, active turn, execution running, next execution is compaction, background pending, in-flight compaction (`inputID` and the turn active at its start) |
 | child sessions | child `ses` | the parent turn captured when the child became known, or none; the child agent type, or none |
 | in-flight steps | `[ses, assistantMessageID]` | turn, native `model{id, providerID}`, native `started` |
 | ignored title steps | `[ses, assistantMessageID]` | steps whose `step.started` had `agent: "title"` |
@@ -117,6 +117,10 @@ stateDiagram-v2
 - `execution.succeeded` ends the active turn with `turn_ended{completed}` only when no background work is pending. `execution.interrupted` always ends it with `turn_ended{interrupted}`.
 - A child session becomes known from the `subagent` tool `execute.after` (`result.output.sessionID`), which captures the parent's active turn, or from `session.created` with `parentID`, which captures none. A child session never sends turn items. Its items carry `agent_id = <child ses>`, and its steps link to the captured parent turn.
 - `session.step.started` (not the title agent) sends one envelope `[message, step_started, request_turn_linked?]`. `session.step.ended` and `session.step.failed` send `[step_ended | step_failed, request_turn_linked?]` with the remembered model and `started` and the native `finish`, `error`, and `tokens`. A step without a turn sends no link.
+- `session.compaction.started` with `inputID` records the in-flight compaction with the active turn, if any. Its envelope is `[compaction_started lifecycle, compaction_request_started, compaction_request_turn_linked?]`.
+- `session.compaction.ended` with an in-flight compaction clears it. Its envelope is `[compaction_ended lifecycle, compaction_request_ended, compaction_request_turn_linked?]`. `compaction_request_ended` carries the native `model` as `{id, providerID}` and the native `tokens`. The plugin never sends the compaction `text` or `cost`.
+- A `compaction.ended` without an in-flight compaction sends only its lifecycle item. `execution.interrupted` clears the in-flight compaction, so an interrupted compaction sends no request end. A second `compaction.started` replaces the in-flight compaction.
+- A compaction links only to the active turn of its own session. In OC-E20 and OC-E27 no turn is active, so the compaction request has no link.
 - A missing terminal event sends no `turn_ended` or step end. The plugin never writes a synthetic end.
 - The background-continuation rule rests on one OC-E18 run.
 
@@ -124,10 +128,10 @@ Replay tests use plugin-input sequences in `config/lib/agent-trace-plugin/fixtur
 
 ## Lifecycle capture
 
-The plugin sends each [OpenCode lifecycle item](opencode-lifecycle-observations.md) in its own synchronous envelope with record kind `lifecycle`. Lifecycle events add no execution item.
+The plugin sends each [OpenCode lifecycle item](opencode-lifecycle-observations.md) in its own synchronous envelope with record kind `lifecycle`. Only the compaction lifecycle envelopes also carry execution items: the compaction request items described in [Rules](#rules). Other lifecycle events add no execution item.
 
 - A `session.created` with `parentID` registers the child session and sends `subagent_started` on the parent session, with `agent_id = <child ses>` and `agent_type = data.agent`. A `session.created` without `parentID` sends nothing.
-- `session.compaction.started` and `session.compaction.ended` send only the native `reason`. The plugin never forwards the compaction `inputID`, `model`, `tokens`, or `text` in a lifecycle item.
+- `session.compaction.started` and `session.compaction.ended` send only the native `reason` in the lifecycle item. The `inputID`, `model`, and `tokens` go to the compaction request items. The plugin never forwards the compaction `text`.
 - `session.model.selected` sends `model` and `previous` as `{id, providerID}`.
 - `permission.asked` sends `permission_requested` with `action` and `source.id`. The plugin also stores `{session, action, source.id}` under the permission `id`.
 - `permission.replied` removes the stored request. It sends `permission_denied` from the stored fields only for `reply: "reject"`. An unknown or already-consumed `requestID` sends nothing.

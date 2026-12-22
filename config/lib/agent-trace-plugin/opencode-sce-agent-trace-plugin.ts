@@ -88,6 +88,18 @@ type ExecutionObservation =
 			observation: "request_turn_linked";
 			assistant_message_id: string;
 			turn: TurnRef;
+	  }
+	| { observation: "compaction_request_started"; input_id: string }
+	| {
+			observation: "compaction_request_ended";
+			input_id: string;
+			model?: NativeModel;
+			tokens?: unknown;
+	  }
+	| {
+			observation: "compaction_request_turn_linked";
+			input_id: string;
+			turn: TurnRef;
 	  };
 
 type ConversationTraceExecutionItem = {
@@ -194,7 +206,10 @@ type SessionCorrelation = {
 	executionRunning: boolean;
 	nextExecutionIsCompaction: boolean;
 	backgroundPending: boolean;
+	inFlightCompaction?: InFlightCompaction;
 };
+
+type InFlightCompaction = { inputId: string; turn?: TurnRef };
 
 type ChildSession = { parentTurn?: TurnRef; agentType?: string };
 
@@ -721,16 +736,57 @@ export default {
 			if (!nonEmpty(sessionId) || !isFreshDurableEvent(event)) {
 				return;
 			}
-			persistLifecycleItem(
-				sessionId,
-				lifecycleItem(sessionId, childAgentId(sessionId), {
-					observation:
-						event.type === "session.compaction.started"
-							? "compaction_started"
-							: "compaction_ended",
+			const agentId = childAgentId(sessionId);
+			const started = event.type === "session.compaction.started";
+			const payloads: ConversationTraceItem[] = [
+				lifecycleItem(sessionId, agentId, {
+					observation: started ? "compaction_started" : "compaction_ended",
 					reason: nonEmpty(data?.reason) ? data.reason : undefined,
 				}),
-			);
+			];
+			const correlation = sessionCorrelation(sessionId);
+			let compaction: InFlightCompaction | undefined;
+			if (started) {
+				if (nonEmpty(data?.inputID)) {
+					compaction = {
+						inputId: data.inputID,
+						turn: correlation.activeTurn,
+					};
+					correlation.inFlightCompaction = compaction;
+					payloads.push(
+						executionItem(sessionId, agentId, {
+							observation: "compaction_request_started",
+							input_id: compaction.inputId,
+						}),
+					);
+				}
+			} else {
+				compaction = correlation.inFlightCompaction;
+				correlation.inFlightCompaction = undefined;
+				if (compaction !== undefined) {
+					payloads.push(
+						executionItem(sessionId, agentId, {
+							observation: "compaction_request_ended",
+							input_id: compaction.inputId,
+							model: nativeModel(data?.model),
+							tokens: data?.tokens,
+						}),
+					);
+				}
+			}
+			if (compaction?.turn !== undefined) {
+				payloads.push(
+					executionItem(sessionId, agentId, {
+						observation: "compaction_request_turn_linked",
+						input_id: compaction.inputId,
+						turn: compaction.turn,
+					}),
+				);
+			}
+			runSceConversationTraceSync(repoRoot, "lifecycle", sessionId, {
+				tool_name: TOOL_NAME,
+				payloads,
+			});
 		};
 
 		const recordModelSelected = (event: BusEvent) => {
@@ -827,6 +883,7 @@ export default {
 			correlation.executionRunning = false;
 			if (outcome === "interrupted") {
 				correlation.backgroundPending = false;
+				correlation.inFlightCompaction = undefined;
 			}
 			const turn = correlation.activeTurn;
 			if (turn === undefined || correlation.backgroundPending) {

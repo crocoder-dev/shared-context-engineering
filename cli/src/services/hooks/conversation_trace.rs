@@ -2845,6 +2845,11 @@ mod tests {
                     execution(PARENT, "step_paused", json!({"assistant_message_id": STEP})),
                     execution(
                         PARENT,
+                        "compaction_request_started",
+                        json!({"input_id": " "}),
+                    ),
+                    execution(
+                        PARENT,
                         "turn_started",
                         json!({"first_user_message_id": PROMPT}),
                     ),
@@ -2854,7 +2859,7 @@ mod tests {
             let (output, log) = send(&mut fixture.db, &batch).await;
 
             assert!(
-                output.contains("skipped=3, persisted_executions=1"),
+                output.contains("skipped=4, persisted_executions=1"),
                 "{output}"
             );
             assert_eq!(
@@ -2863,9 +2868,169 @@ mod tests {
                     "warn payload_skipped execution 0",
                     "warn payload_skipped execution 1",
                     "warn payload_skipped execution 2",
+                    "warn payload_skipped execution 3",
                 ]
             );
             assert_eq!(executions(&fixture.db).await.len(), 1);
+        }
+
+        mod compaction {
+            use super::*;
+
+            const OC_E20_SESSION: &str = "ses_d8eef9d63ffeDHpBrz3NL7olXe";
+            const OC_E20_INPUT: &str = "msg_2711085cb0010274HZULdS6Cfp";
+            const OC_E27_SESSION: &str = "ses_d8eee791affeII3PGCAwHU2SMu";
+            const OC_E27_INPUT: &str = "msg_27111e7c5001iP94CS81INYj29";
+
+            fn compaction_request(session_id: &str, input_id: &str) -> Value {
+                json!({"harness": "opencode", "session_id": session_id, "source": "compaction_input", "native_id": input_id})
+            }
+
+            #[test]
+            fn native_compactions_map_to_one_compaction_request_with_native_model_and_usage() {
+                let cases = [
+                    (
+                        OC_E20_SESSION,
+                        OC_E20_INPUT,
+                        "big-pickle",
+                        "opencode/big-pickle",
+                        [5017, 200, 0, 768, 0],
+                    ),
+                    (
+                        OC_E27_SESSION,
+                        OC_E27_INPUT,
+                        "deepseek-v4.1-flash-free",
+                        "opencode/deepseek-v4.1-flash-free",
+                        [672, 118, 0, 5120, 0],
+                    ),
+                ];
+                for (session, input, native_model, model_id, [inp, out, reasoning, read, write]) in
+                    cases
+                {
+                    let payloads = parsed_payloads(vec![
+                        execution(
+                            session,
+                            "compaction_request_started",
+                            json!({"input_id": input}),
+                        ),
+                        execution(
+                            session,
+                            "compaction_request_turn_linked",
+                            json!({
+                                "input_id": input,
+                                "turn": {"session_id": session, "first_user_message_id": PROMPT},
+                            }),
+                        ),
+                        execution(
+                            session,
+                            "compaction_request_ended",
+                            json!({
+                                "input_id": input,
+                                "model": {"id": native_model, "providerID": "opencode", "variant": "default"},
+                                "tokens": {"input": inp, "output": out, "reasoning": reasoning, "cache": {"read": read, "write": write}},
+                            }),
+                        ),
+                    ]);
+
+                    assert_eq!(
+                        payloads,
+                        [
+                            json!({
+                                "type": "request_started",
+                                "request": compaction_request(session, input),
+                                "kind": "compaction",
+                            }),
+                            json!({
+                                "type": "request_turn_linked",
+                                "request": compaction_request(session, input),
+                                "turn": {"harness": "opencode", "session_id": session, "first_user_message_id": PROMPT},
+                            }),
+                            json!({
+                                "type": "request_ended",
+                                "request": compaction_request(session, input),
+                                "kind": "compaction",
+                                "model_id": model_id,
+                                "outcome": "completed",
+                                "usage": {
+                                    "state": "final",
+                                    "input_tokens": inp,
+                                    "output_tokens": out,
+                                    "cache_read_tokens": read,
+                                    "cache_write_tokens": write,
+                                    "reasoning_tokens": reasoning,
+                                },
+                            }),
+                        ],
+                        "{session}"
+                    );
+                }
+            }
+
+            #[test]
+            fn null_or_absent_compaction_tokens_map_to_unreported() {
+                let payloads = parsed_payloads(vec![
+                    execution(
+                        OC_E20_SESSION,
+                        "compaction_request_ended",
+                        json!({"input_id": OC_E20_INPUT, "tokens": null}),
+                    ),
+                    execution(
+                        OC_E20_SESSION,
+                        "compaction_request_ended",
+                        json!({"input_id": OC_E20_INPUT}),
+                    ),
+                ]);
+
+                let usages: Vec<&Value> =
+                    payloads.iter().map(|payload| &payload["usage"]).collect();
+                assert_eq!(usages, [&json!({"state": "unreported"}); 2]);
+            }
+
+            #[tokio::test]
+            async fn compaction_envelopes_store_the_lifecycle_fact_and_the_request() {
+                let mut fixture = Fixture::new().await;
+                let lifecycle = |observation: &str| {
+                    json!({
+                        "type": "lifecycle",
+                        "observation": observation,
+                        "reason": "manual",
+                        "session_id": OC_E20_SESSION,
+                        "generated_at_unix_ms": 1_797_193_237_967_i64,
+                    })
+                };
+                let start = envelope(
+                    "opencode",
+                    vec![
+                        lifecycle("compaction_started"),
+                        execution(
+                            OC_E20_SESSION,
+                            "compaction_request_started",
+                            json!({"input_id": OC_E20_INPUT}),
+                        ),
+                    ],
+                );
+                let end = envelope(
+                    "opencode",
+                    vec![
+                        lifecycle("compaction_ended"),
+                        execution(
+                            OC_E20_SESSION,
+                            "compaction_request_ended",
+                            json!({"input_id": OC_E20_INPUT}),
+                        ),
+                    ],
+                );
+
+                for batch in [start, end] {
+                    let (output, log) = send(&mut fixture.db, &batch).await;
+
+                    assert!(
+                        output.contains("persisted_executions=1, persisted_lifecycle=1."),
+                        "{output}"
+                    );
+                    assert_eq!(log, Vec::<String>::new());
+                }
+            }
         }
     }
 

@@ -792,6 +792,11 @@ describe("SCE OpenCode agent-trace plugin turn and step correlation", () => {
 				return `turn_ended ${item.session_id} ${item.first_user_message_id} ${item.outcome}`;
 			case "request_turn_linked":
 				return `link ${item.session_id} ${item.assistant_message_id} -> ${turn?.session_id} ${turn?.first_user_message_id}`;
+			case "compaction_request_turn_linked":
+				return `link ${item.session_id} ${item.input_id} -> ${turn?.session_id} ${turn?.first_user_message_id}`;
+			case "compaction_request_started":
+			case "compaction_request_ended":
+				return `${item.observation} ${item.session_id} ${item.input_id}`;
 			default:
 				return `${item.observation} ${item.session_id} ${item.assistant_message_id}`;
 		}
@@ -1053,13 +1058,57 @@ describe("SCE OpenCode agent-trace plugin turn and step correlation", () => {
 	});
 
 	describe("manual compaction", () => {
-		test("OC-E20: replay yields only the two prompted turns; the compaction execution between them adds nothing", async () => {
+		const compactionItems = () =>
+			executionItems()
+				.filter((item) =>
+					String(item.observation).startsWith("compaction_request"),
+				)
+				.map(({ generated_at_unix_ms: _, ...rest }) => rest);
+
+		function expectCompactionEnvelopes(
+			session: string,
+			input: string,
+			model: Item,
+			tokens: Item,
+		) {
+			expect(compactionItems()).toEqual([
+				{
+					type: "execution",
+					session_id: session,
+					observation: "compaction_request_started",
+					input_id: input,
+				},
+				{
+					type: "execution",
+					session_id: session,
+					observation: "compaction_request_ended",
+					input_id: input,
+					model,
+					tokens,
+				},
+			]);
+			expect(
+				hookCalls
+					.map((call) => items(call).map((item) => item.observation))
+					.filter((observations) =>
+						observations.some((observation) =>
+							String(observation).startsWith("compaction"),
+						),
+					),
+			).toEqual([
+				["compaction_started", "compaction_request_started"],
+				["compaction_ended", "compaction_request_ended"],
+			]);
+		}
+
+		test("OC-E20: replay yields the two prompted turns and one unlinked compaction request between them", async () => {
 			const plugin = await setupPlugin(repo);
 			await replay(plugin, fixture("OC-E20"));
 
 			const S = "ses_d8eef9d63ffeDHpBrz3NL7olXe";
 			const U1 = "msg_2711062a90017jMsSclVXsZdzK";
 			const U2 = "msg_27110946a001gTACtQhNCKJoP1";
+			const INPUT = "msg_2711085cb0010274HZULdS6Cfp";
 			const first = stepOf(S, "msg_27110642c001WqhyxCTLanns8s", [S, U1]);
 			const second = stepOf(S, "msg_271106c6c0012sE7TKm8KiAVs8", [S, U1]);
 			const third = stepOf(S, "msg_271109487001dDAuw4xpp2kz7b", [S, U2]);
@@ -1070,20 +1119,34 @@ describe("SCE OpenCode agent-trace plugin turn and step correlation", () => {
 				...second.started,
 				...second.ended(),
 				`turn_ended ${S} ${U1} completed`,
+				`compaction_request_started ${S} ${INPUT}`,
+				`compaction_request_ended ${S} ${INPUT}`,
 				`turn_started ${S} ${U2}`,
 				...third.started,
 				...third.ended(),
 				`turn_ended ${S} ${U2} completed`,
 			]);
+			expectCompactionEnvelopes(
+				S,
+				INPUT,
+				{ id: "big-pickle", providerID: "opencode" },
+				{
+					input: 5017,
+					output: 200,
+					reasoning: 0,
+					cache: { read: 768, write: 0 },
+				},
+			);
 		});
 
-		test("OC-E27: replay yields only the two prompted turns; the compaction execution between them adds nothing", async () => {
+		test("OC-E27: replay yields the two prompted turns and one unlinked compaction request between them", async () => {
 			const plugin = await setupPlugin(repo);
 			await replay(plugin, fixture("OC-E27"));
 
 			const S = "ses_d8eee791affeII3PGCAwHU2SMu";
 			const U1 = "msg_2711186e8001h6R91W7d5WMy0y";
 			const U2 = "msg_2711237f0001iWZLEktOqHebZ4";
+			const INPUT = "msg_27111e7c5001iP94CS81INYj29";
 			const first = stepOf(S, "msg_27111872a001JYDKFiSTn94Dnr", [S, U1]);
 			const second = stepOf(S, "msg_2711192f2001eVvP5mJAyUxHWU", [S, U1]);
 			const third = stepOf(S, "msg_271123800001S71CwP5meflGXg", [S, U2]);
@@ -1094,11 +1157,24 @@ describe("SCE OpenCode agent-trace plugin turn and step correlation", () => {
 				...second.started,
 				...second.ended(),
 				`turn_ended ${S} ${U1} completed`,
+				`compaction_request_started ${S} ${INPUT}`,
+				`compaction_request_ended ${S} ${INPUT}`,
 				`turn_started ${S} ${U2}`,
 				...third.started,
 				...third.ended("step_failed"),
 				`turn_ended ${S} ${U2} interrupted`,
 			]);
+			expectCompactionEnvelopes(
+				S,
+				INPUT,
+				{ id: "deepseek-v4.1-flash-free", providerID: "opencode" },
+				{
+					input: 672,
+					output: 118,
+					reasoning: 0,
+					cache: { read: 5120, write: 0 },
+				},
+			);
 		});
 
 		test("a compaction execution starts no turn and leaves a pending prompt for the next execution", async () => {
@@ -1112,6 +1188,61 @@ describe("SCE OpenCode agent-trace plugin turn and step correlation", () => {
 			await plugin.emit(bus("session.execution.started", S, 4));
 
 			expect(sequence()).toEqual([`turn_started ${S} msg_u`]);
+		});
+
+		const S = "ses_cq";
+		const started = (seq: number, data: Record<string, unknown> = {}) =>
+			bus("session.compaction.started", S, seq, {
+				reason: "manual",
+				inputID: "msg_in",
+				...data,
+			});
+		const ended = (seq: number, data: Record<string, unknown> = {}) =>
+			bus("session.compaction.ended", S, seq, {
+				reason: "manual",
+				model: { id: "m", providerID: "p" },
+				tokens: { input: 7, output: 3 },
+				...data,
+			});
+
+		test("a compaction.ended without a seen compaction.started sends no request item", async () => {
+			const plugin = await setupPlugin(repo);
+			await plugin.emit(ended(1));
+			await plugin.emit(started(2, { inputID: undefined }));
+			await plugin.emit(ended(3));
+
+			expect(compactionItems()).toEqual([]);
+		});
+
+		test("an interrupted compaction sends no request end, and a later end stays unpaired", async () => {
+			const plugin = await setupPlugin(repo);
+			await plugin.hook("compaction")({ sessionID: S });
+			await plugin.emit(bus("session.execution.started", S, 1));
+			await plugin.emit(started(2));
+			await plugin.emit(
+				bus("session.execution.interrupted", S, 3, { reason: "user" }),
+			);
+			await plugin.emit(ended(4));
+
+			expect(sequence()).toEqual([`compaction_request_started ${S} msg_in`]);
+		});
+
+		test("a compaction during an active turn links its start and end to the active turn", async () => {
+			const plugin = await setupPlugin(repo);
+			await plugin.prompt({ sessionID: S, messageID: "msg_u" });
+			await plugin.emit(bus("session.execution.started", S, 1));
+			await plugin.emit(started(2));
+			await plugin.emit(ended(3));
+			await plugin.emit(bus("session.execution.succeeded", S, 4));
+
+			expect(sequence()).toEqual([
+				`turn_started ${S} msg_u`,
+				`compaction_request_started ${S} msg_in`,
+				`link ${S} msg_in -> ${S} msg_u`,
+				`compaction_request_ended ${S} msg_in`,
+				`link ${S} msg_in -> ${S} msg_u`,
+				`turn_ended ${S} msg_u completed`,
+			]);
 		});
 	});
 
@@ -1609,7 +1740,9 @@ describe("SCE OpenCode agent-trace plugin turn and step correlation", () => {
 		}
 
 		function lifecycleItems(): Item[] {
-			return lifecycleCalls().flatMap(items);
+			return lifecycleCalls()
+				.flatMap(items)
+				.filter((item) => item.type === "lifecycle");
 		}
 
 		function withoutTime(item: Item): Item {
@@ -1625,7 +1758,9 @@ describe("SCE OpenCode agent-trace plugin turn and step correlation", () => {
 			for (const call of lifecycleCalls()) {
 				expect(call.mode).toBe("sync");
 				expect(call.payload.tool_name).toBe("opencode");
-				expect(items(call)).toHaveLength(1);
+				expect(
+					items(call).filter((item) => item.type === "lifecycle"),
+				).toHaveLength(1);
 			}
 			expect(lifecycleItems().map(withoutTime)).toEqual([
 				{
@@ -1765,9 +1900,16 @@ describe("SCE OpenCode agent-trace plugin turn and step correlation", () => {
 			await plugin.emit(created);
 			const compaction = bus("session.compaction.started", S, 5, {
 				reason: "manual",
+				inputID: "msg_in",
 			});
 			await plugin.emit(compaction);
 			await plugin.emit(compaction);
+			await plugin.emit(
+				bus("session.compaction.started", S, 4, {
+					reason: "manual",
+					inputID: "msg_other",
+				}),
+			);
 			await plugin.emit(
 				bus("session.model.selected", S, 4, {
 					model: MODEL,
@@ -1782,6 +1924,9 @@ describe("SCE OpenCode agent-trace plugin turn and step correlation", () => {
 				"subagent_started",
 				"compaction_started",
 			]);
+			expect(
+				executionItems().map((item) => [item.observation, item.input_id]),
+			).toEqual([["compaction_request_started", "msg_in"]]);
 		});
 
 		test("lifecycle items of a known child session carry the child agent id", async () => {
