@@ -585,6 +585,7 @@ pub(crate) fn hook_runtime_invocation_name(subcommand: &HookSubcommand) -> &'sta
         HookSubcommand::CodexMutationScope => "Codex mutation-scope runtime invocation",
         HookSubcommand::OpenCodeMutationScope => "OpenCode mutation-scope runtime invocation",
         HookSubcommand::PiMutationScope => "Pi mutation-scope runtime invocation",
+        HookSubcommand::PiObservation => "Pi observation runtime invocation",
         HookSubcommand::ExternalMutationGuard => "external-mutation-guard runtime invocation",
     }
 }

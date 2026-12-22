@@ -129,12 +129,19 @@ function evaluateBashCommandPolicy(command: string): JsonPolicyResult | null {
 	}
 }
 
-function runConversationTraceHook(
+type SceHookPayloads = {
+	"conversation-trace": ConversationTracePayload;
+	"diff-trace": DiffTracePayload;
+	"pi-observation": PiObservationBatch;
+};
+
+function runSceHook<Hook extends keyof SceHookPayloads>(
 	cwd: string,
-	payload: ConversationTracePayload,
+	hook: Hook,
+	payload: SceHookPayloads[Hook],
 ): Promise<void> {
 	return new Promise<void>((resolve) => {
-		const child = nodeSpawn("sce", ["hooks", "conversation-trace"], {
+		const child = nodeSpawn("sce", ["hooks", hook], {
 			cwd,
 			stdio: ["pipe", "ignore", "ignore"],
 		});
@@ -233,28 +240,6 @@ async function resolvePiToolVersion(): Promise<string | null> {
 	} catch {
 		return null;
 	}
-}
-
-function runDiffTraceHook(
-	cwd: string,
-	payload: DiffTracePayload,
-): Promise<void> {
-	return new Promise<void>((resolve) => {
-		const child = nodeSpawn("sce", ["hooks", "diff-trace"], {
-			cwd,
-			stdio: ["pipe", "ignore", "ignore"],
-		});
-
-		child.on("error", (err: NodeJS.ErrnoException) => {
-			if (err.code === "ENOENT") {
-				console.warn(`sce CLI not found. Install it from ${SCE_INSTALL_URL}`);
-			}
-			resolve();
-		});
-		child.on("close", () => resolve());
-
-		child.stdin.end(`${JSON.stringify(payload)}\n`);
-	});
 }
 
 async function readFileOrUndefined(path: string): Promise<string | undefined> {
@@ -727,10 +712,432 @@ class ExternalMutationGuardSession {
 	}
 }
 
+type PiObservedUsage = {
+	input?: number;
+	output?: number;
+	cacheRead?: number;
+	cacheWrite?: number;
+	reasoning?: number;
+	totalTokens?: number;
+};
+
+type PiObservedMessage = {
+	provider?: string;
+	model?: string;
+	responseId?: string | null;
+	stopReason?: string;
+	timestamp?: number;
+	usage?: PiObservedUsage;
+};
+
+export type PiObservationFact =
+	| { kind: "execution_started"; turnEntryId: string }
+	| {
+			kind: "input";
+			turnEntryId: string;
+			entryId: string;
+			streamingBehavior?: string;
+	  }
+	| {
+			kind: "turn_end";
+			turnEntryId?: string;
+			messageEntryId: string;
+			message: PiObservedMessage;
+	  }
+	| { kind: "agent_settled"; turnEntryId: string; aborted: boolean };
+
+export type PiObservationBatch = {
+	sessionId: string;
+	facts: PiObservationFact[];
+};
+
+type PiEntryView = {
+	type: string;
+	parentId: string | null;
+	message?: { role?: unknown; content?: unknown };
+	content?: unknown;
+};
+
+type PiEntryLookup = (id: string) => PiEntryView | undefined;
+
+export type PiExecutionContext = {
+	sessionId: string;
+	cwd: string;
+	getEntry: PiEntryLookup;
+};
+
+export type PiObservationSendFn = (
+	cwd: string,
+	batch: PiObservationBatch,
+) => void;
+
+const MAX_ENTRY_WALK_STEPS = 64;
+const MAX_PENDING_INPUTS = 16;
+
+const USAGE_COUNTER_KEYS = [
+	"input",
+	"output",
+	"cacheRead",
+	"cacheWrite",
+	"reasoning",
+	"totalTokens",
+] as const;
+
+type PendingInput = { text: string; streamingBehavior: string | undefined };
+
+type ActiveExecution = {
+	sessionId: string;
+	pendingInputs: PendingInput[];
+	boundaryEntryId: string | undefined;
+	turnEntryId: string | undefined;
+	turnEndSeen: boolean;
+	lastSettleOutcome: string | undefined;
+};
+
+type InputEntry = { id: string; text: string | undefined };
+
+function isInputEntry(entry: PiEntryView): boolean {
+	return (
+		entry.type === "custom_message" ||
+		(entry.type === "message" && entry.message?.role === "user")
+	);
+}
+
+function entryText(entry: PiEntryView): string | undefined {
+	const content =
+		entry.type === "custom_message" ? entry.content : entry.message?.content;
+	if (typeof content === "string") {
+		return content;
+	}
+	if (!Array.isArray(content)) {
+		return undefined;
+	}
+	const texts = content
+		.filter((block) => block?.type === "text" && typeof block.text === "string")
+		.map((block) => block.text as string);
+	return texts.length > 0 ? texts.join("\n") : undefined;
+}
+
+/**
+ * Returns the `streamingBehavior` of the one pending input whose text equals
+ * the entry text, and removes that input. No match, or more than one, leaves
+ * the delivery unknown.
+ */
+function takeMatchingDelivery(
+	execution: ActiveExecution,
+	text: string | undefined,
+): string | undefined {
+	if (text === undefined) {
+		return undefined;
+	}
+	const matches = execution.pendingInputs.filter(
+		(input) => input.text === text,
+	);
+	if (matches.length !== 1) {
+		return undefined;
+	}
+	execution.pendingInputs.splice(
+		execution.pendingInputs.indexOf(matches[0]),
+		1,
+	);
+	return matches[0].streamingBehavior;
+}
+
+function optionalString(value: unknown): string | undefined {
+	return typeof value === "string" ? value : undefined;
+}
+
+function observedMessage(message: unknown): PiObservedMessage {
+	const native = (message ?? {}) as Record<string, unknown>;
+	const observed: PiObservedMessage = {
+		provider: optionalString(native.provider),
+		model: optionalString(native.model),
+		responseId:
+			native.responseId === null ? null : optionalString(native.responseId),
+		stopReason: optionalString(native.stopReason),
+		timestamp:
+			typeof native.timestamp === "number" ? native.timestamp : undefined,
+	};
+	if (native.usage && typeof native.usage === "object") {
+		const nativeUsage = native.usage as Record<string, unknown>;
+		const usage: PiObservedUsage = {};
+		for (const key of USAGE_COUNTER_KEYS) {
+			const counter = nativeUsage[key];
+			if (typeof counter === "number") {
+				usage[key] = counter;
+			}
+		}
+		observed.usage = usage;
+	}
+	return observed;
+}
+
+/**
+ * Walks `parentId` from `messageEntryId` back to the entries that this request
+ * newly consumed. Without a boundary, the walk stops at the first input entry;
+ * with one, it stops at the boundary. Returns the entries oldest first, or
+ * `undefined` when the walk cannot be resolved within the step bound.
+ */
+function resolveNewInputEntries(
+	boundaryEntryId: string | undefined,
+	messageEntryId: string,
+	getEntry: PiEntryLookup,
+): InputEntry[] | undefined {
+	const found: InputEntry[] = [];
+	let cursor: string | null = messageEntryId;
+	for (let step = 0; step < MAX_ENTRY_WALK_STEPS; step++) {
+		if (cursor === null) {
+			return undefined;
+		}
+		if (cursor === boundaryEntryId) {
+			return found.reverse();
+		}
+		const entry = getEntry(cursor);
+		if (!entry) {
+			return undefined;
+		}
+		if (cursor !== messageEntryId && isInputEntry(entry)) {
+			found.push({ id: cursor, text: entryText(entry) });
+			if (boundaryEntryId === undefined) {
+				return found;
+			}
+		}
+		cursor = entry.parentId;
+	}
+	return undefined;
+}
+
+/**
+ * Groups native Pi events into executions: one active execution per session,
+ * from the first `input` (or `agent_start` without one) to `agent_settled`.
+ * Every request is sent. Turn, input, and terminal facts are sent only once
+ * the first `turn_end` anchors the turn to a persisted entry.
+ */
+export function createPiExecutionTracker(send: PiObservationSendFn) {
+	let active: ActiveExecution | undefined;
+
+	function executionFor(
+		sessionId: string,
+		create: boolean,
+	): ActiveExecution | undefined {
+		if (active && active.sessionId !== sessionId) {
+			active = undefined;
+		}
+		if (!active && create) {
+			active = {
+				sessionId,
+				pendingInputs: [],
+				boundaryEntryId: undefined,
+				turnEntryId: undefined,
+				turnEndSeen: false,
+				lastSettleOutcome: undefined,
+			};
+		}
+		return active;
+	}
+
+	return {
+		input(
+			context: PiExecutionContext,
+			text: unknown,
+			streamingBehavior: unknown,
+		): void {
+			const execution = executionFor(context.sessionId, true);
+			if (
+				!execution ||
+				typeof text !== "string" ||
+				execution.pendingInputs.length >= MAX_PENDING_INPUTS
+			) {
+				return;
+			}
+			execution.pendingInputs.push({
+				text,
+				streamingBehavior: optionalString(streamingBehavior),
+			});
+		},
+
+		agentStart(context: PiExecutionContext): void {
+			executionFor(context.sessionId, true);
+		},
+
+		turnEnd(
+			context: PiExecutionContext,
+			messageEntryId: unknown,
+			message: unknown,
+		): void {
+			if (typeof messageEntryId !== "string" || messageEntryId.length === 0) {
+				return;
+			}
+			const execution = executionFor(context.sessionId, false);
+			const isFirstRequest = execution !== undefined && !execution.turnEndSeen;
+			const newEntries =
+				execution && (isFirstRequest || execution.turnEntryId)
+					? resolveNewInputEntries(
+							execution.boundaryEntryId,
+							messageEntryId,
+							context.getEntry,
+						)
+					: undefined;
+			if (execution) {
+				execution.turnEndSeen = true;
+				if (newEntries) {
+					execution.boundaryEntryId = messageEntryId;
+					execution.turnEntryId ??= newEntries[0]?.id;
+				}
+			}
+			const turnEntryId = execution?.turnEntryId;
+
+			const facts: PiObservationFact[] = [];
+			if (execution && turnEntryId) {
+				if (isFirstRequest) {
+					facts.push({ kind: "execution_started", turnEntryId });
+				}
+				for (const entry of newEntries ?? []) {
+					const streamingBehavior = takeMatchingDelivery(execution, entry.text);
+					facts.push({
+						kind: "input",
+						turnEntryId,
+						entryId: entry.id,
+						...(streamingBehavior ? { streamingBehavior } : {}),
+					});
+				}
+			}
+			facts.push({
+				kind: "turn_end",
+				...(turnEntryId ? { turnEntryId } : {}),
+				messageEntryId,
+				message: observedMessage(message),
+			});
+			send(context.cwd, { sessionId: context.sessionId, facts });
+		},
+
+		beforeSettle(context: PiExecutionContext, outcome: unknown): void {
+			const execution = executionFor(context.sessionId, false);
+			if (execution) {
+				execution.lastSettleOutcome = optionalString(outcome);
+			}
+		},
+
+		settled(context: PiExecutionContext, aborted: unknown): void {
+			const execution = executionFor(context.sessionId, false);
+			active = undefined;
+			if (
+				!execution?.turnEntryId ||
+				typeof aborted !== "boolean" ||
+				execution.lastSettleOutcome === "error"
+			) {
+				return;
+			}
+			send(context.cwd, {
+				sessionId: context.sessionId,
+				facts: [
+					{
+						kind: "agent_settled",
+						turnEntryId: execution.turnEntryId,
+						aborted,
+					},
+				],
+			});
+		},
+
+		reset(): void {
+			active = undefined;
+		},
+	};
+}
+
+type PiExecutionHandlerContext = {
+	cwd: string;
+	sessionManager: {
+		getSessionId(): string;
+		getEntry(id: string): PiEntryView | undefined;
+	};
+};
+
+function executionContextFor(
+	ctx: PiExecutionHandlerContext,
+): PiExecutionContext {
+	return {
+		sessionId: ctx.sessionManager.getSessionId(),
+		cwd: ctx.cwd,
+		getEntry: (id) => ctx.sessionManager.getEntry(id),
+	};
+}
+
+/**
+ * Pi 1.10.0 events and fields that the pinned 0.80.6 extension types do not
+ * declare: `agent_before_settle` with its `outcome`, `turn_end.messageEntryId`,
+ * and `agent_settled.aborted`.
+ */
+type PiSettleEventRegistrar = {
+	on(
+		event: "agent_before_settle",
+		handler: (
+			event: { outcome?: unknown },
+			ctx: PiExecutionHandlerContext,
+		) => void,
+	): void;
+};
+
+type PiTurnEndEntryFields = { messageEntryId?: unknown };
+
+type PiSettledFields = { aborted?: unknown };
+
 export default function sceExtension(pi: ExtensionAPI): void {
 	const pendingFileMutations = new Map<string, PendingFileMutation>();
 	const piToolVersionPromise = resolvePiToolVersion();
 	const terminalDelivery = createTerminalDeliveryTracker();
+	const executions = createPiExecutionTracker((cwd, batch) => {
+		void runSceHook(cwd, "pi-observation", batch);
+	});
+
+	pi.on("input", (event, ctx) => {
+		executions.input(
+			executionContextFor(ctx),
+			event.text,
+			event.streamingBehavior,
+		);
+		return undefined;
+	});
+
+	pi.on("agent_start", (_event, ctx) => {
+		executions.agentStart(executionContextFor(ctx));
+	});
+
+	pi.on("turn_end", (event, ctx) => {
+		executions.turnEnd(
+			executionContextFor(ctx),
+			(event as PiTurnEndEntryFields).messageEntryId,
+			event.message,
+		);
+	});
+
+	(pi as unknown as PiSettleEventRegistrar).on(
+		"agent_before_settle",
+		(event, ctx) => {
+			executions.beforeSettle(executionContextFor(ctx), event.outcome);
+		},
+	);
+
+	pi.on("agent_settled", (event, ctx) => {
+		executions.settled(
+			executionContextFor(ctx),
+			(event as PiSettledFields).aborted,
+		);
+	});
+
+	pi.on("session_before_switch", () => {
+		executions.reset();
+		return undefined;
+	});
+
+	pi.on("session_shutdown", () => {
+		executions.reset();
+	});
+
+	pi.on("session_start", () => {
+		executions.reset();
+	});
 
 	pi.on("tool_call", (event) => {
 		if (!isToolCallEventType("bash", event)) {
@@ -906,7 +1313,7 @@ export default function sceExtension(pi: ExtensionAPI): void {
 		const generatedAtUnixMs = Date.now();
 		const patchMessageId = `${event.toolCallId}-patch`;
 
-		void runConversationTraceHook(ctx.cwd, {
+		void runSceHook(ctx.cwd, "conversation-trace", {
 			tool_name: TOOL_NAME,
 			payloads: [
 				{
@@ -927,7 +1334,7 @@ export default function sceExtension(pi: ExtensionAPI): void {
 			],
 		});
 
-		void runDiffTraceHook(ctx.cwd, {
+		void runSceHook(ctx.cwd, "diff-trace", {
 			sessionID: sessionId,
 			diff,
 			time: generatedAtUnixMs,
@@ -948,7 +1355,7 @@ export default function sceExtension(pi: ExtensionAPI): void {
 			message,
 		);
 		if (payload) {
-			void runConversationTraceHook(ctx.cwd, payload);
+			void runSceHook(ctx.cwd, "conversation-trace", payload);
 		}
 	});
 }

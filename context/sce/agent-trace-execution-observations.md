@@ -13,13 +13,14 @@ and the
 
 The types live in `cli/src/services/agent_trace_db/mod.rs`. The remote
 projection lives in `cli/src/services/agent_trace_db/remote_observation.rs`.
-Two hooks produce them: `sce hooks codex`, described in
-[Codex execution observation capture](codex-execution-observations.md), and
+Three hooks produce them: `sce hooks codex`, described in
+[Codex execution observation capture](codex-execution-observations.md),
 `sce hooks claude-observation`, described in
-[Claude execution observation capture](claude-execution-observations.md). The
+[Claude execution observation capture](claude-execution-observations.md), and
+the hidden `sce hooks pi-observation`, described in
+[Pi execution observation capture](pi-execution-observations.md). The
 Claude capture also states how a consumer joins Claude requests with the legacy
-`claude_model_usage` rows. No Pi producer writes these rows yet. The contract
-already defines the Pi keys and the Pi fixture.
+`claude_model_usage` rows.
 
 ## Keys
 

@@ -383,6 +383,13 @@ pub enum HooksSubcommand {
     PiMutationScope,
 
     #[command(
+        name = "pi-observation",
+        about = "Run the Pi execution-observation intake (reads a JSON fact batch from STDIN)",
+        hide = true
+    )]
+    PiObservation,
+
+    #[command(
         name = "external-mutation-guard",
         about = "Run the harness-neutral external-mutation supervisor (reads a JSON run request, then cancel requests, from STDIN)",
         hide = true

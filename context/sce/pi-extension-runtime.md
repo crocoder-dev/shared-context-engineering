@@ -13,9 +13,12 @@ or packaging fallbacks.
 - The extension is a single self-contained TypeScript file with no npm
   dependencies; imports from `@earendil-works/pi-coding-agent` are type-only
   (plus the `isToolCallEventType` narrowing helper).
-- `config/lib/package.json` declares `@earendil-works/pi-coding-agent` so the
-  source type-checks under `config/lib` tooling; nothing is installed under
-  `.pi/extensions/`.
+- `config/lib/package.json` pins `@earendil-works/pi-coding-agent` `0.80.6` so
+  the source type-checks under `config/lib` tooling; nothing is installed under
+  `.pi/extensions/`. The runtime baseline is Pi `1.10.0`. The extension reads
+  three Pi `1.10.0` additions through narrow local types, because the pinned
+  types do not declare them: `turn_end.messageEntryId`, `agent_settled.aborted`,
+  and the `agent_before_settle` event with its `outcome`.
 - Entry contract: default export `ExtensionFactory` — `(pi: ExtensionAPI) =>
   void` — registering handlers via `pi.on(event, handler)`.
 
@@ -38,10 +41,10 @@ or packaging fallbacks.
 
 - `pi.on("message_end", ...)` captures completed messages, narrowed to
   `role === "user" | "assistant"` (skips `toolResult` and custom messages).
-- Pi 0.80.6 exposes no per-message IDs on `message_end`; the handler uses
-  `AssistantMessage.responseId` when present, otherwise `randomUUID()`. The
-  parent `message` item and its `message.part` items ship in one mixed batch,
-  so no cross-event ID mapping is needed.
+- Pi `message_end` carries no per-message ID in `0.80.6` or `1.10.0`; the
+  handler uses `AssistantMessage.responseId` when present, otherwise
+  `randomUUID()`. The parent `message` item and its `message.part` items ship
+  in one mixed batch, so no cross-event ID mapping is needed.
 - Part extraction: `TextContent.text` → `part_type: "text"`,
   `ThinkingContent.thinking` → `part_type: "reasoning"`; string user content
   becomes a single text part; empty text is skipped.
@@ -77,6 +80,18 @@ or packaging fallbacks.
     `${ctx.model.provider}/${ctx.model.id}` or null, and `tool_version` is
     resolved from the installed Pi package (walking up from the resolved
     entry point, since `package.json` is not in Pi's `exports` map), nullable.
+
+## Implemented slice: execution observations
+
+- Handlers for `input`, `agent_start`, `turn_end`, `agent_before_settle`,
+  `agent_settled`, `session_before_switch`, `session_shutdown`, and
+  `session_start` feed `createPiExecutionTracker`. The tracker groups the
+  events into executions. It sends turn, request, input, and terminal facts
+  to the hidden `sce hooks pi-observation` intake.
+- The grouping, entry resolution, input pairing, and delivery rules are in
+  [Pi execution observation capture](pi-execution-observations.md).
+- The `message_end` conversation capture is independent of this slice and
+  carries no usage.
 
 ## Verification
 
@@ -114,7 +129,8 @@ retain the original producer-native session ID.
 
 ## Implemented slice: guarded user Bash
 
-- `user_bash` uses Pi 0.80.6's `{ operations, result }` API. On Unix it arms
+- `user_bash` uses the Pi `{ operations, result }` result API, which `0.80.6`
+  and `1.10.0` share. On Unix it arms
   `sce hooks external-mutation-guard`, waits for durable `Armed`, and returns
   operations that relay the command, output, cancellation, and final result to
   the supervisor; Pi/Node never spawns the shell locally. On Windows it

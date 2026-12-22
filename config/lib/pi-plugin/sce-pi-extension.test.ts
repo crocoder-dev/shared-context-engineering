@@ -1315,3 +1315,725 @@ describe("Windows-specific pinned Pi capture-replay smoke (D13 disposition)", ()
 		]);
 	});
 });
+
+// Session-file entry chains and native ids from PI-E32
+// (context/reports/harness-capabilities/fixtures/pi/PI-E32/session-files.jsonl).
+type FixtureEntry = {
+	id: string;
+	parentId: string | null;
+	kind: "user" | "assistant" | "toolResult" | "system" | "custom_message";
+	text?: string;
+};
+
+type FixtureLink = [string, FixtureEntry["kind"], string?];
+
+function chain(...entries: FixtureLink[]) {
+	return entries;
+}
+
+function buildEntries(
+	root: string | null,
+	entries: FixtureLink[],
+): FixtureEntry[] {
+	const built: FixtureEntry[] = [];
+	let parentId = root;
+	for (const [id, kind, text] of entries) {
+		built.push({ id, parentId, kind, text });
+		parentId = id;
+	}
+	return built;
+}
+
+const P1_SLOW_PROMPT =
+	"Run this bash command and wait for it: bash tests/slow.sh";
+const P1_STEER = "When you reply after the command, include the word STEERED.";
+const P1_FOLLOW_UP = "Reply with exactly: followup";
+
+const P1_ENTRIES = buildEntries(
+	"e8dd7b15",
+	chain(
+		["f003c62a", "system"],
+		["98f3e2b4", "user"],
+		["7d23435b", "assistant"],
+		["cdfa09cc", "user"],
+		["7b1feb4a", "assistant"],
+		["4972eb0f", "toolResult"],
+		["66f6c6e5", "assistant"],
+		["593d3dde", "toolResult"],
+		["3a918e49", "assistant"],
+		["4037fde8", "user"],
+		["f970b145", "assistant"],
+		["e222544b", "user", P1_SLOW_PROMPT],
+		["d8cb7761", "assistant"],
+		["3f4f3d7f", "toolResult"],
+		["8424db2b", "user", P1_STEER],
+		["18993daa", "assistant"],
+		["d2e3d931", "user", "Run this bash command: sleep 4; echo a"],
+		["cd6b0708", "assistant"],
+		["77ca7654", "toolResult"],
+		["babdcb1b", "assistant"],
+		["fc39b3bd", "user", P1_FOLLOW_UP],
+		["810bf57e", "assistant"],
+		["4da380c2", "user"],
+		["23426073", "assistant"],
+		["c1248248", "toolResult"],
+		["63634d6e", "assistant"],
+		["a5288b40", "user"],
+		["71d37d2d", "assistant"],
+		["cd97b7a8", "user"],
+		["a065ff1f", "assistant"],
+	),
+);
+
+const P1_SESSION = "01a27a07-a668-74c2-8b1c-75757ab62ccd";
+
+function executionHarness(entries: FixtureEntry[]) {
+	const byId = new Map(entries.map((entry) => [entry.id, entry]));
+	const lookups: string[] = [];
+	const hidden = new Set<string>();
+	let sessionId = P1_SESSION;
+	const { api, handlers } = makeApi();
+	sceExtension(api as never);
+
+	const ctx = () => ({
+		cwd: "/repo",
+		model: undefined,
+		sessionManager: {
+			getSessionId: () => sessionId,
+			getEntry: (id: string) => {
+				lookups.push(id);
+				const entry = byId.get(id);
+				if (!entry || hidden.has(id)) {
+					return undefined;
+				}
+				return entry.kind === "custom_message"
+					? {
+							type: "custom_message",
+							id,
+							parentId: entry.parentId,
+							content: entry.text,
+						}
+					: {
+							type: "message",
+							id,
+							parentId: entry.parentId,
+							message: { role: entry.kind, content: entry.text },
+						};
+			},
+		},
+	});
+
+	const emit = (event: string, payload: Record<string, unknown> = {}) => {
+		for (const handler of handlers.get(event) ?? []) {
+			handler({ type: event, ...payload }, ctx());
+		}
+	};
+
+	return {
+		lookups,
+		hidden,
+		switchSession(next: string) {
+			sessionId = next;
+		},
+		input(text = "prompt", streamingBehavior?: "steer" | "followUp") {
+			emit("input", {
+				text,
+				source: "rpc",
+				...(streamingBehavior ? { streamingBehavior } : {}),
+			});
+		},
+		agentStart() {
+			emit("agent_start");
+		},
+		turnEnd(messageEntryId: string, message: Record<string, unknown> = {}) {
+			emit("turn_end", {
+				turnIndex: 0,
+				messageEntryId,
+				message: { role: "assistant", stopReason: "stop", ...message },
+				toolResults: [],
+			});
+		},
+		beforeSettle(outcome: "completed" | "aborted" | "error" = "completed") {
+			emit("agent_before_settle", { outcome, continue: false, entries: [] });
+		},
+		settled(aborted: unknown = false) {
+			emit("agent_settled", { aborted });
+		},
+		emit,
+	};
+}
+
+function observationBatches(): Array<{
+	sessionId: string;
+	facts: Array<Record<string, unknown>>;
+}> {
+	return spawnCalls
+		.filter((call) => call.args[1] === "pi-observation")
+		.map((call) => {
+			expect(call.command).toBe("sce");
+			expect(call.args).toEqual(["hooks", "pi-observation"]);
+			return JSON.parse(call.child.stdin.writes.join(""));
+		});
+}
+
+function factsSummary() {
+	return observationBatches().map((batch) =>
+		batch.facts.map((fact) => {
+			switch (fact.kind) {
+				case "execution_started":
+					return `start ${fact.turnEntryId}`;
+				case "input":
+					return `input ${fact.turnEntryId}/${fact.entryId}${
+						fact.streamingBehavior ? ` ${fact.streamingBehavior}` : ""
+					}`;
+				case "turn_end":
+					return `request ${fact.turnEntryId ?? "?"}/${fact.messageEntryId}`;
+				case "agent_settled":
+					return `settled ${fact.turnEntryId} aborted=${fact.aborted}`;
+				default:
+					return `unexpected ${String(fact.kind)}`;
+			}
+		}),
+	);
+}
+
+describe("Pi execution observations (PI-E32 sequences)", () => {
+	test("a multi-request prompt is one turn; each later walk reads only new entries", () => {
+		const pi = executionHarness(P1_ENTRIES);
+		pi.input();
+		pi.agentStart();
+		pi.turnEnd("7b1feb4a", {
+			provider: null,
+			model: "gpt-5.6-luna",
+			responseId: "resp_057cc735f7939493016b2149a6432087d28747af0fc5c2b203",
+			stopReason: "toolUse",
+			timestamp: 1797343653644,
+			usage: {
+				input: 47,
+				output: 40,
+				cacheRead: 1238,
+				cacheWrite: 0,
+				reasoning: 10,
+				totalTokens: 1325,
+				cost: { total: 0.00008216, totalFromProvider: false },
+			},
+			content: [{ type: "text", text: "secret" }],
+		});
+		const firstWalk = pi.lookups.splice(0);
+		pi.turnEnd("66f6c6e5", { stopReason: "toolUse" });
+		const secondWalk = pi.lookups.splice(0);
+		pi.turnEnd("3a918e49");
+		pi.beforeSettle();
+		pi.settled(false);
+
+		expect(firstWalk).toEqual(["7b1feb4a", "cdfa09cc"]);
+		expect(secondWalk).toEqual(["66f6c6e5", "4972eb0f"]);
+		expect(factsSummary()).toEqual([
+			[
+				"start cdfa09cc",
+				"input cdfa09cc/cdfa09cc",
+				"request cdfa09cc/7b1feb4a",
+			],
+			["request cdfa09cc/66f6c6e5"],
+			["request cdfa09cc/3a918e49"],
+			["settled cdfa09cc aborted=false"],
+		]);
+
+		const [first] = observationBatches();
+		expect(first.sessionId).toBe(P1_SESSION);
+		expect(first.facts[2]).toEqual({
+			kind: "turn_end",
+			turnEntryId: "cdfa09cc",
+			messageEntryId: "7b1feb4a",
+			message: {
+				model: "gpt-5.6-luna",
+				responseId: "resp_057cc735f7939493016b2149a6432087d28747af0fc5c2b203",
+				stopReason: "toolUse",
+				timestamp: 1797343653644,
+				usage: {
+					input: 47,
+					output: 40,
+					cacheRead: 1238,
+					cacheWrite: 0,
+					reasoning: 10,
+					totalTokens: 1325,
+				},
+			},
+		});
+	});
+
+	test("a steer joins the running turn and is paired with its steer input", () => {
+		const pi = executionHarness(P1_ENTRIES);
+		pi.input(P1_SLOW_PROMPT);
+		pi.agentStart();
+		pi.input(P1_STEER, "steer");
+		pi.turnEnd("d8cb7761", { stopReason: "toolUse" });
+		pi.turnEnd("18993daa");
+		pi.beforeSettle();
+		pi.settled(false);
+
+		expect(factsSummary()).toEqual([
+			[
+				"start e222544b",
+				"input e222544b/e222544b",
+				"request e222544b/d8cb7761",
+			],
+			["input e222544b/8424db2b steer", "request e222544b/18993daa"],
+			["settled e222544b aborted=false"],
+		]);
+	});
+
+	test("a follow-up stays in the same turn and gets the follow-up input", () => {
+		const pi = executionHarness(P1_ENTRIES);
+		pi.input("Run this bash command: sleep 4; echo a");
+		pi.agentStart();
+		pi.input(P1_FOLLOW_UP, "followUp");
+		pi.turnEnd("cd6b0708", { stopReason: "toolUse" });
+		pi.turnEnd("babdcb1b");
+		pi.turnEnd("810bf57e");
+		pi.beforeSettle();
+		pi.settled(false);
+
+		expect(factsSummary()).toEqual([
+			[
+				"start d2e3d931",
+				"input d2e3d931/d2e3d931",
+				"request d2e3d931/cd6b0708",
+			],
+			["request d2e3d931/babdcb1b"],
+			["input d2e3d931/fc39b3bd followUp", "request d2e3d931/810bf57e"],
+			["settled d2e3d931 aborted=false"],
+		]);
+	});
+
+	test("a continuation agent_start stays in the turn; its custom_message has no delivery", () => {
+		const pi = executionHarness(
+			buildEntries(
+				"c83d24e8",
+				chain(
+					["011ebc1e", "system"],
+					["12f14e96", "user"],
+					["1800b42e", "assistant"],
+					["42238c9d", "custom_message"],
+					["82c225d7", "assistant"],
+				),
+			),
+		);
+		pi.input();
+		pi.agentStart();
+		pi.turnEnd("1800b42e");
+		pi.emit("agent_end");
+		pi.beforeSettle();
+		pi.agentStart();
+		pi.turnEnd("82c225d7");
+		pi.emit("agent_end");
+		pi.beforeSettle();
+		pi.settled(false);
+
+		expect(factsSummary()).toEqual([
+			[
+				"start 12f14e96",
+				"input 12f14e96/12f14e96",
+				"request 12f14e96/1800b42e",
+			],
+			["input 12f14e96/42238c9d", "request 12f14e96/82c225d7"],
+			["settled 12f14e96 aborted=false"],
+		]);
+	});
+
+	test("an abort settles as aborted and forwards the zero usage untouched", () => {
+		const pi = executionHarness(P1_ENTRIES);
+		pi.input();
+		pi.agentStart();
+		pi.turnEnd("23426073", { stopReason: "toolUse" });
+		pi.turnEnd("63634d6e", {
+			responseId: null,
+			stopReason: "aborted",
+			timestamp: 1797343708590,
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+			},
+		});
+		pi.emit("agent_end");
+		pi.settled(true);
+
+		expect(factsSummary()).toEqual([
+			[
+				"start 4da380c2",
+				"input 4da380c2/4da380c2",
+				"request 4da380c2/23426073",
+			],
+			["request 4da380c2/63634d6e"],
+			["settled 4da380c2 aborted=true"],
+		]);
+		expect(observationBatches()[1].facts[0].message).toEqual({
+			responseId: null,
+			stopReason: "aborted",
+			timestamp: 1797343708590,
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+			},
+		});
+	});
+
+	test("a last agent_before_settle outcome of error sends no terminal fact", () => {
+		const pi = executionHarness(P1_ENTRIES);
+		pi.input();
+		pi.agentStart();
+		pi.turnEnd("7d23435b", { stopReason: "error" });
+		pi.beforeSettle("error");
+		pi.settled(false);
+
+		expect(factsSummary()).toEqual([
+			[
+				"start 98f3e2b4",
+				"input 98f3e2b4/98f3e2b4",
+				"request 98f3e2b4/7d23435b",
+			],
+		]);
+	});
+
+	test("SIGINT before the first turn_end sends nothing; resume anchors on the new entry", () => {
+		const p3 = buildEntries(
+			"8dc06bad",
+			chain(
+				["41974234", "system"],
+				["3d242933", "user"],
+				["8a62c1e3", "assistant"],
+			),
+		);
+		const interrupted = executionHarness(p3);
+		interrupted.switchSession("01a27a09-4554-75f0-aff3-d2f89cbb16a2");
+		interrupted.input();
+		interrupted.agentStart();
+		expect(observationBatches()).toEqual([]);
+
+		const resumed = executionHarness([
+			...p3,
+			...buildEntries(
+				"8a62c1e3",
+				chain(["6fbbca69", "user"], ["404e83c1", "assistant"]),
+			),
+		]);
+		resumed.switchSession("01a27a09-4554-75f0-aff3-d2f89cbb16a2");
+		resumed.input();
+		resumed.agentStart();
+		resumed.turnEnd("404e83c1");
+		resumed.beforeSettle();
+		resumed.settled(false);
+
+		expect(factsSummary()).toEqual([
+			[
+				"start 6fbbca69",
+				"input 6fbbca69/6fbbca69",
+				"request 6fbbca69/404e83c1",
+			],
+			["settled 6fbbca69 aborted=false"],
+		]);
+	});
+
+	test.each([
+		"session_before_switch",
+		"session_shutdown",
+		"session_start",
+	])("%s discards the active execution and its unpaired inputs, even for the same session", (resetEvent) => {
+		const pi = executionHarness(P1_ENTRIES);
+		pi.input();
+		pi.agentStart();
+		pi.turnEnd("71d37d2d");
+		pi.input("queued", "followUp");
+		pi.emit(resetEvent, { reason: "resume" });
+		pi.settled(false);
+		pi.input();
+		pi.agentStart();
+		pi.turnEnd("a065ff1f");
+		pi.beforeSettle();
+		pi.settled(false);
+
+		expect(factsSummary()).toEqual([
+			[
+				"start a5288b40",
+				"input a5288b40/a5288b40",
+				"request a5288b40/71d37d2d",
+			],
+			[
+				"start cd97b7a8",
+				"input cd97b7a8/cd97b7a8",
+				"request cd97b7a8/a065ff1f",
+			],
+			["settled cd97b7a8 aborted=false"],
+		]);
+	});
+
+	test("a different session id on a later event discards the previous session's execution", () => {
+		const pi = executionHarness(P1_ENTRIES);
+		pi.switchSession("01a27a09-9735-75d5-b724-8a5e0f262a6a");
+		pi.input();
+		pi.agentStart();
+		pi.input("queued", "followUp");
+		pi.switchSession(P1_SESSION);
+		pi.input();
+		pi.agentStart();
+		pi.turnEnd("a065ff1f");
+		pi.settled(false);
+
+		expect(factsSummary()).toEqual([
+			[
+				"start cd97b7a8",
+				"input cd97b7a8/cd97b7a8",
+				"request cd97b7a8/a065ff1f",
+			],
+			["settled cd97b7a8 aborted=false"],
+		]);
+		expect(observationBatches()[0].sessionId).toBe(P1_SESSION);
+	});
+
+	test("a CLI fork forwards only its new request and never walks copied history", () => {
+		const pi = executionHarness([
+			...P1_ENTRIES,
+			...buildEntries(
+				"a065ff1f",
+				chain(["8a84ce8e", "user"], ["e52c3262", "assistant"]),
+			),
+		]);
+		pi.switchSession("01a27a09-a604-73d1-9788-8a18501a5ef7");
+		pi.emit("session_start", { reason: "startup" });
+		pi.input();
+		pi.agentStart();
+		pi.turnEnd("e52c3262");
+		pi.beforeSettle();
+		pi.settled(false);
+
+		expect(pi.lookups).toEqual(["e52c3262", "8a84ce8e"]);
+		expect(factsSummary()).toEqual([
+			[
+				"start 8a84ce8e",
+				"input 8a84ce8e/8a84ce8e",
+				"request 8a84ce8e/e52c3262",
+			],
+			["settled 8a84ce8e aborted=false"],
+		]);
+	});
+
+	test("an RPC fork resets on session_start and forwards only its new request", () => {
+		const pi = executionHarness([
+			...P1_ENTRIES.slice(0, 9),
+			...buildEntries(
+				"3a918e49",
+				chain(["878437e1", "user"], ["efd87bf8", "assistant"]),
+			),
+		]);
+		pi.emit("session_before_fork", { entryId: "4037fde8", position: "before" });
+		pi.emit("session_shutdown", { reason: "fork" });
+		pi.switchSession("01a27a0a-0d4f-72cb-8b82-74f249bfe9dc");
+		pi.emit("session_start", { reason: "fork" });
+		pi.input();
+		pi.agentStart();
+		pi.turnEnd("efd87bf8");
+		pi.beforeSettle();
+		pi.settled(false);
+
+		expect(factsSummary()).toEqual([
+			[
+				"start 878437e1",
+				"input 878437e1/878437e1",
+				"request 878437e1/efd87bf8",
+			],
+			["settled 878437e1 aborted=false"],
+		]);
+		expect(observationBatches()[0].sessionId).toBe(
+			"01a27a0a-0d4f-72cb-8b82-74f249bfe9dc",
+		);
+	});
+});
+
+describe("Pi execution observation corrections", () => {
+	test("a turn_end without an active execution still sends its request", () => {
+		const pi = executionHarness(P1_ENTRIES);
+		pi.turnEnd("7d23435b");
+		pi.settled(false);
+
+		expect(factsSummary()).toEqual([["request ?/7d23435b"]]);
+	});
+
+	test("an input without a persisted entry does not shift a later delivery", () => {
+		const pi = executionHarness(P1_ENTRIES);
+		pi.input("Run this bash command: sleep 4; echo a");
+		pi.agentStart();
+		pi.input("/handled-by-another-extension", "steer");
+		pi.input(P1_FOLLOW_UP, "followUp");
+		pi.turnEnd("cd6b0708", { stopReason: "toolUse" });
+		pi.turnEnd("babdcb1b");
+		pi.turnEnd("810bf57e");
+
+		expect(factsSummary()[2]).toEqual([
+			"input d2e3d931/fc39b3bd followUp",
+			"request d2e3d931/810bf57e",
+		]);
+	});
+
+	test("an entry whose text matches more than one pending input has no delivery", () => {
+		const pi = executionHarness(P1_ENTRIES);
+		pi.input(P1_SLOW_PROMPT);
+		pi.agentStart();
+		pi.input(P1_STEER, "steer");
+		pi.input(P1_STEER, "followUp");
+		pi.turnEnd("d8cb7761", { stopReason: "toolUse" });
+		pi.turnEnd("18993daa");
+
+		expect(factsSummary()[1]).toEqual([
+			"input e222544b/8424db2b",
+			"request e222544b/18993daa",
+		]);
+	});
+
+	test("after a failed walk, the next walk reaches back to the last resolved request", () => {
+		const pi = executionHarness(
+			buildEntries(
+				null,
+				chain(
+					["u0", "user", "prompt"],
+					["m0", "assistant"],
+					["u1", "user", P1_STEER],
+					["t1", "toolResult"],
+					["m1", "assistant"],
+					["m2", "assistant"],
+				),
+			),
+		);
+		pi.input();
+		pi.agentStart();
+		pi.input(P1_STEER, "steer");
+		pi.turnEnd("m0");
+		pi.hidden.add("t1");
+		pi.turnEnd("m1");
+		pi.hidden.delete("t1");
+		pi.turnEnd("m2");
+
+		expect(factsSummary()).toEqual([
+			["start u0", "input u0/u0", "request u0/m0"],
+			["request u0/m1"],
+			["input u0/u1 steer", "request u0/m2"],
+		]);
+	});
+
+	test.each([
+		undefined,
+		"true",
+		1,
+	])("agent_settled with aborted %p sends no terminal fact", (aborted) => {
+		const pi = executionHarness(P1_ENTRIES);
+		pi.input();
+		pi.agentStart();
+		pi.turnEnd("7d23435b");
+		pi.beforeSettle();
+		pi.emit("agent_settled", aborted === undefined ? {} : { aborted });
+
+		expect(factsSummary()).toEqual([
+			[
+				"start 98f3e2b4",
+				"input 98f3e2b4/98f3e2b4",
+				"request 98f3e2b4/7d23435b",
+			],
+		]);
+	});
+});
+
+describe("Pi execution observation bounds", () => {
+	test("only the first 16 pending inputs are kept for matching", () => {
+		const queued = Array.from(
+			{ length: 17 },
+			(_, i): FixtureLink => [`u${i + 1}`, "user", `queued ${i + 1}`],
+		);
+		const pi = executionHarness(
+			buildEntries(
+				null,
+				chain(["u0", "user", "prompt"], ["m0", "assistant"], ...queued, [
+					"m1",
+					"assistant",
+				]),
+			),
+		);
+		pi.input();
+		pi.agentStart();
+		for (let i = 1; i <= 17; i++) {
+			pi.input(`queued ${i}`, "followUp");
+		}
+		pi.turnEnd("m0");
+		pi.turnEnd("m1");
+
+		const second = observationBatches()[1].facts;
+		const inputs = second.filter((fact) => fact.kind === "input");
+		expect(inputs.map((fact) => fact.entryId)).toEqual(
+			queued.map(([id]) => id),
+		);
+		expect(inputs.map((fact) => fact.streamingBehavior ?? null)).toEqual([
+			...Array.from({ length: 15 }, () => "followUp"),
+			null,
+			null,
+		]);
+	});
+
+	test("a later walk past the step bound keeps the request but resolves no input", () => {
+		const filler = Array.from({ length: 70 }, (_, i) => [
+			`t${i}`,
+			"toolResult",
+		]) as Array<[string, FixtureEntry["kind"]]>;
+		const pi = executionHarness(
+			buildEntries(
+				null,
+				chain(["u0", "user"], ["m0", "assistant"], ["u1", "user"], ...filler, [
+					"m1",
+					"assistant",
+				]),
+			),
+		);
+		pi.input();
+		pi.agentStart();
+		pi.input("queued", "steer");
+		pi.turnEnd("m0");
+		pi.turnEnd("m1");
+		pi.settled(false);
+
+		expect(factsSummary()).toEqual([
+			["start u0", "input u0/u0", "request u0/m0"],
+			["request u0/m1"],
+			["settled u0 aborted=false"],
+		]);
+		expect(pi.lookups.length).toBeLessThanOrEqual(2 + 64);
+	});
+
+	test("a first walk past the step bound still sends every request, without a turn", () => {
+		const filler = Array.from({ length: 70 }, (_, i) => [
+			`t${i}`,
+			"toolResult",
+		]) as Array<[string, FixtureEntry["kind"]]>;
+		const pi = executionHarness(
+			buildEntries(
+				null,
+				chain(
+					["u0", "user"],
+					...filler,
+					["m0", "assistant"],
+					["m1", "assistant"],
+				),
+			),
+		);
+		pi.input();
+		pi.agentStart();
+		pi.turnEnd("m0");
+		pi.turnEnd("m1");
+		pi.settled(false);
+
+		expect(factsSummary()).toEqual([["request ?/m0"], ["request ?/m1"]]);
+		expect(observationBatches()[0].facts[0]).not.toHaveProperty("turnEntryId");
+	});
+});
