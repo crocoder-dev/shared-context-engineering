@@ -28,20 +28,25 @@ native subagent. The repository pins Pi types at `0.80.6`.
   first persisted `user` or `custom_message` entry of the execution. A
   continuation `agent_start` with `turnIndex` 0 stays in the same turn.
 - **Input membership.** The execution lifecycle decides membership. An `input`
-  that arrives while an execution is active belongs to that execution. Pairing
-  is in order: the n-th new `user` or `custom_message` entry of the execution
-  gets the n-th `input` of the execution, and its native `streamingBehavior` as
-  `delivery`. An entry with no paired `input` stores no `delivery`.
+  that arrives while an execution is active belongs to that execution. Matching
+  uses native evidence, not position: a new `user` or `custom_message` entry
+  gets the native `streamingBehavior` of the one pending `input` whose `text`
+  equals the entry's text, as `delivery`. An entry with no matching `input`,
+  or with more than one, stores no `delivery`.
 - **Entry resolution.** The parent walk only resolves persisted entry IDs. At
   each `turn_end`, the walk starts at `messageEntryId` and follows `parentId`
-  through `ctx.sessionManager.getEntry`. It stops at the previous
-  `messageEntryId` of the same execution, at the first `user` or
-  `custom_message` entry for the first `turn_end`, or after a fixed step bound.
-  No entry is walked twice in one execution. A walk that hits the bound
-  resolves nothing for that `turn_end`.
+  through `ctx.sessionManager.getEntry`. For the first `turn_end`, it stops at
+  the first `user` or `custom_message` entry. For a later `turn_end`, it stops
+  at the previous successfully resolved `messageEntryId` of the same
+  execution. Every walk stops after a fixed step bound. A walk that hits the
+  bound or a missing entry resolves nothing for that `turn_end`, and the
+  boundary stays at the last resolved request. The extension keeps no set of
+  walked entries.
 - **Request.** `RequestKey::Pi { session_id, entry_id }` uses
-  `turn_end.messageEntryId`. `responseId` is an observation field. Each
-  request has one `request_turn_linked` to its execution's turn key.
+  `turn_end.messageEntryId`. `responseId` is an observation field. Every
+  `turn_end` with a `messageEntryId` stores its request, whether or not the
+  turn is known. A request has one `request_turn_linked` to its execution's
+  turn key only when that turn key is known.
 - **Usage.** `stopReason` `stop`, `length`, or `toolUse` with a `usage` object
   stores `final` counters. `aborted` or `error` with a `usage` object stores
   the raw counters as `provisional`; a zero there is not confirmed zero
@@ -49,11 +54,14 @@ native subagent. The repository pins Pi types at `0.80.6`.
   absent.
 - **Unobserved executions.** An execution interrupted before its first
   `turn_end` has no anchor. It stays unobserved: no turn, request, link, or
-  input row. SCE writes no synthetic identity for it.
+  input row. When the first walk fails, the turn stays unknown: the
+  execution's requests are still stored, without links, and it stores no
+  turn, input, or terminal row. SCE writes no synthetic identity for it.
 - **Terminal.** `agent_settled{aborted: false}` stores `turn_ended{completed}`,
-  and `aborted: true` stores `turn_ended{interrupted}`. A missing
-  `agent_settled`, or a last `agent_before_settle.outcome` of `error`, stores
-  no `turn_ended`.
+  and `aborted: true` stores `turn_ended{interrupted}`. Only an explicit
+  boolean `aborted` produces a terminal row. A missing or non-boolean
+  `aborted`, a missing `agent_settled`, or a last
+  `agent_before_settle.outcome` of `error` stores no `turn_ended`.
 - **Reset.** `session_before_switch`, `session_shutdown`, and `session_start`
   discard the active execution and its unpaired inputs.
 - **Forks.** In PI-E32 P6 (CLI fork) and P7 (RPC fork), each fork process
@@ -88,7 +96,7 @@ performs final validation.
 
 - [ ] AC1: The Rust intake maps native Pi facts to the shared contract: requests with raw counters, `model_id` `provider/model`, `response_id`, `started_at_ms`, outcome, and the `final`/`provisional`/`unreported` usage rule; turns; links; inputs; compaction consumption; and `session_started`, `session_ended`, `model_changed`, and `compaction_ended` with native fields only. A replayed batch adds no row. A malformed batch writes nothing and fails open.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::hooks::pi_observation`
-- [ ] AC2: The extension groups PI-E32 sequences correctly. Multi-request, steering, follow-up, and continuation runs each produce one turn. Abort produces `interrupted`. SIGINT before the first `turn_end` produces no execution facts. Switch and resume reset state. A fork produces only its new request. Unpaired inputs are bounded and each walk covers only new entries.
+- [ ] AC2: The extension groups PI-E32 sequences correctly. Multi-request, steering, follow-up, and continuation runs each produce one turn. Abort produces `interrupted`. SIGINT before the first `turn_end` produces no execution facts.Switch and resume reset state. A fork produces only its new request. Requests are sent when the turn is unknown. Input delivery is matched by native text and is absent when ambiguous. Pending inputs are bounded, each walk stops at the last resolved request, and a missing or non-boolean `aborted` produces no terminal fact.
   - Validate: `nix run nixpkgs#bun -- test config/lib/pi-plugin`
 - [ ] AC3: Pi tool calls store `tool_call/requested` and `tool_result/success` or `tool_failure/error` parts that share the native `toolCallId`, with no agent fields. The normalized intake still rejects tool part types from `opencode`.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::hooks::conversation_trace`; `nix run nixpkgs#bun -- test config/lib/pi-plugin`
@@ -162,21 +170,52 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Context impact: Shared execution contract and export conformance: new Pi keys and two new `exec-` variants with their projection; a new `pi.jsonl` contract fixture; named Pi gaps in the `outbound_contract` tests. Affects `context/sce/agent-trace-execution-observations.md`, `context/sce/agent-trace-export-readers.md`, and `context/glossary.md`.
   - Context synchronization: synced
 
-- [ ] T02: `Add the sce hooks pi-observation intake` (status:todo)
+- [x] T02: `Add the sce hooks pi-observation intake` (status:done)
   - Task ID: T02
   - Scope: In — hidden command routing; a `kind`-tagged envelope of native Pi facts; mapping in `cli/src/services/hooks/pi_observation/`; `pi_` session prefix; typed `PiObservationError`; one mapping test per fact kind from fixture values, plus replay. Out — extension.
   - Dependencies: T01
   - Done when: AC1 holds.
   - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::hooks::pi_observation`.
-  - Context synchronization: pending
+  - Completed: 2026-12-22
+  - Files changed: `cli/src/services/hooks/pi_observation/mod.rs` (new), `cli/src/services/hooks/pi_observation/tests.rs` (new), `cli/src/services/hooks/mod.rs`, `cli/src/services/hooks/commit_hooks.rs`, `cli/src/cli_schema.rs`, `cli/src/services/parse/command_runtime.rs`.
+  - Result: Added a hidden `sce hooks pi-observation` command. It reads a batch `{sessionId, facts[]}` from STDIN. Each fact is tagged by `kind`: `execution_started`, `input`, `turn_end`, `agent_settled`, `session_compact`, `session_start`, `session_shutdown`, or `model_select`, and the fields use native Pi names.
+    - The command parses and maps the whole batch before it opens the DB. Invalid JSON, an unknown `kind`, a missing field, a blank identifier, or a non-integer counter fails the batch. A failed batch is logged as `sce.hooks.pi_observation.error`, writes nothing, and the command returns empty output. An empty batch does not open the DB.
+    - `turn_end` stores `request_ended` with `kind: assistant_message`, `model_id` `provider/model` (only when both are present), `response_id` when not blank, `started_at_ms` from `timestamp`, the stop-reason outcome, and the `final`/`provisional`/`unreported` usage rule with raw counters. It also stores `request_turn_linked`.
+    - `execution_started` stores `turn_started`, `input` stores `input_observed` with `streamingBehavior` as `delivery`, and `agent_settled` stores `turn_ended` (`completed` or `interrupted`).
+    - `session_compact` stores `session_consumption_observed` when the entry has `usage`, and always stores `compaction_ended{trigger}`.
+    - `session_start`, `session_shutdown`, and `model_select` store `session_started{source}`, `session_ended{reason}`, and `model_changed{from_model, to_model, source}`.
+    - Execution rows go through `insert_execution_observations`, and lifecycle rows go through `insert_agent_observation` on the `pi_` session with `harness = pi`. The two write paths fail independently.
+  - Verify outcome: `... test ... services::hooks::pi_observation` passed (7 passed). The native PI-E32/PI-E20 batches store exactly the 21 `pi.jsonl` rows, with equal `observationId`, `sessionId`, `harness`, and `payload`, and a replay adds no row. The routing test `pi_observation_hook_parses_to_hook_subcommand_and_is_hidden` passed. The full CLI suite passed (1171 passed, 1 ignored). `clippy --all-targets -D warnings` and `fmt --check` are clean.
+  - Deviations/assumptions: The replay guarantee covers the content-addressed `exec-` rows. Lifecycle rows use the shared lifecycle path with UUIDv7 IDs, as root Codex and Claude lifecycle rows do, so a replayed lifecycle fact adds a row. `session_started` has no `model_id`, because Pi `session_start` carries no model. A stop reason outside the known set stores `unknown` with `provisional` usage. Unknown fields inside facts, such as `cost` or `contextWindow`, are ignored.
+  - Context impact: New Pi producer of execution and lifecycle observations: the intake envelope, the field mapping, the usage rule, the lifecycle mapping, and the fail-open behavior. Affects the new `context/sce/pi-execution-observations.md` and the producer list in `context/sce/agent-trace-execution-observations.md`.
+  - Context synchronization: synced
 
-- [ ] T03: `Group Pi executions and forward turn, request, and input facts` (status:todo)
+- [x] T03: `Group Pi executions and forward turn, request, and input facts` (status:done)
   - Task ID: T03
   - Scope: In — one active execution per session; input membership, bounded entry resolution, terminal, reset, and fork rules; delivery through the existing spawn helper; PI-E32 sequence tests; the type baseline when needed. Out — lifecycle events; `message_end`.
   - Dependencies: T02
   - Done when: AC2 and AC5 hold.
   - Verify: `nix run nixpkgs#bun -- test config/lib/pi-plugin`; `nix run .#pkl-check-generated`.
-  - Context synchronization: pending
+  - Completed: 2026-12-22
+  - Files changed: `config/lib/pi-plugin/sce-pi-extension.ts`, `config/lib/pi-plugin/sce-pi-extension.test.ts`; correction: `cli/src/services/hooks/pi_observation/mod.rs`, `cli/src/services/hooks/pi_observation/tests.rs`.
+  - Result: Added `createPiExecutionTracker` to the extension. It has handlers for `input`, `agent_start`, `turn_end`, `agent_before_settle`, `agent_settled`, `session_before_switch`, `session_shutdown`, and `session_start`.
+    - There is one active execution at a time. It opens at the first `input`, or at `agent_start` when no execution is active. It closes at `agent_settled`. An event with a different session ID discards the active execution, and so do the three reset events.
+    - At each `turn_end`, the tracker walks `parentId` from `messageEntryId` through `ctx.sessionManager.getEntry`. The walk is bounded to 64 steps. On the first `turn_end`, it stops at the first `user` or `custom_message` entry, which becomes the turn entry. On a later `turn_end`, it stops at the previous successfully resolved `messageEntryId`; a failed walk leaves that boundary unchanged.
+    - Each new input entry takes the `streamingBehavior` of the one pending input whose `text` equals the entry text, and that input is removed. No match, or more than one, sends no `streamingBehavior`. At most 16 inputs are pending; later inputs are not kept.
+    - Every `turn_end` with a `messageEntryId` sends `turn_end`, also without an active execution. When the turn is known, the first `turn_end` adds `execution_started` and its `input` fact, and a later `turn_end` adds its new `input` facts. When the turn is unknown, `turn_end` has no `turnEntryId`, and the Rust intake then stores `request_ended` without `request_turn_linked`.
+    - `agent_settled` sends `agent_settled{aborted}` only for a known turn, a boolean `aborted`, and a last `agent_before_settle.outcome` other than `error`.
+    - `turn_end` forwards only `provider`, `model`, `responseId`, `stopReason`, `timestamp`, and the six usage counters. Message content and cost are not sent.
+    - Delivery goes through the shared fire-and-forget `runSceHook`. `conversation-trace` and `diff-trace` now use it too; their payloads are unchanged.
+  - Verify outcome: `nix run nixpkgs#bun -- test config/lib/pi-plugin` passed (48 passed, 0 failed). `nix run .#pkl-check-generated` passed (181 files). `rg -n "getSessionStats|get_session_stats" config/lib/pi-plugin cli/src/services/hooks/pi_observation` returns nothing. `tsc -p config/lib` against the pinned `0.80.6` types and `biome check pi-plugin` are clean.
+    - The new tests replay the PI-E32 entry chains and event orders: P1 multi-request, steer, follow-up, and abort; P2 continuation; an `error` settle; P3 SIGINT followed by the P4 resume; reset by each of the three events in the same session; a session ID change; the P6 CLI fork; the P7 RPC fork; the input bound; and the step bound on a first and on a later `turn_end`.
+    - Removing the reset, or raising the input bound, makes the matching tests fail.
+    - Correction (2026-12-22): requests are sent without a known turn, input delivery is matched by native text, the walk boundary is the last resolved request, and a missing or non-boolean `aborted` sends no terminal fact. `nix run nixpkgs#bun -- test config/lib/pi-plugin` passed (55 passed). The new regression tests cover: a request with no active execution; a first-walk failure that still sends both requests; an input without an entry that no longer shifts a later delivery; an ambiguous text match; recovery after a failed walk; and `aborted` absent, `"true"`, or `1`. Moving the boundary on a failed walk, or dropping the boolean check, fails these tests. `... test ... services::hooks::pi_observation` passed (8 passed, including `turn_end_without_turn_entry_stores_the_request_without_a_link`). `... test ... agent_trace_export` passed (53 passed). `clippy --all-targets -D warnings`, `fmt --check`, `tsc`, `biome check`, and `nix run .#pkl-check-generated` are clean.
+  - Deviations/assumptions:
+    - The type pin stays at `0.80.6`. Moving it would need new platform-specific `outputHash` values for `configLibBashPolicyDeps`, and the darwin value cannot be computed here.
+    - The `0.80.6` types already declare `input.streamingBehavior` and `sessionManager.getEntry`. Three Pi `1.10.0` additions are read through narrow local types: `turn_end.messageEntryId`, `agent_settled.aborted`, and the `agent_before_settle` event with its `outcome`.
+    - The extension has no `message_end` tests. `message_end` handling is unchanged except that it calls the shared spawn helper.
+  - Context impact: The Pi extension now produces execution observations: grouping, input membership, bounded entry resolution, unobserved executions, reset, fork behavior, and delivery. Affects `context/sce/pi-execution-observations.md`, which still says the extension sends no batches, and `context/sce/pi-extension-runtime.md`, which needs a new slice and the type-baseline statements.
+  - Context synchronization: synced
 
 - [ ] T04: `Forward Pi lifecycle and compaction facts` (status:todo)
   - Task ID: T04

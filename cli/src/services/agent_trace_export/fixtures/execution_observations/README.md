@@ -139,10 +139,10 @@ the `final` usage, as the `request_ended` rule per request key states.
 | Counters | `input` → `input_tokens`, `output` → `output_tokens`, `cacheRead` → `cache_read_tokens`, `cacheWrite` → `cache_write_tokens`, `reasoning` → `reasoning_tokens`, `totalTokens` → `total_tokens`. An absent counter stays absent. |
 | `response_id` | The assistant message `responseId`, when present. |
 | `started_at_ms` | The assistant message `timestamp`. |
-| `request_turn_linked` | One row per request, linked to its execution's turn. |
+| `request_turn_linked` | One row per request, linked to its execution's turn, only when that turn is known. |
 | `input_observed` | One row per new `user` or `custom_message` entry of the execution. |
 | `session_consumption_observed` | One row per `compaction` entry with `usage`, with `kind: compaction` and the native compaction reason as `trigger`. It has no `model_id`, because the entry has no model. |
-| Unobserved executions | An execution interrupted before its first `turn_end` has no anchor and writes no row. |
+| Unobserved executions | An execution interrupted before its first `turn_end` has no anchor and writes no row. When the first `turn_end` cannot resolve the turn entry, its requests are stored without links, and no turn, input, or terminal row is written. |
 | Fork copies | Copied history produces no `turn_end` in the fork process, so it writes no row. |
 
 The rows in `pi.jsonl` cover the PI-E32 P1 steered execution, with two linked

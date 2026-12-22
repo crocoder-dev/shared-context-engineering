@@ -18,6 +18,7 @@
 - `sce hooks mutation-scope` (hidden; reads one normalized JSON lifecycle object from STDIN)
 - `sce hooks claude-mutation-scope` (hidden; reads one raw Claude hook JSON object from STDIN; registered by `sce setup` — see below)
 - `sce hooks codex-mutation-scope` (hidden; reads one raw Codex hook JSON object from STDIN; registered by `sce setup --codex` — see below)
+- `sce hooks pi-observation` (hidden; reads one JSON batch of Pi facts from STDIN; fail-open and silent — see [Pi execution observation capture](pi-execution-observations.md))
 
 ## Setup-controlled gates
 

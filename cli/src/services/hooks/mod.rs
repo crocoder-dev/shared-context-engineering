@@ -27,6 +27,7 @@ pub mod mutation_scope_health;
 pub mod mutation_scope_owner;
 pub mod opencode_mutation_scope;
 pub mod pi_mutation_scope;
+pub mod pi_observation;
 
 pub(crate) use commit_hooks::*;
 pub(crate) use conversation_trace::*;
@@ -55,6 +56,7 @@ pub enum HookSubcommand {
     CodexMutationScope,
     OpenCodeMutationScope,
     PiMutationScope,
+    PiObservation,
     ExternalMutationGuard,
 }
 
@@ -126,6 +128,9 @@ async fn run_hooks_subcommand_in_repo<L: crate::services::observability::traits:
         }
         HookSubcommand::PiMutationScope => {
             pi_mutation_scope::run_pi_mutation_scope_subcommand(logger).await
+        }
+        HookSubcommand::PiObservation => {
+            Ok(pi_observation::run_pi_observation_subcommand(repository_root, logger).await)
         }
         HookSubcommand::ExternalMutationGuard => {
             mutation_scope::run_external_mutation_guard_subcommand(repository_root, logger).await

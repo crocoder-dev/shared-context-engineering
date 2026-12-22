@@ -543,6 +543,9 @@ fn convert_hooks_subcommand_request(
         cli_schema::HooksSubcommand::PiMutationScope => {
             Ok(services::hooks::HookSubcommand::PiMutationScope)
         }
+        cli_schema::HooksSubcommand::PiObservation => {
+            Ok(services::hooks::HookSubcommand::PiObservation)
+        }
         cli_schema::HooksSubcommand::ExternalMutationGuard => {
             Ok(services::hooks::HookSubcommand::ExternalMutationGuard)
         }
@@ -752,6 +755,26 @@ mod tests {
         assert!(
             !help.contains("pi-mutation-scope"),
             "pi-mutation-scope must not be listed in `sce hooks --help`, got: {help}"
+        );
+    }
+
+    #[test]
+    fn pi_observation_hook_parses_to_hook_subcommand_and_is_hidden() {
+        let command = parse(&["sce", "hooks", "pi-observation"]);
+
+        let RuntimeCommand::Hooks(command) = command else {
+            panic!("expected hooks command");
+        };
+        assert_eq!(
+            command.subcommand,
+            services::hooks::HookSubcommand::PiObservation
+        );
+
+        let help =
+            cli_schema::render_help_for_path(&["hooks"]).expect("hooks help should be renderable");
+        assert!(
+            !help.contains("pi-observation"),
+            "pi-observation must not be listed in `sce hooks --help`, got: {help}"
         );
     }
 
