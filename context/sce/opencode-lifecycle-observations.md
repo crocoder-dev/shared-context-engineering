@@ -21,6 +21,7 @@ and OC-E28 under `context/reports/harness-capabilities/fixtures/opencode/`.
 | `session.model.selected` | `model_changed` | `from_model` = `previous`, `to_model` = `model`, both `providerID/id`; no `source` | `oc_<ses>` | child `ses` for a known child, else `NULL` |
 | `permission.asked` | `permission_requested` | `tool_name` = `action`, `tool_call_id` = `source.id` | `oc_<ses>` | child `ses` for a known child, else `NULL` |
 | `permission.replied` with `reply: "reject"` | `permission_denied` | `tool_name` and `tool_call_id` of the matching `permission.asked`; no `reason` | `oc_<ses>` of the asked event | child `ses` for a known child, else `NULL` |
+| `session.usage.updated` | `session_usage_reported` | `tokens` = native cumulative `tokens`, counters mapped as for [request usage](opencode-execution-observations.md#field-mapping) | `oc_<ses>` | child `ses` for a known child, else `NULL` |
 
 - Every row has `harness = opencode`. `observed_at_ms` is the plugin capture
   time.
@@ -28,13 +29,17 @@ and OC-E28 under `context/reports/harness-capabilities/fixtures/opencode/`.
   `model` or `tokens`, or the native compaction `inputID`. The compaction
   `inputID`, `model`, and `tokens` are stored in the
   [compaction request](opencode-execution-observations.md#compaction-requests).
+- A `session_usage_reported` row holds the native cumulative counters
+  unchanged. It holds no delta, no total, and no cost. An absent counter stays
+  absent. See
+  [session usage evidence](opencode-execution-observations.md#session-usage-evidence).
 - A `session.created` without `parentID` stores nothing.
 - A `permission.replied` with any other reply, such as `once`, stores nothing.
   A reply without a matching `permission.asked` stores nothing.
 - Every row uses the UUIDv7 lifecycle insert, because no OpenCode lifecycle
   fact has a `turn`. A redelivered event that reaches Rust stores a new row.
   The plugin replay guard blocks redelivered events that carry `durable`;
-  permission events carry no `durable`.
+  permission and `session.usage.updated` events carry no `durable`.
 - OpenCode 2.5.1 delivers no native event for `subagent_ended`,
   `session_started` in headless mode, `session_ended`, or
   `working_directory_changed`. SCE writes none of them. The native
@@ -48,7 +53,7 @@ envelope. It is accepted only when `tool_name` is `opencode`.
 | Field | Rule |
 |---|---|
 | `type` | `lifecycle` |
-| `observation` | One of `subagent_started`, `compaction_started`, `compaction_ended`, `model_changed`, `permission_requested`, `permission_denied` |
+| `observation` | One of `subagent_started`, `compaction_started`, `compaction_ended`, `model_changed`, `permission_requested`, `permission_denied`, `session_usage_reported` |
 | `session_id` | Native `ses_…` of the row session. Required, non-blank. |
 | `generated_at_unix_ms` | Capture time. Stored as `observed_at_ms`. Required, non-negative. |
 | `agent_id` | Optional. Non-blank when present, except on `subagent_started` (see below). |
@@ -57,6 +62,7 @@ envelope. It is accepted only when `tool_name` is `opencode`.
 | `model`, `previous` | `model_changed` only. Optional native `{id, providerID}`. |
 | `action` | Permission only. Required, non-blank. |
 | `tool_call_id` | Permission only. Optional. |
+| `tokens` | `session_usage_reported` only. Required native `{input?, output?, reasoning?, cache?{read?, write?}}` object; `null` or absent skips the item. |
 
 ## Persistence and failures
 

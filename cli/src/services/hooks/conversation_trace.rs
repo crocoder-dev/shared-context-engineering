@@ -3374,6 +3374,187 @@ mod tests {
             .await;
             assert_eq!(execution_rows, Vec::<Vec<String>>::new());
         }
+
+        const TITLED: &str = "ses_d8eee791affeII3PGCAwHU2SMu";
+
+        fn usage_snapshot(session_id: &str, at_ms: i64, counters: [u64; 5]) -> Value {
+            let [input, output, reasoning, cache_read, cache_write] = counters;
+            let mut item = lifecycle(
+                session_id,
+                "session_usage_reported",
+                json!({"tokens": {
+                    "input": input,
+                    "output": output,
+                    "reasoning": reasoning,
+                    "cache": {"read": cache_read, "write": cache_write},
+                }}),
+            );
+            item["generated_at_unix_ms"] = json!(at_ms);
+            item
+        }
+
+        fn stored_usage(counters: [u64; 5]) -> Value {
+            let [input, output, reasoning, cache_read, cache_write] = counters;
+            json!({"type": "session_usage_reported", "tokens": {
+                "input_tokens": input,
+                "output_tokens": output,
+                "cache_read_tokens": cache_read,
+                "cache_write_tokens": cache_write,
+                "reasoning_tokens": reasoning,
+            }})
+        }
+
+        async fn replay_usage_snapshots(session_id: &str, snapshots: &[(i64, [u64; 5])]) {
+            let mut fixture = Fixture::new().await;
+            for (at_ms, counters) in snapshots {
+                let batch = envelope(
+                    "opencode",
+                    vec![usage_snapshot(session_id, *at_ms, *counters)],
+                );
+                let (output, log) = send(&mut fixture.db, &batch).await;
+                assert!(
+                    output.ends_with("skipped=0, persisted_executions=0, persisted_lifecycle=1."),
+                    "{output}"
+                );
+                assert_eq!(log, Vec::<String>::new());
+            }
+
+            let session = format!("oc_{session_id}");
+            let expected: Vec<_> = snapshots
+                .iter()
+                .map(|(_, counters)| {
+                    (
+                        session.clone(),
+                        None,
+                        "opencode".to_string(),
+                        stored_usage(*counters),
+                    )
+                })
+                .collect();
+            assert_eq!(observations(&fixture.db).await, expected);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn oc_e20_usage_snapshots_store_native_cumulative_counters_including_post_compaction()
+        {
+            replay_usage_snapshots(
+                COMPACTED,
+                &[
+                    (1_797_193_231_461, [4283, 65, 25, 768, 0]),
+                    (1_797_193_232_080, [4384, 74, 209, 1152, 0]),
+                    (1_797_193_232_559, [4588, 107, 209, 6144, 0]),
+                    (1_797_193_240_238, [9605, 307, 209, 6912, 0]),
+                    (1_797_193_242_795, [9887, 311, 209, 11904, 0]),
+                ],
+            )
+            .await;
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn oc_e27_usage_snapshots_store_the_pre_step_title_snapshot_and_post_compaction_counters(
+        ) {
+            replay_usage_snapshots(
+                TITLED,
+                &[
+                    (1_797_193_305_132, [92, 7, 0, 384, 0]),
+                    (1_797_193_306_858, [4365, 49, 114, 1152, 0]),
+                    (1_797_193_308_306, [4585, 61, 114, 6144, 0]),
+                    (1_797_193_331_334, [5257, 179, 114, 11264, 0]),
+                    (1_797_193_352_313, [5474, 227, 226, 16256, 0]),
+                ],
+            )
+            .await;
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn usage_snapshot_keeps_absent_counters_absent_zeros_as_zero_and_drops_cost() {
+            let mut fixture = Fixture::new().await;
+            let mut child = lifecycle(
+                CHILD,
+                "session_usage_reported",
+                json!({"tokens": {"input": 0, "cache": {"write": 12}}, "cost": 0.25}),
+            );
+            child["agent_id"] = json!(CHILD);
+            let batch = envelope(
+                "opencode",
+                vec![
+                    child,
+                    lifecycle(
+                        TITLED,
+                        "session_usage_reported",
+                        json!({"tokens": {"output": 7}}),
+                    ),
+                    lifecycle(TITLED, "session_usage_reported", json!({"tokens": {}})),
+                ],
+            );
+
+            let (output, log) = send(&mut fixture.db, &batch).await;
+
+            assert!(
+                output.ends_with("skipped=0, persisted_executions=0, persisted_lifecycle=3."),
+                "{output}"
+            );
+            assert_eq!(log, Vec::<String>::new());
+            assert_eq!(
+                observations(&fixture.db).await,
+                [
+                    (
+                        format!("oc_{CHILD}"),
+                        Some(CHILD.to_string()),
+                        "opencode".to_string(),
+                        json!({"type": "session_usage_reported", "tokens": {
+                            "input_tokens": 0,
+                            "cache_write_tokens": 12,
+                        }}),
+                    ),
+                    (
+                        format!("oc_{TITLED}"),
+                        None,
+                        "opencode".to_string(),
+                        json!({"type": "session_usage_reported", "tokens": {"output_tokens": 7}}),
+                    ),
+                    (
+                        format!("oc_{TITLED}"),
+                        None,
+                        "opencode".to_string(),
+                        json!({"type": "session_usage_reported", "tokens": {}}),
+                    ),
+                ]
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn usage_snapshot_without_a_tokens_object_is_skipped() {
+            let mut fixture = Fixture::new().await;
+            let batch = envelope(
+                "opencode",
+                vec![
+                    lifecycle(TITLED, "session_usage_reported", json!({})),
+                    lifecycle(TITLED, "session_usage_reported", json!({"tokens": null})),
+                    lifecycle(
+                        TITLED,
+                        "session_usage_reported",
+                        json!({"tokens": {"input": -1}}),
+                    ),
+                ],
+            );
+
+            let (output, log) = send(&mut fixture.db, &batch).await;
+
+            assert!(
+                output.ends_with("skipped=3, persisted_executions=0, persisted_lifecycle=0."),
+                "{output}"
+            );
+            assert_eq!(
+                log,
+                [
+                    "warn payload_skipped lifecycle 0",
+                    "warn payload_skipped lifecycle 1",
+                    "warn payload_skipped lifecycle 2",
+                ]
+            );
+            assert_eq!(observations(&fixture.db).await, []);
+        }
     }
 
     mod opencode_part_metadata {

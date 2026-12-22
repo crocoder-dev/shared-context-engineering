@@ -725,7 +725,8 @@ async fn model_state_for(
         | AgentObservationPayload::CompactionEnded { .. }
         | AgentObservationPayload::PermissionRequested { .. }
         | AgentObservationPayload::PermissionDenied { .. }
-        | AgentObservationPayload::WorkingDirectoryChanged { .. } => return None,
+        | AgentObservationPayload::WorkingDirectoryChanged { .. }
+        | AgentObservationPayload::SessionUsageReported { .. } => return None,
     };
 
     Some(ClaudeModelStateObservation {

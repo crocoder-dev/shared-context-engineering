@@ -1745,6 +1745,12 @@ describe("SCE OpenCode agent-trace plugin turn and step correlation", () => {
 				.filter((item) => item.type === "lifecycle");
 		}
 
+		function eventLifecycleItems(): Item[] {
+			return lifecycleItems().filter(
+				(item) => item.observation !== "session_usage_reported",
+			);
+		}
+
 		function withoutTime(item: Item): Item {
 			const { generated_at_unix_ms: _, ...rest } = item;
 			return rest;
@@ -1762,7 +1768,7 @@ describe("SCE OpenCode agent-trace plugin turn and step correlation", () => {
 					items(call).filter((item) => item.type === "lifecycle"),
 				).toHaveLength(1);
 			}
-			expect(lifecycleItems().map(withoutTime)).toEqual([
+			expect(eventLifecycleItems().map(withoutTime)).toEqual([
 				{
 					type: "lifecycle",
 					session_id: S,
@@ -1783,7 +1789,7 @@ describe("SCE OpenCode agent-trace plugin turn and step correlation", () => {
 					reason: "manual",
 				},
 			]);
-			const sent = JSON.stringify(lifecycleItems());
+			const sent = JSON.stringify(eventLifecycleItems());
 			expect(sent).not.toContain("KIWI");
 			expect(sent).not.toContain("5017");
 			expect(sent).not.toContain("msg_2711085cb0010274HZULdS6Cfp");
@@ -1794,7 +1800,7 @@ describe("SCE OpenCode agent-trace plugin turn and step correlation", () => {
 			await replay(plugin, fixture("OC-E27"));
 
 			expect(
-				lifecycleItems().map((item) => [item.observation, item.reason]),
+				eventLifecycleItems().map((item) => [item.observation, item.reason]),
 			).toEqual([
 				["compaction_started", "manual"],
 				["compaction_ended", "manual"],
@@ -1972,6 +1978,147 @@ describe("SCE OpenCode agent-trace plugin turn and step correlation", () => {
 			expect(executionItems()).toEqual([]);
 		});
 
+		function usageItems(): Item[] {
+			return lifecycleItems().filter(
+				(item) => item.observation === "session_usage_reported",
+			);
+		}
+
+		function nativeTokens(counters: [number, number, number, number, number]) {
+			const [input, output, reasoning, read, write] = counters;
+			return { input, output, reasoning, cache: { read, write } };
+		}
+
+		function withoutUsage(records: FixtureRecord[]): FixtureRecord[] {
+			return records.filter(
+				(record) =>
+					!("event" in record) || record.event.type !== "session.usage.updated",
+			);
+		}
+
+		const usageFixtures: Array<
+			[string, string, Array<[number, number, number, number, number]>]
+		> = [
+			[
+				"OC-E20",
+				"ses_d8eef9d63ffeDHpBrz3NL7olXe",
+				[
+					[4283, 65, 25, 768, 0],
+					[4384, 74, 209, 1152, 0],
+					[4588, 107, 209, 6144, 0],
+					[9605, 307, 209, 6912, 0],
+					[9887, 311, 209, 11904, 0],
+				],
+			],
+			[
+				"OC-E27",
+				"ses_d8eee791affeII3PGCAwHU2SMu",
+				[
+					[92, 7, 0, 384, 0],
+					[4365, 49, 114, 1152, 0],
+					[4585, 61, 114, 6144, 0],
+					[5257, 179, 114, 11264, 0],
+					[5474, 227, 226, 16256, 0],
+				],
+			],
+		];
+
+		for (const [name, session, snapshots] of usageFixtures) {
+			test(`${name}: every session.usage.updated sends one usage item alone, with the native cumulative tokens and no cost`, async () => {
+				const plugin = await setupPlugin(repo);
+				await replay(plugin, fixture(name));
+
+				const usageCalls = hookCalls.filter((call) =>
+					items(call).some(
+						(item) => item.observation === "session_usage_reported",
+					),
+				);
+				for (const call of usageCalls) {
+					expect(call.mode).toBe("sync");
+					expect(call.payload.tool_name).toBe("opencode");
+					expect(items(call)).toHaveLength(1);
+				}
+				expect(usageItems().map(withoutTime)).toEqual(
+					snapshots.map((counters) => ({
+						type: "lifecycle",
+						session_id: session,
+						observation: "session_usage_reported",
+						tokens: nativeTokens(counters),
+					})),
+				);
+			});
+
+			test(`${name}: usage snapshots add no execution item and change no other item`, async () => {
+				const strip = (item: Item) => withoutTime(item);
+				const withUsage = await setupPlugin(repo);
+				await replay(withUsage, fixture(name));
+				const full = hookCalls
+					.flatMap(items)
+					.filter((item) => item.observation !== "session_usage_reported")
+					.map(strip);
+
+				hookCalls = [];
+				const without = await setupPlugin(repo);
+				await replay(without, withoutUsage(fixture(name)));
+
+				expect(full).toEqual(hookCalls.flatMap(items).map(strip));
+			});
+		}
+
+		test("a usage snapshot of a known child session carries the child agent id, and absent counters stay absent", async () => {
+			const plugin = await setupPlugin(repo);
+			await plugin.emit(
+				bus("session.created", "ses_kid", 0, {
+					parentID: "ses_dad",
+					agent: "explore",
+				}),
+			);
+			hookCalls = [];
+			await plugin.emit({
+				type: "session.usage.updated",
+				data: { sessionID: "ses_kid", cost: 0, tokens: { input: 0 } },
+			});
+
+			expect(usageItems().map(withoutTime)).toEqual([
+				{
+					type: "lifecycle",
+					session_id: "ses_kid",
+					agent_id: "ses_kid",
+					observation: "session_usage_reported",
+					tokens: { input: 0 },
+				},
+			]);
+		});
+
+		test("a usage event without a session or a tokens object sends nothing", async () => {
+			const plugin = await setupPlugin(repo);
+			for (const data of [
+				{ sessionID: "ses_u", cost: 0 },
+				{ sessionID: "ses_u", tokens: null },
+				{ sessionID: "", tokens: { input: 1 } },
+				{ tokens: { input: 1 } },
+			]) {
+				await plugin.emit({ type: "session.usage.updated", data });
+			}
+
+			expect(hookCalls).toEqual([]);
+		});
+
+		test("a redelivered usage event, which has no durable seq, is sent again", async () => {
+			const plugin = await setupPlugin(repo);
+			const usage = {
+				id: "evt_usage",
+				type: "session.usage.updated",
+				data: { sessionID: "ses_u", tokens: { input: 92, output: 7 } },
+			};
+			await plugin.emit(usage);
+			await plugin.emit(usage);
+
+			expect(usageItems().map((item) => item.tokens)).toEqual([
+				{ input: 92, output: 7 },
+				{ input: 92, output: 7 },
+			]);
+		});
 		test("the permission request map evicts its oldest request first", async () => {
 			const plugin = await setupPlugin(repo);
 			const S = "ses_pb";

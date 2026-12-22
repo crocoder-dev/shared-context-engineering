@@ -939,3 +939,39 @@ fn minimal_shared(type_name: &str) -> Value {
         _ => json!({"type": type_name}),
     }
 }
+
+#[test]
+fn session_usage_reported_remote_projection_keeps_safe_counters_and_omits_unsafe_ones() {
+    let in_bounds = json!({"type": "session_usage_reported", "tokens": {
+        "input_tokens": 9_007_199_254_740_991_u64,
+        "output_tokens": 7,
+        "cache_read_tokens": 384,
+        "cache_write_tokens": 0,
+        "reasoning_tokens": 0
+    }});
+    assert_eq!(remote(&in_bounds), Some(in_bounds.clone()));
+
+    let empty = json!({"type": "session_usage_reported", "tokens": {}});
+    assert_eq!(remote(&empty), Some(empty.clone()));
+
+    for unsafe_value in [9_007_199_254_740_992_u64, u64::MAX] {
+        for field in [
+            "input_tokens",
+            "output_tokens",
+            "cache_read_tokens",
+            "cache_write_tokens",
+            "reasoning_tokens",
+            "total_tokens",
+        ] {
+            let mut stored =
+                json!({"type": "session_usage_reported", "tokens": {"output_tokens": 7}});
+            stored["tokens"][field] = json!(unsafe_value);
+            let mut expected =
+                json!({"type": "session_usage_reported", "tokens": {"output_tokens": 7}});
+            if field == "output_tokens" {
+                expected["tokens"] = json!({});
+            }
+            assert_eq!(remote(&stored), Some(expected), "{field}={unsafe_value}");
+        }
+    }
+}

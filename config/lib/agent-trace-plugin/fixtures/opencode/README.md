@@ -12,12 +12,16 @@ Each line is one record, in capture order:
 - `{"source": "event", "event": {id, type, durable?, data}}`: one bus event.
   Only these bus events are kept: `session.created`, `session.execution.*`,
   `session.step.*`, `session.compaction.*`, `session.model.selected`,
+  `session.usage.updated` (OC-E20 and OC-E27, plugin copies only),
   `permission.asked`, and `permission.replied`.
 
-Payloads keep only the native fields the plugin reads. One exception:
-`session.compaction.ended` keeps its native `model`, `tokens`, and `text`, so
-that the tests can prove that the plugin does not forward them in lifecycle
-items.
+Payloads keep only the native fields the plugin reads. Two exceptions:
+
+- `session.compaction.ended` keeps its native `model`, `tokens`, and `text`, so
+  that the tests can prove that the plugin does not forward them in lifecycle
+  items.
+- `session.usage.updated` keeps its native `cost`, so that the tests can prove
+  that the plugin does not forward it.
 
 `seq` is the research capture sequence number. It is not the bus
 `durable.seq`.

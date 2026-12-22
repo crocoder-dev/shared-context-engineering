@@ -4,7 +4,7 @@ use serde_json::{Map, Number, Value};
 use super::{
     AgentObservationPayload, ClaudeModelSwitchLocal, ClaudePermissionDeniedLocal,
     ClaudePermissionRequestLocal, ClaudeSessionStartLocal, ClaudeSubagentStopLocal, RequestUsage,
-    TurnKey,
+    TokenCounters, TurnKey,
 };
 use crate::services::agent_trace_export::remote_bounds::{
     capture_value, json_string_bytes, non_negative_safe_integer, ID_BOUND_BYTES, LONG_BOUND_BYTES,
@@ -112,7 +112,8 @@ impl AgentObservationPayload {
             | Self::CompactionEnded { .. }
             | Self::PermissionRequested { .. }
             | Self::PermissionDenied { .. }
-            | Self::WorkingDirectoryChanged { .. } => {}
+            | Self::WorkingDirectoryChanged { .. }
+            | Self::SessionUsageReported { .. } => {}
         }
     }
 
@@ -295,6 +296,7 @@ impl AgentObservationPayload {
                 *old_cwd = long_string(old_cwd.as_ref());
                 *new_cwd = long_string(new_cwd.as_ref());
             }
+            Self::SessionUsageReported { tokens } => tokens.project_remote(),
             Self::ClaudeCwdChanged { .. }
             | Self::ClaudeSessionStart { .. }
             | Self::ClaudeModelSwitch { .. }
@@ -438,17 +440,22 @@ impl AgentObservationPayload {
 impl RequestUsage {
     fn project_remote(&mut self) {
         if let Self::Final(counters) | Self::Provisional(counters) = self {
-            for counter in [
-                &mut counters.input_tokens,
-                &mut counters.output_tokens,
-                &mut counters.cache_read_tokens,
-                &mut counters.cache_write_tokens,
-                &mut counters.reasoning_tokens,
-                &mut counters.total_tokens,
-            ] {
-                *counter =
-                    counter.and_then(|value| non_negative_safe_integer(&Number::from(value)));
-            }
+            counters.project_remote();
+        }
+    }
+}
+
+impl TokenCounters {
+    fn project_remote(&mut self) {
+        for counter in [
+            &mut self.input_tokens,
+            &mut self.output_tokens,
+            &mut self.cache_read_tokens,
+            &mut self.cache_write_tokens,
+            &mut self.reasoning_tokens,
+            &mut self.total_tokens,
+        ] {
+            *counter = counter.and_then(|value| non_negative_safe_integer(&Number::from(value)));
         }
     }
 }

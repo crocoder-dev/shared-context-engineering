@@ -483,6 +483,11 @@ pub enum AgentObservationPayload {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         new_cwd: Option<String>,
     },
+    /// A cumulative session total exactly as the harness reported it: never a
+    /// per-request value or a delta, and it carries no native identity.
+    SessionUsageReported {
+        tokens: TokenCounters,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

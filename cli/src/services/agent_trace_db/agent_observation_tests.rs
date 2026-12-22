@@ -1748,6 +1748,10 @@ async fn shared_lifecycle_observations_without_native_identity_get_uuid_v7_per_d
             None,
             json!({"type": "permission_denied", "tool_name": "Bash", "reason": "no"}),
         ),
+        (
+            None,
+            json!({"type": "session_usage_reported", "tokens": {"input_tokens": 92}}),
+        ),
     ];
 
     for _ in 0..2 {
@@ -1811,4 +1815,27 @@ async fn shared_lifecycle_subagent_fact_without_valid_native_identity_is_rejecte
     ))
     .await
     .expect("non-subagent turn needs no agent identity");
+}
+
+#[test]
+fn session_usage_reported_round_trips_with_absent_counters_omitted_and_zero_kept() {
+    let cases = [
+        json!({"type": "session_usage_reported", "tokens": {"input_tokens": 92, "output_tokens": 7, "cache_read_tokens": 384, "cache_write_tokens": 0, "reasoning_tokens": 0}}),
+        json!({"type": "session_usage_reported", "tokens": {"input_tokens": 4365, "total_tokens": 5680}}),
+        json!({"type": "session_usage_reported", "tokens": {}}),
+    ];
+    for stored in cases {
+        let payload = shared_payload(stored.clone());
+        let serialized = serde_json::to_value(&payload).expect("serialize");
+        assert_eq!(serialized, stored);
+        assert_eq!(shared_payload(serialized), payload, "{stored}");
+    }
+
+    for invalid in [
+        json!({"type": "session_usage_reported"}),
+        json!({"type": "session_usage_reported", "tokens": {"input_tokens": -1}}),
+    ] {
+        let result = serde_json::from_value::<AgentObservationPayload>(invalid.clone());
+        assert!(result.is_err(), "{invalid}");
+    }
 }

@@ -126,6 +126,25 @@ the plugin pairs the start and end events per session.
 - Automatic compaction was not reproduced. It follows this mapping only if it
   emits the same events.
 
+## Session usage evidence
+
+Title generation consumes tokens, but OpenCode emits no step, message, or id
+for it. Its consumption is visible only in the cumulative
+`session.usage.updated` totals. In OC-E27, a snapshot with input 92 and
+output 7 arrives before the first `step.started`. In OC-E35, the `session_v2`
+totals exceed the step sum in 26 of 26 titled sessions.
+
+SCE therefore stores every `session.usage.updated` as one
+[`session_usage_reported`](opencode-lifecycle-observations.md) row, not as a
+request:
+
+- The row holds the native cumulative counters unchanged. For example, the
+  post-compaction snapshots are input 9605 and output 307 in OC-E20, and input
+  5257 and output 179 in OC-E27.
+- SCE stores no delta, no total, and no cost. It does not attribute any part of
+  a snapshot to title generation, a compaction, or a step.
+- Request usage never comes from these snapshots.
+
 ## Persistence and failure
 
 ```mermaid

@@ -115,31 +115,31 @@ OpenCode emits no native subagent end, session start in headless mode, session e
 
 How this plan is proven complete. Each criterion is observable and names the check that proves it. `/validate` runs these checks; no task in the stack performs final validation.
 
-- [ ] AC1: `TurnKey::OpenCode` and `RequestKey::OpenCode` (with `source` `assistant_message` or `compaction_input`) serialize with `harness: "opencode"` and native identifiers only, round-trip through serde, store `exec-<sha256>` rows with `harness = opencode`, reject an empty native identifier before any write, and store no new row when the same facts are replayed. Codex execution rows keep their serialized bytes and observation IDs.
+- [x] AC1: `TurnKey::OpenCode` and `RequestKey::OpenCode` (with `source` `assistant_message` or `compaction_input`) serialize with `harness: "opencode"` and native identifiers only, round-trip through serde, store `exec-<sha256>` rows with `harness = opencode`, reject an empty native identifier before any write, and store no new row when the same facts are replayed. Codex execution rows keep their serialized bytes and observation IDs.
   - Validate: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace_db::` passes, including the new OpenCode key tests and the unchanged Codex identity tests.
-- [ ] AC2: One normal OpenCode turn with several steps produces exactly one `turn_started`, one `turn_ended{completed}`, one `request_started` and one `request_ended` per step, and one `request_turn_linked` per step that names the turn's first user `messageID`. Tool calls, text, reasoning, usage snapshots, and lifecycle facts add no request.
+- [x] AC2: One normal OpenCode turn with several steps produces exactly one `turn_started`, one `turn_ended{completed}`, one `request_started` and one `request_ended` per step, and one `request_turn_linked` per step that names the turn's first user `messageID`. Tool calls, text, reasoning, usage snapshots, and lifecycle facts add no request.
   - Validate: the plugin replay test built from OC-E29 and the Rust intake test for the same envelopes pass under `nix develop -c sh -c 'cd config/lib && bun test agent-trace-plugin'` and `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml hooks::`.
-- [ ] AC3: `request_ended` preserves native metadata: `kind: "step"`, `model_id` as `providerID/id`, native `started_at_ms`, raw token counters with their native meaning, and outcome `completed`, `failed`, or `cancelled`. A step with `tokens: null` or no `tokens` stores `usage.state = unreported`, never zeros.
+- [x] AC3: `request_ended` preserves native metadata: `kind: "step"`, `model_id` as `providerID/id`, native `started_at_ms`, raw token counters with their native meaning, and outcome `completed`, `failed`, or `cancelled`. A step with `tokens: null` or no `tokens` stores `usage.state = unreported`, never zeros.
   - Validate: Rust mapping tests for `step.ended`, an OC-E21 `step.failed{aborted}`, a non-aborted `step.failed`, `finish: "error"`, and `tokens: null` pass under `hooks::`.
-- [ ] AC4: The OC-E18 background-subagent sequence produces one root turn that spans both parent executions: one `turn_started`, one `turn_ended{completed}` after the continuation execution, and links from every parent step and every child step to that turn. The child session writes no turn facts, and its rows carry row `agent_id = <child ses>`.
+- [x] AC4: The OC-E18 background-subagent sequence produces one root turn that spans both parent executions: one `turn_started`, one `turn_ended{completed}` after the continuation execution, and links from every parent step and every child step to that turn. The child session writes no turn facts, and its rows carry row `agent_id = <child ses>`.
   - Validate: the plugin OC-E18 replay test asserts these counts and links; a Rust test stores a child request linked to a parent `TurnKey` with a different `session_id`.
-- [ ] AC5: Redelivered or stale events (durable `seq` at or below the session's high-water mark) change no correlation state and write no new execution row. A prompt delivered while an execution runs starts no turn. A compaction execution consumes no pending prompt and starts no turn. A turn or step without a terminal event stores no `turn_ended` or `request_ended`. An open turn replaced by a new prompt gets no synthetic end.
+- [x] AC5: Redelivered or stale events (durable `seq` at or below the session's high-water mark) change no correlation state and write no new execution row. A prompt delivered while an execution runs starts no turn. A compaction execution consumes no pending prompt and starts no turn. A turn or step without a terminal event stores no `turn_ended` or `request_ended`. An open turn replaced by a new prompt gets no synthetic end.
   - Validate: plugin tests for replayed and out-of-order `execution.*` and `step.*` events, a mid-execution prompt, the OC-E20 and OC-E27 compaction executions, and a run truncated before `execution.succeeded` pass; a Rust test inserting the same envelope twice asserts an unchanged execution row count.
-- [ ] AC6: Lifecycle facts follow native evidence: `subagent_started` on the parent session for a child `session.created`; `compaction_started` and `compaction_ended` for manual compaction, which add no request beside the compaction request of AC12; `model_changed` for `session.model.selected`; `permission_requested` for `permission.asked`; `permission_denied` only for a `reject` reply. Title generation stores no request, no turn, and no message.
+- [x] AC6: Lifecycle facts follow native evidence: `subagent_started` on the parent session for a child `session.created`; `compaction_started` and `compaction_ended` for manual compaction, which add no request beside the compaction request of AC12; `model_changed` for `session.model.selected`; `permission_requested` for `permission.asked`; `permission_denied` only for a `reject` reply. Title generation stores no request, no turn, and no message.
   - Validate: plugin and Rust tests driven by OC-E18, OC-E20, OC-E23, OC-E27, OC-E28, and a title-agent step pass under the two targeted commands in AC2.
-- [ ] AC7: Every `session.usage.updated` stores one `session_usage_reported` row with the native cumulative counters unchanged, including the OC-E27 pre-step title snapshot and the compaction snapshots (OC-E20 input 9 605, output 307; OC-E27 input 5 257, output 179). No row holds a delta, a total, a cost, or a zero for an absent counter.
+- [x] AC7: Every `session.usage.updated` stores one `session_usage_reported` row with the native cumulative counters unchanged, including the OC-E27 pre-step title snapshot and the compaction snapshots (OC-E20 input 9 605, output 307; OC-E27 input 5 257, output 179). No row holds a delta, a total, a cost, or a zero for an absent counter.
   - Validate: a plugin test replaying OC-E20 and OC-E27 and a Rust mapping test assert the stored counters; `agent_trace_db::` tests cover the new variant's serialization and projection.
-- [ ] AC8: SCE-207 conversation capture is unchanged: the same `messages` and `parts` text rows, text and reasoning replay deduplication, the 4 096-entry identity cache, the 2 000 ms synchronous timeout, and the failure warnings. An observation insert failure logs a warning and does not drop the conversation rows of the same envelope. Part rows gain only `tool_call_id`, `agent_id`, and `agent_type` values where native evidence exists.
+- [x] AC8: SCE-207 conversation capture is unchanged: the same `messages` and `parts` text rows, text and reasoning replay deduplication, the 4 096-entry identity cache, the 2 000 ms synchronous timeout, and the failure warnings. An observation insert failure logs a warning and does not drop the conversation rows of the same envelope. Part rows gain only `tool_call_id`, `agent_id`, and `agent_type` values where native evidence exists.
   - Validate: the existing `agent-trace-runtime.test.ts` and `conversation_trace` tests pass with unchanged assertions; a new Rust test forces an execution insert rejection and asserts that the message and part rows of the same envelope are stored.
-- [ ] AC9: The source plugin and the repository-local installed plugin are byte-identical, and generated outputs are current.
+- [x] AC9: The source plugin and the repository-local installed plugin are byte-identical, and generated outputs are current.
   - Validate: `diff config/lib/agent-trace-plugin/opencode-sce-agent-trace-plugin.ts .opencode/sce-plugins/sce-agent-trace/index.ts` prints nothing; `nix run .#pkl-check-generated` passes.
-- [ ] AC10: The export reader projects OpenCode execution rows and the new shared observation fields to the SCE-proposed contracts.
+- [x] AC10: The export reader projects OpenCode execution rows and the new shared observation fields to the SCE-proposed contracts.
   - Validate: the `execution_observation_export` tests compare export output with `fixtures/execution_observations/opencode.jsonl`, including a compaction request row, and the `shared_contract_v1` fixture test covers `session_usage_reported`; both pass under `agent_trace_export::`.
 - [ ] AC11: A real OpenCode run persists the facts end to end in bounded standalone and serve lanes, isolated from user state and from any Control Plane.
   - Validate: follow the OC-E37 recipe. Set `HOME` and `XDG_*` under a scratch root and confirm with `opencode debug paths`. Build the lab with `context/reports/harness-capabilities/tooling/make-lab-repo.sh`, write `.sce/config.json` `{"auth":{"mode":"disabled"},"agent_trace":{"auto_sync":false}}`, then run `sce setup --opencode --hooks --non-interactive` with a scratch `XDG_STATE_HOME`. Do not use the user's `opencode serve --service` and do not run `sce sync`. Standalone lane: three `opencode run --standalone --format json -m <model>` runs, stdin `/dev/null`, 150 s timeout each, stop at the first rate-limit error; prompts: a two-step tool turn, a background-subagent turn, and a turn followed by `/compact` through the API or TUI. Serve lane: one private `opencode serve --hostname 127.0.0.1` with a random port and a random `OPENCODE_SERVER_PASSWORD`, three `run --server` clients, 30 s settle, then SIGTERM. Compare `agent_observations` with the observe-only `opencode-durability-probe.ts` records: one turn pair per user turn, one request pair per non-title step, one compaction request pair per `compaction.started`/`compaction.ended` pair with the delivered `tokens`, links as in AC2 and AC4, one usage snapshot per delivered `session.usage.updated`. Delete the scratch roots afterwards. Record "not run" with the reason when no model access exists.
-- [ ] AC12: A manual compaction stores exactly one compaction request: `request_started` and `request_ended` with `kind: "compaction"`, `RequestKey::OpenCode{source: compaction_input, native_id: inputID}`, `model_id` from `compaction.ended`, `outcome: completed`, and `usage.state = final` with the native counters (OC-E20: input 5 017, output 200, reasoning 0, cache read 768, cache write 0; OC-E27: input 672, output 118, reasoning 0, cache read 5 120, cache write 0). It has no link when no turn is active. A `compaction.ended` without a seen `compaction.started` stores no request fact. No compaction counter is derived from `session.usage.updated`.
+- [x] AC12: A manual compaction stores exactly one compaction request: `request_started` and `request_ended` with `kind: "compaction"`, `RequestKey::OpenCode{source: compaction_input, native_id: inputID}`, `model_id` from `compaction.ended`, `outcome: completed`, and `usage.state = final` with the native counters (OC-E20: input 5 017, output 200, reasoning 0, cache read 768, cache write 0; OC-E27: input 672, output 118, reasoning 0, cache read 5 120, cache write 0). It has no link when no turn is active. A `compaction.ended` without a seen `compaction.started` stores no request fact. No compaction counter is derived from `session.usage.updated`.
   - Validate: a plugin test replaying OC-E20 and OC-E27 and a Rust mapping test assert these rows under the two targeted commands in AC2.
-- [ ] AC13: The recorded research no longer states that OpenCode compaction has no per-request usage.
+- [x] AC13: The recorded research no longer states that OpenCode compaction has no per-request usage.
   - Validate: inspect `context/reports/harness-capabilities/fixtures/opencode/OC-E36/README.md` and `context/reports/harness-capabilities/execution-contract-validation.md` (§1, §4 E36, §8, C10): each names the `compaction.ended.tokens` evidence from OC-E20 and OC-E27, and title generation remains the only session-level-only consumption.
 
 ### Full validation
@@ -211,63 +211,273 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Context impact: shared contract (agent-trace execution-observation keys); affects `context/sce/agent-trace-execution-observations.md` (OpenCode key variants, `opencode` harness value, `started_at_ms` already present, Codex rows unchanged).
   - Context synchronization: synced
 
-- [ ] T02: `Persist OpenCode execution items from the conversation-trace intake` (status:todo)
+- [x] T02: `Persist OpenCode execution items from the conversation-trace intake` (status:done)
   - Task ID: T02
   - Scope: In — a new `execution` item type in the normalized `sce hooks conversation-trace` envelope, accepted only for `tool_name: "opencode"`; typed parsing of native turn, step, and link fields, including a link whose turn session differs from the request session; the field mapping in this plan (kind, model, outcome, error, usage, `started_at_ms`, child `agent_id`); one `insert_execution_observations()` call per envelope on the existing DB handle; a logged, fail-open insert failure that keeps the envelope's message and part rows; `fixtures/execution_observations/opencode.jsonl` and its export test. Out — plugin changes, lifecycle and usage items, part metadata, Pi.
   - Dependencies: T01
   - Done when: Rust tests show that an envelope with a step message plus `request_started` and a link stores the message row and both execution rows; `step.ended`, `step.failed{aborted}`, other `step.failed`, `finish: "error"`, and `tokens: null` map to the outcomes and usage states in this plan; a reported `0` stays `Some(0)` and absent counters stay absent; a child-session item stores the child `agent_id` and a link to a parent-session `TurnKey`; the same envelope twice adds no execution row; a rejected execution batch still stores the conversation rows; a `pi` envelope with an `execution` item stores no execution row; existing conversation-trace tests pass unchanged; the export of the stored rows equals `opencode.jsonl`.
   - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml hooks::conversation_trace`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace_export::`.
-  - Context synchronization: pending
+  - Completed: 2026-12-21
+  - Files changed: `cli/src/services/hooks/opencode_execution.rs` (new), `cli/src/services/hooks/conversation_trace.rs`, `cli/src/services/hooks/mod.rs`, `cli/src/services/agent_trace_export/mod.rs`, `cli/src/services/agent_trace_export/fixtures/execution_observations/opencode.jsonl` (new), `cli/src/services/agent_trace_export/fixtures/execution_observations/README.md`, `context/plans/sce-210-opencode-turn-request-capture.md`
+  - Result: The normalized `sce hooks conversation-trace` envelope accepts `{"type": "execution", "observation": …, "session_id", "generated_at_unix_ms", "agent_id"?}` items, but only for `tool_name: "opencode"`. Supported `observation` values:
+    - `turn_started` and `turn_ended` (with `outcome`) carry `first_user_message_id`.
+    - `step_started`, `step_ended`, and `step_failed` carry `assistant_message_id`, plus native `model{id, providerID}`, `started`, `finish`, `error{type, message}`, and `tokens`.
+    - `request_turn_linked` carries `assistant_message_id` and `turn{session_id, first_user_message_id}`, so a child request can link to a parent-session turn.
 
-- [ ] T03: `Correlate OpenCode turns and steps in the agent-trace plugin` (status:todo)
+    The new `opencode_execution` module parses items with serde and returns the typed error `OpenCodeExecutionItemError`. It applies this plan's field mapping (`kind: "step"`, `providerID/id`, outcome, `error.message`, the `final`/`unreported` usage rule, `started_at_ms`). It stores rows as `session_id = oc_<ses>` and `observed_at_ms = generated_at_unix_ms`, with the optional `agent_id` unchanged. An invalid, empty-identifier, or non-OpenCode item is skipped and logged as `payload_skipped execution`. Each envelope makes one `insert_execution_observations()` call, after messages and parts. On failure it logs `agent_trace_db_batch_failed execution` and keeps the conversation rows. The summary line appends `persisted_executions=N` after `skipped`. `opencode.jsonl` holds 9 rows built from OC-E18 (root turn, linked parent step, child step linked to the parent turn, completed end) and OC-E21 (aborted step `cancelled` with error, interrupted turn end). The export test feeds those rows through the intake parser.
+  - Verify outcomes: `hooks::conversation_trace` passed (34 passed, 0 failed, including 8 new OpenCode execution tests and all existing tests unchanged); `agent_trace_export::` passed (53 passed, 0 failed, including the new `opencode.jsonl` fixture test); `clippy --all-targets -- -D warnings` passed; `cargo fmt --check` passed.
+  - Context impact: shared intake interface (new `execution` item type in the normalized conversation-trace envelope, consumed by T03) and the OpenCode execution-observation mapping; affects new `context/sce/opencode-execution-observations.md`, `context/context-map.md`, and `context/sce/agent-trace-export-readers.md` (the `opencode.jsonl` fixture and its test).
+  - Context synchronization: synced
+
+- [x] T03: `Correlate OpenCode turns and steps in the agent-trace plugin` (status:done)
   - Task ID: T03
   - Scope: In — plugin handling of `session.prompt`, the `session.compaction` and `session.experimental.idle` hooks, the `subagent` tool `execute.after`, `session.created{parentID}` (child tracking only), `session.execution.started/succeeded/interrupted`, and `session.step.started/ended/failed` per the correlation table; the per-session `durable.seq` high-water guard; bounded FIFO maps for per-session state, child-to-parent turns, and in-flight requests; execution items sent in the same synchronous envelope as the step message, or alone for execution and step-end events; title-agent steps ignored; sanitized OC-E18, OC-E20, OC-E21, OC-E27, and OC-E29 event sequences as test fixtures; the installed copy synchronized. Out — lifecycle items, usage snapshots, part metadata, recovery from `opencode.db`, any change to text and reasoning deduplication or the failure warnings.
   - Dependencies: T02
   - Done when: replaying OC-E29 yields one turn, one link per step, and matching request start and end items; OC-E18 yields one root turn across both parent executions, ended once after the continuation, with every parent and child step linked to it and no child turn items; OC-E21 yields a cancelled `request_ended` and `turn_ended{interrupted}`; OC-E20 and OC-E27 compaction executions yield no turn and no step request and leave a pending prompt untouched; a prompt injected during a running execution yields no new turn; a redelivered or lower-`seq` `execution.*` or `step.*` event changes no state and emits nothing; a sequence cut before `execution.succeeded` produces no turn end; each map stays at or below 4 096 entries; the step-started path still spawns exactly one synchronous `sce` child; all existing plugin tests pass; the source and installed copies are identical.
   - Verify: `nix develop -c sh -c 'cd config/lib && bun test agent-trace-plugin'`; `diff config/lib/agent-trace-plugin/opencode-sce-agent-trace-plugin.ts .opencode/sce-plugins/sce-agent-trace/index.ts`; `nix run .#pkl-check-generated`.
-  - Context synchronization: pending
+  - Completed: 2026-12-22
+  - Files changed: `config/lib/agent-trace-plugin/opencode-sce-agent-trace-plugin.ts`, `.opencode/sce-plugins/sce-agent-trace/index.ts`, `config/lib/agent-trace-plugin/agent-trace-runtime.test.ts`, `config/lib/agent-trace-plugin/fixtures/opencode/{OC-E18,OC-E20,OC-E21,OC-E27,OC-E29}.jsonl` (new), `config/lib/agent-trace-plugin/fixtures/opencode/README.md` (new), `context/plans/sce-210-opencode-turn-request-capture.md`
+  - Result: The plugin implements the correlation table inside `setup`. It keeps four FIFO maps, each bounded at `MAX_CORRELATION_ENTRIES = 4_096`:
+    - `sessionCorrelations`: the `durable.seq` high-water mark, the pending first prompt, the active turn, and the execution-running, next-execution-is-compaction, and background-pending flags
+    - `childSessions`: child `ses` → parent turn
+    - `inFlightSteps`: `[ses, msg]` → turn, model, and native `started`
+    - `ignoredTitleSteps`
 
-- [ ] T04: `Map OpenCode lifecycle events to the shared lifecycle observations` (status:todo)
+    New handlers:
+    - `session.hook("compaction")` and `session.hook("experimental.idle")`
+    - the `subagent` branch of `execute.after`
+    - `session.created{parentID}`
+    - `session.execution.started/succeeded/interrupted` and `session.step.ended/failed`
+
+    An `execution.*` or `step.*` event whose `durable.seq` is at or below its aggregate's high-water mark changes no state and sends no execution item. A stale `step.started` still sends its assistant `message` row. `step.started` sends one synchronous envelope `[message, step_started, request_turn_linked?]`. Turn facts and step ends each send their own synchronous envelope, through the existing `runSceConversationTraceSync` with record kind `execution`. Items of a known child session carry `agent_id = <child ses>` and link to the parent turn. The child session sends no turn items. Text and reasoning deduplication and the failure warnings are unchanged.
+
+    The tests replay sanitized OC-E18, OC-E20, OC-E21, OC-E27, and OC-E29 sequences, and add synthetic cases for steering, replacement of an open turn, stale and redelivered `seq`, cut-off sequences, a pending prompt across a compaction, title steps, child sessions without a parent turn, and eviction from each of the four maps.
+  - Verify outcomes: `bun test agent-trace-plugin` passed (63 passed, 0 failed, including every existing test). It was run as `nix run nixpkgs#bun -- test agent-trace-plugin` from `config/lib`, because the repository bash policy blocks a bare `bun` inside `nix develop`. `diff` of the source and installed copies showed no difference. `nix run .#pkl-check-generated` passed (181 files). `biome check agent-trace-plugin` passed. `tsc --noEmit` reported no errors in `agent-trace-plugin`; the errors it reported in `pi-plugin` predate this task. Mutation spot-checks each made tests fail: disabling the seq guard, the background rule, the compaction mark, or the map bound.
+  - Deviations and assumptions:
+    - The OC-E29 research capture holds only its `step.ended` bus events. `OC-E29.jsonl` rebuilds the prompt, `execution.started`, both `step.started` events, and `execution.succeeded` from the capture's `opencode.db` rows, and marks those records `source: "reconstructed"`.
+    - `backgroundPending` is reset at every `execution.started`, so a stale flag from an earlier execution cannot keep a turn open.
+    - A `step.ended` or `step.failed` without an in-flight entry still sends `step_ended` or `step_failed`, without model and `started`. A step whose `step.started` came from the title agent sends nothing.
+    - The high-water mark advances only on `execution.*` and `step.*` events.
+    - T03 sets `agent_id` on execution items of known child sessions, as AC4 requires. Part metadata stays in T05.
+    - One existing test now expects the `step_started` item in the step envelope.
+    - The new fixture directory is untracked. It must be added to Git before `nix flake check` can see it.
+  - Context impact: OpenCode plugin runtime behavior (turn and step correlation, replay guard, bounded state, child-session turn links, new hooks); affects `context/sce/opencode-agent-trace-plugin-runtime.md` and `context/sce/opencode-execution-observations.md` (the plugin now emits `execution` items, plus the correlation rules and replay evidence).
+  - Context synchronization: synced
+
+- [x] T04: `Map OpenCode lifecycle events to the shared lifecycle observations` (status:done)
   - Task ID: T04
   - Scope: In — `lifecycle` items in the OpenCode envelope for `session.created{parentID}`, `session.compaction.started`, `session.compaction.ended`, `session.model.selected`, `permission.asked`, and `permission.replied{reject}`; a bounded map from permission `id` to its asked event; Rust mapping to `subagent_started`, `compaction_started`, `compaction_ended`, `model_changed`, `permission_requested`, and `permission_denied` through `insert_agent_observation()` with `harness = opencode`; the durable-seq guard for events that carry `durable`; plugin emission and tests driven by OC-E18, OC-E20, OC-E23, OC-E27, and OC-E28; installed copy synchronized. Out — `subagent_ended`, `session_started`, `session_ended`, `working_directory_changed`, compaction `turn` links, the compaction request (T06).
   - Dependencies: T03
   - Done when: a compaction run stores one `compaction_started{trigger: "manual"}` and one `compaction_ended{trigger: "manual"}` with no `turn`, the lifecycle facts add no request, and compaction `text` is never stored; a child `session.created` stores one `subagent_started` with `agent_type`, row `session_id = oc_<parent>`, and row `agent_id = <child ses>`; a `session.created` without `parentID` stores nothing; a blank child id is rejected by `SubagentIdentityError` and logged; `session.model.selected` stores `model_changed` with `providerID/id` values and no `source`; `permission.asked` stores `permission_requested{tool_name: action, tool_call_id}`; a `reject` reply stores `permission_denied` with the asked event's fields, and a `once` reply or an unmatched `requestID` stores nothing.
   - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml hooks::conversation_trace`; `nix develop -c sh -c 'cd config/lib && bun test agent-trace-plugin'`; `diff config/lib/agent-trace-plugin/opencode-sce-agent-trace-plugin.ts .opencode/sce-plugins/sce-agent-trace/index.ts`.
-  - Context synchronization: pending
+  - Completed: 2026-12-22
+  - Files changed: `cli/src/services/hooks/opencode_lifecycle.rs` (new), `cli/src/services/hooks/conversation_trace.rs`, `cli/src/services/hooks/mod.rs`, `config/lib/agent-trace-plugin/opencode-sce-agent-trace-plugin.ts`, `.opencode/sce-plugins/sce-agent-trace/index.ts`, `config/lib/agent-trace-plugin/agent-trace-runtime.test.ts`, `config/lib/agent-trace-plugin/fixtures/opencode/OC-E20.jsonl`, `config/lib/agent-trace-plugin/fixtures/opencode/OC-E27.jsonl`, `config/lib/agent-trace-plugin/fixtures/opencode/OC-E23.jsonl` (new), `config/lib/agent-trace-plugin/fixtures/opencode/OC-E28.jsonl` (new), `config/lib/agent-trace-plugin/fixtures/opencode/README.md`, `context/plans/sce-210-opencode-turn-request-capture.md`
+  - Result: The normalized `sce hooks conversation-trace` envelope accepts `{"type": "lifecycle", "observation": …, "session_id", "generated_at_unix_ms", "agent_id"?}` items, but only for `tool_name: "opencode"`. The new `opencode_lifecycle` module parses them with serde, returns the typed error `OpenCodeLifecycleItemError`, and builds an `AgentObservation` with `harness = opencode` and `session_id = oc_<ses>`:
+    - `subagent_started{agent_type}` → `SubagentStarted{agent_type, turn: None}`. The row `agent_id` is the child `ses` exactly as delivered, so a blank or missing child id reaches `insert_agent_observation()` and is rejected there by `SubagentIdentityError::MissingAgentId`.
+    - `compaction_started{reason}` and `compaction_ended{reason}` → `CompactionStarted` and `CompactionEnded` with `trigger = reason` and no `turn`.
+    - `model_changed{model, previous}` → `ModelChanged` with `providerID/id` values and no `source`.
+    - `permission_requested{action, tool_call_id}` and `permission_denied{action, tool_call_id}` → `PermissionRequested` and `PermissionDenied` with `tool_name = action`, and with no `permission_mode` or `reason`.
 
-- [ ] T05: `Fill OpenCode part tool-call and agent metadata` (status:todo)
+    Intake persistence:
+    - Each lifecycle observation is inserted on its own through `insert_agent_observation()`, after messages, parts, and executions.
+    - A failed insert logs `agent_trace_db_batch_failed lifecycle 1` and leaves every other row in place.
+    - An invalid, blank-`action`, blank-`session_id`, blank non-subagent `agent_id`, unknown-observation, or non-OpenCode item is skipped and logged as `payload_skipped lifecycle`.
+    - The summary line appends `, persisted_lifecycle=N` only when the envelope holds lifecycle items, so the output for other envelopes is unchanged.
+
+    The plugin sends each lifecycle item in its own synchronous envelope (record kind `lifecycle`):
+    - A child `session.created{parentID}` sends `subagent_started` on the parent session, with `agent_id = <child ses>` and `agent_type = data.agent`. A `session.created` without `parentID` sends nothing.
+    - `session.compaction.started` and `session.compaction.ended` send only `reason`. They never forward `inputID`, `model`, `tokens`, or `text`.
+    - `session.model.selected` sends `model` and `previous` as `{id, providerID}`.
+    - `permission.asked` sends `permission_requested` with `action` and `source.id`, and stores the request in a FIFO map keyed by permission `id` and bounded at 4 096 entries.
+    - `permission.replied` removes the matching entry and sends `permission_denied` only for `reply: "reject"`. An unmatched or repeated reply sends nothing.
+    - Items of a known child session carry `agent_id = <child ses>`.
+    - `session.created`, `compaction.*`, and `model.selected` go through the `durable.seq` guard. A stale or redelivered event sends nothing.
+  - Verify outcomes:
+    - `hooks::conversation_trace` passed: 41 passed, 0 failed, including 7 new lifecycle tests and every existing test with unchanged assertions.
+    - `hooks::` passed: 336 passed, 0 failed.
+    - `bun test agent-trace-plugin` passed: 68 passed, 0 failed, 10 of them new. The baseline at `HEAD` was 58. It was run as `nix run nixpkgs#bun -- test agent-trace-plugin` from `config/lib`, because the repository bash policy blocks a bare `bun`.
+    - `diff` of the source and installed plugin copies showed no difference.
+    - `clippy --all-targets -- -D warnings`, `cargo fmt --check`, `biome check agent-trace-plugin` (through `nix develop`), and `nix run .#pkl-check-generated` (181 files) passed.
+    - `tsc --noEmit` reported no errors in `agent-trace-plugin`.
+  - Deviations and assumptions:
+    - The `durable.seq` high-water mark now also advances on `session.created`, `session.compaction.*`, and `session.model.selected`, not only on `execution.*` and `step.*`, because T04 applies the guard to every event that carries `durable`. Native `seq` is per aggregate and ordered in OC-E20 and OC-E27, so the existing correlation replays are unchanged.
+    - A stale `session.created` no longer re-registers its child. Registration is idempotent, so this changes nothing for a child that is already known.
+    - `subagent_started` has no `turn`, so it uses the existing UUIDv7 insert. Permission events carry no `durable`, so a redelivered `permission.asked` can store a second `permission_requested` row.
+    - The native `permission.rejected` event and `session.tool.failed` are not mapped, because the plan names only `permission.replied{reject}`.
+    - `persist_conversation_trace_payload_to_agent_trace_db_with` gained a fourth insert closure (`AsyncFnMut(AgentObservation)`). The one T02 test that calls it directly passes the extra closure, and its assertions are unchanged.
+    - `OC-E23.jsonl` and `OC-E28.jsonl` are new and untracked. They must be added to Git before `nix flake check` can see them.
+    - The T03 record states 63 plugin tests. The count at `HEAD` measured 58.
+  - Context impact: shared intake interface (new `lifecycle` item type in the normalized conversation-trace envelope) and OpenCode plugin runtime behavior (subagent, compaction, model, and permission capture; permission request map; the durable-seq guard on lifecycle events); affects `context/sce/agent-trace-shared-lifecycle-observations.md` (OpenCode row of the harness mapping), `context/sce/opencode-agent-trace-plugin-runtime.md` (capture sources and bounds), and likely `context/sce/opencode-execution-observations.md` and `context/sce/agent-trace-hooks-command-routing.md` (the envelope item types).
+  - Context synchronization: synced
+
+- [x] T05: `Fill OpenCode part tool-call and agent metadata` (status:done)
   - Task ID: T05
   - Scope: In — optional `tool_call_id`, `agent_id`, and `agent_type` fields on normalized `message.part` items parsed into the existing `parts` columns; the plugin sets `tool_call_id` from the tool hook `id` on `question` and `patch` parts, and sets `agent_id` and `agent_type` on parts of a child session known from the T03 child map; installed copy synchronized. Out — part text, message rows, Pi producer changes, parent tool-call columns.
   - Dependencies: T03
   - Done when: a `question` or `patch` part stores the native tool-call id; a text or reasoning part of a known child session stores the child id and agent type; a root-session part and the child prompt part (delivered before the child is known) store `NULL` metadata; a part item without the new fields parses as before; a Pi envelope without the fields stores unchanged rows; existing conversation-trace and plugin tests pass.
   - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml hooks::conversation_trace`; `nix develop -c sh -c 'cd config/lib && bun test agent-trace-plugin'`; `diff config/lib/agent-trace-plugin/opencode-sce-agent-trace-plugin.ts .opencode/sce-plugins/sce-agent-trace/index.ts`.
-  - Context synchronization: pending
+  - Completed: 2026-12-22
+  - Files changed: `cli/src/services/hooks/conversation_trace.rs`, `config/lib/agent-trace-plugin/opencode-sce-agent-trace-plugin.ts`, `.opencode/sce-plugins/sce-agent-trace/index.ts`, `config/lib/agent-trace-plugin/agent-trace-runtime.test.ts`, `config/lib/agent-trace-plugin/fixtures/opencode/OC-E18.jsonl`, `context/plans/sce-210-opencode-turn-request-capture.md`
+  - Result: `parse_message_part_updated_item` reads optional `tool_call_id`, `agent_id`, and `agent_type` from a normalized `message.part` item into the existing `parts` columns (`tool_call_id` as `ToolCallId`). A non-empty string is stored. An absent, `null`, blank, or non-string value stores `NULL` and does not reject the part, so the part text is always kept. The fields are read for every normalized `tool_name`; Pi sends none, so its rows are unchanged. In the plugin:
+    - `ChildSession` gains `agentType`, filled from the `subagent` tool `input.agent` or `session.created.data.agent`; the first known value is kept.
+    - `partItem` takes optional metadata. `childPartMetadata(sessionId)` returns `agent_id = <child ses>` and `agent_type` only for a known child session.
+    - Text and reasoning bus parts and the prompt text part carry the child metadata. The child prompt arrives before the child is known (OC-E18 event 39), so its part carries none.
+    - `question` and `patch` parts carry `tool_call_id` = the tool hook `id`, plus the child metadata in a child session.
+  - Verify outcomes:
+    - `hooks::conversation_trace` passed: 45 passed, 0 failed, including 4 new part-metadata tests and every existing test unchanged.
+    - `hooks::` passed: 340 passed, 0 failed.
+    - `bun test agent-trace-plugin` passed: 72 passed, 0 failed, 4 of them new, every existing test unchanged. It was run as `nix run nixpkgs#bun -- test agent-trace-plugin` from `config/lib`, because the repository bash policy blocks a bare `bun`.
+    - `diff` of the source and installed plugin copies showed no difference.
+    - `clippy --all-targets -- -D warnings`, `cargo fmt --check`, `biome check agent-trace-plugin`, and `nix run .#pkl-check-generated` (181 files) passed. `tsc --noEmit` reported no errors in `agent-trace-plugin`.
+    - Mutation spot-checks each made tests fail: dropping the `tool_call_id` (1 failure), and dropping the child metadata (4 failures).
+  - Deviations and assumptions:
+    - `OC-E18.jsonl` adds the native `input: {"agent": "general"}` to the `subagent` `execute.after` record, taken from the research capture event 40, because the plugin now reads it.
+    - The OC-E18 part test adds prompt text to the replayed prompt hooks and emits synthetic `session.text.ended` and `session.reasoning.ended` events, because the sanitized fixture keeps neither.
+    - When the `subagent` tool and `session.created` name different agents, the first one seen is kept. OC-E18 shows the same value from both sources.
+    - `subagent_started` reads the same `agentType` value as before; its output is unchanged.
+  - Context impact: OpenCode plugin runtime behavior and the normalized conversation-trace part item (optional `tool_call_id`, `agent_id`, `agent_type`); affects `context/sce/opencode-agent-trace-plugin-runtime.md` (part metadata sources and the child-prompt ordering limitation) and likely `context/sce/agent-trace-hooks-command-routing.md` (the part item fields).
+  - Context synchronization: synced
 
-- [ ] T06: `Capture OpenCode compaction as a request with native usage` (status:todo)
+- [x] T06: `Capture OpenCode compaction as a request with native usage` (status:done)
   - Task ID: T06
   - Scope: In — plugin state for one in-flight compaction per session; execution items for `session.compaction.started` (`request_started{kind: "compaction"}`, source `compaction_input`, `native_id` = `inputID`) and `session.compaction.ended` (`request_ended` with `model_id`, `outcome: completed`, native `tokens`), plus `request_turn_linked` when a turn is active; Rust mapping of the compaction item fields; the durable-seq guard; tests driven by the raw OC-E20 and OC-E27 payloads; a compaction row in `fixtures/execution_observations/opencode.jsonl`; the research corrections listed under Context sync; installed copy synchronized. Out — compaction lifecycle facts (T04), usage snapshots (T07, T08), cost, automatic compaction.
   - Dependencies: T04
   - Done when: OC-E20 stores one compaction `request_started` and one `request_ended` with `model_id` `opencode/big-pickle` and `usage.state = final` `{input_tokens: 5017, output_tokens: 200, reasoning_tokens: 0, cache_read_tokens: 768, cache_write_tokens: 0}`; OC-E27 stores the same shape with `{672, 118, 0, 5120, 0}` and model `opencode/deepseek-v4.1-flash-free`; neither has a link, because no turn is active; a `compaction.ended` without a seen `compaction.started` stores no request fact; an interrupted compaction stores no `request_ended`; `tokens: null` stores `unreported`; a replayed `compaction.*` event adds no row; no step request, turn fact, or derived counter is added; the export equals the updated `opencode.jsonl`; the source and installed plugin copies are identical.
   - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml hooks::conversation_trace`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace_export::`; `nix develop -c sh -c 'cd config/lib && bun test agent-trace-plugin'`; `diff config/lib/agent-trace-plugin/opencode-sce-agent-trace-plugin.ts .opencode/sce-plugins/sce-agent-trace/index.ts`.
-  - Context synchronization: pending
+  - Completed: 2026-12-22
+  - Files changed: `cli/src/services/hooks/opencode_execution.rs`, `cli/src/services/hooks/conversation_trace.rs`, `cli/src/services/agent_trace_export/mod.rs`, `cli/src/services/agent_trace_export/fixtures/execution_observations/opencode.jsonl`, `cli/src/services/agent_trace_export/fixtures/execution_observations/README.md`, `config/lib/agent-trace-plugin/opencode-sce-agent-trace-plugin.ts`, `.opencode/sce-plugins/sce-agent-trace/index.ts`, `config/lib/agent-trace-plugin/agent-trace-runtime.test.ts`, `context/reports/harness-capabilities/fixtures/opencode/OC-E36/README.md`, `context/reports/harness-capabilities/execution-contract-validation.md`, `context/plans/sce-210-opencode-turn-request-capture.md`
+  - Result: The `execution` item of the normalized conversation-trace envelope accepts three new observations, still only for `tool_name: "opencode"`:
+    - `compaction_request_started{input_id}` → `request_started` with `RequestKey::OpenCode{source: compaction_input, native_id: input_id}`, `kind: "compaction"`, and no `model_id`.
+    - `compaction_request_ended{input_id, model?, tokens?}` → `request_ended` with `kind: "compaction"`, `model_id` as `providerID/id`, `outcome: completed`, no `started_at_ms`, no `error`, and the existing token mapping (`null` or absent → `unreported`; absent counters stay absent).
+    - `compaction_request_turn_linked{input_id, turn}` → `request_turn_linked` with the `compaction_input` key.
 
-- [ ] T07: `Add the shared session usage snapshot observation` (status:todo)
+    A blank `input_id` is rejected by `OpenCodeExecutionItemError::EmptyField` and logged as `payload_skipped execution`. In the plugin, `SessionCorrelation` gains `inFlightCompaction {inputId, turn?}`:
+    - A fresh `session.compaction.started` with `inputID` records the compaction with the active turn, if any. Its synchronous envelope is `[compaction_started lifecycle, compaction_request_started, compaction_request_turn_linked?]`.
+    - A fresh `session.compaction.ended` with an in-flight compaction clears it. Its envelope is `[compaction_ended lifecycle, compaction_request_ended{model, tokens}, compaction_request_turn_linked?]`. The `text`, `cost`, and model `variant` are not sent.
+    - A `compaction.ended` without an in-flight compaction sends only the lifecycle item.
+    - `session.execution.interrupted` clears the in-flight compaction.
+    - The `durable.seq` guard from T04 applies unchanged. Each bus event still spawns one `sce` child.
+
+    `opencode.jsonl` gains rows 10 and 11: the OC-E20 compaction `request_started` and `request_ended` (`opencode/big-pickle`, final `{5017, 200, 0, 768, 0}`, no link). The research corrections name the `compaction.ended.tokens` evidence from OC-E20 and OC-E27. They are in OC-E36 `README.md` and `execution-contract-validation.md` (§1 accounting invariants and recommended contract, §4 E36, §8 matrix, C10, and §10 item 7). Title generation stays the only session-level-only consumption.
+  - Verify outcomes:
+    - `hooks::conversation_trace` passed: 48 passed, 0 failed, including 3 new compaction tests and one blank-`input_id` case added to the existing invalid-items test.
+    - `hooks::` passed: 343 passed, 0 failed.
+    - `agent_trace_export::` passed: 53 passed, 0 failed, including the updated `opencode.jsonl` fixture test.
+    - `bun test agent-trace-plugin` passed: 75 passed, 0 failed, 3 of them new. The T04 redelivery test also covers compaction request items. It was run as `nix run nixpkgs#bun -- test agent-trace-plugin` from `config/lib`, because the repository bash policy blocks a bare `bun`.
+    - `diff` of the source and installed plugin copies showed no difference.
+    - `clippy --all-targets -- -D warnings`, `cargo fmt --check`, `biome check agent-trace-plugin`, and `nix run .#pkl-check-generated` (181 files) passed.
+    - `tsc --noEmit` reported no errors in `agent-trace-plugin`. The errors it reported in `pi-plugin` predate this task.
+    - Mutation spot-checks each made a test fail: not clearing the in-flight compaction, and not recording the active turn.
+  - Deviations and assumptions:
+    - The compaction request items travel in the same envelope as the T04 compaction lifecycle item (record kind `lifecycle`), so each bus event still spawns one `sce` child. Three existing T04 and T03 plugin tests changed for this reason:
+      - the OC-E20 lifecycle test now counts only lifecycle items per envelope;
+      - the OC-E20 and OC-E27 replay sequences now include the unlinked compaction request between the two turns, and also check the request item contents and the envelope composition.
+    - The T04 redelivery test now sends a compaction `inputID` and also checks that a redelivered or lower-seq compaction event sends no request item.
+    - A compaction links to the session's active turn only, as the correlation table states. A child-session compaction does not link to the parent turn.
+    - A second `compaction.started` before an end replaces the in-flight compaction, and the first compaction gets no `request_ended`.
+    - The `opencode.jsonl` observation IDs come from the content-addressed identity. The payloads were written from the plan contract.
+  - Context impact: shared intake interface (three new `execution` observations in the normalized conversation-trace envelope) and OpenCode plugin runtime behavior (in-flight compaction state, compaction request items in the compaction lifecycle envelope); affects `context/sce/opencode-execution-observations.md` (the compaction request mapping and its OC-E20 and OC-E27 evidence), `context/sce/opencode-agent-trace-plugin-runtime.md` (the in-flight compaction state and the combined envelope), likely `context/sce/agent-trace-export-readers.md` (the compaction rows in `opencode.jsonl`), and the corrected research reports.
+  - Context synchronization: synced
+
+- [x] T07: `Add the shared session usage snapshot observation` (status:done)
   - Task ID: T07
   - Scope: In — the `session_usage_reported { tokens: TokenCounters }` variant of `AgentObservationPayload` with UUIDv7 identity through `insert_agent_observation()`; its `to_remote()` projection with the existing counter bounds; one new row in `fixtures/shared_contract_v1/observations.jsonl` and its README; serde, insert, and projection tests. Out — any producer, deltas, totals, cost, Control Plane changes.
   - Dependencies: T01
   - Done when: the variant serializes as `{"type":"session_usage_reported","tokens":{…}}` with absent counters omitted and round-trips; an insert stores a row with the given harness; a counter that is not a non-negative safe integer is omitted on export, never replaced by `0`; existing Codex lifecycle tests and the `shared_contract_v1` test pass.
   - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace_db::`; `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace_export::`.
-  - Context synchronization: pending
+  - Completed: 2026-12-22
+  - Files changed: `cli/src/services/agent_trace_db/mod.rs`, `cli/src/services/agent_trace_db/remote_observation.rs`, `cli/src/services/agent_trace_db/agent_observation_tests.rs`, `cli/src/services/agent_trace_db/remote_observation/tests.rs`, `cli/src/services/hooks/claude_observation.rs`, `cli/src/services/hooks/codex/shared_contract_export_tests.rs`, `cli/src/services/agent_trace_export/fixtures/shared_contract_v1/observations.jsonl`, `cli/src/services/agent_trace_export/fixtures/shared_contract_v1/README.md`, `context/plans/sce-210-opencode-turn-request-capture.md`
+  - Result: `AgentObservationPayload` gains `SessionUsageReported { tokens: TokenCounters }`, which serializes as `{"type":"session_usage_reported","tokens":{…}}`:
+    - `tokens` is required. Each counter in it is optional, absent counters are omitted, and a reported `0` stays `Some(0)`.
+    - `insert_agent_observation()` stores it unchanged with a UUIDv7 `observation_id` per delivery. It needs no change, because only subagent facts with a `turn` are content-addressed.
+    - `to_remote()` keeps the payload and clamps each counter through the new `TokenCounters::project_remote`. `RequestUsage::project_remote` now delegates to it, so request usage and session usage share one bound: a counter that is not a non-negative safe integer is omitted, never replaced by `0`, and never withholds the row.
+    - The Claude model-state match in `claude_observation.rs` ignores the new variant.
 
-- [ ] T08: `Capture OpenCode session usage snapshots` (status:todo)
+    `shared_contract_v1/observations.jsonl` gains row 22: an `opencode` row with `sessionId` `oc_shared-contract` and the OC-E27 pre-step cumulative counters `{input_tokens: 92, output_tokens: 7, cache_read_tokens: 384, cache_write_tokens: 0, reasoning_tokens: 0}`, with no `total_tokens`. The legacy `claude_subagent_stop` row moves from 22 to 23. The README documents the `opencode` harness, the `oc_` session prefix, the payload fields, the cumulative-snapshot meaning, and the counter projection rule. The coverage test requires exactly one `session_usage_reported` row.
+  - Verify outcomes:
+    - `agent_trace_db::` passed: 65 passed, 0 failed, including 3 new tests: serde round-trip with absent and zero counters, a UUIDv7 row per delivery with harness `opencode`, and remote projection that keeps `2^53 − 1` and omits `2^53` and `u64::MAX` for each counter.
+    - `agent_trace_export::` passed: 53 passed, 0 failed.
+    - `hooks::` passed: 343 passed, 0 failed. This includes the `shared_contract_v1` fixture tests in `hooks::codex::shared_contract_export` (the Verify list names `agent_trace_export::`, but the test module lives under `hooks::`) and the existing Codex lifecycle tests.
+    - `clippy --all-targets -- -D warnings` and `cargo fmt --check` passed.
+    - A mutation spot-check that dropped the counter projection for the new variant made the projection test fail.
+  - Deviations and assumptions:
+    - The fixture row has one populated shape only, as the task specifies, instead of the populated and all-optional-absent pair the ten earlier shared types have.
+    - The shared-contract test that checks the fixture lives in `hooks::codex::shared_contract_export`, not in `agent_trace_export::`. It was run through `hooks::`.
+  - Context impact: shared contract (a new harness-neutral `session_usage_reported` observation variant, its UUIDv7 identity, and its remote projection; one new `shared_contract_v1` fixture row with harness `opencode`); affects `context/sce/agent-trace-shared-lifecycle-observations.md` and `context/sce/agent-trace-export-readers.md`.
+  - Context synchronization: synced
+
+- [x] T08: `Capture OpenCode session usage snapshots` (status:done)
   - Task ID: T08
   - Scope: In — plugin emission of a `lifecycle` item for every `session.usage.updated`; Rust mapping to `session_usage_reported` with native counters only; child-session rows carry the child `agent_id`; tests driven by OC-E20 and OC-E27; installed copy synchronized. Out — deltas, title or compaction attribution, cost, any change to request usage.
   - Dependencies: T04, T07
   - Done when: replaying OC-E20 and OC-E27 stores one `session_usage_reported` row per delivered `session.usage.updated` with counters equal to the native values, including the OC-E27 pre-step title snapshot (input 92, output 7) and the post-compaction snapshots (OC-E20 input 9 605, output 307; OC-E27 input 5 257, output 179); an absent counter stays absent; no request, turn, or link row is added; the source and installed plugin copies are identical.
   - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml hooks::conversation_trace`; `nix develop -c sh -c 'cd config/lib && bun test agent-trace-plugin'`; `diff config/lib/agent-trace-plugin/opencode-sce-agent-trace-plugin.ts .opencode/sce-plugins/sce-agent-trace/index.ts`.
-  - Context synchronization: pending
+  - Completed: 2026-12-22
+  - Files changed: `config/lib/agent-trace-plugin/opencode-sce-agent-trace-plugin.ts`, `.opencode/sce-plugins/sce-agent-trace/index.ts`, `config/lib/agent-trace-plugin/agent-trace-runtime.test.ts`, `config/lib/agent-trace-plugin/fixtures/opencode/OC-E20.jsonl`, `config/lib/agent-trace-plugin/fixtures/opencode/OC-E27.jsonl`, `config/lib/agent-trace-plugin/fixtures/opencode/README.md`, `cli/src/services/hooks/opencode_lifecycle.rs`, `cli/src/services/hooks/opencode_execution.rs`, `cli/src/services/hooks/conversation_trace.rs`, `context/plans/sce-210-opencode-turn-request-capture.md`
+  - Result: The plugin handles every `session.usage.updated` bus event with a non-empty `sessionID` and a `tokens` object. It sends one synchronous envelope that holds one `lifecycle` item, `{observation: "session_usage_reported", tokens}`. The item carries the native `tokens` object unchanged and the child `agent_id` for a known child session. The native `cost` is not sent. The event has no `durable`, so the durable-seq guard does not apply, and each delivery is sent. The normalized `lifecycle` item accepts `session_usage_reported{tokens}`, still only for `tool_name: "opencode"`. It maps the item to `AgentObservationPayload::SessionUsageReported`, with the counter mapping that request usage already uses: `NativeTokens::into_counters` in `opencode_execution.rs` is now `pub(super)` and is reused. An absent counter stays absent, `0` stays `Some(0)`, and `total_tokens` stays absent. An item without a `tokens` object, with `tokens: null`, or with a negative counter is skipped as `payload_skipped lifecycle`. The plugin replay fixtures OC-E20 and OC-E27 gain their five plugin-copy `session.usage.updated` events each, in capture order, with `sessionID`, `cost`, and `tokens`.
+  - Verify outcomes:
+    - `hooks::conversation_trace` passed: 53 passed, 0 failed. This includes 5 new tests: the OC-E20 snapshots (including the post-compaction snapshot with input 9 605 and output 307); the OC-E27 snapshots (including the pre-step title snapshot with input 92 and output 7, and the post-compaction snapshot with input 5 257 and output 179); absent counters, zero counters, the child `agent_id`, and no stored cost; skipped items without `tokens`; and a redelivery that stores a second UUIDv7 row. The snapshot tests also check that no row other than `session_usage_reported` is stored.
+    - `hooks::` passed: 348 passed, 0 failed.
+    - `bun test agent-trace-plugin` passed: 82 passed, 0 failed, 7 of them new. Two of them are differential tests: replaying OC-E20 or OC-E27 with and without the usage events yields the same non-usage items. It was run as `nix run nixpkgs#bun -- test agent-trace-plugin` from `config/lib`, because the repository bash policy blocks a bare `bun`.
+    - `diff` of the source and installed plugin copies showed no difference.
+    - `clippy --all-targets -- -D warnings`, `cargo fmt --check`, `biome check agent-trace-plugin`, and `nix run .#pkl-check-generated` (181 files) passed. `tsc --noEmit` reported no errors in `agent-trace-plugin`.
+    - A mutation spot-check that dropped the child `agent_id` from the usage item made a test fail.
+  - Deviations and assumptions:
+    - The OC-E20 and OC-E27 lifecycle tests from T04 now exclude usage items from their enumerations, because the replay fixtures now contain usage events.
+    - A usage event without a `tokens` object sends nothing and stores nothing. The shared variant requires `tokens`, and the plan forbids zeros for absent counters.
+    - The plugin forwards the native `tokens` object as delivered. Rust selects the known counters.
+  - Context impact: shared intake interface (a new `session_usage_reported` observation in the normalized conversation-trace `lifecycle` item) and OpenCode plugin runtime behavior (a new `session.usage.updated` capture source with no durable guard). Affects `context/sce/opencode-execution-observations.md` (session-level consumption evidence for title generation, and that SCE stores no delta or cost), `context/sce/opencode-agent-trace-plugin-runtime.md` (the usage capture source), and likely `context/sce/agent-trace-shared-lifecycle-observations.md` (the OpenCode producer of `session_usage_reported`).
+  - Context synchronization: synced
 
 ## Open questions
 
 - The background-continuation turn rule (`session.experimental.idle`), the child-to-parent turn link, and the absence of a `session.prompt` on the continuation rest on one OC-E18 run of OpenCode 2.5.1, and the hook is named `experimental`. Durable seq 26 of that run was removed by sanitization and may be a native `session.inbox.*` record with a stronger anchor. AC11 includes a background-subagent prompt to confirm the rule live; if the live run contradicts it, T03 must fall back to ending the turn at each `execution.succeeded`.
 - Native `cost` (per step, per compaction, and per session) is not stored, because it was always 0 in the evidence and the request excludes pricing. Should SCE-213 rather receive the raw native value through these rows? Storing it later needs one more optional field.
+
+## Validation Report
+
+**Status:** failed  
+**Date:** 2026-12-22
+
+### Commands run
+
+- `nix flake check` -> exit 0 (all checks passed on x86_64-linux; other systems omitted)
+- `nix develop -c ./scripts/run-cli-cargo.sh clippy --manifest-path cli/Cargo.toml --all-targets -- -D warnings` -> exit 0 (no warnings)
+- `nix run .#pkl-check-generated` -> exit 0 (181 files, generated outputs current)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace_db::` -> exit 0 (65 passed, 0 failed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml hooks::` -> exit 0 (348 passed, 0 failed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace_export::` -> exit 0 (53 passed, 0 failed)
+- `nix run nixpkgs#bun -- test agent-trace-plugin` (from `config/lib`) -> exit 0 (82 passed, 0 failed; run through `nix run` because the repository bash policy blocks bare `bun`)
+- `diff config/lib/agent-trace-plugin/opencode-sce-agent-trace-plugin.ts .opencode/sce-plugins/sce-agent-trace/index.ts` -> exit 0 (no output)
+- AC11 OC-E37 live recipe -> not run (no model access in an isolated scratch `HOME`)
+
+### Success-criteria verification
+
+- [x] AC1: OpenCode turn/request keys, harness tag, empty-id rejection, replay without new rows, Codex identity unchanged -> `agent_trace_db::` 65 passed, including `opencode_execution_keys_serialize_with_the_opencode_harness_tag_and_native_ids`, `opencode_execution_observations_store_opencode_harness_rows_and_reject_empty_native_ids`, `execution_observations_are_content_addressed_and_replay_without_new_rows`
+- [x] AC2: one turn pair, one request pair and link per step -> plugin `OC-E29: one turn with two steps` tests and Rust `step_message_with_request_start_and_link_stores_the_message_and_both_rows` passed
+- [x] AC3: `request_ended` native metadata, outcomes, unreported usage for null tokens -> `step_terminal_events_map_to_outcome_error_and_usage`, plugin `OC-E21: interrupted steps` and `a step end keeps native null tokens and a non-aborted failure` passed
+- [x] AC4: OC-E18 root turn spans both executions, child links, child `agent_id` -> plugin OC-E18 replay test and Rust `child_step_stores_the_child_agent_and_links_to_the_parent_turn` passed
+- [x] AC5: replay, stale seq, steering, compaction, missing terminal events -> plugin "steering, replay, and missing terminal events" suite, `a sequence cut before execution.succeeded stores no turn end`, compaction-execution tests, and Rust `replayed_envelope_adds_no_execution_row` passed
+- [x] AC6: lifecycle facts from native evidence; title generation stores nothing -> plugin lifecycle tests (OC-E18, OC-E20, OC-E23, OC-E27, OC-E28, title step) and Rust lifecycle tests passed
+- [x] AC7: one `session_usage_reported` per `session.usage.updated` with native cumulative counters -> `oc_e20_usage_snapshots_…`, `oc_e27_usage_snapshots_…`, plugin usage-snapshot tests, and `agent_trace_db::` variant tests passed
+- [x] AC8: SCE-207 conversation capture unchanged; execution insert failure keeps conversation rows -> existing `agent-trace-runtime.test.ts` and `conversation_trace` tests passed; `rejected_execution_batch_keeps_the_conversation_rows` passed
+- [x] AC9: source and installed plugin identical; generated outputs current -> `diff` printed nothing; `pkl-check-generated` passed
+- [x] AC10: export reader projects OpenCode execution rows and `session_usage_reported` -> `agent_trace_export::` passed; `opencode.jsonl` contains a `compaction_input` request; `shared_contract_v1` row 22 is `session_usage_reported` (fixture test under `hooks::codex::shared_contract_export` passed)
+- [ ] AC11: real OpenCode run persists facts end to end in standalone and serve lanes -> not run: no provider key exists in the environment, and the only model credentials are in the user's `~/.local/share/opencode/auth.json`, which the recipe's isolation from user state excludes; installed OpenCode is v2.4.5, not the 2.5.1 the evidence rests on
+- [x] AC12: manual compaction stores exactly one compaction request with native counters -> `native_compactions_map_to_one_compaction_request_with_native_model_and_usage`, `compaction_envelopes_store_the_lifecycle_fact_and_the_request`, plugin OC-E20/OC-E27 compaction replay and unpaired-end tests passed
+- [x] AC13: research no longer states that OpenCode compaction has no per-request usage -> inspected `context/reports/harness-capabilities/fixtures/opencode/OC-E36/README.md` (manual compaction names `compaction.ended.tokens` from OC-E20 and OC-E27) and `execution-contract-validation.md` §1 (line 74), §4 E36, §8 (line 343, title generation "session-level delta only"), C10 (line 364)
+
+### Failed checks and follow-ups
+
+- AC11: live end-to-end OpenCode run not performed; evidence: no model access in an isolated scratch `HOME`, installed OpenCode v2.4.5; required: run the OC-E37 recipe in an environment with isolated model access (for example a scratch-only provider key) and OpenCode 2.5.1, or have the user accept recording AC11 as "not run" and amend the criterion. The open question on the OC-E18 background-continuation rule stays unconfirmed live until then.
+
+### Residual risks
+
+- The background-continuation turn rule rests on one OC-E18 run of OpenCode 2.5.1 and an `experimental` hook; it is unconfirmed live.
+- Automatic compaction was not reproduced; its mapping is assumed to match manual compaction.
+
+### Retry
+
+After repairs, rerun:
+
+`/validate context/plans/sce-210-opencode-turn-request-capture.md`

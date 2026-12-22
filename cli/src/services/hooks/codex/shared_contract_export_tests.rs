@@ -91,11 +91,13 @@ fn observations_written_through_the_repository_db() -> Vec<AgentObservation> {
         ("codex", None, json!({"type": "permission_requested", "tool_name": "Bash"})),
         ("claude", None, json!({"type": "permission_denied", "tool_name": "Bash"})),
         ("claude", None, json!({"type": "working_directory_changed"})),
+        ("opencode", None, json!({"type": "session_usage_reported", "tokens": {"input_tokens": 92, "output_tokens": 7, "cache_read_tokens": 384, "cache_write_tokens": 0, "reasoning_tokens": 0}})),
     ]
     .into_iter()
     .map(|(harness, agent_id, payload)| AgentObservation {
         session_id: match harness {
             "claude" => "cc_shared-contract".to_owned(),
+            "opencode" => "oc_shared-contract".to_owned(),
             _ => "cx_shared-contract".to_owned(),
         },
         agent_id: agent_id.map(str::to_owned),
@@ -344,6 +346,13 @@ fn fixtures_cover_every_shared_type_tool_call_correlation_and_agent_metadata() {
             "{expected} needs a populated and an all-optional-absent row"
         );
     }
+    assert_eq!(
+        types
+            .iter()
+            .filter(|kind| *kind == "session_usage_reported")
+            .count(),
+        1
+    );
     assert!(types.iter().any(|kind| kind.starts_with("claude_")));
 
     let parts = contract_rows("parts.jsonl");

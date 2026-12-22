@@ -145,7 +145,7 @@ struct NativeStepError {
 }
 
 #[derive(Deserialize)]
-struct NativeTokens {
+pub(super) struct NativeTokens {
     #[serde(default)]
     input: Option<u64>,
     #[serde(default)]
@@ -349,7 +349,7 @@ fn request_usage(tokens: Option<NativeTokens>) -> RequestUsage {
 }
 
 impl NativeTokens {
-    fn into_counters(self) -> TokenCounters {
+    pub(super) fn into_counters(self) -> TokenCounters {
         let (cache_read_tokens, cache_write_tokens) = self
             .cache
             .map_or((None, None), |cache| (cache.read, cache.write));

@@ -11,12 +11,17 @@ The types live in `cli/src/services/agent_trace_db/mod.rs`. The remote
 projection lives in `cli/src/services/agent_trace_db/remote_observation.rs`.
 Three producers exist. `sce hooks codex` writes seven of the ten variants; see
 [Codex lifecycle observations](codex-lifecycle-observations.md). The OpenCode
-`lifecycle` items of `sce hooks conversation-trace` write six; see
+`lifecycle` items of `sce hooks conversation-trace` write six and also write
+`session_usage_reported`; see
 [OpenCode lifecycle observations](opencode-lifecycle-observations.md).
 `sce hooks pi-observation` writes `session_started`, `session_ended`,
 `model_changed`, and `compaction_ended`; see
 [Pi execution observation capture](pi-execution-observations.md). The legacy Claude lifecycle variants in
 [Agent Trace DB adapter](agent-trace-db.md) stay native and unchanged.
+
+The harness-neutral `session_usage_reported` variant shares the row envelope,
+the UUIDv7 identity, and the shared contract fixtures with the ten lifecycle
+variants. See [Session usage snapshots](#session-usage-snapshots).
 
 ## Payload variants
 
@@ -45,6 +50,26 @@ Three producers exist. `sce hooks codex` writes seven of the ten variants; see
   names.
 - The variants carry no tool input, prompt text, or free-form metadata bag.
 - `observed_at_ms` is SCE capture time. No variant holds a native timestamp.
+
+## Session usage snapshots
+
+`session_usage_reported { tokens }` stores one cumulative session token total
+exactly as the harness reported it.
+
+- `tokens` is a required `TokenCounters` object, the type that
+  [`request_ended` usage](agent-trace-execution-observations.md) also uses.
+  Each counter (`input_tokens`, `output_tokens`, `cache_read_tokens`,
+  `cache_write_tokens`, `reasoning_tokens`, `total_tokens`) is optional.
+- An absent counter is omitted. A reported `0` is stored as `0`.
+- The row is not a request, not a per-request value, and not a delta. It holds
+  no cost. An adapter must not derive a counter from other events.
+- Equal snapshots can recur, and the native event has no durable identity. The
+  row therefore gets a UUIDv7 ID per delivery. Consumers must treat the rows of
+  one session as monotonic cumulative totals, so a duplicate adds no
+  consumption.
+- OpenCode is the only producer. It writes one row per native
+  `session.usage.updated`; see
+  [OpenCode lifecycle observations](opencode-lifecycle-observations.md).
 
 ## Storage and identity
 
@@ -91,6 +116,9 @@ flowchart TD
   empty or over the Long bound. An omitted optional field never withholds the
   row.
 - `permission_denied.reason` is stored locally and is never exported.
+- A `session_usage_reported` counter that is not a non-negative safe integer is
+  omitted, never replaced by `0`. An omitted counter never withholds the row.
+  `request_ended` usage uses the same counter bound.
 - A variant with every optional field absent exports unchanged.
 - A valid row is always exported. No flag, SQL filter, or prefix defers it,
   because the sync cursor would advance past it. The SCE release that ships
@@ -103,7 +131,7 @@ flowchart TD
 |---|---|---|
 | Codex (`sce hooks codex`) | Seven lifecycle variants and the `SubagentStop` subagent text part | Implemented. Codex has no native event for `model_changed`, `permission_denied`, or `working_directory_changed`. |
 | Claude (SCE-209) | Lifecycle variants | Not migrated. The legacy Claude variants stay native. Claude tool, patch, and subagent response parts already fill the `tool_call_id`, `agent_id`, and `agent_type` part columns. |
-| OpenCode (SCE-210) | Lifecycle variants and part metadata | Lifecycle implemented: `subagent_started`, `compaction_started`, `compaction_ended`, `model_changed`, `permission_requested`, and `permission_denied`, all without `turn`. OpenCode 2.5.1 has no native event for `subagent_ended`, `session_ended`, `working_directory_changed`, or a headless `session_started`. Part metadata implemented: `tool_call_id` on `question` and `patch` parts, and `agent_id`/`agent_type` on parts of a known child session (see [opencode-agent-trace-plugin-runtime.md](opencode-agent-trace-plugin-runtime.md#part-metadata)). |
+| OpenCode (SCE-210) | Lifecycle variants and part metadata | Lifecycle implemented: `subagent_started`, `compaction_started`, `compaction_ended`, `model_changed`, `permission_requested`, and `permission_denied`, all without `turn`. Session usage snapshots implemented: one `session_usage_reported` per `session.usage.updated`. OpenCode 2.5.1 has no native event for `subagent_ended`, `session_ended`, `working_directory_changed`, or a headless `session_started`. Part metadata implemented: `tool_call_id` on `question` and `patch` parts, and `agent_id`/`agent_type` on parts of a known child session (see [opencode-agent-trace-plugin-runtime.md](opencode-agent-trace-plugin-runtime.md#part-metadata)). |
 | Pi (SCE-211) | Lifecycle variants and part metadata | The `sce hooks pi-observation` intake maps `session_start`, `session_shutdown`, `model_select`, and `session_compact` to four variants. Pi `1.10.0` has no native event for the permission, working-directory, or subagent variants. No part metadata producer. |
 | Control Plane (SCE-212) | Ingestion of the shared observation types and part metadata keys | Consumes the SCE-proposed contract in `cli/src/services/agent_trace_export/fixtures/shared_contract_v1/`. |
 

@@ -122,7 +122,8 @@ type LifecycleObservation =
 			observation: "permission_requested" | "permission_denied";
 			action: string;
 			tool_call_id?: string;
-	  };
+	  }
+	| { observation: "session_usage_reported"; tokens: Record<string, unknown> };
 
 type ConversationTraceLifecycleItem = {
 	type: "lifecycle";
@@ -805,6 +806,21 @@ export default {
 			);
 		};
 
+		const recordSessionUsage = (data: unknown) => {
+			const usage = asRecord(data);
+			const tokens = asRecord(usage?.tokens);
+			if (!usage || !nonEmpty(usage.sessionID) || !tokens) {
+				return;
+			}
+			persistLifecycleItem(
+				usage.sessionID,
+				lifecycleItem(usage.sessionID, childAgentId(usage.sessionID), {
+					observation: "session_usage_reported",
+					tokens,
+				}),
+			);
+		};
+
 		const permissionItem = (
 			observation: "permission_requested" | "permission_denied",
 			request: PermissionRequest,
@@ -1102,6 +1118,8 @@ export default {
 						recordCompactionEvent(event);
 					} else if (event.type === "session.model.selected") {
 						recordModelSelected(event);
+					} else if (event.type === "session.usage.updated") {
+						recordSessionUsage(event.data);
 					} else if (event.type === "permission.asked") {
 						recordPermissionAsked(event.data);
 					} else if (event.type === "permission.replied") {

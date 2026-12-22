@@ -135,9 +135,10 @@ The plugin sends each [OpenCode lifecycle item](opencode-lifecycle-observations.
 - `session.model.selected` sends `model` and `previous` as `{id, providerID}`.
 - `permission.asked` sends `permission_requested` with `action` and `source.id`. The plugin also stores `{session, action, source.id}` under the permission `id`.
 - `permission.replied` removes the stored request. It sends `permission_denied` from the stored fields only for `reply: "reject"`. An unknown or already-consumed `requestID` sends nothing.
+- `session.usage.updated` with a `tokens` object sends `session_usage_reported` with the native `tokens` object unchanged. The plugin never forwards the native `cost`. An event without `sessionID` or `tokens` sends nothing.
 - Items of a known child session carry `agent_id = <child ses>`.
 - The permission request map is a FIFO cache of at most 4096 entries (`MAX_CORRELATION_ENTRIES`), like the correlation maps. A reply to an evicted request sends nothing.
-- Permission events carry no `durable`, so the replay guard does not cover them. A redelivered `permission.asked` sends a second `permission_requested`.
+- Permission and `session.usage.updated` events carry no `durable`, so the replay guard does not cover them. A redelivered `permission.asked` sends a second `permission_requested`, and a redelivered `session.usage.updated` sends a second snapshot.
 
 Replay tests use the OC-E18, OC-E20, OC-E23, OC-E27, and OC-E28 sequences in `config/lib/agent-trace-plugin/fixtures/opencode/`.
 

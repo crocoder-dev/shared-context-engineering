@@ -3,6 +3,7 @@ use serde_json::Value;
 
 use crate::services::agent_trace_db::{AgentObservation, AgentObservationPayload};
 
+use super::opencode_execution::NativeTokens;
 use super::runtime::{prefixed_conversation_trace_session_id, OPENCODE_TOOL_NAME};
 
 #[derive(Debug)]
@@ -87,6 +88,9 @@ enum NativeLifecycle {
         action: String,
         #[serde(default)]
         tool_call_id: Option<String>,
+    },
+    SessionUsageReported {
+        tokens: NativeTokens,
     },
 }
 
@@ -190,6 +194,11 @@ fn lifecycle_payload(
             reason: None,
             permission_mode: None,
         },
+        NativeLifecycle::SessionUsageReported { tokens } => {
+            AgentObservationPayload::SessionUsageReported {
+                tokens: tokens.into_counters(),
+            }
+        }
     })
 }
 

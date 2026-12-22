@@ -34,6 +34,7 @@ This is a release prerequisite, not a runtime check.
 | Permission | `permission_requested` with `permission_mode`; `permission_denied` | Codex dispatcher, CX-E28 hook; denial is shape only |
 | Working directory | `working_directory_changed` | Shape only, see below |
 | Missing optional metadata | One row of each of the ten shared types with every optional field absent | Repository DB insert |
+| Session usage | `session_usage_reported` with the OC-E27 pre-step cumulative counters; `total_tokens` absent | Repository DB insert, harness `opencode` |
 | Subagent text | Codex `cx:subagent:<agent_id>:<turn_id>` text part with `agentId` and `agentType` | Codex dispatcher, CX-E18 `SubagentStop` |
 | Opaque subagent text | `opaque-subagent-response-1` text part with `agentId` and `agentType` and a message ID without a `cc:` or `cx:` prefix | Repository DB conversation insert |
 | Multi-stage tool | `tool_call/requested`, `tool_result/success`, and `tool_result/delivered` parts of one Read call that share one `toolCallId`; a `tool_failure/error` part; a subagent Bash call with `agentId` and `agentType` | Claude conversation transform, Claude `2.1.337` fixtures |
@@ -52,9 +53,9 @@ migration is SCE-209. Their rows show the contract shape with harness `claude`.
 |---|---|
 | `sourceRowId` | Local row cursor. |
 | `observationId` | `life-<sha256>` for `subagent_started`/`subagent_ended` with a `turn`: lowercase hex SHA-256 of the stored `payload` string. A UUIDv7 for every other shared lifecycle observation and for legacy Claude observations. |
-| `sessionId` | `cx_<session_id>` for Codex, `cc_<session_id>` for Claude. Opaque to consumers. |
+| `sessionId` | `cx_<session_id>` for Codex, `cc_<session_id>` for Claude, `oc_<session_id>` for OpenCode. Opaque to consumers. |
 | `agentId` | Native agent identity of a subagent, otherwise `null`. Required and non-blank for `subagent_started` and `subagent_ended`. |
-| `harness` | `codex` or `claude`. No payload repeats it. |
+| `harness` | `codex`, `claude`, or `opencode`. No payload repeats it. |
 | `observedAtMs` | SCE capture time. No shared lifecycle payload holds a native timestamp. |
 
 UUIDv7 identifiers are not deterministic. In these files each UUIDv7
@@ -85,14 +86,23 @@ holds only fields that the native event delivered.
 | `permission_requested` | `tool_name`, `tool_call_id?`, `permission_mode?` |
 | `permission_denied` | `tool_name`, `tool_call_id?`, `permission_mode?` |
 | `working_directory_changed` | `old_cwd?`, `new_cwd?` |
+| `session_usage_reported` | `tokens` (`input_tokens?`, `output_tokens?`, `cache_read_tokens?`, `cache_write_tokens?`, `reasoning_tokens?`, `total_tokens?`) |
 
 `TurnKey` is the SCE-208 key: `harness`, `thread_id`, `turn_id`.
+
+`session_usage_reported` holds one cumulative session total exactly as the
+harness reported it. It is not a per-request value and not a delta, and it
+holds no cost. Its `tokens` object is required; each counter in it is
+optional. A reported `0` stays `0`. Equal snapshots can recur, so each
+delivery is a new row, and consumers treat the rows as monotonic cumulative
+totals.
 
 Projection rules:
 
 - An empty or over-bound `tool_name`, or a `turn` with an empty or over-bound identifier, withholds the row.
 - An empty or over-bound optional string is omitted. ID-class values use the ID bound; `old_cwd` and `new_cwd` use the Long bound.
 - `permission_denied.reason` is stored locally and is never exported.
+- A `session_usage_reported` counter that is not a non-negative safe integer is omitted, never replaced by `0`. An omitted counter never withholds the row.
 
 ## Part rows
 
