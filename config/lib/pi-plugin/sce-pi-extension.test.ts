@@ -1476,8 +1476,21 @@ function observationBatches(): Array<{
 		});
 }
 
+const SESSION_FACT_KINDS = new Set<unknown>([
+	"session_start",
+	"session_shutdown",
+	"model_select",
+	"session_compact",
+]);
+
+function executionBatches() {
+	return observationBatches().filter(
+		(batch) => !batch.facts.every((fact) => SESSION_FACT_KINDS.has(fact.kind)),
+	);
+}
+
 function factsSummary() {
-	return observationBatches().map((batch) =>
+	return executionBatches().map((batch) =>
 		batch.facts.map((fact) => {
 			switch (fact.kind) {
 				case "execution_started":
@@ -1849,7 +1862,7 @@ describe("Pi execution observations (PI-E32 sequences)", () => {
 			],
 			["settled 878437e1 aborted=false"],
 		]);
-		expect(observationBatches()[0].sessionId).toBe(
+		expect(executionBatches()[0].sessionId).toBe(
 			"01a27a0a-0d4f-72cb-8b82-74f249bfe9dc",
 		);
 	});
@@ -2035,5 +2048,173 @@ describe("Pi execution observation bounds", () => {
 
 		expect(factsSummary()).toEqual([["request ?/m0"], ["request ?/m1"]]);
 		expect(observationBatches()[0].facts[0]).not.toHaveProperty("turnEntryId");
+	});
+});
+
+// Event payloads from PI-E20
+// (context/reports/harness-capabilities/fixtures/pi/PI-E20).
+describe("Pi lifecycle and compaction facts", () => {
+	test("session_start and session_shutdown send their reason on their own session", () => {
+		const pi = executionHarness([]);
+		pi.emit("session_start", { reason: "startup" });
+		pi.emit("session_shutdown", {
+			reason: "fork",
+			targetSessionFile: "/home/user/target.jsonl",
+		});
+		pi.switchSession("01a27a0a-0d4f-72cb-8b82-74f249bfe9dc");
+		pi.emit("session_start", {
+			reason: "fork",
+			previousSessionFile: "/home/user/previous.jsonl",
+		});
+
+		expect(observationBatches()).toEqual([
+			{
+				sessionId: P1_SESSION,
+				facts: [{ kind: "session_start", reason: "startup" }],
+			},
+			{
+				sessionId: P1_SESSION,
+				facts: [{ kind: "session_shutdown", reason: "fork" }],
+			},
+			{
+				sessionId: "01a27a0a-0d4f-72cb-8b82-74f249bfe9dc",
+				facts: [{ kind: "session_start", reason: "fork" }],
+			},
+		]);
+	});
+
+	test("model_select sends only the provider and id of each model", () => {
+		const pi = executionHarness([]);
+		const terra = {
+			id: "gpt-5.6-terra",
+			provider: "openai-codex",
+			baseUrl: "https://chatgpt.com/backend-api",
+			contextWindow: 272000,
+		};
+		const luna = { ...terra, id: "gpt-5.6-luna" };
+		pi.emit("model_select", {
+			model: terra,
+			previousModel: luna,
+			source: "set",
+		});
+		pi.emit("model_select", {
+			model: luna,
+			previousModel: undefined,
+			source: "restore",
+		});
+
+		expect(observationBatches().map((batch) => batch.facts)).toEqual([
+			[
+				{
+					kind: "model_select",
+					model: { provider: "openai-codex", id: "gpt-5.6-terra" },
+					previousModel: { provider: "openai-codex", id: "gpt-5.6-luna" },
+					source: "set",
+				},
+			],
+			[
+				{
+					kind: "model_select",
+					model: { provider: "openai-codex", id: "gpt-5.6-luna" },
+					source: "restore",
+				},
+			],
+		]);
+	});
+
+	test("session_compact sends the entry id and raw counters, without summary or cost", () => {
+		const pi = executionHarness([]);
+		pi.emit("session_compact", {
+			compactionEntry: {
+				type: "compaction",
+				id: "ec9240af",
+				parentId: "103cdbe7",
+				summary: "secret",
+				tokensBefore: 1524,
+				usage: {
+					input: 245,
+					output: 87,
+					cacheRead: 0,
+					cacheWrite: 0,
+					reasoning: 33,
+					totalTokens: 332,
+					cost: { total: 0.0001534 },
+				},
+			},
+			fromExtension: false,
+			reason: "manual",
+			willRetry: false,
+		});
+		pi.emit("session_compact", {
+			compactionEntry: { type: "compaction", id: "9d28c9ee" },
+			reason: "threshold",
+		});
+
+		expect(observationBatches().map((batch) => batch.facts)).toEqual([
+			[
+				{
+					kind: "session_compact",
+					reason: "manual",
+					compactionEntry: {
+						id: "ec9240af",
+						usage: {
+							input: 245,
+							output: 87,
+							cacheRead: 0,
+							cacheWrite: 0,
+							reasoning: 33,
+							totalTokens: 332,
+						},
+					},
+				},
+			],
+			[
+				{
+					kind: "session_compact",
+					reason: "threshold",
+					compactionEntry: { id: "9d28c9ee" },
+				},
+			],
+		]);
+	});
+
+	test("a compaction or model change during an execution keeps its turn", () => {
+		const pi = executionHarness(P1_ENTRIES);
+		pi.input();
+		pi.agentStart();
+		pi.turnEnd("7b1feb4a");
+		pi.emit("session_compact", {
+			compactionEntry: { id: "9d28c9ee" },
+			reason: "threshold",
+		});
+		pi.emit("model_select", {
+			model: { provider: "openai-codex", id: "gpt-5.6-terra" },
+			source: "cycle",
+		});
+		pi.turnEnd("66f6c6e5");
+		pi.settled(false);
+
+		expect(factsSummary()).toEqual([
+			[
+				"start cdfa09cc",
+				"input cdfa09cc/cdfa09cc",
+				"request cdfa09cc/7b1feb4a",
+			],
+			["request cdfa09cc/66f6c6e5"],
+			["settled cdfa09cc aborted=false"],
+		]);
+	});
+
+	test.each([
+		"session_before_compact",
+		"session_compact_failed",
+		"session_before_switch",
+		"session_before_fork",
+		"thinking_level_select",
+	])("%s sends no fact", (event) => {
+		const pi = executionHarness([]);
+		pi.emit(event, { reason: "manual" });
+
+		expect(observationBatches()).toEqual([]);
 	});
 });

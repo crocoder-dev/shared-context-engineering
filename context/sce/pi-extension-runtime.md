@@ -16,9 +16,10 @@ or packaging fallbacks.
 - `config/lib/package.json` pins `@earendil-works/pi-coding-agent` `0.80.6` so
   the source type-checks under `config/lib` tooling; nothing is installed under
   `.pi/extensions/`. The runtime baseline is Pi `1.10.0`. The extension reads
-  three Pi `1.10.0` additions through narrow local types, because the pinned
+  four Pi `1.10.0` additions through narrow local types, because the pinned
   types do not declare them: `turn_end.messageEntryId`, `agent_settled.aborted`,
-  and the `agent_before_settle` event with its `outcome`.
+  `session_compact.compactionEntry.usage`, and the `agent_before_settle` event
+  with its `outcome`.
 - Entry contract: default export `ExtensionFactory` — `(pi: ExtensionAPI) =>
   void` — registering handlers via `pi.on(event, handler)`.
 
@@ -88,7 +89,10 @@ or packaging fallbacks.
   `session_start` feed `createPiExecutionTracker`. The tracker groups the
   events into executions. It sends turn, request, input, and terminal facts
   to the hidden `sce hooks pi-observation` intake.
-- The grouping, entry resolution, input pairing, and delivery rules are in
+- Handlers for `session_start`, `session_shutdown`, `model_select`, and
+  `session_compact` send lifecycle and compaction facts to the same intake,
+  independently of the tracker.
+- The grouping, entry resolution, input pairing, lifecycle, and delivery rules are in
   [Pi execution observation capture](pi-execution-observations.md).
 - The `message_end` conversation capture is independent of this slice and
   carries no usage.

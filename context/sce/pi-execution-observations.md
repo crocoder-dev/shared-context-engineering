@@ -13,8 +13,9 @@ PI-E35, and PI-E20 evidence for Pi `1.10.0`, in
 The Pi extension groups native Pi events into executions and decides which
 facts belong to which turn. The intake does not read Pi session files, and it
 keeps no state between deliveries. The extension sends `execution_started`,
-`input`, `turn_end`, and `agent_settled` facts. It does not send
-`session_compact`, `session_start`, `session_shutdown`, or `model_select` facts.
+`input`, `turn_end`, and `agent_settled` facts for executions. It also sends
+`session_start`, `session_shutdown`, `model_select`, and `session_compact`
+facts, which do not depend on an execution.
 
 ## Execution grouping in the extension
 
@@ -79,7 +80,26 @@ The extension trims each `turn_end` message to `provider`, `model`,
 `responseId`, `stopReason`, `timestamp`, and the six `usage` counters. It never
 sends message content or `cost`. It never reads session statistics.
 
-### Delivery
+## Lifecycle and compaction facts in the extension
+
+The extension sends one single-fact batch for each of these Pi events, whether
+or not an execution is active. The batch uses the session ID that Pi reports
+for the event, so a fork's shutdown and start facts carry different session IDs.
+
+| Event | Native fields sent |
+|---|---|
+| `session_start`, `session_shutdown` | `reason` |
+| `model_select` | `provider` and `id` of `model` and `previousModel`, `source` |
+| `session_compact` | `reason`, `compactionEntry.id`, and the six `usage` counters when the entry has `usage` |
+
+- `session_start` and `session_shutdown` also reset the active execution.
+  `model_select` and `session_compact` leave it unchanged.
+- The extension does not send the compaction summary, `cost`, session file
+  paths, or other model configuration.
+- Pi delivers no `session_shutdown` on SIGINT or SIGKILL, so those exits store
+  no `session_ended`.
+
+## Delivery
 
 Each execution sends one batch per `turn_end` and one batch at
 `agent_settled`:
@@ -188,8 +208,8 @@ intake tests check that those native batches store exactly these rows.
 ## Unsupported Pi events
 
 Pi `1.10.0` has no permission event, no working-directory event, and no native
-subagent. The intake has no fact kind for `session_before_compact` or
-`session_compact_failed`.
+subagent. The extension has no handler, and the intake has no fact kind, for
+`session_before_compact` or `session_compact_failed`.
 
 ## Related context
 
