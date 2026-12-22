@@ -8,10 +8,12 @@ const SCE_INSTALL_URL =
 const TOOL_NAME = "opencode" as const;
 const TITLE_AGENT = "title";
 const QUESTION_TOOL = "question";
+const SUBAGENT_TOOL = "subagent";
 const FILE_MUTATION_TOOLS = new Set(["write", "edit", "apply_patch"]);
 const QUESTION_TOOL_ANSWER_SEPARATOR = ", ";
 const SCE_SYNC_HOOK_TIMEOUT_MS = 2_000;
 const MAX_PERSISTED_BUS_PART_IDENTITIES = 4_096;
+const MAX_CORRELATION_ENTRIES = 4_096;
 
 type DiffTracePayload = {
 	sessionID: string;
@@ -39,9 +41,60 @@ type ConversationTracePartItem = {
 	generated_at_unix_ms: number;
 };
 
+type TurnRef = {
+	session_id: string;
+	first_user_message_id: string;
+};
+
+type NativeModel = { id: string; providerID: string };
+
+type NativeStepError = { type?: string; message?: string };
+
+type ExecutionObservation =
+	| { observation: "turn_started"; first_user_message_id: string }
+	| {
+			observation: "turn_ended";
+			first_user_message_id: string;
+			outcome: "completed" | "interrupted";
+	  }
+	| {
+			observation: "step_started";
+			assistant_message_id: string;
+			model?: NativeModel;
+	  }
+	| {
+			observation: "step_ended";
+			assistant_message_id: string;
+			model?: NativeModel;
+			started?: number;
+			finish?: string;
+			tokens?: unknown;
+	  }
+	| {
+			observation: "step_failed";
+			assistant_message_id: string;
+			model?: NativeModel;
+			started?: number;
+			error?: NativeStepError;
+			tokens?: unknown;
+	  }
+	| {
+			observation: "request_turn_linked";
+			assistant_message_id: string;
+			turn: TurnRef;
+	  };
+
+type ConversationTraceExecutionItem = {
+	type: "execution";
+	session_id: string;
+	generated_at_unix_ms: number;
+	agent_id?: string;
+} & ExecutionObservation;
+
 type ConversationTraceItem =
 	| ConversationTraceMessageItem
-	| ConversationTracePartItem;
+	| ConversationTracePartItem
+	| ConversationTraceExecutionItem;
 
 type ConversationTracePayload = {
 	tool_name: typeof TOOL_NAME;
@@ -63,7 +116,7 @@ type ToolHookEvent = {
 
 type ToolExecuteAfterEvent = ToolHookEvent & {
 	status?: string;
-	result?: { metadata?: unknown };
+	result?: { metadata?: unknown; output?: unknown };
 };
 
 type SessionPromptEvent = {
@@ -72,11 +125,28 @@ type SessionPromptEvent = {
 	prompt?: { text?: unknown };
 };
 
+type SessionHookEvent = {
+	sessionID?: string;
+};
+
+type SessionIdleEvent = SessionHookEvent & {
+	background?: unknown;
+};
+
 type StepStartedData = {
 	sessionID?: string;
 	assistantMessageID?: string;
 	agent?: string;
 	model?: { id?: string; providerID?: string };
+	started?: unknown;
+};
+
+type StepEndedData = {
+	sessionID?: string;
+	assistantMessageID?: string;
+	finish?: unknown;
+	error?: unknown;
+	tokens?: unknown;
 };
 
 type ContentEndedData = {
@@ -86,11 +156,24 @@ type ContentEndedData = {
 	ordinal?: unknown;
 };
 
-type BusEvent =
-	| { type: "session.step.started"; data?: StepStartedData }
-	| { type: "session.text.ended"; data?: ContentEndedData }
-	| { type: "session.reasoning.ended"; data?: ContentEndedData }
-	| { type: string; data?: unknown };
+type BusEvent = { type: string; durable?: unknown; data?: unknown };
+
+type SessionCorrelation = {
+	highWaterSeq?: number;
+	pendingPromptMessageId?: string;
+	activeTurn?: TurnRef;
+	executionRunning: boolean;
+	nextExecutionIsCompaction: boolean;
+	backgroundPending: boolean;
+};
+
+type ChildSession = { parentTurn?: TurnRef };
+
+type InFlightStep = {
+	turn?: TurnRef;
+	model?: NativeModel;
+	started?: number;
+};
 
 type PluginContext = {
 	app?: { version?: string };
@@ -100,6 +183,14 @@ type PluginContext = {
 		hook(
 			name: "prompt",
 			handler: (event: SessionPromptEvent) => void | Promise<void>,
+		): unknown;
+		hook(
+			name: "compaction",
+			handler: (event: SessionHookEvent) => void | Promise<void>,
+		): unknown;
+		hook(
+			name: "experimental.idle",
+			handler: (event: SessionIdleEvent) => void | Promise<void>,
 		): unknown;
 	};
 	tool: {
@@ -153,7 +244,7 @@ function errorMessage(error: unknown): string {
 
 function runSceConversationTraceSync(
 	repoRoot: string,
-	recordKind: "step" | "text" | "reasoning",
+	recordKind: "step" | "text" | "reasoning" | "execution",
 	sessionId: string,
 	payload: ConversationTracePayload,
 ): boolean {
@@ -189,6 +280,52 @@ function runSceConversationTraceSync(
 
 function isValidOrdinal(value: unknown): value is number {
 	return Number.isInteger(value) && (value as number) >= 0;
+}
+
+function rememberBounded<K, V>(map: Map<K, V>, key: K, value: V) {
+	map.set(key, value);
+	if (map.size > MAX_CORRELATION_ENTRIES) {
+		const oldest = map.keys().next();
+		if (!oldest.done) {
+			map.delete(oldest.value);
+		}
+	}
+}
+
+function stepIdentity(sessionId: string, assistantMessageId: string): string {
+	return JSON.stringify([sessionId, assistantMessageId]);
+}
+
+function nativeModel(value: unknown): NativeModel | undefined {
+	const model = asRecord(value);
+	return model && nonEmpty(model.id) && nonEmpty(model.providerID)
+		? { id: model.id, providerID: model.providerID }
+		: undefined;
+}
+
+function nativeStepError(value: unknown): NativeStepError | undefined {
+	const error = asRecord(value);
+	if (!error) {
+		return undefined;
+	}
+	return {
+		type: typeof error.type === "string" ? error.type : undefined,
+		message: typeof error.message === "string" ? error.message : undefined,
+	};
+}
+
+function executionItem(
+	sessionId: string,
+	agentId: string | undefined,
+	observation: ExecutionObservation,
+): ConversationTraceExecutionItem {
+	return {
+		type: "execution",
+		session_id: sessionId,
+		generated_at_unix_ms: Date.now(),
+		agent_id: agentId,
+		...observation,
+	};
 }
 
 function busPartIdentity(
@@ -372,14 +509,276 @@ export default {
 		const observedModelBySessionId: Map<string, string> = new Map();
 		const contentBeforeByCallId: Map<string, string | undefined> = new Map();
 		const persistedBusPartIdentities: Set<string> = new Set();
+		const sessionCorrelations: Map<string, SessionCorrelation> = new Map();
+		const childSessions: Map<string, ChildSession> = new Map();
+		const inFlightSteps: Map<string, InFlightStep> = new Map();
+		const ignoredTitleSteps: Map<string, true> = new Map();
 
-		const recordAssistantStep = (data: StepStartedData | undefined) => {
+		const sessionCorrelation = (sessionId: string): SessionCorrelation => {
+			const existing = sessionCorrelations.get(sessionId);
+			if (existing !== undefined) {
+				return existing;
+			}
+			const created: SessionCorrelation = {
+				executionRunning: false,
+				nextExecutionIsCompaction: false,
+				backgroundPending: false,
+			};
+			rememberBounded(sessionCorrelations, sessionId, created);
+			return created;
+		};
+
+		// Redelivered and stale events must not move correlation state, so only
+		// an event whose durable seq exceeds its session's high-water mark counts.
+		const isFreshDurableEvent = (event: BusEvent): boolean => {
+			const durable = asRecord(event.durable);
+			const aggregateId = durable?.aggregateID;
+			const seq = durable?.seq;
+			if (!nonEmpty(aggregateId) || !Number.isInteger(seq)) {
+				return true;
+			}
+			const correlation = sessionCorrelation(aggregateId);
+			if (
+				correlation.highWaterSeq !== undefined &&
+				(seq as number) <= correlation.highWaterSeq
+			) {
+				return false;
+			}
+			correlation.highWaterSeq = seq as number;
+			return true;
+		};
+
+		const childAgentId = (sessionId: string): string | undefined =>
+			childSessions.has(sessionId) ? sessionId : undefined;
+
+		const persistExecutionItems = (
+			sessionId: string,
+			payloads: ConversationTraceExecutionItem[],
+		) => {
+			runSceConversationTraceSync(repoRoot, "execution", sessionId, {
+				tool_name: TOOL_NAME,
+				payloads,
+			});
+		};
+
+		const turnItem = (
+			turn: TurnRef,
+			outcome?: "completed" | "interrupted",
+		): ConversationTraceExecutionItem =>
+			executionItem(
+				turn.session_id,
+				undefined,
+				outcome === undefined
+					? {
+							observation: "turn_started",
+							first_user_message_id: turn.first_user_message_id,
+						}
+					: {
+							observation: "turn_ended",
+							first_user_message_id: turn.first_user_message_id,
+							outcome,
+						},
+			);
+
+		const turnLinkItem = (
+			sessionId: string,
+			assistantMessageId: string,
+			turn: TurnRef,
+		): ConversationTraceExecutionItem =>
+			executionItem(sessionId, childAgentId(sessionId), {
+				observation: "request_turn_linked",
+				assistant_message_id: assistantMessageId,
+				turn,
+			});
+
+		const recordPrompt = (sessionId: string, messageId: string) => {
+			if (childSessions.has(sessionId)) {
+				return;
+			}
+			const correlation = sessionCorrelation(sessionId);
+			if (
+				!correlation.executionRunning &&
+				correlation.pendingPromptMessageId === undefined
+			) {
+				correlation.pendingPromptMessageId = messageId;
+			}
+		};
+
+		const recordSubagentChild = (event: ToolExecuteAfterEvent) => {
+			const childSessionId = asRecord(event.result?.output)?.sessionID;
+			if (!nonEmpty(event.sessionID) || !nonEmpty(childSessionId)) {
+				return;
+			}
+			const parentTurn =
+				sessionCorrelations.get(event.sessionID)?.activeTurn ??
+				childSessions.get(childSessionId)?.parentTurn;
+			rememberBounded(childSessions, childSessionId, { parentTurn });
+		};
+
+		const recordSessionCreated = (data: unknown) => {
+			const created = asRecord(data);
+			if (
+				created &&
+				nonEmpty(created.sessionID) &&
+				nonEmpty(created.parentID) &&
+				!childSessions.has(created.sessionID)
+			) {
+				rememberBounded(childSessions, created.sessionID, {});
+			}
+		};
+
+		const recordExecutionStarted = (sessionId: string) => {
+			const correlation = sessionCorrelation(sessionId);
+			correlation.executionRunning = true;
+			correlation.backgroundPending = false;
+			if (correlation.nextExecutionIsCompaction) {
+				correlation.nextExecutionIsCompaction = false;
+				return;
+			}
+			if (childSessions.has(sessionId)) {
+				correlation.pendingPromptMessageId = undefined;
+				return;
+			}
+			const firstUserMessageId = correlation.pendingPromptMessageId;
+			if (firstUserMessageId === undefined) {
+				return;
+			}
+			correlation.pendingPromptMessageId = undefined;
+			const turn = {
+				session_id: sessionId,
+				first_user_message_id: firstUserMessageId,
+			};
+			correlation.activeTurn = turn;
+			persistExecutionItems(sessionId, [turnItem(turn)]);
+		};
+
+		const recordExecutionEnded = (
+			sessionId: string,
+			outcome: "completed" | "interrupted",
+		) => {
+			const correlation = sessionCorrelation(sessionId);
+			correlation.executionRunning = false;
+			if (outcome === "interrupted") {
+				correlation.backgroundPending = false;
+			}
+			const turn = correlation.activeTurn;
+			if (turn === undefined || correlation.backgroundPending) {
+				return;
+			}
+			correlation.activeTurn = undefined;
+			persistExecutionItems(sessionId, [turnItem(turn, outcome)]);
+		};
+
+		const recordExecutionEvent = (event: BusEvent) => {
+			const sessionId = asRecord(event.data)?.sessionID;
+			if (!nonEmpty(sessionId) || !isFreshDurableEvent(event)) {
+				return;
+			}
+			if (event.type === "session.execution.started") {
+				recordExecutionStarted(sessionId);
+			} else if (event.type === "session.execution.succeeded") {
+				recordExecutionEnded(sessionId, "completed");
+			} else {
+				recordExecutionEnded(sessionId, "interrupted");
+			}
+		};
+
+		const stepStartedItems = (
+			sessionId: string,
+			assistantMessageId: string,
+			data: StepStartedData,
+		): ConversationTraceExecutionItem[] => {
+			const turn = childSessions.has(sessionId)
+				? childSessions.get(sessionId)?.parentTurn
+				: sessionCorrelations.get(sessionId)?.activeTurn;
+			const model = nativeModel(data.model);
+			rememberBounded(
+				inFlightSteps,
+				stepIdentity(sessionId, assistantMessageId),
+				{
+					turn,
+					model,
+					started: Number.isInteger(data.started)
+						? (data.started as number)
+						: undefined,
+				},
+			);
+			const items = [
+				executionItem(sessionId, childAgentId(sessionId), {
+					observation: "step_started",
+					assistant_message_id: assistantMessageId,
+					model,
+				}),
+			];
+			if (turn !== undefined) {
+				items.push(turnLinkItem(sessionId, assistantMessageId, turn));
+			}
+			return items;
+		};
+
+		const recordStepEnded = (event: BusEvent) => {
+			const data = asRecord(event.data) as StepEndedData | undefined;
 			if (
 				!data ||
 				!nonEmpty(data.sessionID) ||
 				!nonEmpty(data.assistantMessageID) ||
-				data.agent === TITLE_AGENT
+				!isFreshDurableEvent(event)
 			) {
+				return;
+			}
+			const sessionId = data.sessionID;
+			const assistantMessageId = data.assistantMessageID;
+			const identity = stepIdentity(sessionId, assistantMessageId);
+			if (ignoredTitleSteps.has(identity)) {
+				return;
+			}
+			const step = inFlightSteps.get(identity);
+			inFlightSteps.delete(identity);
+			const common = {
+				assistant_message_id: assistantMessageId,
+				model: step?.model,
+				started: step?.started,
+				tokens: data.tokens,
+			};
+			const items = [
+				executionItem(
+					sessionId,
+					childAgentId(sessionId),
+					event.type === "session.step.ended"
+						? {
+								observation: "step_ended",
+								...common,
+								finish:
+									typeof data.finish === "string" ? data.finish : undefined,
+							}
+						: {
+								observation: "step_failed",
+								...common,
+								error: nativeStepError(data.error),
+							},
+				),
+			];
+			if (step?.turn !== undefined) {
+				items.push(turnLinkItem(sessionId, assistantMessageId, step.turn));
+			}
+			persistExecutionItems(sessionId, items);
+		};
+
+		const recordAssistantStep = (event: BusEvent) => {
+			const data = event.data as StepStartedData | undefined;
+			if (
+				!data ||
+				!nonEmpty(data.sessionID) ||
+				!nonEmpty(data.assistantMessageID)
+			) {
+				return;
+			}
+			if (data.agent === TITLE_AGENT) {
+				rememberBounded(
+					ignoredTitleSteps,
+					stepIdentity(data.sessionID, data.assistantMessageID),
+					true,
+				);
 				return;
 			}
 			const providerId = data.model?.providerID;
@@ -392,17 +791,16 @@ export default {
 			} else {
 				observedModelBySessionId.delete(data.sessionID);
 			}
-			runSceConversationTraceSync(
-				repoRoot,
-				"step",
-				data.sessionID,
-				messageWithParts(
-					data.sessionID,
-					data.assistantMessageID,
-					"assistant",
-					[],
-				),
-			);
+			const executionItems = isFreshDurableEvent(event)
+				? stepStartedItems(data.sessionID, data.assistantMessageID, data)
+				: [];
+			runSceConversationTraceSync(repoRoot, "step", data.sessionID, {
+				tool_name: TOOL_NAME,
+				payloads: [
+					messageItem(data.sessionID, data.assistantMessageID, "assistant"),
+					...executionItems,
+				],
+			});
 		};
 
 		const recordAssistantContent = (
@@ -458,7 +856,20 @@ export default {
 			try {
 				for await (const event of ctx.event.subscribe()) {
 					if (event.type === "session.step.started") {
-						recordAssistantStep(event.data as StepStartedData);
+						recordAssistantStep(event);
+					} else if (
+						event.type === "session.step.ended" ||
+						event.type === "session.step.failed"
+					) {
+						recordStepEnded(event);
+					} else if (
+						event.type === "session.execution.started" ||
+						event.type === "session.execution.succeeded" ||
+						event.type === "session.execution.interrupted"
+					) {
+						recordExecutionEvent(event);
+					} else if (event.type === "session.created") {
+						recordSessionCreated(event.data);
 					} else if (event.type === "session.text.ended") {
 						recordAssistantContent(event.data as ContentEndedData, "text");
 					} else if (event.type === "session.reasoning.ended") {
@@ -477,6 +888,7 @@ export default {
 			if (!nonEmpty(event.sessionID) || !nonEmpty(event.messageID)) {
 				return;
 			}
+			recordPrompt(event.sessionID, event.messageID);
 			const text = event.prompt?.text;
 			const parts = nonEmpty(text)
 				? [partItem(event.sessionID, event.messageID, "text", text)]
@@ -486,6 +898,19 @@ export default {
 				"conversation-trace",
 				messageWithParts(event.sessionID, event.messageID, "user", parts),
 			);
+		});
+
+		await ctx.session.hook("compaction", (event) => {
+			if (nonEmpty(event.sessionID)) {
+				sessionCorrelation(event.sessionID).nextExecutionIsCompaction = true;
+			}
+		});
+
+		await ctx.session.hook("experimental.idle", (event) => {
+			if (nonEmpty(event.sessionID)) {
+				sessionCorrelation(event.sessionID).backgroundPending =
+					Array.isArray(event.background) && event.background.length > 0;
+			}
 		});
 
 		await ctx.tool.hook("execute.before", async (event) => {
@@ -518,6 +943,10 @@ export default {
 		};
 
 		await ctx.tool.hook("execute.after", async (event) => {
+			if (event.tool === SUBAGENT_TOOL) {
+				recordSubagentChild(event);
+				return;
+			}
 			if (
 				!nonEmpty(event.sessionID) ||
 				!nonEmpty(event.messageID) ||

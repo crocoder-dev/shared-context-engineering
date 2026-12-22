@@ -11,9 +11,19 @@ wiring lives in `cli/src/services/hooks/conversation_trace.rs`.
 The mapping rests on OpenCode 2.5.1 evidence: OC-E18, OC-E21, OC-E29, and OC-E35
 under `context/reports/harness-capabilities/fixtures/opencode/`.
 
-The OpenCode agent-trace plugin does not emit `execution` items yet. The Rust
-intake accepts them, so the plugin can send them in the existing synchronous
-envelope.
+The OpenCode agent-trace plugin sends the `execution` items in its synchronous
+bus-event envelopes. The plugin correlates turns, steps, and child sessions as
+described in
+[Turn and step correlation](opencode-agent-trace-plugin-runtime.md#turn-and-step-correlation).
+Replays of OC-E18, OC-E20, OC-E21, OC-E27, and OC-E29 in
+`config/lib/agent-trace-plugin/agent-trace-runtime.test.ts` show the following:
+
+- OC-E29 produces one turn with one link per step.
+- OC-E18 produces one root turn across both parent executions. Every parent and
+  child step links to that turn.
+- OC-E21 produces an aborted `step_failed` item and an interrupted turn end.
+- In OC-E20 and OC-E27, the compaction executions produce no turn and no step
+  item.
 
 ## Item shape
 

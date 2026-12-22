@@ -7,7 +7,7 @@ import {
 	spyOn,
 	test,
 } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -176,6 +176,11 @@ async function setupPlugin(directory: string) {
 		prompt: required(sessionHooks, "prompt"),
 		before: required(toolHooks, "execute.before"),
 		after: required(toolHooks, "execute.after"),
+		hook(name: string) {
+			return name.startsWith("execute.")
+				? required(toolHooks, name)
+				: required(sessionHooks, name);
+		},
 		async emit(event: unknown) {
 			events.push(event);
 			await settle();
@@ -262,7 +267,15 @@ describe("SCE OpenCode agent-trace plugin", () => {
 		});
 
 		expect(hookCalls.map((call) => items(call))).toMatchObject([
-			[{ type: "message", message_id: "msg_a", role: "assistant" }],
+			[
+				{ type: "message", message_id: "msg_a", role: "assistant" },
+				{
+					type: "execution",
+					observation: "step_started",
+					session_id: "ses_1",
+					assistant_message_id: "msg_a",
+				},
+			],
 			[
 				{ type: "message", message_id: "msg_a" },
 				{ part_type: "reasoning", text: "think" },
@@ -282,7 +295,9 @@ describe("SCE OpenCode agent-trace plugin", () => {
 			expect(call.stdin).toBe(`${JSON.stringify(call.payload)}\n`);
 			expect(call.timeout).toBe(2_000);
 			expect(call.payload.tool_name).toBe("opencode");
-			for (const item of items(call)) {
+			for (const item of items(call).filter(
+				(entry) => entry.type !== "execution",
+			)) {
 				expect(item).toMatchObject({
 					session_id: "ses_1",
 					message_id: "msg_a",
@@ -407,6 +422,10 @@ describe("SCE OpenCode agent-trace plugin", () => {
 		await emit({
 			type: "session.step.started",
 			data: { sessionID: "ses_1", assistantMessageID: "msg_t", agent: "title" },
+		});
+		await emit({
+			type: "session.step.ended",
+			data: { sessionID: "ses_1", assistantMessageID: "msg_t", finish: "stop" },
 		});
 
 		expect(hookCalls).toHaveLength(0);
@@ -726,5 +745,655 @@ describe("SCE OpenCode agent-trace plugin bus replay deduplication", () => {
 		await first.emit(event);
 
 		expect(hookCalls).toHaveLength(2);
+	});
+});
+
+describe("SCE OpenCode agent-trace plugin turn and step correlation", () => {
+	type Plugin = Awaited<ReturnType<typeof setupPlugin>>;
+	type FixtureRecord =
+		| { hook: string; payload: unknown }
+		| { event: Record<string, unknown> };
+	type Item = Record<string, unknown>;
+
+	const MODEL = { id: "deepseek-v4.1-flash-free", providerID: "opencode" };
+
+	function fixture(name: string): FixtureRecord[] {
+		return readFileSync(
+			join(import.meta.dir, "fixtures", "opencode", `${name}.jsonl`),
+			"utf8",
+		)
+			.trim()
+			.split("\n")
+			.map((line) => JSON.parse(line) as FixtureRecord);
+	}
+
+	async function replay(plugin: Plugin, records: FixtureRecord[]) {
+		for (const record of records) {
+			if ("hook" in record) {
+				await plugin.hook(record.hook)(record.payload);
+			} else {
+				await plugin.emit(record.event);
+			}
+		}
+	}
+
+	function executionItems(): Item[] {
+		return hookCalls.flatMap((call) =>
+			items(call).filter((item) => item.type === "execution"),
+		);
+	}
+
+	function describeItem(item: Item): string {
+		const turn = item.turn as Item | undefined;
+		switch (item.observation) {
+			case "turn_started":
+				return `turn_started ${item.session_id} ${item.first_user_message_id}`;
+			case "turn_ended":
+				return `turn_ended ${item.session_id} ${item.first_user_message_id} ${item.outcome}`;
+			case "request_turn_linked":
+				return `link ${item.session_id} ${item.assistant_message_id} -> ${turn?.session_id} ${turn?.first_user_message_id}`;
+			default:
+				return `${item.observation} ${item.session_id} ${item.assistant_message_id}`;
+		}
+	}
+
+	function sequence(): string[] {
+		return executionItems().map(describeItem);
+	}
+
+	function stepOf(session: string, step: string, turn?: [string, string]) {
+		const link = turn
+			? [`link ${session} ${step} -> ${turn[0]} ${turn[1]}`]
+			: [];
+		return {
+			started: [`step_started ${session} ${step}`, ...link],
+			ended: (observation = "step_ended") => [
+				`${observation} ${session} ${step}`,
+				...link,
+			],
+		};
+	}
+
+	const bus = (
+		type: string,
+		session: string,
+		seq: number | undefined,
+		data: Record<string, unknown> = {},
+	) => ({
+		id: `evt_${type}_${seq}`,
+		type,
+		...(seq === undefined ? {} : { durable: { aggregateID: session, seq } }),
+		data: { sessionID: session, ...data },
+	});
+
+	const stepStarted = (session: string, seq: number, step: string) =>
+		bus("session.step.started", session, seq, {
+			assistantMessageID: step,
+			agent: "build",
+			model: MODEL,
+			started: 1_000 + seq,
+		});
+
+	const stepEnded = (session: string, seq: number, step: string) =>
+		bus("session.step.ended", session, seq, {
+			assistantMessageID: step,
+			finish: "stop",
+			tokens: {
+				input: 1,
+				output: 2,
+				reasoning: 0,
+				cache: { read: 0, write: 0 },
+			},
+		});
+
+	describe("OC-E29: one turn with two steps", () => {
+		const S = "ses_d8ef9b136ffexn0UpcxzZ34hCl";
+		const U = "msg_271064ed70017zMp5sQU2OPhAG";
+		const A1 = "msg_27106502c001xTRZ4YbUJO3kbh";
+		const A2 = "msg_271065987001P1OZjOfWJpFqLQ";
+
+		test("yields one turn, one link per step, and matching request starts and ends", async () => {
+			const plugin = await setupPlugin(repo);
+			await replay(plugin, fixture("OC-E29"));
+
+			const first = stepOf(S, A1, [S, U]);
+			const second = stepOf(S, A2, [S, U]);
+			expect(sequence()).toEqual([
+				`turn_started ${S} ${U}`,
+				...first.started,
+				...first.ended(),
+				...second.started,
+				...second.ended(),
+				`turn_ended ${S} ${U} completed`,
+			]);
+			const ended = executionItems().filter(
+				(item) => item.observation === "step_ended",
+			);
+			expect(ended).toEqual([
+				expect.objectContaining({
+					assistant_message_id: A1,
+					model: MODEL,
+					started: 1797192568880,
+					finish: "tool-calls",
+					tokens: {
+						input: 4273,
+						output: 48,
+						reasoning: 0,
+						cache: { read: 768, write: 0 },
+					},
+				}),
+				expect.objectContaining({
+					assistant_message_id: A2,
+					model: MODEL,
+					started: 1797192571274,
+					finish: "stop",
+					tokens: {
+						input: 112,
+						output: 20,
+						reasoning: 54,
+						cache: { read: 4992, write: 0 },
+					},
+				}),
+			]);
+			const stepStartCalls = hookCalls.filter((call) =>
+				items(call).some((item) => item.observation === "step_started"),
+			);
+			expect(stepStartCalls).toHaveLength(2);
+		});
+
+		test("a sequence cut before execution.succeeded stores no turn end", async () => {
+			const plugin = await setupPlugin(repo);
+			await replay(plugin, fixture("OC-E29").slice(0, -1));
+
+			expect(sequence()).toContain(`turn_started ${S} ${U}`);
+			expect(
+				executionItems().filter((item) => item.observation === "turn_ended"),
+			).toEqual([]);
+		});
+	});
+
+	describe("OC-E18: background subagent", () => {
+		const P = "ses_d8ef80bd6ffeQM1E4MBv7Fe7bZ";
+		const C = "ses_d8ef8002dffexERRuE2b6CdcDz";
+		const U = "msg_27107f4360018AimcfpYM67krP";
+		const parentSteps = [
+			"msg_27107f587001tEg2OxfcyAwLa7",
+			"msg_27107fff1001WgjEFPBFeZPOpz",
+			"msg_271081c10001sSW3Nrl1DnuPLj",
+		];
+		const childSteps = [
+			"msg_27107ffe20014F4rgviugREEfX",
+			"msg_27108087a001XOU3kBkzW4WDoC",
+			"msg_271081391001HO7JIIF3y8lBkb",
+		];
+
+		test("one root turn spans both parent executions, every parent and child step links to it, and child items carry the child agent id", async () => {
+			const plugin = await setupPlugin(repo);
+			await replay(plugin, fixture("OC-E18"));
+
+			const all = executionItems();
+			const turnFacts = all.filter((item) =>
+				String(item.observation).startsWith("turn_"),
+			);
+			expect(turnFacts.map(describeItem)).toEqual([
+				`turn_started ${P} ${U}`,
+				`turn_ended ${P} ${U} completed`,
+			]);
+			const lastParentEnd = all.findIndex(
+				(item) =>
+					item.observation === "step_ended" &&
+					item.assistant_message_id === parentSteps[2],
+			);
+			const turnEnd = all.findIndex(
+				(item) => item.observation === "turn_ended",
+			);
+			expect(lastParentEnd).toBeGreaterThan(-1);
+			expect(turnEnd).toBeGreaterThan(lastParentEnd);
+
+			const linkedSteps = new Set(
+				all
+					.filter((item) => item.observation === "request_turn_linked")
+					.map((item) => {
+						expect(item.turn).toEqual({
+							session_id: P,
+							first_user_message_id: U,
+						});
+						return `${item.session_id} ${item.assistant_message_id}`;
+					}),
+			);
+			expect([...linkedSteps].sort()).toEqual(
+				[
+					...parentSteps.map((step) => `${P} ${step}`),
+					...childSteps.map((step) => `${C} ${step}`),
+				].sort(),
+			);
+			for (const observation of ["step_started", "step_ended"]) {
+				expect(
+					all
+						.filter((item) => item.observation === observation)
+						.map((item) => item.assistant_message_id)
+						.sort(),
+				).toEqual([...parentSteps, ...childSteps].sort());
+			}
+
+			for (const item of all) {
+				if (item.session_id === C) {
+					expect(item.agent_id).toBe(C);
+				} else {
+					expect(item.session_id).toBe(P);
+					expect(item).not.toHaveProperty("agent_id");
+				}
+			}
+		});
+
+		test("without the idle background report the turn ends at the first parent execution end", async () => {
+			const plugin = await setupPlugin(repo);
+			await replay(
+				plugin,
+				fixture("OC-E18").filter(
+					(record) =>
+						!("hook" in record && record.hook === "experimental.idle"),
+				),
+			);
+
+			const turnEnds = executionItems().filter(
+				(item) => item.observation === "turn_ended",
+			);
+			expect(turnEnds).toHaveLength(1);
+			const continuationStep = executionItems().find(
+				(item) =>
+					item.observation === "step_started" &&
+					item.assistant_message_id === parentSteps[2],
+			);
+			expect(executionItems().indexOf(turnEnds[0])).toBeLessThan(
+				executionItems().indexOf(continuationStep as Item),
+			);
+		});
+	});
+
+	describe("OC-E21: interrupted steps", () => {
+		const runs: Array<[string, string, string]> = [
+			[
+				"ses_d8ef43764ffeBY3L3e702TSQND",
+				"msg_2710bc8b4001RNKlhr7Hp1Vr3j",
+				"msg_2710bca0d0010ojsZgZQ7OUUD5",
+			],
+			[
+				"ses_d8ef3fdc5ffeCxKzSZZE2JbIlS",
+				"msg_2710c02550016Sye5MX5qQHlel",
+				"msg_2710c03a6001q9sjYTGXZwkXxy",
+			],
+		];
+
+		test("an aborted step and an interrupted execution end the request and the turn", async () => {
+			const plugin = await setupPlugin(repo);
+			await replay(plugin, fixture("OC-E21"));
+
+			expect(sequence()).toEqual(
+				runs.flatMap(([session, prompt, step]) => {
+					const request = stepOf(session, step, [session, prompt]);
+					return [
+						`turn_started ${session} ${prompt}`,
+						...request.started,
+						...request.ended("step_failed"),
+						`turn_ended ${session} ${prompt} interrupted`,
+					];
+				}),
+			);
+			for (const item of executionItems().filter(
+				(entry) => entry.observation === "step_failed",
+			)) {
+				expect(item.error).toEqual({
+					type: "aborted",
+					message: "Step interrupted",
+				});
+				expect(item.model).toEqual(MODEL);
+			}
+		});
+	});
+
+	describe("manual compaction", () => {
+		test("OC-E20: replay yields only the two prompted turns; the compaction execution between them adds nothing", async () => {
+			const plugin = await setupPlugin(repo);
+			await replay(plugin, fixture("OC-E20"));
+
+			const S = "ses_d8eef9d63ffeDHpBrz3NL7olXe";
+			const U1 = "msg_2711062a90017jMsSclVXsZdzK";
+			const U2 = "msg_27110946a001gTACtQhNCKJoP1";
+			const first = stepOf(S, "msg_27110642c001WqhyxCTLanns8s", [S, U1]);
+			const second = stepOf(S, "msg_271106c6c0012sE7TKm8KiAVs8", [S, U1]);
+			const third = stepOf(S, "msg_271109487001dDAuw4xpp2kz7b", [S, U2]);
+			expect(sequence()).toEqual([
+				`turn_started ${S} ${U1}`,
+				...first.started,
+				...first.ended(),
+				...second.started,
+				...second.ended(),
+				`turn_ended ${S} ${U1} completed`,
+				`turn_started ${S} ${U2}`,
+				...third.started,
+				...third.ended(),
+				`turn_ended ${S} ${U2} completed`,
+			]);
+		});
+
+		test("OC-E27: replay yields only the two prompted turns; the compaction execution between them adds nothing", async () => {
+			const plugin = await setupPlugin(repo);
+			await replay(plugin, fixture("OC-E27"));
+
+			const S = "ses_d8eee791affeII3PGCAwHU2SMu";
+			const U1 = "msg_2711186e8001h6R91W7d5WMy0y";
+			const U2 = "msg_2711237f0001iWZLEktOqHebZ4";
+			const first = stepOf(S, "msg_27111872a001JYDKFiSTn94Dnr", [S, U1]);
+			const second = stepOf(S, "msg_2711192f2001eVvP5mJAyUxHWU", [S, U1]);
+			const third = stepOf(S, "msg_271123800001S71CwP5meflGXg", [S, U2]);
+			expect(sequence()).toEqual([
+				`turn_started ${S} ${U1}`,
+				...first.started,
+				...first.ended(),
+				...second.started,
+				...second.ended(),
+				`turn_ended ${S} ${U1} completed`,
+				`turn_started ${S} ${U2}`,
+				...third.started,
+				...third.ended("step_failed"),
+				`turn_ended ${S} ${U2} interrupted`,
+			]);
+		});
+
+		test("a compaction execution starts no turn and leaves a pending prompt for the next execution", async () => {
+			const plugin = await setupPlugin(repo);
+			const S = "ses_c";
+			await plugin.prompt({ sessionID: S, messageID: "msg_u" });
+			await plugin.hook("compaction")({ sessionID: S });
+			await plugin.emit(bus("session.execution.started", S, 2));
+			expect(sequence()).toEqual([]);
+			await plugin.emit(bus("session.execution.succeeded", S, 3));
+			await plugin.emit(bus("session.execution.started", S, 4));
+
+			expect(sequence()).toEqual([`turn_started ${S} msg_u`]);
+		});
+	});
+
+	describe("steering, replay, and missing terminal events", () => {
+		const S = "ses_s";
+
+		test("a prompt delivered during a running execution starts no turn", async () => {
+			const plugin = await setupPlugin(repo);
+			await plugin.prompt({ sessionID: S, messageID: "msg_u1" });
+			await plugin.emit(bus("session.execution.started", S, 2));
+			await plugin.prompt({ sessionID: S, messageID: "msg_u2" });
+			await plugin.emit(stepStarted(S, 3, "msg_a"));
+			await plugin.emit(stepEnded(S, 4, "msg_a"));
+			await plugin.emit(bus("session.execution.succeeded", S, 5));
+			await plugin.emit(bus("session.execution.started", S, 6));
+			await plugin.emit(stepStarted(S, 7, "msg_b"));
+
+			const request = stepOf(S, "msg_a", [S, "msg_u1"]);
+			expect(sequence()).toEqual([
+				`turn_started ${S} msg_u1`,
+				...request.started,
+				...request.ended(),
+				`turn_ended ${S} msg_u1 completed`,
+				`step_started ${S} msg_b`,
+			]);
+		});
+
+		test("a second prompt before the execution starts keeps the first prompt as the turn anchor", async () => {
+			const plugin = await setupPlugin(repo);
+			await plugin.prompt({ sessionID: S, messageID: "msg_u1" });
+			await plugin.prompt({ sessionID: S, messageID: "msg_u2" });
+			await plugin.emit(bus("session.execution.started", S, 2));
+
+			expect(sequence()).toEqual([`turn_started ${S} msg_u1`]);
+		});
+
+		test("a new prompt replaces an open turn without a synthetic end", async () => {
+			const plugin = await setupPlugin(repo);
+			await plugin.prompt({ sessionID: S, messageID: "msg_u1" });
+			await plugin.emit(bus("session.execution.started", S, 2));
+			await plugin.hook("experimental.idle")({
+				sessionID: S,
+				background: [{ kind: "subagent", childSessionID: "ses_child" }],
+			});
+			await plugin.emit(bus("session.execution.succeeded", S, 3));
+			await plugin.prompt({ sessionID: S, messageID: "msg_u2" });
+			await plugin.emit(bus("session.execution.started", S, 4));
+			await plugin.emit(bus("session.execution.succeeded", S, 5));
+
+			expect(sequence()).toEqual([
+				`turn_started ${S} msg_u1`,
+				`turn_started ${S} msg_u2`,
+				`turn_ended ${S} msg_u2 completed`,
+			]);
+		});
+
+		test("a redelivered or lower-seq execution or step event changes no state and emits nothing", async () => {
+			const plugin = await setupPlugin(repo);
+			await plugin.prompt({ sessionID: S, messageID: "msg_u1" });
+			await plugin.emit(bus("session.execution.started", S, 10));
+			await plugin.emit(stepStarted(S, 11, "msg_a"));
+			await plugin.emit(stepEnded(S, 12, "msg_a"));
+			const before = sequence();
+
+			await plugin.emit(bus("session.execution.started", S, 10));
+			await plugin.emit(stepStarted(S, 11, "msg_a"));
+			await plugin.emit(stepEnded(S, 12, "msg_a"));
+			await plugin.emit(bus("session.execution.succeeded", S, 12));
+			await plugin.emit(
+				bus("session.execution.interrupted", S, 9, { reason: "user" }),
+			);
+
+			expect(sequence()).toEqual(before);
+
+			await plugin.emit(stepStarted(S, 13, "msg_b"));
+			await plugin.emit(bus("session.execution.succeeded", S, 14));
+			expect(sequence().slice(before.length)).toEqual([
+				...stepOf(S, "msg_b", [S, "msg_u1"]).started,
+				`turn_ended ${S} msg_u1 completed`,
+			]);
+		});
+
+		test("durable seq high-water marks are tracked per session", async () => {
+			const plugin = await setupPlugin(repo);
+			await plugin.prompt({ sessionID: "ses_1", messageID: "msg_u1" });
+			await plugin.prompt({ sessionID: "ses_2", messageID: "msg_u2" });
+			await plugin.emit(bus("session.execution.started", "ses_1", 50));
+			await plugin.emit(bus("session.execution.started", "ses_2", 2));
+
+			expect(sequence()).toEqual([
+				"turn_started ses_1 msg_u1",
+				"turn_started ses_2 msg_u2",
+			]);
+		});
+
+		test("a step without a terminal event stores no request end", async () => {
+			const plugin = await setupPlugin(repo);
+			await plugin.prompt({ sessionID: S, messageID: "msg_u1" });
+			await plugin.emit(bus("session.execution.started", S, 2));
+			await plugin.emit(stepStarted(S, 3, "msg_a"));
+			await plugin.emit(bus("session.execution.interrupted", S, 4));
+
+			expect(sequence()).toEqual([
+				`turn_started ${S} msg_u1`,
+				...stepOf(S, "msg_a", [S, "msg_u1"]).started,
+				`turn_ended ${S} msg_u1 interrupted`,
+			]);
+		});
+
+		test("an interrupt ends the turn even while background work is pending", async () => {
+			const plugin = await setupPlugin(repo);
+			await plugin.prompt({ sessionID: S, messageID: "msg_u1" });
+			await plugin.emit(bus("session.execution.started", S, 2));
+			await plugin.hook("experimental.idle")({
+				sessionID: S,
+				background: [{ kind: "subagent", childSessionID: "ses_child" }],
+			});
+			await plugin.emit(bus("session.execution.succeeded", S, 3));
+			expect(sequence()).toEqual([`turn_started ${S} msg_u1`]);
+
+			await plugin.emit(bus("session.execution.started", S, 4));
+			await plugin.emit(bus("session.execution.interrupted", S, 5));
+
+			expect(sequence()).toEqual([
+				`turn_started ${S} msg_u1`,
+				`turn_ended ${S} msg_u1 interrupted`,
+			]);
+		});
+
+		test("a step outside any turn is stored without a link", async () => {
+			const plugin = await setupPlugin(repo);
+			await plugin.emit(bus("session.execution.started", S, 2));
+			await plugin.emit(stepStarted(S, 3, "msg_a"));
+			await plugin.emit(stepEnded(S, 4, "msg_a"));
+			await plugin.emit(bus("session.execution.succeeded", S, 5));
+
+			expect(sequence()).toEqual([
+				`step_started ${S} msg_a`,
+				`step_ended ${S} msg_a`,
+			]);
+		});
+
+		test("a step end keeps native null tokens and a non-aborted failure", async () => {
+			const plugin = await setupPlugin(repo);
+			await plugin.emit(stepStarted(S, 2, "msg_a"));
+			await plugin.emit(
+				bus("session.step.failed", S, 3, {
+					assistantMessageID: "msg_a",
+					tokens: null,
+					error: { type: "api", message: "429" },
+				}),
+			);
+
+			const failed = executionItems().find(
+				(item) => item.observation === "step_failed",
+			);
+			expect(failed).toMatchObject({
+				assistant_message_id: "msg_a",
+				model: MODEL,
+				started: 1_002,
+				tokens: null,
+				error: { type: "api", message: "429" },
+			});
+			expect(failed).not.toHaveProperty("finish");
+		});
+
+		test("a child known only from session.created writes unlinked requests with its agent id", async () => {
+			const plugin = await setupPlugin(repo);
+			await plugin.emit(
+				bus("session.created", "ses_child", 0, {
+					parentID: "ses_parent",
+					agent: "general",
+				}),
+			);
+			await plugin.prompt({ sessionID: "ses_child", messageID: "msg_cp" });
+			await plugin.emit(bus("session.execution.started", "ses_child", 2));
+			await plugin.emit(stepStarted("ses_child", 3, "msg_c"));
+			await plugin.emit(bus("session.execution.succeeded", "ses_child", 4));
+
+			expect(executionItems()).toEqual([
+				expect.objectContaining({
+					observation: "step_started",
+					session_id: "ses_child",
+					agent_id: "ses_child",
+				}),
+			]);
+		});
+	});
+
+	describe("bounded correlation state", () => {
+		const OVERFLOW = 4_097;
+
+		test("the in-flight step map evicts its oldest entry first", async () => {
+			const plugin = await setupPlugin(repo);
+			const S = "ses_b";
+			await plugin.prompt({ sessionID: S, messageID: "msg_u" });
+			await plugin.emit(bus("session.execution.started", S, 1));
+			await Promise.all(
+				Array.from({ length: OVERFLOW }, (_, index) =>
+					plugin.emit(stepStarted(S, 2 + index, `msg_${index}`)),
+				),
+			);
+			hookCalls = [];
+
+			await plugin.emit(stepEnded(S, 10_000, "msg_0"));
+			await plugin.emit(stepEnded(S, 10_001, "msg_1"));
+
+			const [evicted, kept] = executionItems().filter(
+				(item) => item.observation === "step_ended",
+			);
+			expect(evicted).not.toHaveProperty("model");
+			expect(evicted).not.toHaveProperty("started");
+			expect(kept).toMatchObject({ model: MODEL, started: 1_003 });
+			expect(sequence()).toEqual([
+				`step_ended ${S} msg_0`,
+				`step_ended ${S} msg_1`,
+				`link ${S} msg_1 -> ${S} msg_u`,
+			]);
+		});
+
+		test("the session state map evicts its oldest session first", async () => {
+			const plugin = await setupPlugin(repo);
+			for (let index = 0; index < OVERFLOW; index++) {
+				await plugin.prompt({
+					sessionID: `ses_${index}`,
+					messageID: `msg_${index}`,
+				});
+			}
+
+			await plugin.emit(bus("session.execution.started", "ses_1", 2));
+			await plugin.emit(bus("session.execution.started", "ses_0", 2));
+
+			expect(sequence()).toEqual(["turn_started ses_1 msg_1"]);
+		});
+
+		test("the child session map evicts its oldest child first", async () => {
+			const plugin = await setupPlugin(repo);
+			const P = "ses_p";
+			await plugin.prompt({ sessionID: P, messageID: "msg_u" });
+			await plugin.emit(bus("session.execution.started", P, 2));
+			for (let index = 0; index < OVERFLOW; index++) {
+				await plugin.after({
+					tool: "subagent",
+					sessionID: P,
+					messageID: "msg_parent",
+					id: `call_${index}`,
+					status: "completed",
+					result: { output: { sessionID: `ses_child_${index}` } },
+				});
+			}
+			hookCalls = [];
+
+			await plugin.emit(stepStarted("ses_child_0", 2, "msg_c0"));
+			await plugin.emit(stepStarted("ses_child_1", 2, "msg_c1"));
+
+			expect(sequence()).toEqual([
+				"step_started ses_child_0 msg_c0",
+				"step_started ses_child_1 msg_c1",
+				`link ses_child_1 msg_c1 -> ${P} msg_u`,
+			]);
+			expect(executionItems()[0]).not.toHaveProperty("agent_id");
+			expect(executionItems()[1]).toMatchObject({ agent_id: "ses_child_1" });
+		});
+
+		test("the ignored title step map evicts its oldest step first", async () => {
+			const plugin = await setupPlugin(repo);
+			const S = "ses_t";
+			await Promise.all(
+				Array.from({ length: OVERFLOW }, (_, index) =>
+					plugin.emit(
+						bus("session.step.started", S, 1 + index, {
+							assistantMessageID: `msg_${index}`,
+							agent: "title",
+						}),
+					),
+				),
+			);
+
+			await plugin.emit(stepEnded(S, 10_000, "msg_0"));
+			await plugin.emit(stepEnded(S, 10_001, "msg_1"));
+
+			expect(sequence()).toEqual([`step_ended ${S} msg_0`]);
+		});
 	});
 });
