@@ -25,7 +25,7 @@ built from `1658d8d2`); cells for paths that run did not exercise (`question`,
 | OpenCode, before the port (`49ca7816`) | 2.5.1 (`@opencode/cli`) vs 1.15.4 (`opencode-ai`) | **no**: all three plugins rejected (`PluginModule.LoadError`), WARN log only; doctor still `ok` | **nothing** (0 rows in every table); Bash policy and fail-closed mutation scopes silently off | [OC-E30](fixtures/opencode/OC-E30/) |
 | OpenCode, after the port (`1658d8d2`) | 2.5.1; 1.x no longer supported | yes; a load failure is still only a WARN log line, and doctor checks manifest ordering only | user prompt, assistant text and reasoning per step, question and patch parts, `diff_traces` (model + `tool_version`), `mutation_trace_*` for `shell`/`edit`/`write`/`apply_patch`; final assistant text kept in `--standalone` runs ([OC-E37](fixtures/opencode/OC-E37/)); **0 observations** | [OC-E30P](fixtures/opencode/OC-E30P/) |
 | OpenCode (legacy, pre-port plugins) | 1.18.31 (`opencode-ai`, also installed) | yes | messages and text/reasoning parts, `diff_traces`; **patch parts never persist** (envelope lacks `tool_name`) | [OC-E30L](fixtures/opencode/OC-E30L/) |
-| Pi | 1.10.0 vs 0.80.6 | only when the project is **trusted**; untrusted headless runs skip it silently while doctor reports `ready` | text/reasoning/patch parts, `diff_traces` (`tool_version` empty), `mutation_trace_*`, external-mutation guard; **0 observations** in PI-E30. Since the `pi-execution-observations` plan, `sce hooks pi-observation` also writes execution, compaction consumption, and lifecycle observations | [PI-E30](fixtures/pi/PI-E30/) |
+| Pi | 1.10.0 vs 0.80.6 | only when the project is **trusted**; untrusted headless runs skip it silently while doctor reports `ready` | text/reasoning/patch parts, `diff_traces` (`tool_version` empty), `mutation_trace_*`, external-mutation guard; **0 observations** in PI-E30. Since the `pi-execution-observations` plan, `sce hooks pi-observation` also writes execution, compaction consumption, and lifecycle observations, and tool calls are stored as tool parts | [PI-E30](fixtures/pi/PI-E30/) |
 
 ## Coverage by data family
 
@@ -38,7 +38,7 @@ Local = persisted in the repository Agent Trace DB. Export = sent by `sce sync`
 |---|---|---|---|---|
 | User prompt / final assistant text | local + export | local + export (`cx:<turn>:user\|assistant`) | local + export (`msg_…` ids); final text kept in `--standalone` runs ([OC-E37](fixtures/opencode/OC-E37/)) | local + export (user id random UUID) |
 | Intermediate assistant text, reasoning | not captured (final text only) | not captured | local + export (one assistant message per model step, unbounded); persisted synchronously per record, so a `--standalone` exit keeps the final text | local + export (unbounded) |
-| Tool attempts, results, failures | local + export (`cc:attempt:`/`cc:result:`/`cc:batch:`/`cc:tool:`, bounded projection) | not captured | not captured (only `question` answers, as parts) | not captured |
+| Tool attempts, results, failures | local + export (`cc:attempt:`/`cc:result:`/`cc:batch:`/`cc:tool:`, bounded projection) | not captured | not captured (only `question` answers, as parts) | local + export (`pi:attempt:`/`pi:result:`/`pi:tool:`, bounded projection); every tool |
 | Edit patches | `diff_traces` (Write/Edit; MultiEdit/NotebookEdit skipped) + `cc:patch:` parts | `diff_traces` (`apply_patch` only) | `diff_traces` + `patch` parts (`edit`, `write`, `apply_patch`) | `diff_traces` + `patch` parts |
 | Mutation scopes and provenance | every non-read-only tool incl. MCP; local only | `Bash`, `apply_patch`; MCP untracked; local only | `shell`, `edit`, `write`, `apply_patch`, fail-closed start; MCP and Code Mode inner tools untracked; local only | `bash`, `edit`, `write` incl. codemode-nested; MCP untracked; local only |
 | Commit attribution (`agent_traces`) | export | export | export | export |
@@ -48,7 +48,7 @@ Local = persisted in the repository Agent Trace DB. Export = sent by `sce sync`
 **Downstream compatibility.** The vendored Control Plane contract
 (`cli/src/services/agent_trace_export/fixtures/control_plane/README.md`) is
 test-only. Its message-id templates cover only UUIDv7 and `cc:*` ids. Codex
-`cx:`, OpenCode `msg_…`/`…-patch`, and Pi `responseId`/`<toolCallId>-patch`
+`cx:`, OpenCode `msg_…`/`…-patch`, and Pi `responseId`/`<toolCallId>-patch`/`pi:*`
 ids are exported but have no contract template. Whether the warehouse accepts
 them is unverified. Text, reasoning, patch, and question parts export
 unbounded.
@@ -64,8 +64,10 @@ execution observation capture in
 Dispatcher tests cover that capture, but no live Codex run has confirmed it yet.
 The Pi session lifecycle, turn, model, usage, and compaction cells describe the
 capture in [pi-execution-observations.md](../../sce/pi-execution-observations.md).
-Extension and intake tests cover that capture, but no live Pi run has confirmed
-it yet. These partial Pi cells have specific limits:
+The Pi tool event, call ID, and input cells describe the tool parts in
+[pi-extension-runtime.md](../../sce/pi-extension-runtime.md).
+Extension and intake tests cover both captures, but no live Pi run has confirmed
+them yet. These partial Pi cells have specific limits:
 
 - `turn.end_event` and `turn.failed_visible`: an execution that settles with an
   error writes no `turn_ended`. Only its request has the `failed` outcome.
@@ -125,11 +127,11 @@ it yet. These partial Pi cells have specific limits:
 | `conv.structured_question` | ?/?/? | ?/?/? | C/C/C | –/–/– |
 | `conv.system_context_injection` | M/M/M | M/M/M | M/M/M | M/M/M |
 | `conv.attachments` | M/M/M | ?/?/? | M/M/M | M/M/M |
-| `tool.pre_event` | C/C/C | P/P/M | P/P/M | P/P/M |
-| `tool.call_id_stable` | C/C/C | C/P/M | C/P/M | P/P/M |
-| `tool.input` | C/C/C | P/P/M | P/M/M | P/M/M |
-| `tool.post_success` | C/C/C | P/P/M | P/P/M | P/P/P |
-| `tool.post_failure` | C/C/C | P/P/M | P/P/M | P/P/M |
+| `tool.pre_event` | C/C/C | P/P/M | P/P/M | C/C/C |
+| `tool.call_id_stable` | C/C/C | C/P/M | C/P/M | C/C/C |
+| `tool.input` | C/C/C | P/P/M | P/M/M | C/C/C |
+| `tool.post_success` | C/C/C | P/P/M | P/P/M | C/C/C |
+| `tool.post_failure` | C/C/C | P/P/M | P/P/M | C/C/C |
 | `tool.denied_distinguishable` | P/P/P | P/M/M | M/M/M | M/M/M |
 | `tool.permission_request` | C/C/C | M/M/M | M/M/M | –/–/– |
 | `tool.permission_decision` | P/P/P | M/M/M | M/M/M | –/–/– |

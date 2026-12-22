@@ -40,6 +40,7 @@ class FakeChild extends EventEmitter {
 		end: (data?: string) => {
 			if (data) {
 				this.stdin.writes.push(data);
+				divertToolPartBatch(this, data);
 			}
 		},
 	};
@@ -62,6 +63,26 @@ let spawnSyncResult: {
 } = { status: 0 };
 
 let spawnCalls: SpawnCall[] = [];
+
+type ToolPartBatch = {
+	tool_name: string;
+	payloads: Array<Record<string, unknown>>;
+};
+
+let toolPartBatches: ToolPartBatch[] = [];
+
+function divertToolPartBatch(child: FakeChild, data: string): void {
+	const batch = JSON.parse(data) as Partial<ToolPartBatch>;
+	const isToolPart = batch.payloads?.some((item) =>
+		["tool_call", "tool_result", "tool_failure"].includes(
+			String(item.part_type),
+		),
+	);
+	if (isToolPart) {
+		toolPartBatches.push(batch as ToolPartBatch);
+		spawnCalls = spawnCalls.filter((call) => call.child !== child);
+	}
+}
 
 const realChildProcessModule = createRequire(import.meta.url)(
 	"node:child_process",
@@ -165,6 +186,7 @@ beforeEach(() => {
 	spawnSyncCalls = [];
 	spawnSyncResult = { status: 0 };
 	spawnCalls = [];
+	toolPartBatches = [];
 	smokeTempDirs = [];
 });
 
@@ -1247,6 +1269,84 @@ describe("pinned Pi capture-replay smoke (T01 lifecycle fixtures, Linux)", () =>
 			"ToolResult",
 			"ToolExecutionEnd",
 		]);
+	});
+});
+
+describe("Pi tool-call parts", () => {
+	async function replayParts(fixtureFile: string, sessionId: string) {
+		const lines = loadCaptureLines(fixtureFile);
+		const callEvent = findEvent(lines, "tool_call");
+		const resultEvent = findEvent(lines, "tool_result");
+		const { api, handlers } = makeApi();
+		sceExtension(api as never);
+		const ctx = ctxFor("/repo", sessionId);
+		await emitToolCall(handlers.get("tool_call") ?? [], callEvent, ctx);
+		await emitAll(handlers.get("tool_result") ?? [], resultEvent, ctx);
+		return callEvent.toolCallId as string;
+	}
+
+	function expectedPart(fields: Record<string, unknown>) {
+		return {
+			tool_name: "pi",
+			payloads: [
+				{
+					type: "message.part",
+					generated_at_unix_ms: expect.any(Number),
+					...fields,
+				},
+			],
+		};
+	}
+
+	test("a successful custom tool sends its requested and result parts with the native call ID", async () => {
+		const callId = await replayParts("customtool.jsonl", "ses_custom");
+		const shared = {
+			session_id: "ses_custom",
+			tool_use_id: callId,
+			tool_name: "probe_mutate",
+			tool_input: {},
+		};
+		expect(toolPartBatches).toEqual([
+			expectedPart({ ...shared, part_type: "tool_call" }),
+			expectedPart({
+				...shared,
+				part_type: "tool_result",
+				tool_response: [{ type: "text", text: "wrote ct.txt" }],
+			}),
+		]);
+	});
+
+	test("isError sends a tool_failure part with the native error text", async () => {
+		const callId = await replayParts("bash-nonzero.jsonl", "ses_nonzero");
+		const shared = {
+			session_id: "ses_nonzero",
+			tool_use_id: callId,
+			tool_name: "bash",
+			tool_input: { command: 'sh -c "printf partial > nz.txt; exit 7"' },
+		};
+		expect(toolPartBatches).toEqual([
+			expectedPart({ ...shared, part_type: "tool_call" }),
+			expectedPart({
+				...shared,
+				part_type: "tool_failure",
+				error: "(no output)\n\nCommand exited with code 7",
+			}),
+		]);
+	});
+
+	test("a call that SCE blocks still sends its requested part", async () => {
+		spawnSyncResult = { status: 1 };
+		const { api, handlers } = makeApi();
+		sceExtension(api as never);
+		const result = await emitToolCall(
+			handlers.get("tool_call") ?? [],
+			{ toolName: "bash", toolCallId: "c1", input: { command: "ls" } },
+			ctxFor("/repo"),
+		);
+		expect(result?.block).toBe(true);
+		expect(toolPartBatches.map((batch) => batch.payloads[0].part_type)).toEqual(
+			["tool_call"],
+		);
 	});
 });
 
