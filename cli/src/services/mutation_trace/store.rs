@@ -975,7 +975,7 @@ impl<'a> MutationTraceStore<'a> {
         Ok(rows.into_iter().next())
     }
 
-    async fn load_active_scopes(
+    pub async fn load_active_scopes(
         &self,
         worktree: &WorktreeId,
     ) -> Result<BTreeMap<ScopeId, ScopeState>> {

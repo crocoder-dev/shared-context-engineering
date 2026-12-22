@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use crate::services::hooks::mutation_scope_health::MutationScopeHealthStatus;
+use crate::services::hooks::mutation_scope_orphans::OrphanedMutationScope;
 use crate::services::lifecycle::HealthProblem;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -70,6 +71,7 @@ pub(super) struct HookDoctorReport {
     pub(super) integration_groups: Vec<IntegrationGroupHealth>,
     pub(super) integration_targets_absent: bool,
     pub(super) mutation_scope_health: Vec<MutationScopeHealthRow>,
+    pub(super) orphaned_mutation_scopes: Vec<OrphanedMutationScope>,
     pub(super) problems: Vec<DoctorProblem>,
 }
 
@@ -486,6 +488,8 @@ pub(super) fn problem_kind(kind: ProblemKind) -> &'static str {
         ProblemKind::MutationScopeHealthRecovering => "mutation_scope_health_recovering",
         ProblemKind::MutationScopeHealthBlocked => "mutation_scope_health_blocked",
         ProblemKind::MutationScopeHealthInvalid => "mutation_scope_health_invalid",
+        ProblemKind::MutationScopeOrphaned => "mutation_scope_orphaned",
+        ProblemKind::MutationScopeInspectionFailed => "mutation_scope_inspection_failed",
         ProblemKind::SceLoginRequired => "sce_login_required",
         ProblemKind::SceLoginUnavailable => "sce_login_unavailable",
     }

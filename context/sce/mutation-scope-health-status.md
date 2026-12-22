@@ -193,6 +193,13 @@ Start does not itself advance recovery. Only each adapter's own classifier
 `reason` is authoritative about which specific event actually advances
 recovery for that adapter and persisted shape.
 
+## Orphaned scopes
+
+Adapter health covers adapter state only. A scope that is still active in the
+trace DB after its adapter stopped tracking it is a separate
+`mutation_scope_orphaned` problem in the same category. See
+[orphaned mutation scopes](../cli/mutation-scope-orphans.md).
+
 ## Output shape
 
 `--format json` carries a top-level `mutation_scope_health` array, one entry

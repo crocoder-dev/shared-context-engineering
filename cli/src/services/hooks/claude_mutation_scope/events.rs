@@ -12,7 +12,9 @@ pub(super) const CWD_FIELD: &str = "cwd";
 pub(super) const AGENT_ID_FIELD: &str = "agent_id";
 pub(super) const TOOL_NAME_FIELD: &str = "tool_name";
 pub(super) const TOOL_USE_ID_FIELD: &str = "tool_use_id";
+pub(super) const TOOL_CALLS_FIELD: &str = "tool_calls";
 pub(super) const TOOL_INPUT_FIELD: &str = "tool_input";
+pub(super) const COMMAND_FIELD: &str = "command";
 pub(super) const RUN_IN_BACKGROUND_FIELD: &str = "run_in_background";
 pub(super) const PROMPT_ID_FIELD: &str = "prompt_id";
 pub(super) const AGENT_TYPE_FIELD: &str = "agent_type";
@@ -22,6 +24,7 @@ pub(super) const TRANSCRIPT_PATH_FIELD: &str = "transcript_path";
 pub(super) const HOOK_EVENT_PRE_TOOL_USE: &str = "PreToolUse";
 pub(super) const HOOK_EVENT_POST_TOOL_USE: &str = "PostToolUse";
 pub(super) const HOOK_EVENT_POST_TOOL_USE_FAILURE: &str = "PostToolUseFailure";
+pub(super) const HOOK_EVENT_POST_TOOL_BATCH: &str = "PostToolBatch";
 pub(super) const HOOK_EVENT_PERMISSION_DENIED: &str = "PermissionDenied";
 pub(super) const HOOK_EVENT_STOP: &str = "Stop";
 pub(super) const HOOK_EVENT_STOP_FAILURE: &str = "StopFailure";
@@ -38,6 +41,7 @@ pub(crate) enum ClaudeHookEvent {
     PostToolUse(ClaudeToolIdentity),
     PostToolUseFailure(ClaudeToolIdentity),
     PermissionDenied(ClaudeToolIdentity),
+    PostToolBatch(Vec<ClaudeToolIdentity>),
     Stop(ClaudeSessionIdentity),
     StopFailure(ClaudeSessionIdentity),
     UserPromptSubmit(ClaudeSessionIdentity),
@@ -88,6 +92,7 @@ pub(crate) struct ClaudeToolExecution {
     pub prompt_id: Option<String>,
     pub agent_type: Option<String>,
     pub run_in_background: bool,
+    pub command: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -151,7 +156,7 @@ pub(crate) fn is_explicit_background_shell(tool_name: &str, run_in_background: b
     run_in_background && (tool_name == BASH_TOOL_NAME || tool_name == POWERSHELL_TOOL_NAME)
 }
 
-pub(super) const CLAUDE_SCOPE_ID_SCHEME: &str = "cc-tool-v1";
+pub(crate) const CLAUDE_SCOPE_ID_SCHEME: &str = "cc-tool-v1";
 
 pub(crate) fn format_claude_scope_id(attempt_seq: u64, key: &AttemptKey) -> String {
     let agent_id = key.agent_id.as_deref().unwrap_or("");
@@ -198,6 +203,7 @@ pub(crate) fn parse_claude_hook_event(stdin_payload: &str) -> Result<ClaudeHookE
         HOOK_EVENT_PERMISSION_DENIED => {
             parse_tool_identity(object).map(ClaudeHookEvent::PermissionDenied)
         }
+        HOOK_EVENT_POST_TOOL_BATCH => parse_tool_batch(object).map(ClaudeHookEvent::PostToolBatch),
         HOOK_EVENT_STOP => parse_session_identity(object).map(ClaudeHookEvent::Stop),
         HOOK_EVENT_STOP_FAILURE => parse_session_identity(object).map(ClaudeHookEvent::StopFailure),
         HOOK_EVENT_USER_PROMPT_SUBMIT => {
@@ -228,12 +234,45 @@ pub(super) fn parse_tool_identity(object: &Map<String, Value>) -> Result<ClaudeT
     })
 }
 
+fn parse_tool_batch(object: &Map<String, Value>) -> Result<Vec<ClaudeToolIdentity>> {
+    let tool_calls = required_field(object, TOOL_CALLS_FIELD)?
+        .as_array()
+        .ok_or_else(|| {
+            anyhow!(validation_error(&format!(
+                "field '{TOOL_CALLS_FIELD}' must be an array"
+            )))
+        })?;
+    tool_calls
+        .iter()
+        .map(|tool_call| {
+            let tool_call = tool_call.as_object().ok_or_else(|| {
+                anyhow!(validation_error(&format!(
+                    "field '{TOOL_CALLS_FIELD}' must contain JSON objects"
+                )))
+            })?;
+            Ok(ClaudeToolIdentity {
+                session_id: required_non_blank_str(object, SESSION_ID_FIELD)?,
+                cwd: required_non_blank_str(object, CWD_FIELD)?,
+                tool_name: required_non_blank_str(tool_call, TOOL_NAME_FIELD)?,
+                tool_use_id: required_non_blank_str(tool_call, TOOL_USE_ID_FIELD)?,
+                agent_id: optional_non_blank_str(object, AGENT_ID_FIELD)?,
+                transcript_path: None,
+                direct_model_id: None,
+            })
+        })
+        .collect()
+}
+
 pub(super) fn parse_pre_tool_use(object: &Map<String, Value>) -> Result<ClaudeToolExecution> {
     Ok(ClaudeToolExecution {
         identity: parse_tool_identity(object)?,
         prompt_id: optional_non_blank_str(object, PROMPT_ID_FIELD)?,
         agent_type: optional_non_blank_str(object, AGENT_TYPE_FIELD)?,
         run_in_background: parse_run_in_background(object)?,
+        command: object
+            .get(TOOL_INPUT_FIELD)
+            .and_then(Value::as_object)
+            .and_then(|tool_input| lenient_non_blank_str(tool_input, COMMAND_FIELD)),
     })
 }
 

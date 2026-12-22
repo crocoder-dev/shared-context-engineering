@@ -110,7 +110,7 @@ pub(crate) fn classify_tool(tool_name: &str) -> ToolClassification {
     }
 }
 
-pub(super) const CODEX_SCOPE_ID_SCHEME: &str = "cx-tool-v1";
+pub(crate) const CODEX_SCOPE_ID_SCHEME: &str = "cx-tool-v1";
 
 pub(crate) fn format_codex_scope_id(attempt_seq: u64, key: &AttemptKey) -> String {
     let agent_id = key.agent_id.as_deref().unwrap_or("");

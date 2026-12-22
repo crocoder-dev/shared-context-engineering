@@ -3,10 +3,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde_json::json;
 
-use crate::services::bash_policy::{
-    evaluate_bash_command_policy, format_policy_block_message, PolicyEvaluation,
-};
-use crate::services::config;
+use crate::services::bash_policy::bash_policy_block_reason;
 
 use super::CodexHookEvent;
 
@@ -19,22 +16,13 @@ pub(crate) fn evaluate_codex_bash_policy(
     repository_root: &Path,
     command: &str,
 ) -> Result<CodexBashPolicyDecision> {
-    let policy_config = config::resolve_bash_policy_runtime_config(repository_root)
+    let block_reason = bash_policy_block_reason(repository_root, command)
         .context("Failed to resolve bash policy configuration for Codex PreToolUse Bash.")?;
 
-    decision_from_evaluation(evaluate_bash_command_policy(
-        command,
-        policy_config.as_ref(),
-    ))
-}
-
-fn decision_from_evaluation(evaluation: PolicyEvaluation) -> Result<CodexBashPolicyDecision> {
-    match evaluation {
-        PolicyEvaluation::Allowed { .. } => Ok(CodexBashPolicyDecision::Allowed),
-        PolicyEvaluation::Blocked { policy, .. } => Ok(CodexBashPolicyDecision::Blocked(
-            codex_bash_policy_deny_response(&format_policy_block_message(&policy))?,
-        )),
-    }
+    Ok(match block_reason {
+        None => CodexBashPolicyDecision::Allowed,
+        Some(reason) => CodexBashPolicyDecision::Blocked(codex_bash_policy_deny_response(&reason)?),
+    })
 }
 
 fn codex_bash_policy_deny_response(reason: &str) -> Result<String> {

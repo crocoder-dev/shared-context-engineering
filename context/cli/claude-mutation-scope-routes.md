@@ -80,7 +80,8 @@ sequenceDiagram
   the tool. It persists the route before attempt allocation
   and `Start`. An unresolvable anchor, a persist failure, or a `Conflict` denies
   the tool with the standard fail-closed decision.
-- `PostToolUse`, `PostToolUseFailure`, and `PermissionDenied` load the route and
+- `PostToolUse`, `PostToolUseFailure`, `PermissionDenied`, and each call in a
+  `PostToolBatch` load the route and
   finish the attempt in the route's `git_dir`, passing the route's
   `checkout_path` to the seam. A route without an attempt is removed with no
   seam call.

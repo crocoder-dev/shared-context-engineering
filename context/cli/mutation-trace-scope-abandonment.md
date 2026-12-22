@@ -71,7 +71,9 @@ from this checkout by the guard.
   abandoned again, so this is a success with nothing written; `revision` is the
   current, unchanged revision.
 - `RecoveryRequired { worktree_id, scope, reason }` — nothing was written and
-  the fence stays armed, so the next boundary recovers conservatively.
+  the fence stays armed, so the next boundary recovers conservatively. The hook
+  ingress recovers and retries once for `InheritedExternalTaint`; see
+  [mutation-scope hook ingress](mutation-scope-hook-ingress.md#abandonment-ownership).
 
 ## Classification before transition
 

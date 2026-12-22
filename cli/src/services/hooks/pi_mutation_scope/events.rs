@@ -75,7 +75,7 @@ pub(crate) fn classify_tool(tool_name: &str) -> ToolClassification {
     }
 }
 
-pub(super) const PI_SCOPE_ID_SCHEME: &str = "pi-tool-v1";
+pub(crate) const PI_SCOPE_ID_SCHEME: &str = "pi-tool-v1";
 
 pub(crate) fn format_pi_scope_id(key: &AttemptKey, attempt_seq: u64) -> String {
     format!(

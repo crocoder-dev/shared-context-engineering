@@ -31,7 +31,7 @@ use fixes::build_manual_fix_results;
 use inspect::{
     build_report_with_lifecycle_problems, finalize_mutation_scope_repair_results,
     mutation_scope_repair_seam, repair_blocked_mutation_scope_targets_with_seam,
-    repair_merge_target_configs,
+    repair_merge_target_configs, repair_orphaned_mutation_scopes_with_seam,
 };
 use render::render_report;
 use types::{DoctorFixResultRecord, DoctorProblem, FixResult, HookDoctorReport, ProblemCategory};
@@ -196,6 +196,9 @@ async fn execute_doctor_with_lifecycle_providers(
     ));
     let mutation_scope_repairs =
         repair_blocked_mutation_scope_targets_with_seam(&initial_report, mutation_scope_seam).await;
+    fix_results.extend(
+        repair_orphaned_mutation_scopes_with_seam(&initial_report, mutation_scope_seam).await,
+    );
     let final_problems = diagnose_lifecycle_providers(context, &providers).await;
     let final_doctor_problems = final_problems
         .into_iter()

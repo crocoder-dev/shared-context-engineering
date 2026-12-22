@@ -20,7 +20,7 @@ use serde_json::{json, Map, Value};
 pub(crate) use events::{
     classify_tool, format_pi_scope_id, parse_pi_hook_event, pi_scope_close_event_id,
     pi_scope_provenance, pi_scope_start_event_id, AttemptKey, PiHookEvent, PiScopeProvenance,
-    PiToolCall, PiToolIdentity, ToolClassification,
+    PiToolCall, PiToolIdentity, ToolClassification, PI_SCOPE_ID_SCHEME,
 };
 #[allow(unused_imports)]
 use events::{

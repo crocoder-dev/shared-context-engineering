@@ -1037,3 +1037,102 @@ async fn automatic_repair_discards_the_uncertain_interval_without_duplicate_evid
         ["by-next-tool", "by-stale-tool", "unobserved"]
     );
 }
+
+#[tokio::test]
+async fn policy_blocked_bash_is_denied_before_any_attempt_route_or_scope() {
+    let h = Harness::new();
+    std::fs::create_dir_all(h.repo_a.join(".sce")).expect("mkdir");
+    std::fs::write(
+        h.repo_a.join(".sce/config.json"),
+        json!({ "policies": { "bash": { "custom": [{
+            "id": "no-tool",
+            "match": { "argv_prefix": ["blocked-tool"] },
+            "message": "Use the allowed tool."
+        }] } } })
+        .to_string(),
+    )
+    .expect("write config");
+    let bash = |tool_use_id: &str, command: &str| {
+        let mut payload = pre(None, tool_use_id, &h.repo_a);
+        payload["tool_name"] = json!("Bash");
+        payload["tool_input"] = json!({ "command": command });
+        payload
+    };
+
+    let response = h.send(bash("t1", "blocked-tool run")).await.unwrap();
+    assert!(is_deny(&response));
+    assert!(response.contains("Use the allowed tool."), "{response}");
+    assert!(h.take_attempted().is_empty());
+    assert!(h.state_of(&h.repo_a).await.attempts.is_empty());
+    assert_eq!(h.route_count().await, 0);
+
+    assert_eq!(h.send(bash("t2", "allowed-tool")).await.unwrap(), "");
+    started_scope(&h.take_calls());
+}
+
+#[tokio::test]
+async fn tool_batch_retires_only_its_own_calls_that_never_reached_a_terminal_event() {
+    let h = Harness::new();
+    h.send(pre(None, "done", &h.repo_a)).await.unwrap();
+    h.send(post(None, "done", &h.repo_a)).await.unwrap();
+    h.take_calls();
+    h.send(pre(None, "blocked", &h.repo_a)).await.unwrap();
+    let blocked = started_scope(&h.take_calls());
+    h.send(pre(Some("sub"), "live", &h.repo_a)).await.unwrap();
+    let live = started_scope(&h.take_calls());
+
+    h.send(json!({
+        "hook_event_name": "PostToolBatch",
+        "session_id": SESSION,
+        "cwd": h.repo_a.to_str().unwrap(),
+        "tool_calls": [
+            { "tool_name": "Write", "tool_use_id": "done", "tool_input": {}, "tool_response": "ok" },
+            { "tool_name": "Bash", "tool_use_id": "blocked", "tool_input": {}, "tool_response": "denied" },
+        ],
+    }))
+    .await
+    .unwrap();
+
+    assert_eq!(h.take_calls(), vec![call(&h.repo_a, "abandon", &blocked)]);
+    let remaining = h.state_of(&h.repo_a).await.attempts;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].scope_id, live);
+    assert_eq!(h.route_count().await, 1);
+}
+
+#[tokio::test]
+async fn a_start_that_commits_after_its_attempt_was_swept_is_denied_and_abandoned() {
+    let h = Harness::new();
+    let resolver = async |dir: &str| resolve_git_dir(Path::new(dir)).await;
+    let model_state = async |_: &Path, _: &ClaudeModelEvidence| Ok(None);
+    let operations = Mutex::new(Vec::new());
+    let seam = async |root: &Path, payload: &str, _: Option<&RecordingLogger>| {
+        let parsed: Value = serde_json::from_str(payload).expect("seam payload is JSON");
+        let operation = parsed["operation"].as_str().expect("operation").to_string();
+        let scope_id = parsed["scope_id"].as_str().expect("scope").to_string();
+        if operation == "start" {
+            state::remove_attempt(&root.join(".git"), &scope_id).await?;
+        }
+        operations.lock().unwrap().push((operation, scope_id));
+        Ok(String::new())
+    };
+
+    let response = run_claude_mutation_scope_from_payload_with_resolver(
+        &pre(None, "t1", &h.repo_a).to_string(),
+        Some(&h.logger),
+        h.repo_a.to_str(),
+        &resolver,
+        &model_state,
+        &seam,
+    )
+    .await
+    .unwrap();
+
+    assert!(is_deny(&response));
+    let operations = operations.into_inner().unwrap();
+    let [(start, started), (abandon, abandoned)] = &operations[..] else {
+        panic!("expected start then abandon, got {operations:?}");
+    };
+    assert_eq!((start.as_str(), abandon.as_str()), ("start", "abandon"));
+    assert_eq!(started, abandoned);
+}
