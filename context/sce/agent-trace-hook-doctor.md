@@ -93,7 +93,7 @@ Every detected issue must map to exactly one stable problem category:
 - `repo_assets`: missing or stale repo-local SCE-managed assets outside the hook files themselves
 - `filesystem_permissions`: missing parent directories, unwritable owned paths, rename/temp barriers, or permission failures blocking safe repair
 - `remediation_coverage`: gaps where doctor can diagnose an issue but does not yet own a canonical repair path
-- `mutation_scope_health`: a non-`healthy` adapter mutation-scope runtime status (`recovering`/`blocked`/`invalid`) — see [mutation-scope-health-status.md](mutation-scope-health-status.md)
+- `mutation_scope_health`: a non-`healthy` adapter mutation-scope runtime status (`recovering`/`blocked`/`invalid`) — see [mutation-scope-health-status.md](mutation-scope-health-status.md) — or a trace-DB scope left active without a live execution (`mutation_scope_orphaned`) — see [mutation-scope-orphans.md](../cli/mutation-scope-orphans.md)
 
 Each problem record must also include stable severity and fixability classes.
 

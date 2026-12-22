@@ -7,12 +7,17 @@ use serde_json::{json, Map, Value};
 use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
 use crate::services::mutation_trace::runtime::{
     abandon_scope, advise_after_completed_boundary, arm_external_mutation_guard, coordinate,
-    AbandonScopeError, AbandonScopeOutcome, AdvisoryReport, AdvisorySeverity, CoordinateError,
-    CoordinateOutcome, GuardEvent, GuardRequest, RuntimeBoundary, StartProvenance,
+    AbandonRecoveryReason, AbandonScopeError, AbandonScopeOutcome, AdvisoryReport,
+    AdvisorySeverity, CoordinateError, CoordinateOutcome, GuardEvent, GuardRequest,
+    RuntimeBoundary, StartProvenance,
 };
 use crate::services::mutation_trace::types::{ActorKind, EventId, ScopeId};
 
+use super::mutation_scope_orphans::find_orphaned_scopes;
+
 const MUTATION_SCOPE_DB_CONTEXT: &str = "Failed to open Agent Trace DB for mutation-scope runtime.";
+
+const ORPHAN_RECONCILIATION_EVENT: &str = "sce.hooks.mutation_scope.orphan_reconciliation";
 
 const OPERATION_FIELD: &str = "operation";
 const SCOPE_ID_FIELD: &str = "scope_id";
@@ -268,7 +273,7 @@ pub(crate) async fn run_mutation_scope_from_payload<
     .await
 }
 
-async fn run_mutation_scope_from_payload_with<
+pub(crate) async fn run_mutation_scope_from_payload_with<
     L: crate::services::observability::traits::Logger,
     O,
     E,
@@ -285,6 +290,95 @@ where
 {
     let payload = parse_mutation_scope_payload(stdin_payload)?;
 
+    if let MutationScopePayload::Start { scope_id, .. } = &payload {
+        reconcile_orphans_before_start(repository_root, scope_id, logger, open_db, diagnostics)
+            .await;
+    }
+
+    run_mutation_scope_payload(repository_root, payload, logger, open_db, diagnostics).await
+}
+
+pub(crate) fn abandon_payload(scope_id: &str) -> String {
+    json!({ OPERATION_FIELD: "abandon", SCOPE_ID_FIELD: scope_id }).to_string()
+}
+
+/// A leftover active scope would make every later interval contended, or exclusive to the wrong
+/// session. Reconciliation failures never block the start itself.
+async fn reconcile_orphans_before_start<L: crate::services::observability::traits::Logger, O, E>(
+    repository_root: &Path,
+    starting_scope_id: &str,
+    logger: Option<&L>,
+    open_db: O,
+    diagnostics: &mut E,
+) where
+    O: std::ops::AsyncFn(&Path, &'static str) -> Result<RepositoryAgentTraceDb> + Copy,
+    E: Write,
+{
+    let found = async {
+        let mut db = open_db(repository_root, MUTATION_SCOPE_DB_CONTEXT).await?;
+        find_orphaned_scopes(repository_root, &mut db).await
+    }
+    .await;
+    let orphans = match found {
+        Ok(orphans) => orphans,
+        Err(error) => {
+            log_orphan_reconciliation(logger, "inspection_failed", "", Some(&error));
+            return;
+        }
+    };
+
+    for orphan in orphans {
+        let scope_id = orphan.scope_id.0;
+        if scope_id == starting_scope_id {
+            continue;
+        }
+        let payload = MutationScopePayload::Abandon {
+            scope_id: scope_id.clone(),
+        };
+        let result =
+            run_mutation_scope_payload(repository_root, payload, logger, open_db, diagnostics)
+                .await;
+        match result {
+            Ok(_) => log_orphan_reconciliation(logger, "abandoned", &scope_id, None),
+            Err(error) => {
+                log_orphan_reconciliation(logger, "abandon_failed", &scope_id, Some(&error));
+            }
+        }
+    }
+}
+
+fn log_orphan_reconciliation<L: crate::services::observability::traits::Logger>(
+    logger: Option<&L>,
+    outcome: &str,
+    scope_id: &str,
+    error: Option<&anyhow::Error>,
+) {
+    let Some(log) = logger else {
+        return;
+    };
+    let message = error.map_or_else(
+        || "Abandoned an orphaned mutation scope.".to_string(),
+        |error| format!("{error:#}"),
+    );
+    log.warn(
+        ORPHAN_RECONCILIATION_EVENT,
+        &message,
+        &[("outcome", outcome), ("scope_id", scope_id)],
+        None,
+    );
+}
+
+async fn run_mutation_scope_payload<L: crate::services::observability::traits::Logger, O, E>(
+    repository_root: &Path,
+    payload: MutationScopePayload,
+    logger: Option<&L>,
+    open_db: O,
+    diagnostics: &mut E,
+) -> Result<String>
+where
+    O: std::ops::AsyncFn(&Path, &'static str) -> Result<RepositoryAgentTraceDb> + Copy,
+    E: Write,
+{
     drive_mutation_scope(
         repository_root,
         payload,
@@ -328,7 +422,7 @@ where
         &Path,
         &RuntimeBoundary,
     ) -> std::result::Result<CoordinateOutcome, CoordinateError>,
-    A: std::ops::AsyncFnOnce(
+    A: std::ops::AsyncFn(
         &Path,
         &ScopeId,
     ) -> std::result::Result<AbandonScopeOutcome, AbandonScopeError>,
@@ -365,7 +459,18 @@ where
         },
         MutationScopePayload::Flush => RuntimeBoundary::Flush,
         MutationScopePayload::Abandon { scope_id } => {
-            return classify_abandon(abandon(repository_root, &ScopeId(scope_id)).await, logger);
+            let scope = ScopeId(scope_id);
+            let mut result = abandon(repository_root, &scope).await;
+            if blocked_by_inherited_taint(&result) {
+                // An interrupted hook left its fence armed. Only an observed boundary can clear
+                // it, and until then abandonment writes nothing.
+                classify_coordinate(
+                    coordinate_boundary(repository_root, &RuntimeBoundary::Flush).await,
+                    logger,
+                )?;
+                result = abandon(repository_root, &scope).await;
+            }
+            return classify_abandon(result, logger);
         }
     };
 
@@ -450,10 +555,28 @@ fn classify_coordinate<L: crate::services::observability::traits::Logger>(
     }
 }
 
+fn blocked_by_inherited_taint(
+    result: &std::result::Result<AbandonScopeOutcome, AbandonScopeError>,
+) -> bool {
+    matches!(
+        result,
+        Ok(AbandonScopeOutcome::RecoveryRequired {
+            reason: AbandonRecoveryReason::InheritedExternalTaint,
+            ..
+        })
+    )
+}
+
 fn classify_abandon<L: crate::services::observability::traits::Logger>(
     result: std::result::Result<AbandonScopeOutcome, AbandonScopeError>,
     logger: Option<&L>,
 ) -> Result<String> {
+    if blocked_by_inherited_taint(&result) {
+        bail!(
+            "mutation-scope runtime abandonment failed before durable completion: \
+             the external-taint marker is still armed"
+        );
+    }
     match result {
         Ok(_) => Ok(String::new()),
         Err(AbandonScopeError::MarkerClearAfterCompletion { source, .. }) => {

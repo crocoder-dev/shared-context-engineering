@@ -118,6 +118,14 @@ settings = new common.RenderedTextFile {
             "timeout": 5
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\(sceHookCommand("sce hooks claude-mutation-scope"))"
+          }
+        ]
       }
     ],
     "PostToolUseFailure": [

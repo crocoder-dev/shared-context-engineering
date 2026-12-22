@@ -22,7 +22,7 @@ pub(crate) use events::{
     classify_tool, claude_scope_close_event_id, claude_scope_start_event_id,
     format_claude_scope_id, is_explicit_background_shell, parse_claude_hook_event, AttemptKey,
     ClaudeAgentIdentity, ClaudeHookEvent, ClaudeSessionIdentity, ClaudeToolExecution,
-    ClaudeToolIdentity, ClaudeWorktreeRemove, ToolClassification,
+    ClaudeToolIdentity, ClaudeWorktreeRemove, ToolClassification, CLAUDE_SCOPE_ID_SCHEME,
 };
 #[allow(unused_imports)]
 use events::{

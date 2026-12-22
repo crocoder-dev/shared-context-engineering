@@ -164,7 +164,9 @@ The ingress does not interpret otherwise-valid runtime outcomes
 (`accepted = false`, `observes = false`, duplicate processed event, no tree
 change, `Abandoned` / `AlreadyTerminal` / `RecoveryRequired`) — those stay
 existing runtime semantics — beyond this marker-clear-after-durable-completion
-classification.
+classification and one exception: `RecoveryRequired` with reason
+`InheritedExternalTaint` means the scope may still be active, so it is not
+success (see [Abandonment ownership](#abandonment-ownership)).
 
 ## Lazy DB provider
 
@@ -194,6 +196,15 @@ boundary; it only transitions already-durable state (status → `Abandoned`,
 pre-edit tree — it does **not** become the edited Git tree — and no
 `mutation_trace_events` row for the edit and no `mutation_trace_processed_events`
 row from the abandon are written.
+
+When `abandon_scope()` reports `InheritedExternalTaint`, the ingress drives one
+`Flush` through `coordinate()`, whose inherited-taint recovery clears the fence,
+and retries the abandonment once. If the fence is still armed, `abandon` fails,
+so the calling adapter keeps its attempt for a later retry. The other
+`RecoveryRequired` reasons mean that no active scope exists and stay success.
+
+Before a `start`, the ingress abandons the worktree's
+[orphaned scopes](mutation-scope-orphans.md).
 
 Turning `abandon` into a `RuntimeBoundary` variant, or capturing a Git snapshot
 on behalf of abandonment, is a deliberate non-goal.

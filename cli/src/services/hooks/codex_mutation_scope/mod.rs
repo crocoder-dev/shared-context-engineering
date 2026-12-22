@@ -25,6 +25,7 @@ pub(crate) use events::{
     classify_tool, codex_scope_close_event_id, codex_scope_start_event_id, format_codex_scope_id,
     parse_codex_hook_event, AttemptKey, CodexAgentIdentity, CodexHookEvent, CodexSessionIdentity,
     CodexToolExecution, CodexToolIdentity, CodexTurnIdentity, ToolClassification,
+    CODEX_SCOPE_ID_SCHEME,
 };
 #[allow(unused_imports)]
 use events::{

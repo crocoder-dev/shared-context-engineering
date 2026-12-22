@@ -106,6 +106,19 @@ pub(crate) fn evaluate_bash_command_policy(
     }
 }
 
+pub(crate) fn bash_policy_block_reason(
+    repository_root: &Path,
+    command: &str,
+) -> anyhow::Result<Option<String>> {
+    let policy_config = config::resolve_bash_policy_runtime_config(repository_root)?;
+    Ok(
+        match evaluate_bash_command_policy(command, policy_config.as_ref()) {
+            PolicyEvaluation::Allowed { .. } => None,
+            PolicyEvaluation::Blocked { policy, .. } => Some(format_policy_block_message(&policy)),
+        },
+    )
+}
+
 pub(crate) fn format_policy_block_message(policy: &PolicyMatch) -> String {
     format!(
         "Blocked by SCE bash-tool policy '{}': {}",

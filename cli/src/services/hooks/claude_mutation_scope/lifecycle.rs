@@ -4,6 +4,7 @@ use std::time::Instant;
 use anyhow::{anyhow, Result};
 
 use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
+use crate::services::bash_policy::bash_policy_block_reason;
 use crate::services::hooks;
 use crate::services::hooks::claude_model_resolver::{
     resolve_claude_model, resolve_claude_model_from_exact_evidence, ClaudeModelEvidence,
@@ -33,6 +34,8 @@ pub(super) const EXPLICIT_BACKGROUND_SHELL_DENY_REASON: &str =
 
 pub(super) const PRE_TOOL_USE_FAIL_CLOSED_EVENT: &str =
     "sce.hooks.claude_mutation_scope.pre_tool_use_fail_closed";
+pub(super) const BASH_POLICY_UNAVAILABLE_EVENT: &str =
+    "sce.hooks.claude_mutation_scope.bash_policy_unavailable";
 pub(super) const MODEL_STATE_UNAVAILABLE_EVENT: &str =
     "sce.hooks.claude_mutation_scope.model_state_unavailable";
 pub(super) const PROVENANCE_MODEL_FILL_FAILED_EVENT: &str =
@@ -172,13 +175,17 @@ pub(super) async fn dispatch_claude_hook_event<
         ClaudeHookEvent::PermissionDenied(identity) => {
             handle_tool_terminal(
                 &identity,
-                ToolTerminal::PermissionDenied,
+                ToolTerminal::NeverCompleted,
                 logger,
                 project_dir,
                 resolve_git_dir,
                 seam,
             )
             .await
+        }
+        ClaudeHookEvent::PostToolBatch(tool_calls) => {
+            retire_unterminated_batch_calls(&tool_calls, logger, project_dir, resolve_git_dir, seam)
+                .await
         }
         ClaudeHookEvent::Stop(session)
         | ClaudeHookEvent::StopFailure(session)
@@ -230,7 +237,7 @@ pub(super) async fn dispatch_claude_hook_event<
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ToolTerminal {
     Completed,
-    PermissionDenied,
+    NeverCompleted,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -359,6 +366,33 @@ async fn handle_tool_terminal<L: crate::services::observability::traits::Logger>
     Ok(String::new())
 }
 
+/// A call blocked by another hook, or whose permission was never granted, is reported only by its
+/// batch. Calls that already received their own terminal event have no attempt left to retire.
+async fn retire_unterminated_batch_calls<L: crate::services::observability::traits::Logger>(
+    tool_calls: &[ClaudeToolIdentity],
+    logger: Option<&L>,
+    project_dir: Option<&str>,
+    resolve_git_dir: &impl std::ops::AsyncFn(&str) -> Result<PathBuf>,
+    seam: &impl std::ops::AsyncFn(&Path, &str, Option<&L>) -> Result<String>,
+) -> Result<String> {
+    let mut first_error: Option<anyhow::Error> = None;
+    for identity in tool_calls {
+        if let Err(error) = handle_tool_terminal(
+            identity,
+            ToolTerminal::NeverCompleted,
+            logger,
+            project_dir,
+            resolve_git_dir,
+            seam,
+        )
+        .await
+        {
+            first_error.get_or_insert(error);
+        }
+    }
+    first_error.map_or_else(|| Ok(String::new()), Err)
+}
+
 async fn finish_attempt<L: crate::services::observability::traits::Logger>(
     identity: &ClaudeToolIdentity,
     terminal: ToolTerminal,
@@ -372,7 +406,7 @@ async fn finish_attempt<L: crate::services::observability::traits::Logger>(
         ToolTerminal::Completed => {
             close_attempt(git_dir, repository_root, attempt, identity, logger, seam).await
         }
-        ToolTerminal::PermissionDenied => {
+        ToolTerminal::NeverCompleted => {
             abandon_attempt(git_dir, repository_root, attempt, logger, seam).await
         }
     }
@@ -583,6 +617,10 @@ pub(super) async fn handle_pre_tool_use<L: crate::services::observability::trait
             return pre_tool_use_deny_json(FAIL_CLOSED_DENY_REASON);
         }
     };
+    if let Some(reason) = bash_policy_denial(execution, &repository_root, logger) {
+        return pre_tool_use_deny_json(&reason);
+    }
+
     let git_dir = match resolve_checkout_git_dir(&repository_root, resolve_git_dir).await {
         Ok(git_dir) => git_dir,
         Err(error) => {
@@ -639,6 +677,33 @@ async fn resolve_checkout_git_dir(
         )
     })?;
     resolve_git_dir(repository_root_str).await
+}
+
+/// Claude runs the `sce policy bash` hook in parallel with this one and sends no terminal event
+/// for a call that hook denies, so a scope opened here would outlive the blocked call.
+fn bash_policy_denial<L: crate::services::observability::traits::Logger>(
+    execution: &ClaudeToolExecution,
+    repository_root: &Path,
+    logger: Option<&L>,
+) -> Option<String> {
+    if execution.identity.tool_name != BASH_TOOL_NAME {
+        return None;
+    }
+    let command = execution.command.as_deref()?;
+    match bash_policy_block_reason(repository_root, command) {
+        Ok(reason) => reason,
+        Err(error) => {
+            if let Some(log) = logger {
+                log.warn(
+                    BASH_POLICY_UNAVAILABLE_EVENT,
+                    &format!("{error:#}"),
+                    &[],
+                    Some(&execution.identity.session_id),
+                );
+            }
+            None
+        }
+    }
 }
 
 fn is_untracked_background_bash(execution: &ClaudeToolExecution) -> bool {
@@ -794,7 +859,12 @@ pub(super) async fn establish_start<L: crate::services::observability::traits::L
     );
 
     seam(repository_root, &start_payload, logger).await?;
-    state::mark_active(git_dir, scope_id).await?;
+    if let Err(error) = state::mark_active(git_dir, scope_id).await {
+        // A concurrent session sweep can retire the attempt before its start commits. The tool is
+        // denied either way, so nothing else would ever terminate the scope.
+        seam(repository_root, &abandon_payload(scope_id), logger).await?;
+        return Err(error);
+    }
     Ok(())
 }
 

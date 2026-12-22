@@ -17,12 +17,16 @@ use crate::services::default_paths::{
 use crate::services::hooks::mutation_scope_health::{
     MutationScopeAdapterHealth, MutationScopeHealthStatus, Repairability,
 };
+use crate::services::hooks::mutation_scope_orphans::{
+    inspect_orphaned_scopes, OrphanedMutationScope,
+};
 use crate::services::hooks::{
     claude_mutation_scope, codex_mutation_scope, mutation_scope, opencode_mutation_scope,
     pi_mutation_scope,
 };
 use crate::services::lifecycle::HealthProblem;
 use crate::services::mutation_trace::runtime::resolve_git_dir;
+use crate::services::mutation_trace::types::ActorKind;
 use crate::services::repository_identity::resolve::{
     resolve_repository_identity, RepositoryIdentitySource,
 };
@@ -162,6 +166,12 @@ async fn build_report_without_service_owned_problem_checks(
         &mut problems,
     )
     .await;
+    let orphaned_mutation_scopes = match detected_repository_root.as_deref() {
+        Some(root) if git_available && !bare_repository => {
+            inspect_orphaned_mutation_scopes(root, &mut problems).await
+        }
+        _ => Vec::new(),
+    };
 
     HookDoctorReport {
         mode,
@@ -177,6 +187,7 @@ async fn build_report_without_service_owned_problem_checks(
         integration_groups,
         integration_targets_absent,
         mutation_scope_health,
+        orphaned_mutation_scopes,
         problems,
     }
 }
@@ -265,6 +276,114 @@ async fn inspect_mutation_scope_health(
         });
     }
     rows
+}
+
+async fn inspect_orphaned_mutation_scopes(
+    repository_root: &Path,
+    problems: &mut Vec<DoctorProblem>,
+) -> Vec<OrphanedMutationScope> {
+    match inspect_orphaned_scopes(repository_root).await {
+        Ok(orphans) => {
+            problems.extend(orphans.iter().map(orphaned_scope_problem));
+            orphans
+        }
+        Err(error) => {
+            let explained_by_db_problem = problems.iter().any(|problem| {
+                matches!(
+                    problem.health.kind,
+                    ProblemKind::UnableToResolveStateRoot
+                        | ProblemKind::AgentTraceDbConnectionFailed
+                        | ProblemKind::AgentTraceDbSchemaNotReady
+                )
+            });
+            if !explained_by_db_problem {
+                problems.push(orphan_inspection_problem(&error));
+            }
+            Vec::new()
+        }
+    }
+}
+
+fn orphan_inspection_problem(error: &anyhow::Error) -> DoctorProblem {
+    DoctorProblem {
+        health: HealthProblem {
+            kind: ProblemKind::MutationScopeInspectionFailed,
+            category: ProblemCategory::MutationScopeHealth,
+            severity: ProblemSeverity::Warning,
+            fixability: ProblemFixability::ManualOnly,
+            summary: format!("Orphaned mutation scopes could not be inspected: {error:#}."),
+            remediation: String::from(
+                "Rerun 'sce doctor' when no other SCE process is using the Agent Trace DB.",
+            ),
+            next_action: "manual_steps",
+        },
+        scope: None,
+        mutation_scope_target: None,
+    }
+}
+
+fn orphaned_scope_problem(orphan: &OrphanedMutationScope) -> DoctorProblem {
+    let target = match orphan.actor_kind {
+        ActorKind::ClaudeCode => IntegrationTarget::ClaudeCode,
+        ActorKind::Codex => IntegrationTarget::Codex,
+        ActorKind::OpenCode => IntegrationTarget::OpenCode,
+        ActorKind::Pi => IntegrationTarget::Pi,
+    };
+    DoctorProblem {
+        health: HealthProblem {
+            kind: ProblemKind::MutationScopeOrphaned,
+            category: ProblemCategory::MutationScopeHealth,
+            severity: ProblemSeverity::Warning,
+            fixability: ProblemFixability::AutoFixable,
+            summary: format!(
+                "{} mutation scope '{}' is still active, but no live tool execution owns it. Edits \
+                 made while it stays active can lose their AI attribution.",
+                integration_target_label(target),
+                orphan.scope_id.0
+            ),
+            remediation: String::from(
+                "Run 'sce doctor --fix' to abandon it. The next tracked tool call in this \
+                 worktree also abandons it automatically.",
+            ),
+            next_action: "doctor_fix",
+        },
+        scope: None,
+        mutation_scope_target: Some(target),
+    }
+}
+
+pub(super) async fn repair_orphaned_mutation_scopes_with_seam(
+    initial_report: &HookDoctorReport,
+    seam: &impl std::ops::AsyncFn(
+        &Path,
+        &str,
+        Option<&crate::services::observability::traits::NoopLogger>,
+    ) -> anyhow::Result<String>,
+) -> Vec<DoctorFixResultRecord> {
+    let Some(repository_root) = initial_report.repository_root.as_deref() else {
+        return Vec::new();
+    };
+    let mut results = Vec::new();
+    for orphan in &initial_report.orphaned_mutation_scopes {
+        let scope_id = &orphan.scope_id.0;
+        let payload = mutation_scope::abandon_payload(scope_id);
+        let (outcome, detail) = match seam(repository_root, &payload, None).await {
+            Ok(_) => (
+                FixResult::Fixed,
+                format!("Abandoned orphaned mutation scope '{scope_id}'."),
+            ),
+            Err(error) => (
+                FixResult::Failed,
+                format!("Failed to abandon orphaned mutation scope '{scope_id}': {error}"),
+            ),
+        };
+        results.push(DoctorFixResultRecord {
+            category: ProblemCategory::MutationScopeHealth,
+            outcome,
+            detail,
+        });
+    }
+    results
 }
 
 pub(super) async fn repair_blocked_mutation_scope_targets_with_seam(

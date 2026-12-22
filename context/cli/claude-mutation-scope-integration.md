@@ -171,7 +171,8 @@ sibling attempt in the same batch without its own retryable evidence.
 
 | Event | Retires |
 | --- | --- |
-| `PermissionDenied` (D13) | the one live attempt for that `tool_use_id` — an auto-mode-classifier denial signal only; manual/other-hook denial relies on the sweeps below |
+| `PermissionDenied` (D13) | the one live attempt for that `tool_use_id` — an auto-mode-classifier denial signal only |
+| `PostToolBatch` | the batch's calls that still have an attempt: calls denied by another hook or without a granted permission, which send no terminal event of their own. An interactive rejection interrupts the turn and relies on the sweeps below |
 | `Stop` / `StopFailure` (D14/D15) | every outstanding **main-thread** attempt (`session_id` match, `agent_id` absent) |
 | `UserPromptSubmit` (D16) | the same main-thread sweep — fallback for a user-interrupted main turn, which emits no `Stop` |
 | `SubagentStop` (D17) | outstanding attempts owned by `(session_id, agent_id = event.agent_id)` |
@@ -181,6 +182,13 @@ sibling attempt in the same batch without its own retryable evidence.
 On Claude Code `2.1.258`, `StopFailure` and `WorktreeRemove` were not observed
 to fire (T01); their handlers/registrations are kept best-effort but correctness
 depends only on `Stop`, `UserPromptSubmit`, `SubagentStop`, and `SessionEnd`.
+
+**Bash policy preflight.** `sce policy bash` runs as a separate, parallel
+`PreToolUse` hook, so its denial cannot stop this adapter from opening a scope.
+The adapter therefore evaluates the same policy (`bash_policy_block_reason`)
+first and denies a blocked command before it persists a route, an attempt, or a
+scope. If the policy cannot be evaluated, it logs `bash_policy_unavailable` and
+continues; the separate hook still decides.
 
 **The recovery barrier.** A healthy `PreToolUse` (`recovery_pending == false`)
 does one state read and nothing else. While `recovery_pending` is armed and
@@ -236,7 +244,7 @@ Native Claude background Bash is operationally supported but unsupported for mut
 ## Generated settings
 
 `sce setup` (`config/pkl/renderers/claude-content.pkl`) registers the adapter
-for all ten handled events, each with **no** `matcher` (the adapter classifies
+for all eleven handled events, each with **no** `matcher` (the adapter classifies
 tools in Rust), matching the existing unmatched `conversation-trace`
 `PostToolUse` entry. The merge preserves `claude-observation`, the bash-policy
 hook, `diff-trace`, and `conversation-trace`, keeps user-owned Claude hooks, and

@@ -132,47 +132,7 @@ fn format_report_with_color_policy(
         render_display_node(&mut lines, &node, color_enabled, 2, true);
     }
 
-    lines.push(format!("\n{}", heading("Repository")));
-    render_display_node(
-        &mut lines,
-        &top_level_node(
-            "Git repository",
-            repository_root_status(report),
-            problem_details(report, |kind| {
-                matches!(
-                    kind,
-                    ProblemKind::GitUnavailable
-                        | ProblemKind::BareRepository
-                        | ProblemKind::NotInsideGitRepository
-                )
-            }),
-        ),
-        color_enabled,
-        2,
-        true,
-    );
-    render_display_node(
-        &mut lines,
-        &top_level_node(
-            post_commit_auto_sync_label(report.post_commit_auto_sync.state),
-            post_commit_auto_sync_status(report.post_commit_auto_sync.state),
-            Vec::new(),
-        ),
-        color_enabled,
-        2,
-        true,
-    );
-    render_display_node(
-        &mut lines,
-        &top_level_node(
-            "Git hooks",
-            git_hooks_status(report),
-            problem_details(report, is_git_hooks_problem),
-        ),
-        color_enabled,
-        2,
-        true,
-    );
+    render_repository_section(&mut lines, report, color_enabled);
 
     lines.push(format!("\n{}", heading("Integrations")));
     if report.integration_targets_absent {
@@ -211,6 +171,74 @@ fn format_report_with_color_policy(
     ));
 
     lines.join("\n")
+}
+
+fn render_repository_section(
+    lines: &mut Vec<String>,
+    report: &HookDoctorReport,
+    color_enabled: bool,
+) {
+    lines.push(format!("\n{}", heading("Repository")));
+    render_display_node(
+        lines,
+        &top_level_node(
+            "Git repository",
+            repository_root_status(report),
+            problem_details(report, |kind| {
+                matches!(
+                    kind,
+                    ProblemKind::GitUnavailable
+                        | ProblemKind::BareRepository
+                        | ProblemKind::NotInsideGitRepository
+                )
+            }),
+        ),
+        color_enabled,
+        2,
+        true,
+    );
+    render_display_node(
+        lines,
+        &top_level_node(
+            post_commit_auto_sync_label(report.post_commit_auto_sync.state),
+            post_commit_auto_sync_status(report.post_commit_auto_sync.state),
+            Vec::new(),
+        ),
+        color_enabled,
+        2,
+        true,
+    );
+    render_display_node(
+        lines,
+        &top_level_node(
+            "Git hooks",
+            git_hooks_status(report),
+            problem_details(report, is_git_hooks_problem),
+        ),
+        color_enabled,
+        2,
+        true,
+    );
+
+    let mutation_scope_details = problem_details(report, |kind| {
+        matches!(
+            kind,
+            ProblemKind::MutationScopeOrphaned | ProblemKind::MutationScopeInspectionFailed
+        )
+    });
+    if !mutation_scope_details.is_empty() {
+        render_display_node(
+            lines,
+            &top_level_node(
+                "Mutation scopes",
+                DoctorDisplayStatus::Warn,
+                mutation_scope_details,
+            ),
+            color_enabled,
+            2,
+            true,
+        );
+    }
 }
 
 fn post_commit_auto_sync_label(state: PostCommitAutoSyncState) -> &'static str {
@@ -1318,6 +1346,7 @@ mod access_render_tests {
             integration_groups: Vec::new(),
             integration_targets_absent: false,
             mutation_scope_health: Vec::new(),
+            orphaned_mutation_scopes: Vec::new(),
             problems: access.login_problem().into_iter().collect(),
         }
     }
