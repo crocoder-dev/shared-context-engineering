@@ -103,7 +103,9 @@ export default {
 
 			const { unresolved } = policyResult;
 			if (Array.isArray(unresolved) && unresolved.length > 0) {
-				console.warn(`SCE Bash policy analysis incomplete (${unresolved.join(", ")})`);
+				console.warn(
+					`SCE Bash policy analysis incomplete (${unresolved.join(", ")})`,
+				);
 			}
 
 			if (policyResult.decision === "deny" && policyResult.reason) {
