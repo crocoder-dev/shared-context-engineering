@@ -70,9 +70,23 @@ type ConversationTraceMessagePartItem = {
 	generated_at_unix_ms: number;
 };
 
+type ConversationTraceToolPartItem = {
+	type: "message.part";
+	session_id: string;
+	tool_use_id: string;
+	tool_name: string;
+	tool_input: unknown;
+	generated_at_unix_ms: number;
+} & (
+	| { part_type: "tool_call" }
+	| { part_type: "tool_result"; tool_response: unknown }
+	| { part_type: "tool_failure"; error: string }
+);
+
 type ConversationTraceItem =
 	| ConversationTraceMessageItem
-	| ConversationTraceMessagePartItem;
+	| ConversationTraceMessagePartItem
+	| ConversationTraceToolPartItem;
 
 type ConversationTracePayload = {
 	tool_name: typeof TOOL_NAME;
@@ -223,6 +237,48 @@ function buildMessageEndConversationTracePayload(
 	}
 
 	return { tool_name: TOOL_NAME, payloads };
+}
+
+type PiToolEvent = { toolCallId: string; toolName: string; input: unknown };
+
+function toolPartBase(sessionId: string, event: PiToolEvent) {
+	return {
+		type: "message.part" as const,
+		session_id: sessionId,
+		tool_use_id: event.toolCallId,
+		tool_name: event.toolName,
+		tool_input: event.input,
+		generated_at_unix_ms: Date.now(),
+	};
+}
+
+function toolCallPart(
+	sessionId: string,
+	event: PiToolEvent,
+): ConversationTraceToolPartItem {
+	return { ...toolPartBase(sessionId, event), part_type: "tool_call" };
+}
+
+function toolResultPart(
+	sessionId: string,
+	event: PiToolEvent & {
+		content: readonly MessageContentBlock[];
+		isError: boolean;
+	},
+): ConversationTraceToolPartItem {
+	const base = toolPartBase(sessionId, event);
+	if (!event.isError) {
+		return {
+			...base,
+			part_type: "tool_result",
+			tool_response: event.content,
+		};
+	}
+	return {
+		...base,
+		part_type: "tool_failure",
+		error: contentText(event.content) ?? "",
+	};
 }
 
 async function resolvePiToolVersion(): Promise<string | null> {
@@ -819,8 +875,12 @@ function isInputEntry(entry: PiEntryView): boolean {
 }
 
 function entryText(entry: PiEntryView): string | undefined {
-	const content =
-		entry.type === "custom_message" ? entry.content : entry.message?.content;
+	return contentText(
+		entry.type === "custom_message" ? entry.content : entry.message?.content,
+	);
+}
+
+function contentText(content: unknown): string | undefined {
 	if (typeof content === "string") {
 		return content;
 	}
@@ -1133,6 +1193,13 @@ export default function sceExtension(pi: ExtensionAPI): void {
 		});
 	}
 
+	function sendToolPart(cwd: string, part: ConversationTraceToolPartItem) {
+		void runSceHook(cwd, "conversation-trace", {
+			tool_name: TOOL_NAME,
+			payloads: [part],
+		});
+	}
+
 	pi.on("input", (event, ctx) => {
 		executions.input(
 			executionContextFor(ctx),
@@ -1210,7 +1277,12 @@ export default function sceExtension(pi: ExtensionAPI): void {
 		});
 	});
 
-	pi.on("tool_call", (event) => {
+	pi.on("tool_call", (event, ctx) => {
+		sendToolPart(
+			ctx.cwd,
+			toolCallPart(ctx.sessionManager.getSessionId(), event),
+		);
+
 		if (!isToolCallEventType("bash", event)) {
 			return undefined;
 		}
@@ -1270,10 +1342,12 @@ export default function sceExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("tool_result", (event, ctx) => {
+		const sessionId = ctx.sessionManager.getSessionId();
+		sendToolPart(ctx.cwd, toolResultPart(sessionId, event));
+
 		if (!TRACKED_MUTATION_TOOL_NAMES.has(event.toolName)) {
 			return;
 		}
-		const sessionId = ctx.sessionManager.getSessionId();
 		terminalDelivery.forwardResult(
 			ctx.cwd,
 			{

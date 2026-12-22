@@ -82,6 +82,23 @@ or packaging fallbacks.
     resolved from the installed Pi package (walking up from the resolved
     entry point, since `package.json` is not in Pi's `exports` map), nullable.
 
+## Implemented slice: tool-call parts
+
+- The first `tool_call` handler sends one `tool_call` part for every tool,
+  including read-only and custom tools. It sends the part before the Bash
+  policy and the mutation-scope gate, so a blocked call still has its
+  `requested` part. The part does not mean that the tool ran.
+- The first `tool_result` handler sends one `tool_result` part, or one
+  `tool_failure` part when `isError` is true. The response is the native
+  `content` array. The error is the text of its text blocks. `details` is not
+  sent.
+- Each item goes to `sce hooks conversation-trace` in its own one-item batch,
+  through the same fire-and-forget spawn as the other slices. It has the native
+  `toolCallId` as `tool_use_id`, and no `message_id` and no agent fields. The
+  intake builds the message row and the `pi:` message ID; see
+  [hooks command routing](agent-trace-hooks-command-routing.md).
+- Tool parts do not depend on the execution tracker.
+
 ## Implemented slice: execution observations
 
 - Handlers for `input`, `agent_start`, `turn_end`, `agent_before_settle`,

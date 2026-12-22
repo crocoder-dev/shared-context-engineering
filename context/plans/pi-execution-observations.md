@@ -235,13 +235,25 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Context impact: Domain. The Pi extension now produces lifecycle and compaction facts. Affects `context/reports/harness-capabilities/sce-coverage-matrix.md`, `context/sce/pi-execution-observations.md`, which says these facts are not sent, and `context/sce/pi-extension-runtime.md`.
   - Context synchronization: synced
 
-- [ ] T05: `Persist Pi tool-call parts with native IDs and stages` (status:todo)
+- [x] T05: `Persist Pi tool-call parts with native IDs and stages` (status:done)
   - Task ID: T05
   - Scope: In — accept `tool_call`, `tool_result`, and `tool_failure` parts from the `pi` producer through the existing `tool_call_part` builders; send them from the existing Pi `tool_call` and `tool_result` handlers. Out — execution observations; agent fields; `opencode` tool parts.
   - Dependencies: none
   - Done when: AC3 holds; existing conversation-trace and extension tests pass unchanged.
   - Verify: `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::hooks::conversation_trace`; `nix run nixpkgs#bun -- test config/lib/pi-plugin`.
-  - Context synchronization: pending
+  - Completed: 2026-12-22
+  - Files changed: `cli/src/services/hooks/tool_call_part.rs`, `cli/src/services/hooks/conversation_trace.rs`, `cli/src/services/hooks/claude_transforms.rs`, `config/lib/pi-plugin/sce-pi-extension.ts`, `config/lib/pi-plugin/sce-pi-extension.test.ts`.
+  - Result: Pi tool calls are persisted as conversation tool parts.
+    - The first `tool_call` handler sends a `tool_call` part for every tool, before the Bash policy and the mutation-scope gate. A call that SCE blocks therefore still has its `requested` part.
+    - The first `tool_result` handler sends a `tool_result` part, or a `tool_failure` part when `isError` is true. The response is the native `content`. The error is the joined text of `content`. `details` is not sent.
+    - `pi_tool_call_event` builds one assistant message and one part from each item, through the shared `ToolCallPart` builder. The message IDs are `pi:attempt:<toolCallId>`, `pi:result:<toolCallId>`, and `pi:tool:<toolCallId>`. The builder does not read agent fields for Pi.
+    - `ConversationEvent::for_harness` sets the session prefix from the harness. Claude events use it through `ConversationEvent::new`, with unchanged output.
+    - The normalized intake accepts the three part types only from the `pi` producer.
+  - Verify outcome: `... test ... services::hooks::conversation_trace` passed (28 passed). `nix run nixpkgs#bun -- test config/lib/pi-plugin` passed (67 passed). The full CLI suite passed (1174 passed, 1 ignored). `clippy --all-targets -D warnings`, `fmt --check`, `tsc` against the pinned `0.80.6` types, `biome check pi-plugin`, and `nix run .#pkl-check-generated` (181 files) are clean.
+    - Done checks: `stages_share_the_native_call_id_and_store_no_agent_fields` covers the statuses, the shared `toolCallId`, the absent agent fields, and an unchanged export projection. `other_producers_and_unidentified_calls_store_nothing` covers the `opencode` rejection. Three extension tests cover a success, a failure, and a blocked call.
+  - Deviations/assumptions: Existing extension tests count every spawned `sce` process. The shared fake-process recorder in the test file now keeps tool-part batches in a separate list. No existing test body or assertion changed. A repeated delivery adds a second part row, because the normalized path does not deduplicate parts. No real Pi run was made; T06 owns it.
+  - Context impact: Domain. Pi is a second producer of `tool_call`, `tool_result`, and `tool_failure` parts, with `pi:` message IDs. Affects `context/sce/pi-extension-runtime.md`, `context/sce/agent-trace-export-readers.md`, `context/sce/agent-trace-hooks-command-routing.md`, `context/reports/harness-capabilities/sce-coverage-matrix.md`, and the `parts table` entry in `context/glossary.md`.
+  - Context synchronization: synced
 
 - [ ] T06: `Add a Pi execution-observation lane to the real-runtime smoke` (status:todo)
   - Task ID: T06

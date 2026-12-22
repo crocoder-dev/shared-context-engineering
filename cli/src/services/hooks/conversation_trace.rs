@@ -17,9 +17,9 @@ use super::claude_transforms::{
 use super::runtime::{
     current_unix_time_ms, open_agent_trace_db_for_hook_runtime,
     prefixed_conversation_trace_session_id, read_hook_stdin, PayloadValidationError,
-    NORMALIZED_CONVERSATION_TRACE_TOOL_NAMES,
+    NORMALIZED_CONVERSATION_TRACE_TOOL_NAMES, PI_TOOL_NAME,
 };
-use super::tool_call_part::unidentified_batch_item_count;
+use super::tool_call_part::{pi_tool_call_event, unidentified_batch_item_count};
 
 const CONVERSATION_TRACE_MESSAGE_UPDATED: &str = "message";
 const CONVERSATION_TRACE_MESSAGE_PART_UPDATED: &str = "message.part";
@@ -563,23 +563,25 @@ pub(crate) fn parse_conversation_trace_payloads(
                     session_id: session_id.clone(),
                 }),
             },
-            CONVERSATION_TRACE_MESSAGE_PART_UPDATED => {
-                match parse_message_part_updated_item(item) {
-                    Ok(mut input) => {
-                        if part_diagnostic_session_id.is_none() {
-                            part_diagnostic_session_id.clone_from(&session_id);
-                        }
-                        input.session_id =
-                            prefixed_conversation_trace_session_id(tool_name, &input.session_id);
-                        part_inserts.push(input);
+            CONVERSATION_TRACE_MESSAGE_PART_UPDATED => match parse_part_item(item, tool_name) {
+                Ok((message, part)) => {
+                    if part_diagnostic_session_id.is_none() {
+                        part_diagnostic_session_id.clone_from(&session_id);
                     }
-                    Err(error) => part_skipped.push(SkippedConversationTracePayload {
-                        index,
-                        reason: error.to_string(),
-                        session_id: session_id.clone(),
-                    }),
+                    if let Some(message) = message {
+                        if message_diagnostic_session_id.is_none() {
+                            message_diagnostic_session_id.clone_from(&session_id);
+                        }
+                        message_inserts.push(message);
+                    }
+                    part_inserts.push(part);
                 }
-            }
+                Err(error) => part_skipped.push(SkippedConversationTracePayload {
+                    index,
+                    reason: error.to_string(),
+                    session_id: session_id.clone(),
+                }),
+            },
             _ => skipped.push(SkippedConversationTracePayload {
                 index,
                 reason: conversation_trace_validation_error(
@@ -646,6 +648,21 @@ pub(crate) fn parse_message_updated_item(
             conversation_trace_validation_error,
         )?,
     })
+}
+
+fn parse_part_item(
+    item: &serde_json::Map<String, Value>,
+    tool_name: &str,
+) -> Result<(Option<InsertMessageInsert>, InsertPartInsert)> {
+    if tool_name == PI_TOOL_NAME {
+        if let Some(event) = pi_tool_call_event(item)? {
+            let (message, part) = event.into_inserts();
+            return Ok((Some(message), part));
+        }
+    }
+    let mut part = parse_message_part_updated_item(item)?;
+    part.session_id = prefixed_conversation_trace_session_id(tool_name, &part.session_id);
+    Ok((None, part))
 }
 
 pub(crate) fn parse_message_part_updated_item(
@@ -1547,6 +1564,142 @@ mod tests {
             rows(&fixture.db, "SELECT session_id, type FROM parts").await,
             [["oc_s1", "text"]]
         );
+    }
+
+    mod pi_tool_parts {
+        use super::*;
+        use crate::services::agent_trace_db::PartType;
+        use crate::services::hooks::tool_call_part::remote_tool_call_part_text;
+
+        const CALL: &str = "call_6acha0TQ|fc_0db7f88e";
+
+        fn item(part_type: &str, fields: &Value) -> Value {
+            let mut item = json!({
+                "type": "message.part",
+                "session_id": "01a27a07-a668",
+                "part_type": part_type,
+                "tool_use_id": CALL,
+                "tool_name": "bash",
+                "tool_input": {"command": "exit 7"},
+                "generated_at_unix_ms": 5,
+            });
+            for (key, value) in fields.as_object().expect("fields") {
+                item[key] = value.clone();
+            }
+            item
+        }
+
+        async fn persist(fixture: &mut Fixture, producer: &str, payloads: &[Value]) -> String {
+            let batch = json!({"tool_name": producer, "payloads": payloads});
+            let request = parse_conversation_trace_request(&batch.to_string()).expect("request");
+            persist_conversation_trace_request(&mut fixture.db, &request, None::<&NoopLogger>)
+                .await
+                .expect("batch")
+        }
+
+        #[tokio::test]
+        async fn stages_share_the_native_call_id_and_store_no_agent_fields() {
+            let mut fixture = Fixture::new().await;
+            let content = json!([{"type": "text", "text": "ok"}]);
+            let output = persist(
+                &mut fixture,
+                "pi",
+                &[
+                    item("tool_call", &json!({"agent_id": "a1", "agent_type": "x"})),
+                    item("tool_result", &json!({"tool_response": content})),
+                    item(
+                        "tool_failure",
+                        &json!({"error": "Command exited with code 7"}),
+                    ),
+                ],
+            )
+            .await;
+            assert!(
+                output.contains("attempted=3, persisted_messages=3, persisted_parts=3, skipped=0"),
+                "{output}"
+            );
+
+            let parts = rows(
+                &fixture.db,
+                "SELECT p.type, p.message_id, p.tool_call_id, p.session_id, m.role,
+                    COALESCE(p.agent_id, 'none'), COALESCE(p.agent_type, 'none'), p.text
+                 FROM parts p JOIN messages m
+                   ON m.session_id = p.session_id AND m.message_id = p.message_id
+                 ORDER BY p.id",
+            )
+            .await;
+            let expected = [
+                (
+                    "tool_call",
+                    "pi:attempt",
+                    PartType::ToolCall,
+                    json!({"status": "requested", "original_bytes": 0}),
+                ),
+                (
+                    "tool_result",
+                    "pi:result",
+                    PartType::ToolResult,
+                    json!({"status": "success", "response": content, "original_bytes": 29}),
+                ),
+                (
+                    "tool_failure",
+                    "pi:tool",
+                    PartType::ToolFailure,
+                    json!({"status": "error", "error": "Command exited with code 7", "original_bytes": 28}),
+                ),
+            ];
+            assert_eq!(parts.len(), expected.len());
+            for (row, (name, namespace, part_type, outcome)) in parts.iter().zip(expected) {
+                assert_eq!(
+                    row[..7],
+                    [
+                        name,
+                        &format!("{namespace}:{CALL}"),
+                        CALL,
+                        "pi_01a27a07-a668",
+                        "assistant",
+                        "none",
+                        "none"
+                    ]
+                );
+                let mut text = json!({
+                    "tool_use_id": CALL,
+                    "tool_name": "bash",
+                    "input": {"command": "exit 7"},
+                    "input_truncated": false,
+                    "input_original_bytes": 20,
+                    "truncated": false,
+                });
+                for (key, value) in outcome.as_object().expect("outcome") {
+                    text[key] = value.clone();
+                }
+                assert_eq!(serde_json::from_str::<Value>(&row[7]).expect("text"), text);
+                assert_eq!(
+                    remote_tool_call_part_text(part_type, &row[7]).as_deref(),
+                    Some(row[7].as_str())
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn other_producers_and_unidentified_calls_store_nothing() {
+            let mut fixture = Fixture::new().await;
+            let stages = ["tool_call", "tool_result", "tool_failure"];
+            let ordinary = json!({"message_id": "m1", "text": "{}"});
+            let opencode = stages.map(|stage| item(stage, &ordinary));
+            let output = persist(&mut fixture, "opencode", &opencode).await;
+            assert!(output.contains("attempted=3"), "{output}");
+            assert!(output.contains("skipped=3"), "{output}");
+
+            let unidentified = [
+                item("tool_call", &json!({"tool_use_id": " "})),
+                item("tool_result", &json!({"tool_name": ""})),
+                item("mcp_tool", &ordinary),
+            ];
+            let output = persist(&mut fixture, "pi", &unidentified).await;
+            assert!(output.contains("skipped=3"), "{output}");
+            assert_eq!(row_counts(&fixture.db).await, (0, 0));
+        }
     }
 
     mod prompt_expansion {

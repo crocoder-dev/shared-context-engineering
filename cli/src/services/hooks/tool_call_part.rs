@@ -11,8 +11,10 @@ use crate::services::agent_trace_export::JS_MAX_SAFE_INTEGER;
 
 use super::claude_transforms::ConversationEvent;
 use super::conversation_trace::{
-    conversation_trace_validation_error, non_empty_string, required_non_empty_string_field,
+    conversation_trace_validation_error, non_empty_string, required_i64_millisecond_field,
+    required_non_empty_string_field,
 };
+use super::runtime::{CLAUDE_TOOL_NAME, PI_TOOL_NAME};
 
 pub(crate) const TOOL_CALL_LOCAL_CAPTURE_LIMIT_BYTES: usize = 8 * 1024 * 1024;
 
@@ -177,6 +179,35 @@ pub(super) fn claude_tool_attempt_event(
     )
 }
 
+pub(super) fn pi_tool_call_event(item: &Map<String, Value>) -> Result<Option<ConversationEvent>> {
+    let (phase, part_type, message_id_namespace) =
+        match item.get("part_type").and_then(Value::as_str) {
+            Some("tool_call") => (ToolCallPhase::Requested, PartType::ToolCall, "pi:attempt"),
+            Some("tool_result") => (ToolCallPhase::Succeeded, PartType::ToolResult, "pi:result"),
+            Some("tool_failure") => (ToolCallPhase::Failed, PartType::ToolFailure, "pi:tool"),
+            _ => return Ok(None),
+        };
+    let tool_name =
+        required_non_empty_string_field(item, "tool_name", conversation_trace_validation_error)?;
+    let generated_at_unix_ms = required_i64_millisecond_field(
+        item,
+        "generated_at_unix_ms",
+        conversation_trace_validation_error,
+    )?;
+    build_tool_call_event(
+        PI_TOOL_NAME,
+        item,
+        item,
+        ToolCallMetadata::default(),
+        phase,
+        &tool_name,
+        part_type,
+        message_id_namespace,
+        generated_at_unix_ms,
+    )
+    .map(Some)
+}
+
 fn identified_batch_items(
     tool_calls: &[Value],
 ) -> impl Iterator<Item = (usize, &Map<String, Value>, &str)> {
@@ -212,6 +243,7 @@ pub(super) fn claude_tool_batch_events(
                 ..ToolCallMetadata::from_payload(payload)
             };
             build_tool_call_event(
+                CLAUDE_TOOL_NAME,
                 payload,
                 item,
                 metadata,
@@ -234,6 +266,7 @@ fn tool_call_event(
     generated_at_unix_ms: i64,
 ) -> Result<ConversationEvent> {
     build_tool_call_event(
+        CLAUDE_TOOL_NAME,
         payload,
         payload,
         ToolCallMetadata::from_payload(payload),
@@ -247,6 +280,7 @@ fn tool_call_event(
 
 #[allow(clippy::too_many_arguments)]
 fn build_tool_call_event(
+    harness: &str,
     payload: &Map<String, Value>,
     call: &Map<String, Value>,
     metadata: ToolCallMetadata,
@@ -322,7 +356,8 @@ fn build_tool_call_event(
     })
     .with_context(|| format!("Failed to serialize {part_type} part."))?;
 
-    let event = ConversationEvent::new(
+    let event = ConversationEvent::for_harness(
+        harness,
         &session_id,
         message_id,
         MessageRole::Assistant,

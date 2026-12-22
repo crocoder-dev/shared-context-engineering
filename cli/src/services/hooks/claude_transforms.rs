@@ -25,7 +25,7 @@ use super::tool_call_part::{
     claude_tool_failure_event, claude_tool_result_event,
 };
 
-/// One Claude conversation event: a message and its single part, sharing the
+/// One conversation event: a message and its single part, sharing the
 /// canonical session ID, message ID, and generation timestamp.
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct ConversationEvent {
@@ -45,8 +45,27 @@ impl ConversationEvent {
         text: String,
         generated_at_unix_ms: i64,
     ) -> Self {
-        let session_id =
-            prefixed_conversation_trace_session_id(CLAUDE_TOOL_NAME, claude_session_id);
+        Self::for_harness(
+            CLAUDE_TOOL_NAME,
+            claude_session_id,
+            message_id,
+            role,
+            part_type,
+            text,
+            generated_at_unix_ms,
+        )
+    }
+
+    pub(super) fn for_harness(
+        harness: &str,
+        native_session_id: &str,
+        message_id: String,
+        role: MessageRole,
+        part_type: PartType,
+        text: String,
+        generated_at_unix_ms: i64,
+    ) -> Self {
+        let session_id = prefixed_conversation_trace_session_id(harness, native_session_id);
         Self {
             message: InsertMessageInsert {
                 session_id: session_id.clone(),

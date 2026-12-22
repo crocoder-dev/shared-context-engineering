@@ -71,6 +71,8 @@ The readers fail closed. A current binary uploads only data that it can identify
 
 A stored row without metadata that fits the bounds exports byte-identical text.
 
+The projection is harness-neutral. Pi `tool_call`, `tool_result`, and `tool_failure` parts use the same rules, and they export `toolCallId` without `agentId` or `agentType`. Their message IDs start with `pi:`. The vendored contract lists only the Claude message ID templates, so the test-only checker does not match a Pi tool part. Consumers must treat message IDs as opaque.
+
 ## Remote prompt expansion and subagent response projection
 
 `remote_prompt_expansion_part_text` in `hooks::claude_transforms` produces the `prompt_expansion` text of the Control Plane part contract. It uses the `remote_bounds` helpers and `PROMPT_EXPANSION_TEXT_MAX_BYTES` (24,576 bytes).
