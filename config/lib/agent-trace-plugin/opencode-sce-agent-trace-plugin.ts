@@ -12,6 +12,7 @@ const FILE_MUTATION_TOOLS = new Set(["write", "edit", "apply_patch"]);
 const QUESTION_TOOL_ANSWER_SEPARATOR = ", ";
 const SCE_SYNC_HOOK_TIMEOUT_MS = 2_000;
 const MAX_PERSISTED_BUS_PART_IDENTITIES = 4_096;
+const MAX_TRACKED_ENTRIES = 4_096;
 
 type DiffTracePayload = {
 	sessionID: string;
@@ -39,9 +40,64 @@ type ConversationTracePartItem = {
 	generated_at_unix_ms: number;
 };
 
+type TurnKey = {
+	session_id: string;
+	first_user_message_id: string;
+};
+
+type NativeModel = { id?: string; providerID?: string };
+
+type NativeError = { type?: string; message?: string };
+
+type ExecutionFact =
+	| { kind: "turn_started"; turn: TurnKey }
+	| { kind: "input"; turn: TurnKey; entry_id: string; delivery?: string }
+	| {
+			kind: "turn_ended";
+			turn: TurnKey;
+			outcome: "completed" | "interrupted";
+	  }
+	| {
+			kind: "step_started";
+			assistant_message_id: string;
+			model?: NativeModel;
+	  }
+	| { kind: "step_linked"; assistant_message_id: string; turn: TurnKey }
+	| {
+			kind: "step_ended" | "step_failed";
+			assistant_message_id: string;
+			model?: NativeModel;
+			started_at_ms?: number;
+			tokens?: unknown;
+			error?: NativeError;
+	  }
+	| {
+			kind: "compaction";
+			event_id: string;
+			reason?: string;
+			model?: NativeModel;
+			tokens: unknown;
+	  }
+	| { kind: "usage_snapshot"; event_id: string; tokens: unknown };
+
+type ConversationTraceExecutionItem = {
+	type: "execution";
+	session_id: string;
+} & ExecutionFact;
+
 type ConversationTraceItem =
 	| ConversationTraceMessageItem
-	| ConversationTracePartItem;
+	| ConversationTracePartItem
+	| ConversationTraceExecutionItem;
+
+type BusRecordKind =
+	| "step"
+	| "text"
+	| "reasoning"
+	| "turn"
+	| "request"
+	| "compaction"
+	| "usage";
 
 type ConversationTracePayload = {
 	tool_name: typeof TOOL_NAME;
@@ -76,7 +132,26 @@ type StepStartedData = {
 	sessionID?: string;
 	assistantMessageID?: string;
 	agent?: string;
-	model?: { id?: string; providerID?: string };
+	model?: NativeModel;
+	started?: unknown;
+};
+
+type StepEndedData = {
+	assistantMessageID?: string;
+	tokens?: unknown;
+	error?: NativeError;
+};
+
+type InboxData = {
+	inboxID?: string;
+	delivery?: string;
+	item?: { type?: string; delivery?: string };
+};
+
+type SessionUsageData = {
+	reason?: string;
+	model?: NativeModel;
+	tokens?: unknown;
 };
 
 type ContentEndedData = {
@@ -86,11 +161,7 @@ type ContentEndedData = {
 	ordinal?: unknown;
 };
 
-type BusEvent =
-	| { type: "session.step.started"; data?: StepStartedData }
-	| { type: "session.text.ended"; data?: ContentEndedData }
-	| { type: "session.reasoning.ended"; data?: ContentEndedData }
-	| { type: string; data?: unknown };
+type BusEvent = { id?: string; type: string; data?: unknown };
 
 type PluginContext = {
 	app?: { version?: string };
@@ -101,6 +172,7 @@ type PluginContext = {
 			name: "prompt",
 			handler: (event: SessionPromptEvent) => void | Promise<void>,
 		): unknown;
+		get(input: { sessionID: string }): Promise<{ parentID?: string | null }>;
 	};
 	tool: {
 		hook(
@@ -153,7 +225,7 @@ function errorMessage(error: unknown): string {
 
 function runSceConversationTraceSync(
 	repoRoot: string,
-	recordKind: "step" | "text" | "reasoning",
+	recordKind: BusRecordKind,
 	sessionId: string,
 	payload: ConversationTracePayload,
 ): boolean {
@@ -364,6 +436,312 @@ async function buildUnifiedDiff(
 	}
 }
 
+type TrackedStep = {
+	assistantMessageId: string;
+	model?: NativeModel;
+	startedAtMs?: number;
+};
+
+type TrackedTurn = { key: TurnKey; hasBackgroundWork: boolean };
+
+type TrackedExecution = {
+	origin?: "observed" | "unknown";
+	turn?: TrackedTurn;
+	openStep?: TrackedStep;
+};
+
+type TrackedSession = {
+	isRoot?: boolean;
+	pendingInbox: Map<string, { type?: string; delivery?: string }>;
+	execution?: TrackedExecution;
+};
+
+function setBounded<Value>(
+	map: Map<string, Value>,
+	key: string,
+	value: Value,
+): void {
+	map.set(key, value);
+	if (map.size > MAX_TRACKED_ENTRIES) {
+		const oldest = map.keys().next();
+		if (!oldest.done) {
+			map.delete(oldest.value);
+		}
+	}
+}
+
+function executionItem(
+	sessionId: string,
+	fact: ExecutionFact,
+): ConversationTraceExecutionItem {
+	return { type: "execution", session_id: sessionId, ...fact };
+}
+
+function startsBackgroundWork(metadata: unknown): boolean {
+	const fields = asRecord(metadata);
+	return (
+		fields?.status === "running" &&
+		(nonEmpty(fields.sessionID) || nonEmpty(fields.shellID))
+	);
+}
+
+function turnOutcome(
+	terminalType: string,
+	reason: unknown,
+): "completed" | "interrupted" | undefined {
+	if (terminalType === "session.execution.succeeded") {
+		return "completed";
+	}
+	// A shutdown keeps the native claim, so a restarted server resumes the work.
+	return terminalType === "session.execution.interrupted" &&
+		nonEmpty(reason) &&
+		reason !== "shutdown"
+		? "interrupted"
+		: undefined;
+}
+
+function createExecutionTracker(
+	persist: (
+		recordKind: BusRecordKind,
+		sessionId: string,
+		facts: ExecutionFact[],
+	) => void,
+) {
+	const sessions: Map<string, TrackedSession> = new Map();
+
+	const trackSession = (sessionId: string): TrackedSession => {
+		const known = sessions.get(sessionId);
+		if (known !== undefined) {
+			return known;
+		}
+		const session: TrackedSession = { pendingInbox: new Map() };
+		setBounded(sessions, sessionId, session);
+		return session;
+	};
+
+	const setParent = (sessionId: string, parentId: unknown) => {
+		trackSession(sessionId).isRoot = !nonEmpty(parentId);
+	};
+
+	const deliverInput = (sessionId: string, inboxId: string) => {
+		const session = sessions.get(sessionId);
+		const item = session?.pendingInbox.get(inboxId);
+		session?.pendingInbox.delete(inboxId);
+		const execution = session?.execution;
+		if (execution === undefined) {
+			return;
+		}
+		if (
+			item?.type === undefined ||
+			(item.type === "user" && session?.isRoot === undefined)
+		) {
+			execution.origin = "unknown";
+		} else {
+			execution.origin ??= "observed";
+		}
+		if (item?.type !== "user") {
+			return;
+		}
+		const facts: ExecutionFact[] = [];
+		if (execution.turn === undefined) {
+			if (session?.isRoot !== true || execution.origin === "unknown") {
+				return;
+			}
+			const key = { session_id: sessionId, first_user_message_id: inboxId };
+			execution.turn = { key, hasBackgroundWork: false };
+			facts.push({ kind: "turn_started", turn: key });
+		}
+		facts.push({
+			kind: "input",
+			turn: execution.turn.key,
+			entry_id: inboxId,
+			delivery: item.delivery,
+		});
+		persist("turn", sessionId, facts);
+	};
+
+	const startStep = (
+		sessionId: string,
+		assistantMessageId: string,
+		data: StepStartedData,
+	): ExecutionFact[] => {
+		const execution = sessions.get(sessionId)?.execution;
+		if (execution !== undefined) {
+			execution.origin ??= "unknown";
+			execution.openStep = {
+				assistantMessageId,
+				model: data.model,
+				startedAtMs: Number.isInteger(data.started)
+					? (data.started as number)
+					: undefined,
+			};
+		}
+		const facts: ExecutionFact[] = [
+			{
+				kind: "step_started",
+				assistant_message_id: assistantMessageId,
+				model: data.model,
+			},
+		];
+		if (execution?.turn !== undefined) {
+			facts.push({
+				kind: "step_linked",
+				assistant_message_id: assistantMessageId,
+				turn: execution.turn.key,
+			});
+		}
+		return facts;
+	};
+
+	const endStep = (
+		kind: "step_ended" | "step_failed",
+		sessionId: string,
+		data: StepEndedData,
+	) => {
+		const assistantMessageId = data.assistantMessageID;
+		if (!nonEmpty(assistantMessageId)) {
+			return;
+		}
+		const execution = sessions.get(sessionId)?.execution;
+		let step: TrackedStep | undefined;
+		if (execution?.openStep?.assistantMessageId === assistantMessageId) {
+			step = execution.openStep;
+			execution.openStep = undefined;
+		}
+		persist("request", sessionId, [
+			{
+				kind,
+				assistant_message_id: assistantMessageId,
+				model: step?.model,
+				started_at_ms: step?.startedAtMs,
+				tokens: data.tokens,
+				// The native error can also hold the provider response body.
+				error:
+					kind === "step_failed"
+						? { type: data.error?.type, message: data.error?.message }
+						: undefined,
+			},
+		]);
+	};
+
+	const endExecution = (
+		sessionId: string,
+		terminalType: string,
+		reason: unknown,
+	) => {
+		const session = sessions.get(sessionId);
+		const turn = session?.execution?.turn;
+		if (session !== undefined) {
+			session.execution = undefined;
+		}
+		const outcome = turnOutcome(terminalType, reason);
+		if (
+			turn !== undefined &&
+			!turn.hasBackgroundWork &&
+			outcome !== undefined
+		) {
+			persist("turn", sessionId, [
+				{ kind: "turn_ended", turn: turn.key, outcome },
+			]);
+		}
+	};
+
+	const observeInbox = (type: string, sessionId: string, data: InboxData) => {
+		if (!nonEmpty(data.inboxID)) {
+			return;
+		}
+		if (type === "session.inbox.enqueued") {
+			setBounded(trackSession(sessionId).pendingInbox, data.inboxID, {
+				type: data.item?.type,
+				delivery: data.item?.delivery,
+			});
+		} else if (type === "session.inbox.delivered") {
+			deliverInput(sessionId, data.inboxID);
+		} else if (type === "session.inbox.cancelled") {
+			sessions.get(sessionId)?.pendingInbox.delete(data.inboxID);
+		} else if (type === "session.inbox.delivery.changed") {
+			const item = sessions.get(sessionId)?.pendingInbox.get(data.inboxID);
+			if (item !== undefined) {
+				item.delivery = data.delivery;
+			}
+		}
+	};
+
+	const observeUsage = (
+		kind: "compaction" | "usage",
+		sessionId: string,
+		eventId: unknown,
+		{ reason, model, tokens }: SessionUsageData,
+	) => {
+		if (!nonEmpty(eventId) || asRecord(tokens) === undefined) {
+			return;
+		}
+		persist(kind, sessionId, [
+			kind === "compaction"
+				? { kind, event_id: eventId, reason, model, tokens }
+				: { kind: "usage_snapshot", event_id: eventId, tokens },
+		]);
+	};
+
+	const observe = (event: BusEvent) => {
+		const data = asRecord(event.data);
+		const sessionId = data?.sessionID;
+		if (data === undefined || !nonEmpty(sessionId)) {
+			return;
+		}
+		switch (event.type) {
+			case "session.created":
+				setParent(sessionId, data.parentID);
+				break;
+			case "session.deleted":
+				sessions.delete(sessionId);
+				break;
+			case "session.inbox.enqueued":
+			case "session.inbox.delivered":
+			case "session.inbox.cancelled":
+			case "session.inbox.delivery.changed":
+				observeInbox(event.type, sessionId, data);
+				break;
+			case "session.execution.started":
+				trackSession(sessionId).execution = {};
+				break;
+			case "session.execution.succeeded":
+			case "session.execution.failed":
+			case "session.execution.interrupted":
+				endExecution(sessionId, event.type, data.reason);
+				break;
+			case "session.step.ended":
+				endStep("step_ended", sessionId, data);
+				break;
+			case "session.step.failed":
+				endStep("step_failed", sessionId, data);
+				break;
+			case "session.tool.success": {
+				const turn = sessions.get(sessionId)?.execution?.turn;
+				if (turn !== undefined && startsBackgroundWork(data.metadata)) {
+					turn.hasBackgroundWork = true;
+				}
+				break;
+			}
+			case "session.compaction.ended":
+			case "session.compaction.failed":
+				observeUsage("compaction", sessionId, event.id, data);
+				break;
+			case "session.usage.updated":
+				observeUsage("usage", sessionId, event.id, data);
+				break;
+		}
+	};
+
+	return {
+		isRootKnown: (sessionId: string) =>
+			sessions.get(sessionId)?.isRoot !== undefined,
+		setParent,
+		startStep,
+		observe,
+	};
+}
+
 export default {
 	id: "sce.agent-trace",
 	setup: async (ctx: PluginContext) => {
@@ -372,6 +750,25 @@ export default {
 		const observedModelBySessionId: Map<string, string> = new Map();
 		const contentBeforeByCallId: Map<string, string | undefined> = new Map();
 		const persistedBusPartIdentities: Set<string> = new Set();
+
+		const tracker = createExecutionTracker((recordKind, sessionId, facts) => {
+			runSceConversationTraceSync(repoRoot, recordKind, sessionId, {
+				tool_name: TOOL_NAME,
+				payloads: facts.map((fact) => executionItem(sessionId, fact)),
+			});
+		});
+
+		const confirmRootSession = async (sessionId: string) => {
+			if (tracker.isRootKnown(sessionId)) {
+				return;
+			}
+			try {
+				const session = await ctx.session.get({ sessionID: sessionId });
+				tracker.setParent(sessionId, session.parentID);
+			} catch {
+				// An unconfirmed session opens no turn.
+			}
+		};
 
 		const recordAssistantStep = (data: StepStartedData | undefined) => {
 			if (
@@ -392,17 +789,15 @@ export default {
 			} else {
 				observedModelBySessionId.delete(data.sessionID);
 			}
-			runSceConversationTraceSync(
-				repoRoot,
-				"step",
-				data.sessionID,
-				messageWithParts(
-					data.sessionID,
-					data.assistantMessageID,
-					"assistant",
-					[],
-				),
-			);
+			const { sessionID, assistantMessageID } = data;
+			const facts = tracker.startStep(sessionID, assistantMessageID, data);
+			runSceConversationTraceSync(repoRoot, "step", sessionID, {
+				tool_name: TOOL_NAME,
+				payloads: [
+					messageItem(sessionID, assistantMessageID, "assistant"),
+					...facts.map((fact) => executionItem(sessionID, fact)),
+				],
+			});
 		};
 
 		const recordAssistantContent = (
@@ -463,6 +858,8 @@ export default {
 						recordAssistantContent(event.data as ContentEndedData, "text");
 					} else if (event.type === "session.reasoning.ended") {
 						recordAssistantContent(event.data as ContentEndedData, "reasoning");
+					} else {
+						tracker.observe(event);
 					}
 				}
 			} catch (error) {
@@ -481,11 +878,16 @@ export default {
 			const parts = nonEmpty(text)
 				? [partItem(event.sessionID, event.messageID, "text", text)]
 				: [];
-			await runSceHook(
-				repoRoot,
-				"conversation-trace",
-				messageWithParts(event.sessionID, event.messageID, "user", parts),
-			);
+			// OpenCode enqueues the prompt after this hook, so the root is confirmed
+			// before the bus delivers the input.
+			await Promise.all([
+				confirmRootSession(event.sessionID),
+				runSceHook(
+					repoRoot,
+					"conversation-trace",
+					messageWithParts(event.sessionID, event.messageID, "user", parts),
+				),
+			]);
 		});
 
 		await ctx.tool.hook("execute.before", async (event) => {

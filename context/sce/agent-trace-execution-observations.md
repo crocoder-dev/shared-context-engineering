@@ -25,7 +25,8 @@ Claude capture also states how a consumer joins Claude requests with the legacy
 `claude_model_usage` rows. `sce hooks conversation-trace` also accepts OpenCode
 execution facts, described in
 [OpenCode execution observation intake](opencode-execution-observations.md). The
-generated OpenCode plugin does not send them.
+[OpenCode agent-trace plugin](opencode-agent-trace-plugin-runtime.md#execution-facts)
+sends them.
 
 ## Keys
 

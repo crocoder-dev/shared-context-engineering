@@ -146,7 +146,11 @@ function eventStream() {
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
 
-async function setupPlugin(directory: string) {
+type SessionGet = (input: {
+	sessionID: string;
+}) => Promise<{ parentID?: string }>;
+
+async function setupPlugin(directory: string, get?: SessionGet) {
 	const toolHooks = new Map<string, Handler>();
 	const sessionHooks = new Map<string, Handler>();
 	const events = eventStream();
@@ -158,6 +162,7 @@ async function setupPlugin(directory: string) {
 			hook: (name: string, handler: Handler) => {
 				sessionHooks.set(name, handler);
 			},
+			get,
 		},
 		tool: {
 			hook: (name: string, handler: Handler) => {
@@ -183,8 +188,20 @@ async function setupPlugin(directory: string) {
 	};
 }
 
-function items(call: HookCall) {
+function payloads(call: HookCall) {
 	return call.payload.payloads as Array<Record<string, unknown>>;
+}
+
+function items(call: HookCall) {
+	return payloads(call).filter((item) => item.type !== "execution");
+}
+
+function executionFacts() {
+	return hookCalls
+		.filter((call) => call.subcommand === "conversation-trace")
+		.flatMap(payloads)
+		.filter((item) => item.type === "execution")
+		.map(({ type: _type, ...fact }) => fact);
 }
 
 let repo: string;
@@ -726,5 +743,485 @@ describe("SCE OpenCode agent-trace plugin bus replay deduplication", () => {
 		await first.emit(event);
 
 		expect(hookCalls).toHaveLength(2);
+	});
+});
+
+describe("SCE OpenCode agent-trace plugin execution facts", () => {
+	const MODEL = {
+		id: "deepseek-v4.1-flash-free",
+		providerID: "opencode",
+		variant: "default",
+	};
+
+	const bus = (type: string, data: Record<string, unknown>, id?: string) => ({
+		id,
+		type: `session.${type}`,
+		data,
+	});
+	const enqueued = (
+		sessionID: string,
+		inboxID: string,
+		delivery = "steer",
+		type = "user",
+	) => bus("inbox.enqueued", { sessionID, inboxID, item: { type, delivery } });
+	const delivered = (sessionID: string, inboxID: string) =>
+		bus("inbox.delivered", { sessionID, inboxID });
+	const started = (sessionID: string) =>
+		bus("execution.started", { sessionID });
+	const succeeded = (sessionID: string) =>
+		bus("execution.succeeded", { sessionID });
+	const stepStarted = (sessionID: string, assistantMessageID: string) =>
+		bus("step.started", {
+			sessionID,
+			assistantMessageID,
+			agent: "build",
+			model: MODEL,
+		});
+	const toolSuccess = (sessionID: string, metadata: Record<string, unknown>) =>
+		bus("tool.success", { sessionID, metadata });
+
+	async function observe(events: unknown[], get?: SessionGet) {
+		const { emit } = await setupPlugin(repo, get);
+		for (const event of events) {
+			await emit(event);
+		}
+		return executionFacts();
+	}
+
+	const ofKind = (facts: Array<Record<string, unknown>>, ...kinds: string[]) =>
+		facts.filter((fact) => kinds.includes(String(fact.kind)));
+
+	// Event order and IDs from
+	// context/reports/harness-capabilities/fixtures/opencode/OC-E38.
+	test("steered and queued prompts of one execution share one turn and its single end", async () => {
+		const session = "ses_d5c1cd0e0ffethUhoFsyo7yIIk";
+		const first = "msg_2a3e32f3000123T2qNxfZp5Uru";
+		const queued = "msg_2a3e3378000193axLKm0Osn4O3";
+		const steered = "msg_2a3e33787001lR36tvRPFe8uWS";
+		const turn = { session_id: session, first_user_message_id: first };
+		const base = { session_id: session };
+		const input = (entry_id: string, delivery: string) => ({
+			...base,
+			kind: "input",
+			turn,
+			entry_id,
+			delivery,
+		});
+		const step = (assistant_message_id: string) => [
+			{ ...base, kind: "step_started", assistant_message_id, model: MODEL },
+			{ ...base, kind: "step_linked", assistant_message_id, turn },
+		];
+
+		const facts = await observe([
+			bus("created", { sessionID: session }),
+			enqueued(session, first),
+			started(session),
+			delivered(session, first),
+			stepStarted(session, "msg_2a3e32f55001GR5NIRiiPckpEA"),
+			enqueued(session, queued, "queue"),
+			enqueued(session, steered),
+			toolSuccess(session, { status: "completed", exit: 0 }),
+			delivered(session, steered),
+			stepStarted(session, "msg_2a3e34f65001G1Us9qUjaMixnW"),
+			delivered(session, queued),
+			stepStarted(session, "msg_2a3e358f3001ex19O8fAFwPjp4"),
+			succeeded(session),
+		]);
+
+		expect(facts).toEqual([
+			{ ...base, kind: "turn_started", turn },
+			input(first, "steer"),
+			...step("msg_2a3e32f55001GR5NIRiiPckpEA"),
+			input(steered, "steer"),
+			...step("msg_2a3e34f65001G1Us9qUjaMixnW"),
+			input(queued, "queue"),
+			...step("msg_2a3e358f3001ex19O8fAFwPjp4"),
+			{ ...base, kind: "turn_ended", turn, outcome: "completed" },
+		]);
+	});
+
+	// Same fixture: a delegating turn, then a newer turn that receives the late report.
+	test("a turn with running background work gets no end and a late report leaves the newer turn intact", async () => {
+		const root = "ses_d5c1cd0deffeXuodaVQd5bRiPq";
+		const child = "ses_d5c1cc9ecffejfemGzlQv8NoE3";
+		const delegating = "msg_2a3e34252001uuyPg0brzpLs2H";
+		const newer = "msg_2a3e351e0001PRzigphxDlExU3";
+		const report = "msg_2a3e34b51001KozfwdBdzZ6PR1";
+
+		const facts = await observe([
+			bus("created", { sessionID: root }),
+			bus("created", { sessionID: child, parentID: root }),
+			enqueued(root, delegating),
+			started(root),
+			delivered(root, delegating),
+			enqueued(child, "msg_2a3e34b4e002T2WRe2LdZhuRQk"),
+			toolSuccess(root, { sessionID: child, status: "running" }),
+			started(child),
+			delivered(child, "msg_2a3e34b4e002T2WRe2LdZhuRQk"),
+			succeeded(root),
+			enqueued(root, newer),
+			started(root),
+			delivered(root, newer),
+			stepStarted(child, "msg_2a3e37320001w76WnuU6WRnrpn"),
+			succeeded(child),
+			enqueued(root, report, "steer", "synthetic"),
+			delivered(root, report),
+			stepStarted(root, "msg_2a3e3900d001wqZ3t3usm2ESrS"),
+			succeeded(root),
+		]);
+
+		const turnOf = (first_user_message_id: string) => ({
+			session_id: root,
+			first_user_message_id,
+		});
+		expect(ofKind(facts, "turn_started", "turn_ended")).toMatchObject([
+			{ kind: "turn_started", turn: turnOf(delegating) },
+			{ kind: "turn_started", turn: turnOf(newer) },
+			{ kind: "turn_ended", turn: turnOf(newer), outcome: "completed" },
+		]);
+		expect(ofKind(facts, "input").map((fact) => fact.entry_id)).toEqual([
+			delegating,
+			newer,
+		]);
+		expect(ofKind(facts, "step_linked")).toMatchObject([
+			{
+				assistant_message_id: "msg_2a3e3900d001wqZ3t3usm2ESrS",
+				turn: turnOf(newer),
+			},
+		]);
+	});
+
+	test("a shell moved to the background keeps its turn open", async () => {
+		const facts = await observe([
+			bus("created", { sessionID: "ses_1" }),
+			enqueued("ses_1", "msg_u"),
+			started("ses_1"),
+			delivered("ses_1", "msg_u"),
+			toolSuccess("ses_1", { shellID: "sh_1", status: "running" }),
+			succeeded("ses_1"),
+		]);
+
+		expect(ofKind(facts, "turn_started")).toHaveLength(1);
+		expect(ofKind(facts, "turn_ended")).toEqual([]);
+	});
+
+	const terminals: Array<[string, Record<string, unknown>, string[]]> = [
+		["succeeded", {}, ["completed"]],
+		["interrupted", { reason: "user" }, ["interrupted"]],
+		["interrupted", { reason: "superseded" }, ["interrupted"]],
+		["interrupted", { reason: "shutdown" }, []],
+		["interrupted", {}, []],
+		["failed", { error: { type: "provider.auth" } }, []],
+	];
+	for (const [terminal, data, outcomes] of terminals) {
+		test(`execution ${terminal} ${JSON.stringify(data)} ends the turn with [${outcomes}]`, async () => {
+			const facts = await observe([
+				bus("created", { sessionID: "ses_1" }),
+				enqueued("ses_1", "msg_u"),
+				started("ses_1"),
+				delivered("ses_1", "msg_u"),
+				bus(`execution.${terminal}`, { sessionID: "ses_1", ...data }),
+				bus(`execution.${terminal}`, { sessionID: "ses_1", ...data }),
+			]);
+
+			expect(ofKind(facts, "turn_ended").map((fact) => fact.outcome)).toEqual(
+				outcomes,
+			);
+		});
+	}
+
+	test("a pending input stores its current delivery and a cancelled input opens no turn", async () => {
+		const facts = await observe([
+			bus("created", { sessionID: "ses_1" }),
+			enqueued("ses_1", "msg_cancelled"),
+			bus("inbox.cancelled", { sessionID: "ses_1", inboxID: "msg_cancelled" }),
+			enqueued("ses_1", "msg_u", "queue"),
+			bus("inbox.delivery.changed", {
+				sessionID: "ses_1",
+				inboxID: "msg_u",
+				delivery: "steer",
+			}),
+			started("ses_1"),
+			delivered("ses_1", "msg_cancelled"),
+			succeeded("ses_1"),
+			started("ses_1"),
+			delivered("ses_1", "msg_u"),
+		]);
+
+		expect(facts).toMatchObject([
+			{ kind: "turn_started", turn: { first_user_message_id: "msg_u" } },
+			{ kind: "input", entry_id: "msg_u", delivery: "steer" },
+		]);
+	});
+
+	const rootLookups: Array<[string, SessionGet, number]> = [
+		["a root session", async () => ({}), 1],
+		["a child session", async () => ({ parentID: "ses_parent" }), 0],
+		[
+			"no session",
+			async () => {
+				throw new Error("Session not found");
+			},
+			0,
+		],
+	];
+	for (const [label, get, turns] of rootLookups) {
+		test(`without session.created, a lookup that returns ${label} opens ${turns} turns and a later lookup changes nothing`, async () => {
+			let lookup = get;
+			const { prompt, emit } = await setupPlugin(repo, (input) =>
+				lookup(input),
+			);
+			await prompt({
+				sessionID: "ses_1",
+				messageID: "msg_u",
+				prompt: { text: "hello" },
+			});
+			for (const event of [
+				enqueued("ses_1", "msg_u"),
+				started("ses_1"),
+				delivered("ses_1", "msg_u"),
+				stepStarted("ses_1", "msg_a"),
+			]) {
+				await emit(event);
+			}
+			lookup = async () => ({});
+			await prompt({
+				sessionID: "ses_1",
+				messageID: "msg_steer",
+				prompt: { text: "more" },
+			});
+			for (const event of [
+				enqueued("ses_1", "msg_steer"),
+				delivered("ses_1", "msg_steer"),
+				stepStarted("ses_1", "msg_b"),
+			]) {
+				await emit(event);
+			}
+
+			const facts = executionFacts();
+			expect(ofKind(facts, "turn_started")).toHaveLength(turns);
+			expect(ofKind(facts, "step_linked")).toHaveLength(2 * turns);
+			expect(ofKind(facts, "step_started")).toHaveLength(2);
+		});
+	}
+
+	const origins: Array<[string, unknown[], string[]]> = [
+		[
+			"an unobserved start",
+			[enqueued("ses_1", "msg_first"), delivered("ses_1", "msg_first")],
+			[],
+		],
+		[
+			"an unobserved enqueue",
+			[started("ses_1"), delivered("ses_1", "msg_first")],
+			[],
+		],
+		["no delivery before its first request", [started("ses_1")], []],
+		...["compaction", "synthetic"].map(
+			(type): [string, unknown[], string[]] => [
+				`a known ${type} item`,
+				[
+					enqueued("ses_1", "msg_first", "steer", type),
+					started("ses_1"),
+					delivered("ses_1", "msg_first"),
+				],
+				["msg_steer"],
+			],
+		),
+	];
+	for (const [label, opening, turns] of origins) {
+		test(`after ${label}, a steer opens [${turns}] and the next execution opens its own turn`, async () => {
+			const facts = await observe([
+				bus("created", { sessionID: "ses_1" }),
+				...opening,
+				stepStarted("ses_1", "msg_a"),
+				enqueued("ses_1", "msg_steer"),
+				delivered("ses_1", "msg_steer"),
+				stepStarted("ses_1", "msg_b"),
+				succeeded("ses_1"),
+				enqueued("ses_1", "msg_next"),
+				started("ses_1"),
+				delivered("ses_1", "msg_next"),
+				stepStarted("ses_1", "msg_c"),
+				succeeded("ses_1"),
+			]);
+
+			const expected = [...turns, "msg_next"].map((first_user_message_id) => ({
+				turn: { first_user_message_id },
+			}));
+			for (const kind of [
+				"turn_started",
+				"input",
+				"step_linked",
+				"turn_ended",
+			]) {
+				expect(ofKind(facts, kind)).toMatchObject(expected);
+			}
+			expect(
+				ofKind(facts, "step_started").map((fact) => fact.assistant_message_id),
+			).toEqual(["msg_a", "msg_b", "msg_c"]);
+		});
+	}
+
+	// Values from OC-E21. The response body is synthetic.
+	test("a step end keeps native model, start, tokens, and error without the response body", async () => {
+		const sessionID = "ses_d8ef43764ffeBY3L3e702TSQND";
+		const assistantMessageID = "msg_2710bca0d0010ojsZgZQ7OUUD5";
+		const tokens = {
+			input: 4281,
+			output: 66,
+			reasoning: 147,
+			cache: { read: 768, write: 0 },
+		};
+
+		const facts = await observe([
+			started(sessionID),
+			bus("step.started", {
+				sessionID,
+				assistantMessageID,
+				agent: "build",
+				model: MODEL,
+				started: 1797192927761,
+			}),
+			bus("step.failed", {
+				sessionID,
+				assistantMessageID,
+				error: {
+					type: "aborted",
+					message: "Step interrupted",
+					responseBody: "private provider response",
+				},
+				tokens,
+			}),
+			stepStarted(sessionID, "msg_next"),
+			bus("step.ended", {
+				sessionID,
+				assistantMessageID: "msg_next",
+				tokens: null,
+			}),
+		]);
+
+		expect(ofKind(facts, "step_failed", "step_ended")).toEqual([
+			{
+				session_id: sessionID,
+				kind: "step_failed",
+				assistant_message_id: assistantMessageID,
+				model: MODEL,
+				started_at_ms: 1797192927761,
+				tokens,
+				error: { type: "aborted", message: "Step interrupted" },
+			},
+			{
+				session_id: sessionID,
+				kind: "step_ended",
+				assistant_message_id: "msg_next",
+				model: MODEL,
+				tokens: null,
+			},
+		]);
+	});
+
+	// Values from OC-E20.
+	test("a compaction is one consumption fact and never a request or a turn", async () => {
+		const sessionID = "ses_d8eef9d63ffeDHpBrz3NL7olXe";
+		const model = {
+			id: "big-pickle",
+			providerID: "opencode",
+			variant: "default",
+		};
+		const tokens = {
+			input: 5017,
+			output: 200,
+			reasoning: 0,
+			cache: { read: 768, write: 0 },
+		};
+
+		const facts = await observe([
+			bus("created", { sessionID }),
+			enqueued(
+				sessionID,
+				"msg_2711085cb0010274HZULdS6Cfp",
+				"steer",
+				"compaction",
+			),
+			started(sessionID),
+			delivered(sessionID, "msg_2711085cb0010274HZULdS6Cfp"),
+			bus("compaction.started", { sessionID, reason: "manual" }),
+			bus(
+				"compaction.ended",
+				{ sessionID, reason: "manual", model, text: "summary text", tokens },
+				"evt_271108eae002Re1iscpjw9pahX",
+			),
+			bus(
+				"compaction.failed",
+				{ sessionID, reason: "auto", error: { type: "aborted" } },
+				"evt_without_tokens",
+			),
+			succeeded(sessionID),
+		]);
+
+		expect(facts).toEqual([
+			{
+				session_id: sessionID,
+				kind: "compaction",
+				event_id: "evt_271108eae002Re1iscpjw9pahX",
+				reason: "manual",
+				model,
+				tokens,
+			},
+		]);
+	});
+
+	test("equal cumulative totals of two sessions stay two snapshots with their own IDs", async () => {
+		const tokens = {
+			input: 4381,
+			output: 73,
+			reasoning: 327,
+			cache: { read: 1152, write: 0 },
+		};
+
+		const facts = await observe([
+			bus("usage.updated", { sessionID: "ses_1", cost: 0, tokens }, "evt_1"),
+			bus("usage.updated", { sessionID: "ses_2", cost: 0, tokens }, "evt_2"),
+		]);
+
+		expect(facts).toEqual([
+			{
+				session_id: "ses_1",
+				kind: "usage_snapshot",
+				event_id: "evt_1",
+				tokens,
+			},
+			{
+				session_id: "ses_2",
+				kind: "usage_snapshot",
+				event_id: "evt_2",
+				tokens,
+			},
+		]);
+	});
+
+	test("a failed fact logs its record kind and session once and later facts still persist", async () => {
+		const warn = spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			sceSyncFailures = ["nonzero"];
+			const facts = await observe([
+				bus("usage.updated", { sessionID: "ses_1", tokens: {} }, "evt_1"),
+				bus("usage.updated", { sessionID: "ses_1", tokens: {} }, "evt_2"),
+			]);
+
+			expect(facts).toHaveLength(2);
+			expect(warn.mock.calls).toEqual([
+				[
+					"sce conversation-trace failed to persist the usage record of session ses_1: exit status 2",
+				],
+			]);
+			expect(hookCalls.map((call) => [call.mode, call.timeout])).toEqual([
+				["sync", 2_000],
+				["sync", 2_000],
+			]);
+		} finally {
+			warn.mockRestore();
+		}
 	});
 });

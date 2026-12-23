@@ -7,8 +7,9 @@ facts share one envelope with the `message` and `message.part` items of the
 hook command exists. The mapping lives in
 `cli/src/services/hooks/opencode_observation/mod.rs`.
 
-The generated OpenCode plugin does not send execution facts, so a real OpenCode
-session stores no execution rows.
+The generated OpenCode plugin produces the facts. See
+[Execution facts](opencode-agent-trace-plugin-runtime.md#execution-facts) for the
+source events, the turn rules, and the limitations.
 
 The intake keeps no state between deliveries. The producer decides which turn a
 fact belongs to and when a turn ends. The intake maps each fact and never infers
