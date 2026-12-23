@@ -5,7 +5,7 @@ use serde_json::{to_string as serialize_to_json, Value};
 
 use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
 use crate::services::agent_trace_db::{
-    InsertMessageInsert, InsertPartInsert, MessageRole, PartType,
+    ExecutionObservationInsert, InsertMessageInsert, InsertPartInsert, MessageRole, PartType,
 };
 use crate::services::patch::{load_patch_from_json, parse_patch as parse_patch_from_text};
 
@@ -14,15 +14,17 @@ use super::claude_transforms::{
     claude_patch_evidence, transform_claude_event, ClaudePatchEnrichment, ClaudePatchEvidence,
     ConversationEvent,
 };
+use super::opencode_observation::parse_opencode_execution_item;
 use super::runtime::{
     current_unix_time_ms, open_agent_trace_db_for_hook_runtime,
     prefixed_conversation_trace_session_id, read_hook_stdin, PayloadValidationError,
-    NORMALIZED_CONVERSATION_TRACE_TOOL_NAMES, PI_TOOL_NAME,
+    NORMALIZED_CONVERSATION_TRACE_TOOL_NAMES, OPENCODE_TOOL_NAME, PI_TOOL_NAME,
 };
 use super::tool_call_part::{pi_tool_call_event, unidentified_batch_item_count};
 
 const CONVERSATION_TRACE_MESSAGE_UPDATED: &str = "message";
 const CONVERSATION_TRACE_MESSAGE_PART_UPDATED: &str = "message.part";
+const CONVERSATION_TRACE_EXECUTION: &str = "execution";
 const CONVERSATION_TRACE_FAIL_OPEN_OUTPUT: &str =
     "conversation-trace hook intake failed open; error logged.";
 
@@ -31,6 +33,7 @@ pub struct ConversationTracePayload {
     pub attempted_count: usize,
     pub message_updated: ConversationTraceMessageBatch,
     pub message_part_updated: ConversationTracePartBatch,
+    pub execution_observed: ConversationTraceExecutionBatch,
     pub skipped: Vec<SkippedConversationTracePayload>,
 }
 
@@ -48,6 +51,37 @@ pub struct ConversationTracePartBatch {
     diagnostic_session_id: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ConversationTraceExecutionBatch {
+    pub inserts: Vec<ExecutionObservationInsert>,
+    pub skipped: Vec<SkippedConversationTracePayload>,
+    diagnostic_session_id: Option<String>,
+}
+
+impl ConversationTraceExecutionBatch {
+    fn push_opencode_item(
+        &mut self,
+        index: usize,
+        item: &serde_json::Map<String, Value>,
+        session_id: Option<String>,
+        observed_at_ms: i64,
+    ) {
+        match parse_opencode_execution_item(item, observed_at_ms) {
+            Ok(insert) => {
+                if self.diagnostic_session_id.is_none() {
+                    self.diagnostic_session_id = session_id;
+                }
+                self.inserts.extend(insert);
+            }
+            Err(error) => self.skipped.push(SkippedConversationTracePayload {
+                index,
+                reason: error.to_string(),
+                session_id,
+            }),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SkippedConversationTracePayload {
     pub index: usize,
@@ -61,13 +95,18 @@ pub(crate) struct ConversationTracePersistenceSummary {
     persisted_messages: usize,
     persisted_parts: usize,
     skipped: usize,
+    persisted_executions: usize,
 }
 
 impl ConversationTracePersistenceSummary {
     fn render(&self) -> String {
         format!(
-            "conversation-trace hook persisted mixed payload batch to AgentTraceDb: attempted={}, persisted_messages={}, persisted_parts={}, skipped={}.",
-            self.attempted, self.persisted_messages, self.persisted_parts, self.skipped
+            "conversation-trace hook persisted mixed payload batch to AgentTraceDb: attempted={}, persisted_messages={}, persisted_parts={}, skipped={}, persisted_executions={}.",
+            self.attempted,
+            self.persisted_messages,
+            self.persisted_parts,
+            self.skipped,
+            self.persisted_executions
         )
     }
 }
@@ -152,12 +191,13 @@ pub(crate) async fn persist_conversation_trace_request<
         return Ok(String::new());
     }
 
-    let payload = normalized_conversation_trace_payload(request)?;
+    let payload = normalized_conversation_trace_payload(request, current_unix_time_ms()?)?;
     let summary = persist_conversation_trace_payload_to_agent_trace_db_with(
         payload,
         logger,
         async |inserts| db.insert_messages(inserts).await,
         async |inserts| db.insert_parts(inserts).await,
+        async |inserts| db.insert_execution_observations(inserts).await,
     )
     .await;
 
@@ -307,28 +347,49 @@ pub(crate) async fn persist_conversation_trace_payload_to_agent_trace_db_with<
     L: crate::services::observability::traits::Logger,
     IM,
     IP,
+    IE,
 >(
     payload: ConversationTracePayload,
     logger: Option<&L>,
     insert_messages: IM,
     insert_parts: IP,
+    insert_executions: IE,
 ) -> ConversationTracePersistenceSummary
 where
     IM: std::ops::AsyncFnOnce(Vec<InsertMessageInsert>) -> Result<u64>,
     IP: std::ops::AsyncFnOnce(Vec<InsertPartInsert>) -> Result<u64>,
+    IE: std::ops::AsyncFnOnce(Vec<ExecutionObservationInsert>) -> Result<u64>,
 {
     log_skipped_conversation_trace_payloads(logger, "unsupported", &payload.skipped);
 
-    let message_summary = persist_message_updated_batch_to_agent_trace_db_with(
-        payload.message_updated,
+    let messages = payload.message_updated;
+    let message_summary = persist_conversation_trace_batch_with(
+        CONVERSATION_TRACE_MESSAGE_UPDATED,
+        messages.inserts,
+        &messages.skipped,
+        messages.diagnostic_session_id.as_deref(),
         logger,
         insert_messages,
     )
     .await;
-    let part_summary = persist_message_part_updated_batch_to_agent_trace_db_with(
-        payload.message_part_updated,
+    let parts = payload.message_part_updated;
+    let part_summary = persist_conversation_trace_batch_with(
+        CONVERSATION_TRACE_MESSAGE_PART_UPDATED,
+        parts.inserts,
+        &parts.skipped,
+        parts.diagnostic_session_id.as_deref(),
         logger,
         insert_parts,
+    )
+    .await;
+    let executions = payload.execution_observed;
+    let execution_summary = persist_conversation_trace_batch_with(
+        CONVERSATION_TRACE_EXECUTION,
+        executions.inserts,
+        &executions.skipped,
+        executions.diagnostic_session_id.as_deref(),
+        logger,
+        insert_executions,
     )
     .await;
 
@@ -336,7 +397,11 @@ where
         attempted: payload.attempted_count,
         persisted_messages: message_summary.persisted,
         persisted_parts: part_summary.persisted,
-        skipped: payload.skipped.len() + message_summary.skipped + part_summary.skipped,
+        skipped: payload.skipped.len()
+            + message_summary.skipped
+            + part_summary.skipped
+            + execution_summary.skipped,
+        persisted_executions: execution_summary.persisted,
     }
 }
 
@@ -345,29 +410,30 @@ pub(crate) struct ConversationTraceEventPersistenceSummary {
     skipped: usize,
 }
 
-pub(crate) async fn persist_message_updated_batch_to_agent_trace_db_with<
+async fn persist_conversation_trace_batch_with<
     L: crate::services::observability::traits::Logger,
+    T,
     I,
 >(
-    batch: ConversationTraceMessageBatch,
+    event_type: &str,
+    inserts: Vec<T>,
+    skipped_payloads: &[SkippedConversationTracePayload],
+    session_id: Option<&str>,
     logger: Option<&L>,
-    insert_messages: I,
+    insert: I,
 ) -> ConversationTraceEventPersistenceSummary
 where
-    I: std::ops::AsyncFnOnce(Vec<InsertMessageInsert>) -> Result<u64>,
+    I: std::ops::AsyncFnOnce(Vec<T>) -> Result<u64>,
 {
-    const EVENT_TYPE: &str = "message";
+    let mut skipped = skipped_payloads.len();
 
-    let mut skipped = batch.skipped.len();
+    log_skipped_conversation_trace_payloads(logger, event_type, skipped_payloads);
 
-    log_skipped_conversation_trace_payloads(logger, EVENT_TYPE, &batch.skipped);
-
-    let valid_count = batch.inserts.len();
-    let session_id = batch.diagnostic_session_id;
+    let valid_count = inserts.len();
     let persisted = if valid_count == 0 {
         0
     } else {
-        match insert_messages(batch.inserts).await {
+        match insert(inserts).await {
             Ok(affected_rows) => usize::try_from(affected_rows)
                 .unwrap_or(usize::MAX)
                 .min(valid_count),
@@ -375,53 +441,10 @@ where
                 skipped += valid_count;
                 log_conversation_trace_batch_insert_failure(
                     logger,
-                    EVENT_TYPE,
+                    event_type,
                     valid_count,
                     &error,
-                    session_id.as_deref(),
-                );
-                0
-            }
-        }
-    };
-
-    ConversationTraceEventPersistenceSummary { persisted, skipped }
-}
-
-pub(crate) async fn persist_message_part_updated_batch_to_agent_trace_db_with<
-    L: crate::services::observability::traits::Logger,
-    I,
->(
-    batch: ConversationTracePartBatch,
-    logger: Option<&L>,
-    insert_parts: I,
-) -> ConversationTraceEventPersistenceSummary
-where
-    I: std::ops::AsyncFnOnce(Vec<InsertPartInsert>) -> Result<u64>,
-{
-    const EVENT_TYPE: &str = "message.part";
-
-    let mut skipped = batch.skipped.len();
-
-    log_skipped_conversation_trace_payloads(logger, EVENT_TYPE, &batch.skipped);
-
-    let valid_count = batch.inserts.len();
-    let session_id = batch.diagnostic_session_id;
-    let persisted = if valid_count == 0 {
-        0
-    } else {
-        match insert_parts(batch.inserts).await {
-            Ok(affected_rows) => usize::try_from(affected_rows)
-                .unwrap_or(usize::MAX)
-                .min(valid_count),
-            Err(error) => {
-                skipped += valid_count;
-                log_conversation_trace_batch_insert_failure(
-                    logger,
-                    EVENT_TYPE,
-                    valid_count,
-                    &error,
-                    session_id.as_deref(),
+                    session_id,
                 );
                 0
             }
@@ -491,6 +514,7 @@ pub(crate) fn parse_conversation_trace_request(
 
 pub(crate) fn normalized_conversation_trace_payload(
     payload: &serde_json::Map<String, Value>,
+    observed_at_ms: i64,
 ) -> Result<ConversationTracePayload> {
     let tool_name =
         required_non_empty_string_field(payload, "tool_name", conversation_trace_validation_error)?;
@@ -501,7 +525,11 @@ pub(crate) fn normalized_conversation_trace_payload(
     }
     let payloads = required_payloads_array(payload)?;
 
-    Ok(parse_conversation_trace_payloads(payloads, &tool_name))
+    Ok(parse_conversation_trace_payloads(
+        payloads,
+        &tool_name,
+        observed_at_ms,
+    ))
 }
 
 pub(crate) fn required_payloads_array(
@@ -519,11 +547,13 @@ pub(crate) fn required_payloads_array(
 pub(crate) fn parse_conversation_trace_payloads(
     payloads: &[Value],
     tool_name: &str,
+    observed_at_ms: i64,
 ) -> ConversationTracePayload {
     let mut message_inserts = Vec::new();
     let mut message_skipped = Vec::new();
     let mut part_inserts = Vec::new();
     let mut part_skipped = Vec::new();
+    let mut execution_observed = ConversationTraceExecutionBatch::default();
     let mut skipped = Vec::new();
     let mut message_diagnostic_session_id = None;
     let mut part_diagnostic_session_id = None;
@@ -582,10 +612,13 @@ pub(crate) fn parse_conversation_trace_payloads(
                     session_id: session_id.clone(),
                 }),
             },
+            CONVERSATION_TRACE_EXECUTION if tool_name == OPENCODE_TOOL_NAME => {
+                execution_observed.push_opencode_item(index, item, session_id, observed_at_ms);
+            }
             _ => skipped.push(SkippedConversationTracePayload {
                 index,
                 reason: conversation_trace_validation_error(
-                    "field 'type' must be one of 'message' or 'message.part'",
+                    "field 'type' must be one of 'message' or 'message.part', or 'execution' from 'opencode'",
                 ),
                 session_id,
             }),
@@ -604,6 +637,7 @@ pub(crate) fn parse_conversation_trace_payloads(
             skipped: part_skipped,
             diagnostic_session_id: part_diagnostic_session_id,
         },
+        execution_observed,
         skipped,
     }
 }
