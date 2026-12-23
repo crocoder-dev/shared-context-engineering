@@ -22,8 +22,10 @@ Three hooks produce them: `sce hooks codex`, described in
 the hidden `sce hooks pi-observation`, described in
 [Pi execution observation capture](pi-execution-observations.md). The
 Claude capture also states how a consumer joins Claude requests with the legacy
-`claude_model_usage` rows. The contract also defines OpenCode keys, but no hook
-produces OpenCode rows.
+`claude_model_usage` rows. `sce hooks conversation-trace` also accepts OpenCode
+execution facts, described in
+[OpenCode execution observation intake](opencode-execution-observations.md). The
+generated OpenCode plugin does not send them.
 
 ## Keys
 
@@ -219,3 +221,4 @@ gaps listed in
 - [Agent Trace export readers](agent-trace-export-readers.md)
 - [Codex execution observation capture](codex-execution-observations.md)
 - [Claude execution observation capture](claude-execution-observations.md)
+- [OpenCode execution observation intake](opencode-execution-observations.md)
