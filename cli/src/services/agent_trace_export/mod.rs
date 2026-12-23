@@ -1261,12 +1261,14 @@ mod execution_observation_export {
     use crate::services::agent_trace_db::{
         AgentObservationPayload, ClaudeRequestSource, ConsumptionKey, ExecutionObservationInsert,
         RequestKey, RequestOutcome, RequestUsage, TokenCounters, TurnKey, TurnOutcome,
+        UsageSnapshotKey, UsageSnapshotSource,
     };
     use crate::services::observability::traits::NoopLogger;
 
     const CODEX_FIXTURE: &str = include_str!("fixtures/execution_observations/codex.jsonl");
     const CLAUDE_FIXTURE: &str = include_str!("fixtures/execution_observations/claude.jsonl");
     const PI_FIXTURE: &str = include_str!("fixtures/execution_observations/pi.jsonl");
+    const OPENCODE_FIXTURE: &str = include_str!("fixtures/execution_observations/opencode.jsonl");
     const ID_MAX_CHARS: usize = 3_072;
     const LONG_MAX_CHARS: usize = 16_382;
 
@@ -1878,6 +1880,220 @@ mod execution_observation_export {
         ]
     }
 
+    fn opencode_request(session_id: &str, assistant_message_id: &str) -> RequestKey {
+        RequestKey::OpenCode {
+            session_id: text(session_id),
+            assistant_message_id: text(assistant_message_id),
+        }
+    }
+
+    fn opencode_turn(session_id: &str, first_user_message_id: &str) -> TurnKey {
+        TurnKey::OpenCode {
+            session_id: text(session_id),
+            first_user_message_id: text(first_user_message_id),
+        }
+    }
+
+    fn opencode_insert(
+        session_id: &str,
+        observed_at_ms: i64,
+        payload: AgentObservationPayload,
+    ) -> ExecutionObservationInsert {
+        ExecutionObservationInsert {
+            session_id: format!("oc_{session_id}"),
+            agent_id: None,
+            observed_at_ms,
+            payload,
+        }
+    }
+
+    fn opencode_counters(
+        [input, output, reasoning, cache_read, cache_write]: [u64; 5],
+    ) -> TokenCounters {
+        TokenCounters {
+            input_tokens: Some(input),
+            output_tokens: Some(output),
+            cache_read_tokens: Some(cache_read),
+            cache_write_tokens: Some(cache_write),
+            reasoning_tokens: Some(reasoning),
+            total_tokens: None,
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn opencode_rows() -> Vec<ExecutionObservationInsert> {
+        let root = "ses_d8ef80bd6ffeQM1E4MBv7Fe7bZ";
+        let child = "ses_d8ef8002dffexERRuE2b6CdcDz";
+        let compacted = "ses_d8eef9d63ffeDHpBrz3NL7olXe";
+        let interrupted = "ses_d8ef43764ffeBY3L3e702TSQND";
+        let root_turn = opencode_turn(root, "msg_27107f4360018AimcfpYM67krP");
+        let root_request = opencode_request(root, "msg_27107f587001tEg2OxfcyAwLa7");
+        let child_request = opencode_request(child, "msg_271081391001HO7JIIF3y8lBkb");
+        let interrupted_turn = opencode_turn(interrupted, "msg_2710bc8b4001RNKlhr7Hp1Vr3j");
+        let interrupted_request = opencode_request(interrupted, "msg_2710bca0d0010ojsZgZQ7OUUD5");
+        let model = "opencode/deepseek-v4.1-flash-free";
+        let ended = |request: &RequestKey, outcome, started_at_ms, error: Option<&str>, tokens| {
+            AgentObservationPayload::RequestEnded {
+                request: request.clone(),
+                kind: text("assistant_message"),
+                model_id: Some(text(model)),
+                outcome,
+                response_id: None,
+                api_request_id: None,
+                provider_request_id: None,
+                started_at_ms: Some(started_at_ms),
+                error: error.map(text),
+                usage: RequestUsage::Final(opencode_counters(tokens)),
+            }
+        };
+        let linked =
+            |request: &RequestKey, turn: &TurnKey| AgentObservationPayload::RequestTurnLinked {
+                request: request.clone(),
+                turn: turn.clone(),
+            };
+        let snapshot = |session_id: &str, event_id: &str, tokens| {
+            AgentObservationPayload::SessionUsageSnapshot {
+                snapshot: UsageSnapshotKey::OpenCode {
+                    session_id: text(session_id),
+                    event_id: text(event_id),
+                },
+                source: UsageSnapshotSource::SessionUsageUpdated,
+                tokens: opencode_counters(tokens),
+            }
+        };
+        vec![
+            opencode_insert(
+                root,
+                1_797_192_676_736,
+                AgentObservationPayload::TurnStarted {
+                    turn: root_turn.clone(),
+                },
+            ),
+            opencode_insert(
+                root,
+                1_797_192_676_737,
+                AgentObservationPayload::InputObserved {
+                    turn: root_turn.clone(),
+                    entry_id: text("msg_27107f4360018AimcfpYM67krP"),
+                    delivery: Some(text("steer")),
+                },
+            ),
+            opencode_insert(
+                root,
+                1_797_192_678_478,
+                AgentObservationPayload::RequestStarted {
+                    request: root_request.clone(),
+                    kind: text("assistant_message"),
+                    model_id: Some(text(model)),
+                },
+            ),
+            opencode_insert(root, 1_797_192_678_479, linked(&root_request, &root_turn)),
+            opencode_insert(
+                root,
+                1_797_192_679_413,
+                ended(
+                    &root_request,
+                    RequestOutcome::Completed,
+                    1_797_192_676_747,
+                    None,
+                    [4_303, 152, 0, 768, 0],
+                ),
+            ),
+            opencode_insert(
+                root,
+                1_797_192_679_414,
+                snapshot(
+                    root,
+                    "evt_27107ffec001FmRYsHt8BS9nHe",
+                    [4_424, 162, 107, 1_152, 0],
+                ),
+            ),
+            opencode_insert(
+                child,
+                1_797_192_686_600,
+                ended(
+                    &child_request,
+                    RequestOutcome::Completed,
+                    1_797_192_684_437,
+                    None,
+                    [265, 50, 0, 4_224, 0],
+                ),
+            ),
+            opencode_insert(child, 1_797_192_686_601, linked(&child_request, &root_turn)),
+            opencode_insert(
+                child,
+                1_797_192_686_602,
+                snapshot(
+                    child,
+                    "evt_271081c02001DQfl6ckISeGMsi",
+                    [3_849, 205, 85, 9_088, 0],
+                ),
+            ),
+            opencode_insert(
+                root,
+                1_797_192_689_031,
+                AgentObservationPayload::TurnEnded {
+                    turn: root_turn,
+                    outcome: TurnOutcome::Completed,
+                },
+            ),
+            opencode_insert(
+                compacted,
+                1_797_193_240_242,
+                snapshot(
+                    compacted,
+                    "evt_271108eae001Ubvb60J29VDIDZ",
+                    [9_605, 307, 209, 6_912, 0],
+                ),
+            ),
+            opencode_insert(
+                compacted,
+                1_797_193_240_243,
+                AgentObservationPayload::SessionConsumptionObserved {
+                    consumption: ConsumptionKey::OpenCode {
+                        session_id: text(compacted),
+                        event_id: text("evt_271108eae002Re1iscpjw9pahX"),
+                    },
+                    kind: text("compaction"),
+                    model_id: Some(text("opencode/big-pickle")),
+                    trigger: Some(text("manual")),
+                    usage: RequestUsage::Final(opencode_counters([5_017, 200, 0, 768, 0])),
+                },
+            ),
+            opencode_insert(
+                interrupted,
+                1_797_192_927_750,
+                AgentObservationPayload::TurnStarted {
+                    turn: interrupted_turn.clone(),
+                },
+            ),
+            opencode_insert(
+                interrupted,
+                1_797_192_934_190,
+                ended(
+                    &interrupted_request,
+                    RequestOutcome::Cancelled,
+                    1_797_192_927_761,
+                    Some("aborted: Step interrupted"),
+                    [4_281, 66, 147, 768, 0],
+                ),
+            ),
+            opencode_insert(
+                interrupted,
+                1_797_192_934_191,
+                linked(&interrupted_request, &interrupted_turn),
+            ),
+            opencode_insert(
+                interrupted,
+                1_797_192_934_192,
+                AgentObservationPayload::TurnEnded {
+                    turn: interrupted_turn,
+                    outcome: TurnOutcome::Interrupted,
+                },
+            ),
+        ]
+    }
+
     fn fixture_rows(fixture: &str) -> Vec<Value> {
         fixture
             .lines()
@@ -1940,6 +2156,58 @@ mod execution_observation_export {
 
         assert_eq!(replayed, 0);
         assert_eq!(exported_rows(&db).await, fixture_rows(PI_FIXTURE));
+    }
+
+    #[tokio::test]
+    async fn opencode_execution_rows_export_exactly_the_opencode_contract_fixture() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = open(&dir.path().join("agent-trace.db")).await;
+        db.insert_execution_observations(opencode_rows())
+            .await
+            .expect("insert execution observations");
+
+        assert_eq!(exported_rows(&db).await, fixture_rows(OPENCODE_FIXTURE));
+    }
+
+    #[tokio::test]
+    async fn usage_snapshot_projection_withholds_invalid_identity_and_omits_unsafe_counters() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = open(&dir.path().join("agent-trace.db")).await;
+        let over_id_bound = "i".repeat(ID_MAX_CHARS + 1);
+        let snapshot = |session_id: &str, event_id: &str, source: &str, input: u64| {
+            json!({"type":"session_usage_snapshot",
+                   "snapshot":{"harness":"opencode","session_id":session_id,"event_id":event_id},
+                   "source":source,"tokens":{"input_tokens":input,"output_tokens":0}})
+        };
+        let source = "session.usage.updated";
+        let stored = [
+            snapshot("", "e", source, 1),
+            snapshot("s", &over_id_bound, source, 1),
+            snapshot("s", "e", "session.idle", 1),
+            snapshot("s", "e", source, 9_007_199_254_740_991),
+            snapshot("s", "e", source, 9_007_199_254_740_992),
+        ];
+        for (index, payload) in stored.iter().enumerate() {
+            insert_raw(&db, &format!("o{index}"), payload).await;
+        }
+
+        let exported: Vec<Value> = exported_rows(&db)
+            .await
+            .into_iter()
+            .map(|row| {
+                serde_json::from_str(row["payload"].as_str().expect("payload")).expect("JSON")
+            })
+            .collect();
+
+        assert_eq!(
+            exported,
+            [
+                stored[3].clone(),
+                json!({"type":"session_usage_snapshot",
+                       "snapshot":{"harness":"opencode","session_id":"s","event_id":"e"},
+                       "source":source,"tokens":{"output_tokens":0}}),
+            ]
+        );
     }
 
     #[tokio::test]

@@ -12,6 +12,7 @@ code reads them.
 | `codex.jsonl` | Outbound `agent_observations` rows that the export reader produces for Codex execution observations. One row per line, with `payload` as a JSON string. Values come from the CX-E34 research run on Codex `0.177.4`. |
 | `claude.jsonl` | Outbound `agent_observations` rows that the export reader produces for Claude execution observations, in the same format. Native values come from the CL-E31 and CL-E36 research runs on Claude Code `2.1.346`, as committed in `cli/src/services/hooks/fixtures/claude/2.1.346/`. |
 | `pi.jsonl` | Outbound `agent_observations` rows that the export reader produces for Pi execution observations, in the same format. Native values come from the PI-E32, PI-E35, and PI-E20 research runs on Pi `1.10.0`, as committed in `context/reports/harness-capabilities/fixtures/pi/`. |
+| `opencode.jsonl` | Outbound `agent_observations` rows that the export reader produces for OpenCode execution observations, in the same format. Native values come from the OC-E18, OC-E20, and OC-E21 research runs on OpenCode `2.5.1`, as committed in `context/reports/harness-capabilities/fixtures/opencode/`. |
 
 In all files, `observedAtMs` values are illustrative capture times.
 
@@ -20,9 +21,9 @@ In all files, `observedAtMs` values are illustrative capture times.
 | Column | Rule |
 |---|---|
 | `observationId` | `exec-<sha256>`: lowercase hex SHA-256 of the stored `payload` string. A replayed native event produces the same ID and writes no new row. |
-| `sessionId` | Codex: `cx_<session_id>`. Claude: the hook `session_id`, unchanged. Pi: `pi_<session_id>`. |
+| `sessionId` | Codex: `cx_<session_id>`. Claude: the hook `session_id`, unchanged. Pi: `pi_<session_id>`. OpenCode: `oc_<session_id>`. |
 | `agentId` | The native `agent_id` for child execution, otherwise `null`. For Claude, this is the subagent `agentId`. |
-| `harness` | `codex`, `claude`, or `pi`, taken from the payload key. |
+| `harness` | `codex`, `claude`, `pi`, or `opencode`, taken from the payload key. |
 | `observedAtMs` | SCE capture time of the first insert. It is never native execution time. |
 
 ## Keys
@@ -36,8 +37,13 @@ In all files, `observedAtMs` values are illustrative capture times.
 | `RequestKey` (`pi`) | `harness`, `session_id`, `entry_id` | One Pi request. `entry_id` is the `turn_end.messageEntryId` of the assistant entry. Pi retries are invisible, so the key has no attempt. |
 | `TurnKey` (`pi`) | `harness`, `session_id`, `entry_id` | One Pi execution, from the first `input` to `agent_settled`. `entry_id` is the first persisted `user` or `custom_message` entry of the execution. |
 | `ConsumptionKey` (`pi`) | `harness`, `session_id`, `entry_id` | Token consumption that has no request, such as a compaction. `entry_id` is the `compaction` entry ID. |
+| `RequestKey` (`opencode`) | `harness`, `session_id`, `assistant_message_id` | One OpenCode model step. Provider attempts that reuse one assistant message are one request, so the key has no attempt. |
+| `TurnKey` (`opencode`) | `harness`, `session_id`, `first_user_message_id` | One OpenCode turn. `first_user_message_id` is the user message that opened the turn. |
+| `ConsumptionKey` (`opencode`) | `harness`, `session_id`, `event_id` | Token consumption that has no request. `event_id` is the native ID of the compaction event. |
+| `UsageSnapshotKey` (`opencode`) | `harness`, `session_id`, `event_id` | One report of cumulative session totals. `event_id` is the native ID of the usage event. |
 
-Each Pi key holds the raw Pi session ID, without the `pi_` prefix.
+Each Pi key holds the raw Pi session ID, without the `pi_` prefix. Each OpenCode
+key holds the raw OpenCode session ID, without the `oc_` prefix.
 
 The Claude `source` is one of these values:
 
@@ -57,6 +63,7 @@ The Claude `source` is one of these values:
 | `request_turn_linked` | `request`, `turn` |
 | `input_observed` | `turn`, `entry_id`, `delivery?` |
 | `session_consumption_observed` | `consumption`, `kind`, `model_id?`, `trigger?`, `usage` |
+| `session_usage_snapshot` | `snapshot`, `source`, `tokens` |
 
 `input_observed` records one persisted `user` or `custom_message` entry that
 belongs to a turn, including an input absorbed into a running turn. `delivery`
@@ -69,11 +76,20 @@ is the native trigger, such as `manual` or `threshold`. `usage` follows the
 `usage` rules below. A consumer counts it once per `consumption` key and does
 not attribute it to a request.
 
+`session_usage_snapshot` records the cumulative token totals that the harness
+reported for one session at one time. `snapshot` is the `UsageSnapshotKey`.
+`source` names the native report and is always `session.usage.updated`. `tokens`
+holds the token counters directly, without a `state` tag. The totals already
+include the usage of requests and compactions. A consumer must not add a
+snapshot to another snapshot, to `request_ended` usage, or to
+`session_consumption_observed` usage. SCE computes no difference between
+snapshots.
+
 `kind` is the native request kind string, such as `sampling` or
 `foreground_compaction`, stored unchanged.
 
-`api_request_id`, `provider_request_id`, and `started_at_ms` are set only by
-Claude. Each one is omitted when absent, so Codex payloads and their IDs are
+`api_request_id` and `provider_request_id` are set only by Claude.
+`started_at_ms` is set by Claude, Pi, and OpenCode. Each one is omitted when absent, so Codex payloads and their IDs are
 unchanged.
 
 | Field | Claude source |
@@ -160,9 +176,38 @@ and `session_compact_failed` write no execution row.
 Control Plane ingestion that accepts Pi rows must be deployed before an SCE
 release ships Pi capture. SCE exports every valid Pi row and does not gate it.
 
+## OpenCode mapping
+
+| Field | Rule |
+|---|---|
+| `kind` | `assistant_message`. This is an SCE label, because OpenCode has no native kind. |
+| `model_id` | The native `providerID/id`, such as `opencode/big-pickle`. |
+| `outcome` | `completed` for `session.step.ended`. For `session.step.failed`, `cancelled` when `error.type` is `aborted`, otherwise `failed`. |
+| `error` | The native error `type` and `message`, as `type: message`. |
+| `usage.state` | `final` when the event has `tokens`, otherwise `unreported`. OpenCode never emits `provisional`. |
+| Counters | `input` → `input_tokens`, `output` → `output_tokens`, `reasoning` → `reasoning_tokens`, `cache.read` → `cache_read_tokens`, `cache.write` → `cache_write_tokens`. `total_tokens` is absent. OpenCode reports reasoning tokens separately from output tokens. |
+| `started_at_ms` | The native `started` value of `session.step.started`. |
+| `request_turn_linked` | A child session request links to the turn of the root session. The request key and the turn key then hold different session IDs. |
+| `input_observed` | One row for each user message of the turn, including the first one. `delivery` is the native delivery mode, such as `steer`. |
+| `session_consumption_observed` | One row for each compaction event with `tokens`, with `kind: compaction` and the native compaction `reason` as `trigger`. A compaction never gives a request row. |
+| `session_usage_snapshot` | One row for each `session.usage.updated` event. |
+
+The rows in `opencode.jsonl` cover the OC-E18 root turn with one of its requests
+and one request of its background child; a root and a child snapshot; the OC-E20
+manual compaction with the snapshot that includes it; and the interrupted OC-E21
+turn with its `cancelled` request. The OC-E18 rows are a selection. They do not
+hold every request of the turn, so the snapshots do not equal the sum of the
+request rows.
+
+Control Plane ingestion that accepts these OpenCode keys and
+`session_usage_snapshot` must be deployed before an SCE release ships OpenCode
+capture. It must keep the snapshot key and `source`, and it must exclude
+snapshots from additive consumption. SCE exports every valid OpenCode row and
+does not gate it.
+
 ## Projection rules
 
-- `thread_id`, `request_id`, `turn_id`, Claude `native_id` and `prompt_id`, Pi `session_id` and `entry_id`, the `input_observed` `entry_id`, and `kind` must be non-empty and within the ID bound. Otherwise the row is withheld. SCE never truncates or rewrites an identifier.
+- `thread_id`, `request_id`, `turn_id`, Claude `native_id` and `prompt_id`, Pi `session_id` and `entry_id`, each identifier of an OpenCode key, the `input_observed` `entry_id`, and `kind` must be non-empty and within the ID bound. Otherwise the row is withheld. SCE never truncates or rewrites an identifier.
 - `response_id`, `model_id`, `api_request_id`, `provider_request_id`, `delivery`, and `trigger` are optional metadata. Each is omitted when it is empty or over the ID bound, and never causes the row to be withheld. `error` is omitted when it is over the Long bound.
 - `started_at_ms` is omitted when it is not a non-negative safe integer.
 - A counter that is not a non-negative safe integer is omitted. It is never replaced by `0`.
