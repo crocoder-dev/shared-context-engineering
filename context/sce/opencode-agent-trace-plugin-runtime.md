@@ -15,13 +15,63 @@ Current TypeScript runtime source: `config/lib/agent-trace-plugin/opencode-sce-a
 - The title agent's steps (`agent: "title"`) are ignored.
 - Bus events are read from `ctx.event.subscribe()` (an async iterable over all bus events) in one background loop that processes events sequentially.
 - The loop persists each assistant step, text, and reasoning record with a synchronous `sce` child and does not `await` persistence. An awaited child stops the iterator from pulling later events, and a `--standalone` OpenCode process can exit before it consumes the last step's records.
-- The 1.x surfaces (`message.updated`, `message.part.updated`, `summary.diffs`, `session.created/updated` version tracking) are not delivered by 2.x and are not used.
+- Turns, requests, compactions, and usage totals come from other bus events. See [Execution facts](#execution-facts).
+- The 1.x surfaces (`message.updated`, `message.part.updated`, `summary.diffs`, and version tracking from `session.created/updated`) are not used.
 
 ## Conversation-trace handoff
 
-- Envelope: `{ "tool_name": "opencode", "payloads": [{ "type": "message" | "message.part", ... }] }` to `sce hooks conversation-trace`. `tool_name` is present on every envelope (the 1.x patch envelope omitted it and was rejected by Rust).
+- Envelope: `{ "tool_name": "opencode", "payloads": [{ "type": "message" | "message.part" | "execution", ... }] }` to `sce hooks conversation-trace`. `tool_name` is present on every envelope (the 1.x patch envelope omitted it and was rejected by Rust).
 - Every part is sent together with its parent `message` item in one envelope. Rust message inserts are idempotent (`ON CONFLICT DO NOTHING`), and hooks and bus events are not ordered against each other, so a part never depends on an earlier message delivery.
 - Patch parts attach to the assistant message (`messageID` from the tool hook) that made the edit.
+
+## Execution facts
+
+The plugin correlates bus events into the execution facts of the [OpenCode execution observation intake](opencode-execution-observations.md), which owns the fact fields and the row mapping. The native event order is recorded in [OC-E38](../reports/harness-capabilities/fixtures/opencode/OC-E38/).
+
+| Bus event | Facts |
+|---|---|
+| `session.inbox.delivered` of a `user` item | `turn_started` when the item opens a turn, then `input` |
+| `session.step.started` | `step_started`, and `step_linked` when the execution has a turn; both share the envelope of the assistant `message` |
+| `session.step.ended` / `session.step.failed` | `step_ended` / `step_failed` with the model and native `started` time of the matching start |
+| `session.execution.succeeded` / `session.execution.interrupted` | `turn_ended`, by the rules below |
+| `session.compaction.ended` / `session.compaction.failed` with `tokens` | `compaction` |
+| `session.usage.updated` | `usage_snapshot` |
+
+A `step_failed` fact holds only the error `type` and `message`, never the provider response body.
+
+### Turn rules
+
+- One execution serves at most one turn. A delivered `user` item opens a turn only when the execution has no turn, the plugin observed `session.execution.started`, the session is a confirmed root, and the origin of the execution is not unknown.
+- The origin of an execution is unknown when a delivered item has no observed enqueue, when a `user` item is delivered while the root status is unknown, or when a request starts before any delivery. The execution then opens no turn, and its requests are stored without a link. The next execution starts with a new origin.
+- A known compaction or synthetic item does not make the origin unknown. A later `user` item can open the turn.
+- Every later `user` item of that execution, `steer` or `queue`, is stored as an input of the same turn with its current delivery mode.
+- A session is a confirmed root when `session.created` or `ctx.session.get` shows no `parentID`. The plugin does the lookup in the awaited `prompt` hook. OpenCode enqueues the input after that hook, so the result is known before delivery. After a failed lookup, the plugin logs nothing and opens no turn.
+- `succeeded` ends the turn as `completed`. `interrupted` ends it as `interrupted`, unless the reason is absent or `shutdown`. `failed` ends no turn.
+- A turn gets no `turn_ended` when one of its tool calls continues in the background. The evidence is `session.tool.success` with `metadata.status: "running"` and a `sessionID` or `shellID`.
+- Requests of a child session, and requests of an execution that only a report started, are stored without a link.
+
+### Limitation: queued inputs share one turn
+
+OpenCode can process several queued prompts in one execution. It publishes one terminal event for all of them and no boundary between them. SCE stores them as one turn, keyed by the first user message.
+
+- The turn count can be lower than the number of user prompts. Each prompt stays visible as one `input_observed` row.
+- All requests of the execution link to that turn. SCE cannot state which prompt caused a request.
+- The grouping depends on timing. The same prompt opens its own turn when it arrives after the execution ends.
+
+### Limitation: input before the first request of a resumed execution
+
+After a restart, OpenCode can resume earlier work in a new execution. The plugin does not observe the restart notice. It detects the resumed work only when a request starts before any delivery.
+
+- If a known item is delivered before that first request, the origin counts as observed. A `user` item of that execution can then open a turn, and requests that continue the earlier work link to it.
+- SCE has no restart recovery. It does not read the pending inbox or the earlier turn from OpenCode.
+
+### Correlation state
+
+The state is in memory and belongs to one plugin instance. It holds the root status, the pending inbox items, and the current execution of each session. The execution holds its origin, its turn, and its open step.
+
+- A delivery or cancellation removes the inbox item. A terminal event removes the execution. `session.deleted` removes the session.
+- The session map and each inbox map hold at most 4,096 entries (`MAX_TRACKED_ENTRIES`) and delete the oldest entry first.
+- Missing state removes only a link, a turn, a turn end, or the model and start time of a request. It never moves a request to another turn, except in the resumed execution limitation above.
 
 ## Diff trace
 
@@ -33,21 +83,22 @@ Current TypeScript runtime source: `config/lib/agent-trace-plugin/opencode-sce-a
 ## Failure behavior
 
 - All `sce` invocations fail open: stdout and stderr are ignored, and a missing CLI logs one install hint.
+- The `prompt` hook also awaits the root lookup of [Turn rules](#turn-rules).
 - Hook records (prompt, `question` parts, `patch` parts, diff trace) use an asynchronous child that the hook awaits. The promise resolves on `error` or `close`, so OpenCode waits for intake before it continues (2.x applies no hook timeout).
-- Bus-event records (assistant step, text, reasoning) use `spawnSync` with a 2 000 ms timeout and the same arguments and newline-terminated JSON envelope on stdin. A spawn error, non-zero exit, timeout, or thrown exception skips only that record; the event loop continues with later events. Each record blocks the plugin host's event loop until the child exits or the timeout expires.
+- Bus-event records (assistant step, text, reasoning, and execution facts) use `spawnSync` with a 2 000 ms timeout and the same arguments and newline-terminated JSON envelope on stdin. A spawn error, non-zero exit, timeout, or thrown exception skips only that record; the event loop continues with later events. Each record blocks the plugin host's event loop until the child exits or the timeout expires.
 - Each failed bus-event persistence attempt logs exactly one `console.warn`. The plugin checks the failure in this order and logs only the first match:
   1. ENOENT: the install hint only.
   2. Any other spawn error, including ETIMEDOUT: the error code and message. The SIGTERM that accompanies a timeout is not logged separately.
   3. A signal termination: the signal.
   4. A non-zero exit: the exit status.
   5. A thrown exception: the exception message.
-- A bus-event failure warning names the record kind (`step`, `text`, or `reasoning`) and the session id. It must never contain message text, reasoning text, or the stdin envelope.
+- A bus-event failure warning names the record kind (`step`, `text`, `reasoning`, `turn`, `request`, `compaction`, or `usage`) and the session id. It must never contain message text, reasoning text, or the stdin envelope.
 - A failure of the bus-event loop itself (the iterator or a handler) is logged with `console.warn` and ends the loop.
 - `sce` runs with `cwd` = `ctx.location.directory`, never the OpenCode service process cwd.
 
 ## Bus replay deduplication
 
-The plugin skips a repeated `session.text.ended` or `session.reasoning.ended` delivery for a part that it already persisted. It does not deduplicate step records or hook records.
+The plugin skips a repeated `session.text.ended` or `session.reasoning.ended` delivery for a part that it already persisted. It does not deduplicate step records, hook records, or execution facts. The content-addressed row IDs of the intake make a repeated execution fact write no new row.
 
 - The part identity is `JSON.stringify([sessionID, assistantMessageID, partType, ordinal])`. `partType` is `text` or `reasoning`. JSON encoding keeps identifiers that contain a delimiter distinct.
 - The identity includes `partType` because the bus `ordinal` is a per-kind index. One assistant message can deliver a reasoning part and a text part that both have `ordinal: 0`. The bus `ordinal` is not the native `session_part.ordinal`, which numbers all parts of a message together.

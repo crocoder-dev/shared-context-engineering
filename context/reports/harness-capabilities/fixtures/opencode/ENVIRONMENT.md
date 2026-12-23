@@ -53,3 +53,10 @@
 - SCE built from the checkout (`b7876231` plus the staged T01 plugin change) into a scratch out-link, behind a timing shim on `PATH`; see [OC-E37](OC-E37/).
 - Isolated `HOME`/`XDG_*` under scratch, `--standalone` for the 20 standalone runs; one private `opencode serve --hostname 127.0.0.1` with a random password for 10 clients, stopped with SIGTERM. The user's background service was not used.
 - 31 model-backed sessions (1 trial, 20 standalone, 10 server). Outside scratch, only the package managers' download caches under the real `HOME` (from `npm view` and `bun add`) may have been written.
+
+## E38 round (2026-12-23)
+
+- `opencode v2.6.7` from the machine's `~/.opencode/bin/opencode`, model `opencode/deepseek-v4.1-flash-free`, no credential copied.
+- Isolated `HOME`/`XDG_*` under scratch; one private `opencode serve --hostname 127.0.0.1` with a random password, stopped with SIGTERM. SCE was not installed in the lab.
+- One isolated `opencode models` call tried to start a managed service and failed, because the user's background service holds the port. The user's service was not used or stopped, and the `auth.json` hash was unchanged.
+- Three model-backed sessions (two roots and one child).
