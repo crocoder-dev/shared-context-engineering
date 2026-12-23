@@ -986,7 +986,7 @@ use std::collections::HashSet;
 
 use super::{
     ClaudeRequestSource, ConsumptionKey, ExecutionObservationInsert, RequestKey, RequestOutcome,
-    RequestUsage, TokenCounters, TurnKey, TurnOutcome,
+    RequestUsage, TokenCounters, TurnKey, TurnOutcome, UsageSnapshotKey, UsageSnapshotSource,
 };
 
 const THREAD: &str = "01a27a12-49b7-7b02-907f-5969e746c4df";
@@ -1389,6 +1389,61 @@ async fn pi_execution_observations_store_pi_harness_rows_and_reject_empty_native
         .map(|(_, harness, _, _)| harness)
         .collect();
     assert_eq!(harnesses, ["pi", "pi"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn equal_opencode_usage_totals_stay_separate_per_session_and_event() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db = usage_db(&dir).await;
+    let snapshot = |session_id: &str, event_id: &str| ExecutionObservationInsert {
+        session_id: format!("oc_{session_id}"),
+        agent_id: None,
+        observed_at_ms: 10,
+        payload: AgentObservationPayload::SessionUsageSnapshot {
+            snapshot: UsageSnapshotKey::OpenCode {
+                session_id: session_id.to_owned(),
+                event_id: event_id.to_owned(),
+            },
+            source: UsageSnapshotSource::SessionUsageUpdated,
+            tokens: TokenCounters {
+                input_tokens: Some(4_381),
+                ..TokenCounters::default()
+            },
+        },
+    };
+
+    for (session_id, event_id) in [("", "evt_1"), ("ses_a", "")] {
+        let result = db
+            .insert_execution_observations(vec![
+                snapshot("ses_a", "evt_1"),
+                snapshot(session_id, event_id),
+            ])
+            .await;
+        assert!(result.is_err(), "{session_id:?} {event_id:?}");
+    }
+    assert!(execution_rows(&db).await.is_empty());
+
+    let inserts = || {
+        vec![
+            snapshot("ses_a", "evt_1"),
+            snapshot("ses_b", "evt_1"),
+            snapshot("ses_a", "evt_2"),
+        ]
+    };
+    let inserted = db
+        .insert_execution_observations(inserts())
+        .await
+        .expect("insert");
+    let replayed = db
+        .insert_execution_observations(inserts())
+        .await
+        .expect("replay");
+
+    assert_eq!((inserted, replayed), (3, 0));
+    assert!(execution_rows(&db)
+        .await
+        .iter()
+        .all(|(_, harness, _, _)| harness == "opencode"));
 }
 
 #[test]
