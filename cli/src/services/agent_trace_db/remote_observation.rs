@@ -3,8 +3,8 @@ use serde_json::{Map, Number, Value};
 
 use super::{
     AgentObservationPayload, ClaudeModelSwitchLocal, ClaudePermissionDeniedLocal,
-    ClaudePermissionRequestLocal, ClaudeSessionStartLocal, ClaudeSubagentStopLocal, RequestUsage,
-    TokenCounters, TurnKey,
+    ClaudePermissionRequestLocal, ClaudeSessionStartLocal, ClaudeSubagentStopLocal, ConsumptionKey,
+    OpenCodeRequestSource, RequestKey, RequestOutcome, RequestUsage, TokenCounters, TurnKey,
 };
 use crate::services::agent_trace_export::remote_bounds::{
     capture_value, json_string_bytes, non_negative_safe_integer, ID_BOUND_BYTES, LONG_BOUND_BYTES,
@@ -55,7 +55,39 @@ impl AgentObservationPayload {
         let mut remote = self.clone();
         remote.project_existing_variant();
         remote.project_new_variant()?;
-        Some(remote)
+        Some(remote.project_compaction_request())
+    }
+
+    /// The remote contract has no consumption key for `OpenCode`, so a compaction that
+    /// names its native input is exported as a request.
+    fn project_compaction_request(self) -> Self {
+        match self {
+            Self::SessionConsumptionObserved {
+                consumption: ConsumptionKey::OpenCode { session_id, .. },
+                kind,
+                model_id,
+                trigger: _,
+                input_id: Some(native_id),
+                outcome,
+                usage,
+            } => Self::RequestEnded {
+                request: RequestKey::OpenCode {
+                    session_id,
+                    source: OpenCodeRequestSource::CompactionInput,
+                    native_id,
+                },
+                kind,
+                model_id,
+                outcome: outcome.unwrap_or(RequestOutcome::Unknown),
+                response_id: None,
+                api_request_id: None,
+                provider_request_id: None,
+                started_at_ms: None,
+                error: None,
+                usage,
+            },
+            payload => payload,
+        }
     }
 
     fn project_existing_variant(&mut self) {
@@ -103,7 +135,7 @@ impl AgentObservationPayload {
             | Self::RequestTurnLinked { .. }
             | Self::InputObserved { .. }
             | Self::SessionConsumptionObserved { .. }
-            | Self::SessionUsageSnapshot { .. }
+            | Self::SessionUsageReported { .. }
             | Self::SessionStarted { .. }
             | Self::SessionEnded { .. }
             | Self::ModelChanged { .. }
@@ -157,7 +189,7 @@ impl AgentObservationPayload {
                 *trigger = id_string(trigger.as_ref());
                 usage.project_remote();
             }
-            Self::SessionUsageSnapshot { tokens, .. } => tokens.project_remote(),
+            Self::SessionUsageReported { tokens, .. } => tokens.project_remote(),
             Self::ClaudeStop {
                 stop_hook_active: _,
                 background_tasks,

@@ -1838,7 +1838,11 @@ describe("SCE OpenCode agent-trace plugin execution facts", () => {
 			),
 			started(sessionID),
 			delivered(sessionID, "msg_2711085cb0010274HZULdS6Cfp"),
-			bus("compaction.started", { sessionID, reason: "manual" }),
+			bus("compaction.started", {
+				sessionID,
+				reason: "manual",
+				inputID: "msg_2711085cb0010274HZULdS6Cfp",
+			}),
 			bus(
 				"compaction.ended",
 				{ sessionID, reason: "manual", model, text: "summary text", tokens },
@@ -1857,9 +1861,203 @@ describe("SCE OpenCode agent-trace plugin execution facts", () => {
 				session_id: sessionID,
 				kind: "compaction",
 				event_id: "evt_271108eae002Re1iscpjw9pahX",
+				input_id: "msg_2711085cb0010274HZULdS6Cfp",
 				reason: "manual",
 				model,
 				tokens,
+			},
+		]);
+	});
+
+	const compactionTokens = { input: 7, output: 3 };
+	const compactionStarted = (reason: string, inputID?: string) =>
+		bus("compaction.started", { sessionID: "ses_1", reason, inputID });
+	const compactionEnded = (
+		eventId: string,
+		reason: string,
+		tokens: unknown = compactionTokens,
+	) => bus("compaction.ended", { sessionID: "ses_1", reason, tokens }, eventId);
+	const compactionFailed = (
+		eventId: string,
+		reason: string,
+		data: Record<string, unknown>,
+	) =>
+		bus(
+			"compaction.failed",
+			{ sessionID: "ses_1", reason, error: { type: "aborted" }, ...data },
+			eventId,
+		);
+
+	const compactions: Array<[string, unknown[], unknown[][]]> = [
+		[
+			"an automatic compaction",
+			[compactionStarted("auto"), compactionEnded("evt_1", "auto")],
+			[["evt_1", undefined]],
+		],
+		[
+			"an automatic compaction after a manual one",
+			[
+				compactionStarted("manual", "msg_1"),
+				compactionEnded("evt_1", "manual"),
+				compactionStarted("auto"),
+				compactionEnded("evt_2", "auto"),
+			],
+			[
+				["evt_1", "msg_1"],
+				["evt_2", undefined],
+			],
+		],
+		[
+			"two manual compactions",
+			[
+				compactionStarted("manual", "msg_1"),
+				compactionEnded("evt_1", "manual"),
+				compactionStarted("manual", "msg_2"),
+				compactionEnded("evt_2", "manual"),
+			],
+			[
+				["evt_1", "msg_1"],
+				["evt_2", "msg_2"],
+			],
+		],
+		[
+			"a manual compaction of another session",
+			[
+				bus("compaction.started", {
+					sessionID: "ses_2",
+					reason: "manual",
+					inputID: "msg_other",
+				}),
+				compactionEnded("evt_1", "manual"),
+			],
+			[["evt_1", undefined]],
+		],
+		[
+			"an ended compaction without an observed start",
+			[compactionEnded("evt_1", "manual")],
+			[["evt_1", undefined]],
+		],
+		[
+			"an ended automatic compaction whose start was not observed",
+			[
+				compactionStarted("manual", "msg_1"),
+				compactionEnded("evt_1", "auto"),
+				compactionEnded("evt_2", "manual"),
+			],
+			[
+				["evt_1", undefined],
+				["evt_2", undefined],
+			],
+		],
+		[
+			"an ended manual compaction without tokens",
+			[
+				compactionStarted("manual", "msg_1"),
+				compactionEnded("evt_1", "manual", null),
+				compactionEnded("evt_2", "manual"),
+			],
+			[["evt_2", undefined]],
+		],
+		[
+			"a failed manual compaction without tokens",
+			[
+				compactionStarted("manual", "msg_1"),
+				compactionFailed("evt_1", "manual", { inputID: "msg_1" }),
+				compactionEnded("evt_2", "manual"),
+			],
+			[["evt_2", undefined]],
+		],
+		[
+			"a failed manual compaction with tokens",
+			[
+				compactionStarted("manual", "msg_1"),
+				compactionFailed("evt_1", "manual", {
+					inputID: "msg_1",
+					tokens: compactionTokens,
+				}),
+				compactionEnded("evt_2", "manual"),
+			],
+			[
+				["evt_1", "msg_1"],
+				["evt_2", undefined],
+			],
+		],
+		[
+			"a failed compaction that names another input or none",
+			[
+				compactionStarted("manual", "msg_1"),
+				compactionFailed("evt_1", "manual", {
+					inputID: "msg_2",
+					tokens: compactionTokens,
+				}),
+				compactionStarted("manual", "msg_3"),
+				compactionFailed("evt_2", "auto", { tokens: compactionTokens }),
+			],
+			[
+				["evt_1", "msg_2"],
+				["evt_2", undefined],
+			],
+		],
+		[
+			"a new manual start without a terminal event",
+			[
+				compactionStarted("manual", "msg_1"),
+				compactionStarted("manual", "msg_2"),
+				compactionEnded("evt_1", "manual"),
+			],
+			[["evt_1", "msg_2"]],
+		],
+		[
+			"a new start without an input after a start without a terminal event",
+			[
+				compactionStarted("manual", "msg_1"),
+				compactionStarted("manual"),
+				compactionEnded("evt_1", "manual"),
+			],
+			[["evt_1", undefined]],
+		],
+		...["deleted", "moved"].map((type): [string, unknown[], unknown[][]] => [
+			`session.${type} during a manual compaction`,
+			[
+				compactionStarted("manual", "msg_1"),
+				bus(type, { sessionID: "ses_1" }),
+				compactionEnded("evt_1", "manual"),
+			],
+			[["evt_1", undefined]],
+		]),
+	];
+	for (const [label, events, expected] of compactions) {
+		test(`${label} gives the compaction inputs ${JSON.stringify(expected)}`, async () => {
+			const facts = await observe(events);
+
+			expect(facts.map((fact) => [fact.event_id, fact.input_id])).toEqual(
+				expected,
+			);
+		});
+	}
+
+	test("a failed compaction keeps its native error without the response body", async () => {
+		const facts = await observe([
+			compactionFailed("evt_1", "manual", {
+				inputID: "msg_1",
+				tokens: compactionTokens,
+				error: {
+					type: "provider.auth",
+					message: "denied",
+					responseBody: "private provider response",
+				},
+			}),
+		]);
+
+		expect(facts).toEqual([
+			{
+				session_id: "ses_1",
+				kind: "compaction",
+				event_id: "evt_1",
+				input_id: "msg_1",
+				reason: "manual",
+				tokens: compactionTokens,
+				error: { type: "provider.auth", message: "denied" },
 			},
 		]);
 	});

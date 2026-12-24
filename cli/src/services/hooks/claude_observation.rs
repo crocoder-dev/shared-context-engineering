@@ -716,7 +716,7 @@ async fn model_state_for(
         | AgentObservationPayload::RequestTurnLinked { .. }
         | AgentObservationPayload::InputObserved { .. }
         | AgentObservationPayload::SessionConsumptionObserved { .. }
-        | AgentObservationPayload::SessionUsageSnapshot { .. }
+        | AgentObservationPayload::SessionUsageReported { .. }
         | AgentObservationPayload::SessionStarted { .. }
         | AgentObservationPayload::SessionEnded { .. }
         | AgentObservationPayload::ModelChanged { .. }

@@ -2049,7 +2049,7 @@ mod contract_tests {
         "request_turn_linked",
         "input_observed",
         "session_consumption_observed",
-        "session_usage_snapshot",
+        "session_usage_reported",
     ];
 
     fn observation_violations(observation: &Value) -> Vec<Violation> {

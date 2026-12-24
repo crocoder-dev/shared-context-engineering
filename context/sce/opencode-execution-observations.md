@@ -60,15 +60,25 @@ Each fact stores at most one row. A field marked `?` can be absent or `null`.
 | `step_linked` | `assistant_message_id`, `turn` | `request_turn_linked` |
 | `step_ended` | `assistant_message_id`, `model?`, `started_at_ms?`, `tokens?` | `request_ended{completed}` |
 | `step_failed` | the `step_ended` fields, `error` | `request_ended`: `cancelled` when `error.type` is `aborted`, otherwise `failed` |
-| `compaction` | `event_id`, `reason?`, `model?`, `tokens?` | `session_consumption_observed` with `kind: compaction` and `reason` as `trigger`; no row without `tokens` |
-| `usage_snapshot` | `event_id`, `tokens` | `session_usage_snapshot` with `source: session.usage.updated` |
+| `compaction` | `event_id`, `input_id?`, `reason?`, `model?`, `tokens?`, `error?` | `session_consumption_observed` with `kind: compaction`, `reason` as `trigger`, `input_id`, and `outcome`; no row without `tokens` |
+| `usage_snapshot` | `event_id`, `tokens` | `session_usage_reported` with `source: session.usage.updated`; the totals are cumulative and [never additive](agent-trace-execution-observations.md#payload-variants) |
 
 - Each row has the session ID `oc_<session_id>`, `agent_id = NULL`, and the SCE
   capture time as `observed_at_ms`. Each key holds the raw session ID.
+- The request key is `{ harness, session_id, source, native_id }`. `source` is
+  `assistant_message`, and `native_id` holds the fact's `assistant_message_id`.
+  An empty `assistant_message_id` makes the fact malformed.
 - The request `kind` is `assistant_message`.
 - `model_id` is `providerID/id`. It is absent when either part is absent or
   blank.
-- `error` is stored as `type: message`, or as `type` when the message is absent.
+- The `error` of a request is stored as `type: message`, or as `type` when the
+  message is absent.
+- The `outcome` of a compaction is `completed` without `error`, `cancelled` when
+  `error.type` is `aborted`, and otherwise `failed`. The error text is not stored.
+- The `input_id` of a compaction is the native `inputID`, which only a manual
+  compaction has. The plugin [pairs it](opencode-agent-trace-plugin-runtime.md#compaction-input)
+  with the compaction. The export represents a row with `input_id`
+  [as a request](agent-trace-execution-observations.md#opencode-compactions).
 - For a request, present `tokens` are `final`. Absent or `null` `tokens` are
   `unreported`. An absent counter stays absent, and a reported `0` stays `0`.
 
@@ -210,8 +220,8 @@ requests. In both cases, the older turn gets no `turn_ended`.
 - The command exits with status 0 after a skip or a failed insert. Exit status 0
   is therefore no proof of persistence.
 
-The intake tests compare the stored rows of the native OC-E18, OC-E20, and
-OC-E21 facts with
+The intake tests compare the exported rows of the native OC-E18, OC-E20, OC-E21,
+and OC-E39 facts with
 `cli/src/services/agent_trace_export/fixtures/execution_observations/opencode.jsonl`.
 
 ## Related context

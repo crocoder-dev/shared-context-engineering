@@ -1260,8 +1260,8 @@ mod execution_observation_export {
     use crate::services::agent_trace_db::transaction_tests::open;
     use crate::services::agent_trace_db::{
         AgentObservationPayload, ClaudeRequestSource, ConsumptionKey, ExecutionObservationInsert,
-        RequestKey, RequestOutcome, RequestUsage, TokenCounters, TurnKey, TurnOutcome,
-        UsageSnapshotKey, UsageSnapshotSource,
+        OpenCodeRequestSource, RequestKey, RequestOutcome, RequestUsage, TokenCounters, TurnKey,
+        TurnOutcome, UsageSnapshotKey, UsageSnapshotSource,
     };
     use crate::services::observability::traits::NoopLogger;
 
@@ -1874,6 +1874,8 @@ mod execution_observation_export {
                     kind: text("compaction"),
                     model_id: None,
                     trigger: Some(text("manual")),
+                    input_id: None,
+                    outcome: None,
                     usage: RequestUsage::Final(pi_counters([245, 87, 0, 0, 332], Some(33))),
                 },
             ),
@@ -1883,7 +1885,8 @@ mod execution_observation_export {
     fn opencode_request(session_id: &str, assistant_message_id: &str) -> RequestKey {
         RequestKey::OpenCode {
             session_id: text(session_id),
-            assistant_message_id: text(assistant_message_id),
+            source: OpenCodeRequestSource::AssistantMessage,
+            native_id: text(assistant_message_id),
         }
     }
 
@@ -1926,6 +1929,7 @@ mod execution_observation_export {
         let child = "ses_d8ef8002dffexERRuE2b6CdcDz";
         let compacted = "ses_d8eef9d63ffeDHpBrz3NL7olXe";
         let interrupted = "ses_d8ef43764ffeBY3L3e702TSQND";
+        let auto_compacted = "ses_d5b16ac4cffeBakSz4LlyXf05U";
         let root_turn = opencode_turn(root, "msg_27107f4360018AimcfpYM67krP");
         let root_request = opencode_request(root, "msg_27107f587001tEg2OxfcyAwLa7");
         let child_request = opencode_request(child, "msg_271081391001HO7JIIF3y8lBkb");
@@ -1952,7 +1956,7 @@ mod execution_observation_export {
                 turn: turn.clone(),
             };
         let snapshot = |session_id: &str, event_id: &str, tokens| {
-            AgentObservationPayload::SessionUsageSnapshot {
+            AgentObservationPayload::SessionUsageReported {
                 snapshot: UsageSnapshotKey::OpenCode {
                     session_id: text(session_id),
                     event_id: text(event_id),
@@ -2057,6 +2061,8 @@ mod execution_observation_export {
                     kind: text("compaction"),
                     model_id: Some(text("opencode/big-pickle")),
                     trigger: Some(text("manual")),
+                    input_id: Some(text("msg_2711085cb0010274HZULdS6Cfp")),
+                    outcome: Some(RequestOutcome::Completed),
                     usage: RequestUsage::Final(opencode_counters([5_017, 200, 0, 768, 0])),
                 },
             ),
@@ -2089,6 +2095,22 @@ mod execution_observation_export {
                 AgentObservationPayload::TurnEnded {
                     turn: interrupted_turn,
                     outcome: TurnOutcome::Interrupted,
+                },
+            ),
+            opencode_insert(
+                auto_compacted,
+                1_798_063_091_425,
+                AgentObservationPayload::SessionConsumptionObserved {
+                    consumption: ConsumptionKey::OpenCode {
+                        session_id: text(auto_compacted),
+                        event_id: text("evt_2a4e96eb30013bSrTPEgQsTSzn"),
+                    },
+                    kind: text("compaction"),
+                    model_id: Some(text(model)),
+                    trigger: Some(text("auto")),
+                    input_id: None,
+                    outcome: Some(RequestOutcome::Completed),
+                    usage: RequestUsage::Final(opencode_counters([4_792, 233, 278, 2_560, 0])),
                 },
             ),
         ]
@@ -2170,12 +2192,106 @@ mod execution_observation_export {
     }
 
     #[tokio::test]
+    async fn opencode_request_projection_withholds_invalid_native_ids_and_the_earlier_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = open(&dir.path().join("agent-trace.db")).await;
+        let at_id_bound = "i".repeat(ID_MAX_CHARS);
+        let over_id_bound = "i".repeat(ID_MAX_CHARS + 1);
+        let linked = |request: Value| {
+            json!({"type":"request_turn_linked","request":request,
+                   "turn":{"harness":"opencode","session_id":"s","first_user_message_id":"u"}})
+        };
+        let request = |source: &str, native_id: &str| json!({"harness":"opencode","session_id":"s","source":source,"native_id":native_id});
+        let stored = [
+            linked(request("assistant_message", "")),
+            linked(request("assistant_message", &over_id_bound)),
+            linked(request("api_message", "m")),
+            linked(json!({"harness":"opencode","session_id":"s","assistant_message_id":"m"})),
+            linked(request("assistant_message", &at_id_bound)),
+        ];
+        for (index, payload) in stored.iter().enumerate() {
+            insert_raw(&db, &format!("o{index}"), payload).await;
+        }
+
+        let exported: Vec<Value> = exported_rows(&db)
+            .await
+            .into_iter()
+            .map(|row| {
+                serde_json::from_str(row["payload"].as_str().expect("payload")).expect("JSON")
+            })
+            .collect();
+
+        assert_eq!(exported, [stored[4].clone()]);
+    }
+
+    #[tokio::test]
+    async fn opencode_compaction_projection_requires_a_valid_input_id_for_a_request() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = open(&dir.path().join("agent-trace.db")).await;
+        let at_id_bound = "i".repeat(ID_MAX_CHARS);
+        let over_id_bound = "i".repeat(ID_MAX_CHARS + 1);
+        let compaction = |fields: Value| {
+            let mut payload = json!({"type":"session_consumption_observed",
+                "consumption":{"harness":"opencode","session_id":"s","event_id":"e"},
+                "kind":"compaction","model_id":"p/m","trigger":"manual",
+                "usage":{"state":"final","input_tokens":9_007_199_254_740_992_u64,"output_tokens":3}});
+            for (key, value) in fields.as_object().expect("fields") {
+                payload[key] = value.clone();
+            }
+            payload
+        };
+        let request = |native_id: &str, outcome: &str| {
+            json!({"type":"request_ended",
+                   "request":{"harness":"opencode","session_id":"s","source":"compaction_input","native_id":native_id},
+                   "kind":"compaction","model_id":"p/m","outcome":outcome,
+                   "usage":{"state":"final","output_tokens":3}})
+        };
+        let stored = [
+            compaction(json!({"input_id":"","outcome":"completed"})),
+            compaction(json!({"input_id":over_id_bound,"outcome":"completed"})),
+            compaction(json!({"input_id":at_id_bound,"outcome":"completed"})),
+            compaction(json!({"input_id":"a","outcome":"cancelled"})),
+            compaction(json!({"input_id":"b","outcome":"failed"})),
+            compaction(json!({"input_id":"c"})),
+            compaction(json!({"outcome":"failed"})),
+        ];
+        for (index, payload) in stored.iter().enumerate() {
+            insert_raw(&db, &format!("o{index}"), payload).await;
+        }
+
+        let exported: Vec<(Value, Value)> = exported_rows(&db)
+            .await
+            .into_iter()
+            .map(|row| {
+                let payload = serde_json::from_str(row["payload"].as_str().expect("payload"));
+                (row["observationId"].clone(), payload.expect("JSON"))
+            })
+            .collect();
+
+        assert_eq!(
+            exported,
+            [
+                (json!("o2"), request(&at_id_bound, "completed")),
+                (json!("o3"), request("a", "cancelled")),
+                (json!("o4"), request("b", "failed")),
+                (json!("o5"), request("c", "unknown")),
+                (
+                    json!("o6"),
+                    compaction(
+                        json!({"outcome":"failed","usage":{"state":"final","output_tokens":3}})
+                    )
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn usage_snapshot_projection_withholds_invalid_identity_and_omits_unsafe_counters() {
         let dir = tempfile::tempdir().expect("tempdir");
         let db = open(&dir.path().join("agent-trace.db")).await;
         let over_id_bound = "i".repeat(ID_MAX_CHARS + 1);
         let snapshot = |session_id: &str, event_id: &str, source: &str, input: u64| {
-            json!({"type":"session_usage_snapshot",
+            json!({"type":"session_usage_reported",
                    "snapshot":{"harness":"opencode","session_id":session_id,"event_id":event_id},
                    "source":source,"tokens":{"input_tokens":input,"output_tokens":0}})
         };
@@ -2203,7 +2319,7 @@ mod execution_observation_export {
             exported,
             [
                 stored[3].clone(),
-                json!({"type":"session_usage_snapshot",
+                json!({"type":"session_usage_reported",
                        "snapshot":{"harness":"opencode","session_id":"s","event_id":"e"},
                        "source":source,"tokens":{"output_tokens":0}}),
             ]

@@ -34,10 +34,18 @@ The plugin correlates bus events into the execution facts of the [OpenCode execu
 | `session.step.started` | `step_started`, and `step_linked` when the execution has a proven turn; both share the envelope of the assistant `message`. A link that is proven later is a separate envelope. |
 | `session.step.ended` / `session.step.failed` | `step_ended` / `step_failed` with the model and native `started` time of the matching start |
 | `session.execution.succeeded` / `session.execution.interrupted` | `turn_ended`, by the [turn end rules](opencode-execution-observations.md#when-a-turn-ends) |
-| `session.compaction.ended` / `session.compaction.failed` with `tokens` | `compaction` |
+| `session.compaction.ended` / `session.compaction.failed` with `tokens` | `compaction`, with the `input_id` of a manual compaction and the `error` of a failed one |
 | `session.usage.updated` | `usage_snapshot` |
 
-A `step_failed` fact holds only the error `type` and `message`, never the provider response body.
+A `step_failed` fact and a failed `compaction` fact hold only the error `type` and `message`, never the provider response body.
+
+### Compaction input
+
+`session.compaction.started` has an `inputID` only for a manual compaction. `session.compaction.ended` never has one, so the plugin keeps the `inputID` of the start as one optional field of the session state.
+
+- An ended compaction gets the kept `inputID` only when its `reason` is `manual`. A failed compaction uses only the `inputID` of its own event.
+- Each ended or failed compaction clears the field, with or without `tokens`. A new start replaces it, or clears it when the event has no `inputID`. `session.deleted` and `session.moved` remove it with the session.
+- A compaction without an observed start has no `input_id`. The plugin never uses the event ID in its place.
 
 ### Turn rules
 
@@ -78,7 +86,7 @@ A server with one location is not affected. The reproduction and the location of
 
 ### Correlation state
 
-The state is in memory and belongs to one plugin instance. It holds the root status, the pending inbox items, the unreported inputs, and the current execution of each session. The execution holds its origin, the items that decide its turn, and its open step. One more map holds the unfinished `subagent` calls with their collected child inputs. The plugin keeps no state for shells. The open work belongs to the turn.
+The state is in memory and belongs to one plugin instance. It holds the root status, the pending inbox items, the unreported inputs, the current execution, and the [compaction input](#compaction-input) of each session. The execution holds its origin, the items that decide its turn, and its open step. One more map holds the unfinished `subagent` calls with their collected child inputs. The plugin keeps no state for shells. The open work belongs to the turn.
 
 - A delivery or cancellation removes the inbox item. A terminal event removes the execution. The end of a call removes the call, and the next report of a child removes its unreported inputs. `session.deleted` removes the session.
 - `session.moved` also removes the session, with its pending items, unreported inputs, and execution. The removal does not depend on which instance receives the later events. If an instance misses the end of an execution, a session that returns during another execution would otherwise continue its earlier turn. The routing code of `v2.6.7` intends to send later events only to the destination (`core/src/bus.ts`: `prepareRoutes`), but in the live run the instances of both locations received the events before and after the move, including the end of the execution. The removal is therefore not a location filter and does not correct the [limitation for several locations](#limitation-several-locations-in-one-server). After a move during an execution, the remaining requests of that execution have no link, their `request_ended` rows have no `model_id` and no `started_at_ms`, and the turn gets no `turn_ended`.

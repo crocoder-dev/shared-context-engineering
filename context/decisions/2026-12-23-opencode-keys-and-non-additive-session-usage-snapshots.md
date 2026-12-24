@@ -4,12 +4,20 @@ Date: 2026-12-23
 Status: Accepted
 Plan: `context/plans/opencode-turn-request-capture.md`
 Task: `T01`
+Updated: 2026-12-24, before the first release of OpenCode capture, by
+`context/plans/opencode-control-plane-contract-alignment.md`, to match the merged
+Control Plane contract
 
 ## Context
 
 OpenCode is the fourth harness of the typed execution-observation contract. It
 identifies turns and requests with native message IDs. It reports compaction
-usage on a compaction event, outside any request.
+usage on a compaction event, outside any request. A manual compaction has a
+native `inputID`. An automatic compaction has none.
+
+The Control Plane contract at commit `23b8c06b` accepts an OpenCode request key
+with `source` and `native_id`. It has no OpenCode consumption key, so it keeps
+only the type of an OpenCode `session_consumption_observed` row.
 
 OpenCode also publishes `session.usage.updated`, which holds the cumulative
 token totals of one session. The totals already include request and compaction
@@ -21,13 +29,21 @@ variant represents a cumulative total.
 The execution-observation contract gets OpenCode keys and one non-additive
 variant for cumulative session totals.
 
-- `RequestKey::OpenCode { session_id, assistant_message_id }` identifies one
-  model step.
+- `RequestKey::OpenCode { session_id, source, native_id }` identifies one
+  request. For a model step, `source` is `assistant_message` and `native_id` is
+  the native `assistantMessageID`.
 - `TurnKey::OpenCode { session_id, first_user_message_id }` identifies one turn
   by the user message that opened it.
 - `ConsumptionKey::OpenCode { session_id, event_id }` identifies one compaction
-  event with usage.
-- `session_usage_snapshot { snapshot, source, tokens }` records one report of
+  event with usage. Every compaction with usage is stored locally as
+  `session_consumption_observed`.
+- The remote export projects a stored compaction with a native `inputID` to one
+  `request_ended` row. Its key has `source: compaction_input` and the `inputID`
+  as `native_id`. The projection drops `trigger` and `event_id`. The local
+  payload defines the `observation_id`, which the projection keeps.
+- A compaction without a native `inputID` is exported as
+  `session_consumption_observed`. SCE derives no identity for it.
+- `session_usage_reported { snapshot, source, tokens }` records one report of
   cumulative totals. `snapshot` is the new
   `UsageSnapshotKey::OpenCode { session_id, event_id }`. `source` is
   `session.usage.updated`. `tokens` is `TokenCounters`, without a `RequestUsage`
@@ -44,6 +60,10 @@ total from passing as request usage or as consumption. The native event ID keeps
 equal totals of different sessions or events as separate rows, and a replay
 writes no second row.
 
+The compaction projection gives the warehouse the usage of a manual compaction
+under a native identity. The local row keeps the event identity, which every
+compaction has.
+
 ## Alternatives considered
 
 - **Store the totals as `session_consumption_observed`** — A consumer adds
@@ -52,15 +72,20 @@ writes no second row.
   would attribute usage that OpenCode does not attribute.
 - **Do not store the totals** — Title usage would then be lost, because it
   appears only there.
+- **Store a manual compaction as a local request** — Local compactions would then
+  have two row types, and the trigger and the event ID would be lost.
+- **Use the event ID as the `native_id` of an automatic compaction** — The event
+  ID identifies the report of the compaction and not its input.
 
 ## Compatibility and risks
 
 - Existing Codex, Claude, and Pi payloads, stored JSON, and observation IDs are
   unchanged.
-- The vendored Control Plane contract does not list `harness = opencode` or
-  `session_usage_snapshot`. SCE exports every valid row, and the sync cursor
-  moves past it. SCE-212 must therefore be deployed with support for these items
-  before an SCE release ships OpenCode capture.
+- SCE exports every valid row, and the sync cursor moves past it. The Control
+  Plane contract at commit `23b8c06b` must therefore be deployed before an SCE
+  release ships OpenCode capture.
+- The warehouse keeps only the type of an automatic compaction row. The tokens of
+  that compaction reach it only inside the cumulative session totals.
 - The serialized payload is hashed into `observation_id`. A change to field
   names, field order, or tagging changes identity and needs a new decision.
 
@@ -69,25 +94,30 @@ writes no second row.
 - A consumer must not add a snapshot to another snapshot, to `request_ended`
   usage, or to `session_consumption_observed` usage.
 - SCE computes no difference between snapshots.
-- A compaction never becomes a request.
+- A compaction never becomes a request in local storage. Only the remote export
+  represents a compaction with a native `inputID` as a request.
+- A compaction request has no `request_started` or `request_turn_linked` row.
+- One compaction request can total several model calls. A consumer must exclude
+  `source: compaction_input` from ordinary model request counts.
 - A missing or empty native identifier rejects the observation.
 
 ## Consequences
 
 - The contract has eight execution variants and four key families.
-- Downstream storage must keep the snapshot key and `source`, and must exclude
-  snapshots from additive consumption.
+- Downstream storage must exclude snapshots from additive consumption. The
+  Control Plane warehouse keeps `tokens` and drops `snapshot` and `source`. Its
+  raw payload keeps them.
 
 ## Follow-up
 
 - The OpenCode intake and plugin that write these rows are later tasks of the
   plan.
-- SCE-212 adds the Control Plane support.
 
 ## References
 
 - Plan: [`opencode-turn-request-capture`](../plans/opencode-turn-request-capture.md)
 - Task: `T01`
+- Plan of the update: [`opencode-control-plane-contract-alignment`](../plans/opencode-control-plane-contract-alignment.md)
 - Current-state context: [`agent-trace-execution-observations.md`](../sce/agent-trace-execution-observations.md)
 - Current-state context: [`agent-trace-export-readers.md`](../sce/agent-trace-export-readers.md)
 - Evidence: [`execution_observations/opencode.jsonl`](../../cli/src/services/agent_trace_export/fixtures/execution_observations/opencode.jsonl)

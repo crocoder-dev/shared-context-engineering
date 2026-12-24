@@ -412,6 +412,8 @@ impl PiSession {
                     kind: COMPACTION_KIND.to_string(),
                     model_id: None,
                     trigger: trigger.clone(),
+                    input_id: None,
+                    outcome: None,
                     usage: RequestUsage::Final(token_counters(&usage)),
                 },
             ));
