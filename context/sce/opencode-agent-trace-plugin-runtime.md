@@ -26,14 +26,14 @@ Current TypeScript runtime source: `config/lib/agent-trace-plugin/opencode-sce-a
 
 ## Execution facts
 
-The plugin correlates bus events into the execution facts of the [OpenCode execution observation intake](opencode-execution-observations.md), which owns the fact fields and the row mapping. The native event order is recorded in [OC-E38](../reports/harness-capabilities/fixtures/opencode/OC-E38/).
+The plugin correlates bus events into the execution facts of the [OpenCode execution observation intake](opencode-execution-observations.md), which owns the fact fields and the row mapping. The native event order is recorded in [OC-E38](../reports/harness-capabilities/fixtures/opencode/OC-E38/), and the stored rows of live standalone and `serve` sessions in [OC-E39](../reports/harness-capabilities/fixtures/opencode/OC-E39/).
 
 | Bus event | Facts |
 |---|---|
 | `session.inbox.delivered` of a `user` item | `turn_started` when the item opens a turn, then `input` |
-| `session.step.started` | `step_started`, and `step_linked` when the execution has a turn; both share the envelope of the assistant `message` |
+| `session.step.started` | `step_started`, and `step_linked` when the execution has a proven turn; both share the envelope of the assistant `message`. A link that is proven later is a separate envelope. |
 | `session.step.ended` / `session.step.failed` | `step_ended` / `step_failed` with the model and native `started` time of the matching start |
-| `session.execution.succeeded` / `session.execution.interrupted` | `turn_ended`, by the rules below |
+| `session.execution.succeeded` / `session.execution.interrupted` | `turn_ended`, by the [turn end rules](opencode-execution-observations.md#when-a-turn-ends) |
 | `session.compaction.ended` / `session.compaction.failed` with `tokens` | `compaction` |
 | `session.usage.updated` | `usage_snapshot` |
 
@@ -42,13 +42,12 @@ A `step_failed` fact holds only the error `type` and `message`, never the provid
 ### Turn rules
 
 - One execution serves at most one turn. A delivered `user` item opens a turn only when the execution has no turn, the plugin observed `session.execution.started`, the session is a confirmed root, and the origin of the execution is not unknown.
-- The origin of an execution is unknown when a delivered item has no observed enqueue, when a `user` item is delivered while the root status is unknown, or when a request starts before any delivery. The execution then opens no turn, and its requests are stored without a link. The next execution starts with a new origin.
-- A known compaction or synthetic item does not make the origin unknown. A later `user` item can open the turn.
+- The origin of an execution is unknown when a delivered item has no observed enqueue, when a `user` item is delivered while the root status is unknown, when a request starts before any delivery, or when a shell notice or a report without observed inputs is delivered. The execution then opens no turn, and its requests are stored without a link. A root execution that already serves a turn keeps it. The next execution starts with a new origin.
+- A known compaction item, or a known synthetic item without a lost origin, does not make the origin unknown. A later `user` item can open the turn.
 - Every later `user` item of that execution, `steer` or `queue`, is stored as an input of the same turn with its current delivery mode.
 - A session is a confirmed root when `session.created` or `ctx.session.get` shows no `parentID`. The plugin does the lookup in the awaited `prompt` hook. OpenCode enqueues the input after that hook, so the result is known before delivery. After a failed lookup, the plugin logs nothing and opens no turn.
-- `succeeded` ends the turn as `completed`. `interrupted` ends it as `interrupted`, unless the reason is absent or `shutdown`. `failed` ends no turn.
-- A turn gets no `turn_ended` when one of its tool calls continues in the background. The evidence is `session.tool.success` with `metadata.status: "running"` and a `sessionID` or `shellID`.
-- Requests of a child session, and requests of an execution that only a report started, are stored without a link.
+- `succeeded` has the outcome `completed`. `interrupted` has the outcome `interrupted`, unless the reason is absent or `shutdown`. `failed` has no known outcome.
+- [Delegated work and turn end](opencode-execution-observations.md#delegated-work-and-turn-end) owns the attribution of child sessions and reports, the effect of shell notices, and the conditions for `turn_ended`.
 
 ### Limitation: queued inputs share one turn
 
@@ -67,10 +66,12 @@ After a restart, OpenCode can resume earlier work in a new execution. The plugin
 
 ### Correlation state
 
-The state is in memory and belongs to one plugin instance. It holds the root status, the pending inbox items, and the current execution of each session. The execution holds its origin, its turn, and its open step.
+The state is in memory and belongs to one plugin instance. It holds the root status, the pending inbox items, the unreported inputs, and the current execution of each session. The execution holds its origin, the items that decide its turn, and its open step. One more map holds the unfinished `subagent` calls with their collected child inputs. The plugin keeps no state for shells. The open work belongs to the turn.
 
-- A delivery or cancellation removes the inbox item. A terminal event removes the execution. `session.deleted` removes the session.
-- The session map and each inbox map hold at most 4,096 entries (`MAX_TRACKED_ENTRIES`) and delete the oldest entry first.
+- A delivery or cancellation removes the inbox item. A terminal event removes the execution. The end of a call removes the call, and the next report of a child removes its unreported inputs. `session.deleted` removes the session.
+- Each map holds at most 4,096 entries (`MAX_TRACKED_ENTRIES`) and deletes the oldest entry first. When the unreported inputs of a child exceed that limit, they become one lost input.
+- The limit applies to the entries of each map. It does not bound the items or callbacks that one entry references. Lifecycle events release those references, so the limit is not a strict memory bound.
+- The plugin does not use the `experimental.idle` hook, because the hook cannot replace turn attribution. A completed job can leave its list of running jobs before the notice is admitted. The hook does not run after a failure or an interruption, and an entry does not identify its originating turn.
 - Missing state removes only a link, a turn, a turn end, or the model and start time of a request. It never moves a request to another turn, except in the resumed execution limitation above.
 
 ## Diff trace

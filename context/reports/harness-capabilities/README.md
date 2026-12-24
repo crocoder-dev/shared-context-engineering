@@ -8,7 +8,7 @@ It is research only: no production behavior depends on it.
 |---|---|---|---|
 | Claude Code | 2.1.346 | 2.1.337 | loads and persists ([report](claude.md)) |
 | Codex | codex-cli 0.177.4 | 0.153.4 | loads after hook trust; no observations ([report](codex.md)) |
-| OpenCode | 2.5.1 (`@opencode/cli`) | 1.15.4 (`opencode-ai`) | **did not load**, silently; loads and persists since the 2.x port in `1658d8d2` ([OC-E30P](fixtures/opencode/OC-E30P/)), no observations ([report](opencode.md#8a-sce-coverage-after-the-2x-port-commit-1658d8d2)) |
+| OpenCode | 2.5.1 (`@opencode/cli`) | 1.15.4 (`opencode-ai`) | **did not load**, silently; loads and persists since the 2.x port in `1658d8d2` ([OC-E30P](fixtures/opencode/OC-E30P/)); execution observations verified on 2.6.7 ([OC-E39](fixtures/opencode/OC-E39/)) ([report](opencode.md#8a-sce-coverage-after-the-2x-port-commit-1658d8d2)) |
 | Pi | 1.10.0 | 0.80.6 | loads only in trusted projects; no observations ([report](pi.md)) |
 
 Experiments E01–E30 ran on 2026-12-13 against SCE `0.4.0-pre-alpha-v18`
@@ -81,9 +81,11 @@ averaged against unrelated features.
    pre/post tool events with stable ids, shell blocking, edit boundaries,
    per-invocation model id and usage with dedup keys, manual compaction, and
    MCP identity ([parity-gaps.md §1](parity-gaps.md#1-common-core-all-four-harnesses-verified)).
-4. **Observations are Claude-only.** Codex, OpenCode, and Pi expose
-   per-invocation usage and lifecycle events natively, but SCE writes no
-   `agent_observations` rows for them. After the OpenCode port, all four
+4. **Observations were Claude-only in the E30 runs.** Codex, OpenCode, and Pi expose
+   per-invocation usage and lifecycle events natively, but SCE wrote no
+   `agent_observations` rows for them. SCE now writes execution
+   observations for all three ([coverage](sce-coverage-matrix.md#coverage-by-data-family)).
+   After the OpenCode port, all four
    harnesses have parity on conversation and attribution data, but only
    Claude has telemetry parity ([parity-gaps.md §1a](parity-gaps.md#1a-sce-parity-on-the-common-core-after-the-opencode-port)).
 5. **Terminal events are unreliable.** No harness reports SIGKILL. Pi reports

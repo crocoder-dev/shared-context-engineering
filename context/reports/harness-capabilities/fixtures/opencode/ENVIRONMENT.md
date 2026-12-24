@@ -60,3 +60,11 @@
 - Isolated `HOME`/`XDG_*` under scratch; one private `opencode serve --hostname 127.0.0.1` with a random password, stopped with SIGTERM. SCE was not installed in the lab.
 - One isolated `opencode models` call tried to start a managed service and failed, because the user's background service holds the port. The user's service was not used or stopped, and the `auth.json` hash was unchanged.
 - Three model-backed sessions (two roots and one child).
+
+## E39 round (2026-12-23)
+
+- `opencode v2.6.7` from the machine's `~/.opencode/bin/opencode`, model `opencode/deepseek-v4.1-flash-free`, no credential copied.
+- SCE `0.4.0-pre-alpha-v19`, built with `nix build .#sce` from the checkout (`802312d9` plus uncommitted changes) into a scratch out-link and put first on `PATH`; see [OC-E39](OC-E39/).
+- Isolated `HOME`/`XDG_*` under scratch, with a second isolated set for the automatic compaction lab. Lab `.sce/config.json` disabled authentication and automatic sync.
+- Two `--standalone` runs through a scratch copy of `opencode-run-experiment.sh` with a 120-second limit; one private `opencode serve --hostname 127.0.0.1` with a random password, stopped with SIGTERM. The user's background service was not used or stopped, and the `auth.json` hash was unchanged.
+- Five model-backed sessions (four roots and one child). No quota or authentication limit occurred.
