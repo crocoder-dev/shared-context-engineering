@@ -3,13 +3,15 @@
 Execution observations record agent execution facts in the repository Agent
 Trace DB `agent_observations` table. They cover turn start, turn end,
 request-attempt start, request-attempt end, the link from a request attempt
-to its turn, input entries that belong to a turn, and token consumption that
-has no request. Each native hook delivery is one independent fact. SCE does not
+to its turn, input entries that belong to a turn, token consumption that
+has no request, and cumulative session token totals. Each native hook delivery is one independent fact. SCE does not
 merge facts or keep a request lifecycle; the downstream consumer resolves facts
 and computes aggregates. See the
-[typed execution observations decision](../decisions/2026-12-15-typed-execution-observations-with-content-addressed-identity.md)
+[typed execution observations decision](../decisions/2026-12-15-typed-execution-observations-with-content-addressed-identity.md),
+the
+[input and session-consumption variants decision](../decisions/2026-12-22-input-and-session-consumption-execution-variants-with-pi-keys.md),
 and the
-[input and session-consumption variants decision](../decisions/2026-12-22-input-and-session-consumption-execution-variants-with-pi-keys.md).
+[OpenCode keys and usage snapshots decision](../decisions/2026-12-23-opencode-keys-and-non-additive-session-usage-snapshots.md).
 
 The types live in `cli/src/services/agent_trace_db/mod.rs`. The remote
 projection lives in `cli/src/services/agent_trace_db/remote_observation.rs`.
@@ -20,7 +22,11 @@ Three hooks produce them: `sce hooks codex`, described in
 the hidden `sce hooks pi-observation`, described in
 [Pi execution observation capture](pi-execution-observations.md). The
 Claude capture also states how a consumer joins Claude requests with the legacy
-`claude_model_usage` rows.
+`claude_model_usage` rows. `sce hooks conversation-trace` also accepts OpenCode
+execution facts, described in
+[OpenCode execution observation intake](opencode-execution-observations.md). The
+[OpenCode agent-trace plugin](opencode-agent-trace-plugin-runtime.md#execution-facts)
+sends them.
 
 ## Keys
 
@@ -33,8 +39,21 @@ Claude capture also states how a consumer joins Claude requests with the legacy
 | `RequestKey::Pi` | `harness`, `session_id`, `entry_id` | One Pi request. |
 | `TurnKey::Pi` | `harness`, `session_id`, `entry_id` | One Pi execution. |
 | `ConsumptionKey::Pi` | `harness`, `session_id`, `entry_id` | One Pi consumption without a request, such as a compaction. |
+| `RequestKey::OpenCode` | `harness`, `session_id`, `source`, `native_id` | One OpenCode model step, or one exported manual compaction. |
+| `TurnKey::OpenCode` | `harness`, `session_id`, `first_user_message_id` | One OpenCode turn, by the user message that opened it. |
+| `ConsumptionKey::OpenCode` | `harness`, `session_id`, `event_id` | One OpenCode compaction event with usage. |
+| `UsageSnapshotKey::OpenCode` | `harness`, `session_id`, `event_id` | One OpenCode `session.usage.updated` event. |
 
-- The keys are serde enums tagged by `harness` (`codex`, `claude`, or `pi`).
+- The keys are serde enums tagged by `harness` (`codex`, `claude`, `pi`, or
+  `opencode`).
+- An OpenCode key holds the raw OpenCode session ID, without the `oc_` prefix.
+  A child session request can link to a turn of its root session, so the two
+  keys of one link can hold different session IDs.
+- `RequestKey::OpenCode.source` is `OpenCodeRequestSource`: `assistant_message`,
+  where `native_id` is the native `assistantMessageID` of the model step, or
+  `compaction_input`, where `native_id` is the native `inputID` of a manual
+  compaction. Only the [remote projection](#opencode-compactions) writes
+  `compaction_input`. No stored row has it.
 - A Pi key holds the raw Pi session ID, without the `pi_` prefix, and a native
   session entry ID. For `RequestKey::Pi`, the entry is `turn_end.messageEntryId`.
   For `TurnKey::Pi`, the entry is the first persisted `user` or
@@ -68,7 +87,8 @@ Claude capture also states how a consumer joins Claude requests with the legacy
 | `request_ended` | `request`, `kind`, `model_id?`, `outcome` (`RequestOutcome`: `completed`, `failed`, `cancelled`, or `unknown`), `response_id?`, `api_request_id?`, `provider_request_id?`, `started_at_ms?`, `error?`, `usage` |
 | `request_turn_linked` | `request`, `turn` |
 | `input_observed` | `turn`, `entry_id`, `delivery?` |
-| `session_consumption_observed` | `consumption` (`ConsumptionKey`), `kind`, `model_id?`, `trigger?`, `usage` |
+| `session_consumption_observed` | `consumption` (`ConsumptionKey`), `kind`, `model_id?`, `trigger?`, `input_id?`, `outcome?` (`RequestOutcome`), `usage` |
+| `session_usage_reported` | `snapshot` (`UsageSnapshotKey`), `source` (`UsageSnapshotSource`: `session.usage.updated`), `tokens` (`TokenCounters`) |
 
 - The variant names are harness-neutral. The harness lives in the typed key.
 - `input_observed` records one persisted input entry that belongs to a turn,
@@ -79,7 +99,18 @@ Claude capture also states how a consumer joins Claude requests with the legacy
   that no request key covers, such as a Pi compaction. `kind` is the native
   consumption kind, such as `compaction`, and `trigger` is the native trigger,
   such as `manual` or `threshold`. `usage` is `RequestUsage`. A consumer counts
-  it once per `consumption` key and never attributes it to a request.
+  it once per `consumption` key and never attributes it to a request. Only
+  OpenCode sets `input_id`, the native `inputID` of a manual compaction, and
+  `outcome`. Both are omitted when absent, so Pi payloads and their IDs are
+  unchanged.
+- `session_usage_reported` records the cumulative token totals that a harness
+  reports for one session at one time. The totals already include request and
+  compaction usage. A consumer must not add these totals to the totals of another
+  report, to `request_ended` usage, or to `session_consumption_observed` usage.
+  SCE computes no difference between reports. Equal totals of two sessions, or of
+  two events, are separate rows. The Control Plane warehouse keeps `tokens` and
+  drops `snapshot` and `source` from the approved payload. Its raw payload keeps
+  them.
 - `kind` is the native request kind string, such as `sampling` or
   `foreground_compaction`. SCE stores it unchanged and does not enumerate kinds.
 - `usage` is `RequestUsage`, tagged by `state`: `final` and `provisional` hold
@@ -149,8 +180,8 @@ keep `harness = claude` and their existing IDs.
 follows:
 
 - `thread_id`, `request_id`, `turn_id`, and `kind` must be non-empty and
-  within the ID bound. Pi `session_id` and `entry_id` and the `input_observed`
-  `entry_id` follow the same rule. Otherwise the export reader withholds
+  within the ID bound. Pi `session_id` and `entry_id`, each OpenCode key identifier, the
+  consumption `input_id`, and the `input_observed` `entry_id` follow the same rule. Otherwise the export reader withholds
   the row through the logged withhold path. SCE never truncates or rewrites an
   identifier.
 - Claude `native_id` and `prompt_id` follow the same rule.
@@ -167,10 +198,23 @@ follows:
   prefix to defer such a row, because the sync cursor would advance past it.
   Activation uses release coordination instead.
 
+### OpenCode compactions
+
+Every compaction is stored as `session_consumption_observed`. The projection
+exports a row with `input_id` as one `request_ended` row with
+`kind: compaction`, `source: compaction_input`, and the `input_id` as
+`native_id`. It drops `trigger` and `event_id`, and it keeps the
+`observation_id` of the stored payload. No `request_started` or
+`request_turn_linked` row exists for it. A row without `input_id` is exported
+unchanged. One compaction request can total several model calls, so a consumer
+must exclude `source: compaction_input` from ordinary model request counts.
+
+### Contract fixtures
+
 The SCE-proposed remote contract lives in
 `cli/src/services/agent_trace_export/fixtures/execution_observations/`. It holds
-a README with the field tables and the Claude mapping. It also holds three files
-of outbound rows: `codex.jsonl`, `claude.jsonl`, and `pi.jsonl`. The `claude.jsonl` rows use
+a README with the field tables and the Claude mapping. It also holds four files
+of outbound rows: `codex.jsonl`, `claude.jsonl`, `pi.jsonl`, and `opencode.jsonl`. The `claude.jsonl` rows use
 native values from the CL-E31 and CL-E36 fixtures for Claude Code 2.1.346, with
 one exception. Rows 10 and 11 are a synthetic `provisional` and `final`
 `request_ended` pair with one `request` key. They show the supersession rule
@@ -181,6 +225,13 @@ Pi `1.10.0`: a steered execution, an aborted execution, a CLI fork request, and
 a manual compaction consumption. The fixture README holds the Pi mapping, the
 unsupported Pi events, and the release prerequisite: Control Plane ingestion
 for Pi rows must be deployed before an SCE release ships Pi capture. The
+`opencode.jsonl` rows use native values from the OC-E18, OC-E20, and OC-E21 runs
+on OpenCode `2.5.1` and the OC-E39 run on `2.6.7`: a root turn with a linked
+child request, a manual and an automatic compaction, cumulative usage reports,
+and an interrupted turn. The accepted Control Plane contract and the release
+dependency are in
+[Agent Trace export readers](agent-trace-export-readers.md#remote-contract-conformance-checker-test-only).
+The
 vendored Control Plane contract in `fixtures/control_plane/` is separate and
 accepts only `harness = claude`. The `execution_observation_export` tests in
 `cli/src/services/agent_trace_export/mod.rs` check that the export reader output
@@ -195,3 +246,4 @@ gaps listed in
 - [Agent Trace export readers](agent-trace-export-readers.md)
 - [Codex execution observation capture](codex-execution-observations.md)
 - [Claude execution observation capture](claude-execution-observations.md)
+- [OpenCode execution observation intake](opencode-execution-observations.md)

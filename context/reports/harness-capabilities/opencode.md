@@ -23,6 +23,9 @@ event vocabulary all changed in the 2.x line. Details in §8.
 current coverage, and what is still missing, is in §8a. §2–§7 describe native OpenCode behavior and are
 unaffected by the port; §8 is kept as the pre-port record.
 
+**Update (2026-12-23, v2.6.7): SCE stores turns, requests, compactions, and usage totals as observations.** Live
+results are in §8a and [OC-E39](fixtures/opencode/OC-E39/).
+
 ## 2. Integration interfaces (2.5.1)
 
 - **Server plugins**: `plugins` (legacy `plugin` key auto-migrated) entries in `opencode.json`; a module must
@@ -64,7 +67,7 @@ unaffected by the port; §8 is kept as the pre-port record.
 | `permission.asked/replied` | bus | ask flow | no | no | `reject` | — | yes | yes (auto-reject) | [E28](fixtures/opencode/OC-E28/) |
 | `session.usage.updated` | bus | after each step | no | no | — | — | yes | yes | [E29](fixtures/opencode/OC-E29/) |
 | `session.model.selected` | bus | API/TUI/fork model switch | no | no | — | — | yes | not on `run -m` resume | [E19](fixtures/opencode/OC-E19/), [E20](fixtures/opencode/OC-E20/) |
-| `session.compaction.started/ended` | bus | manual compaction | no | no | `compaction.failed` (unverified) | — | yes | API | [E20](fixtures/opencode/OC-E20/) |
+| `session.compaction.started/ended` | bus | manual or automatic compaction; `ended` holds the summed `tokens` | no | no | `compaction.failed` (unverified) | — | yes | API; automatic in `run` | [E20](fixtures/opencode/OC-E20/), [E39](fixtures/opencode/OC-E39/) |
 | `session.renamed`, `session.text/reasoning.*`, `location.shutdown` | bus | title, content, shutdown | no | no | — | — | yes | yes | [E01](fixtures/opencode/OC-E01/) |
 | `message.updated`, `message.part.updated`, `session.diff` | schema only | — | — | — | — | — | not delivered | not delivered | documented-only (strings in binary; never seen in any capture or SSE) |
 
@@ -103,6 +106,7 @@ unaffected by the port; §8 is kept as the pre-port record.
 | E29 | per-step vs cumulative tokens; DB totals include title call | [OC-E29](fixtures/opencode/OC-E29/) |
 | E30 | real `sce setup --opencode --hooks`: all 3 plugins rejected; 0 SCE rows; doctor `ok` | [OC-E30](fixtures/opencode/OC-E30/) |
 | E30P | rerun on the ported plugins (`1658d8d2`): all 3 load; policy denies `python3`; 4 scopes, 2 diff traces, attributed commit; final text lost with `--standalone` (fixed, see [OC-E37](fixtures/opencode/OC-E37/)); doctor `ready` | [OC-E30P](fixtures/opencode/OC-E30P/) |
+| E39 | 2.6.7, SCE turn and request capture: standalone turn with a background child, serve turns, manual and automatic compaction, interruption; every native event has its row | [OC-E39](fixtures/opencode/OC-E39/) |
 | E30L | pre-port SCE plugins on 1.18.31: persist rows; patch envelope rejected (`tool_name`); no part duplicates | [OC-E30L](fixtures/opencode/OC-E30L/) |
 
 ## 5. Identifier & timestamp semantics
@@ -127,6 +131,8 @@ unaffected by the port; §8 is kept as the pre-port record.
 - `session.usage.updated` and `session_v2.tokens_*`/`cost` are **cumulative per session** and **include the
   title-generation call** (E05: steps sum 4385 input; session total 4477) ([E29](fixtures/opencode/OC-E29/)).
 - Subagent usage is cumulative on the child session only ([E18](fixtures/opencode/OC-E18/)).
+- `session.compaction.ended.tokens` is the usage of that compaction only. No model step reports it, so it is
+  consumption outside any request ([E20](fixtures/opencode/OC-E20/), [E39](fixtures/opencode/OC-E39/)).
 - Dedup key: assistant `messageID` (one step each) or bus `evt_` id. Double-count risk: summing
   `usage.updated` values, or summing steps and session totals. Cost is 0 on the free model (unverified for paid).
 
@@ -140,7 +146,8 @@ unaffected by the port; §8 is kept as the pre-port record.
 - `shell.create.before` precedes permission checking; static denies skip `permission.evaluate` ([E07](fixtures/opencode/OC-E07/)).
 - Snapshot file lists (`step.ended.files`) include concurrent human edits ([E26](fixtures/opencode/OC-E26/)) and cannot split parallel calls ([E14](fixtures/opencode/OC-E14/)).
 - Code Mode: catalog/MCP tools run inside `execute`; consumers must handle nested hook pairs ([E09](fixtures/opencode/OC-E09/), [E10](fixtures/opencode/OC-E10/)).
-- Auto-compaction: unverified (not forced, per bounds).
+- Automatic compaction is verified on 2.6.7 with a 12,000-token model context limit ([E39](fixtures/opencode/OC-E39/)). It ran inside the
+  execution of the turn. A manual compaction ran in an execution of its own, with its own terminal event.
 
 ## 8. SCE coverage before the port (commit `49ca7816`)
 
@@ -196,6 +203,7 @@ sources. The rest of the E01–E29 catalog was not rerun; native behavior (§2�
 | Question answers | `execute.after` for tool `question` | `question` part, export | code |
 | Edit patches | `execute.after` for `edit`/`write`/`apply_patch`: `metadata.files[].patch`, else a before/after `git diff` | `patch` parts (export) + `diff_traces` (local) with `model_id` = `providerID/id` and `tool_version` = `ctx.app.version` | runtime for `edit` (metadata) and `write` (fallback); `apply_patch` code |
 | Mutation scopes | `execute.before` (fail closed) / `execute.after` for `shell` (sent to the adapter as `bash`), `edit`, `write`, `apply_patch` | `mutation_trace_*`, local only; per-scope model provenance | runtime: 4 closed scopes (edit, write, 2 shell); blocked call opened none |
+| Turns, inputs, requests, compactions, usage totals | bus `session.inbox.*`, `session.execution.*`, `session.step.*`, `session.compaction.*`, `session.usage.updated` | `agent_observations`, export ([contract](../../sce/opencode-execution-observations.md)) | runtime on 2.6.7, standalone and serve ([OC-E39](fixtures/opencode/OC-E39/), below) |
 | Commit attribution | `diff_traces` + scopes | `agent_traces`, export: `tool {opencode, 2.5.1}`, `contributor {ai, model_id}`, session link | runtime |
 | Bash policy | throw from `execute.before` for tool `shell` | not persisted | runtime: `python3` denied with the policy message, `executed: false`, `error.type: "unknown"`; fail-open path code only |
 
@@ -222,19 +230,22 @@ Remaining limitations ([OC-E37](fixtures/opencode/OC-E37/#remaining-shutdown-lim
 The envelope always carries `tool_name`, so the 1.x patch-envelope bug ([OC-E30L](fixtures/opencode/OC-E30L/))
 does not apply. OpenCode 1.x is no longer supported.
 
-**Still missing on 2.5.1** (native capability exists, SCE does not use it):
+**Live check of the observations** ([OC-E39](fixtures/opencode/OC-E39/), 2.6.7). One standalone turn with a background
+child, one serve session with two turns and a manual compaction, one interrupted serve session, and one standalone
+turn with an automatic compaction kept every expected row, including the final text, `request_ended`, and
+`turn_ended`. The child requests link to the root turn. Each compaction is one consumption row and never a request.
+Each scenario ran once, and no run tested a child that outlives the standalone process.
 
-- **No `agent_observations`.** `session.step.ended.tokens`, `session.usage.updated`, `session.model.selected`,
-  `session.compaction.*`, `session.execution.*` and `permission.asked/replied` are not read. The model id
-  reaches only `diff_traces`, scopes and `agent_traces`, not messages.
-- **No turn end or session lifecycle.** Assistant messages are not linked to the user `messageID` that
-  started the turn.
+**Still missing** (native capability exists, SCE does not use it):
+
+- **No model switch, permission, or session lifecycle observations.** `session.model.selected` and
+  `permission.asked/replied` are not read. A failed turn has no `turn_ended`.
 - **No tool lifecycle parts.** Tool attempts, results, `session.tool.failed.error.type` (denied vs. failed)
   and `shell.exited` exit codes are not recorded, apart from `ToolError` driving scope recovery.
 - **MCP and catalog tools are untracked.** Code Mode inner calls (`<server>_<tool>`) and the outer `execute`
   are not in the scoped tool set, so their side effects get no scope (same as Codex and Pi).
 - **Skills and subagents.** The `skill` tool is not captured. Child-session steps are recorded under the child
-  `ses_` id with no parent link (*code*: `session.created.parentID` is not read).
+  `ses_` id. Their requests link to the originating turn, but no row holds the parent session or the agent name.
 - **Load failures are still invisible.** OpenCode reports a rejected plugin only as a WARN log line, and
   `sce doctor` checks only manifest ordering (`./sce-plugins/sce-mutation-scope` last), not whether a plugin
   loaded or the installed OpenCode major version.
@@ -244,13 +255,11 @@ does not apply. OpenCode 1.x is no longer supported.
 ## 9. Potential additional capture paths (2.5.1)
 
 The port uses `tool.hook execute.before/after` (bash policy on tool `shell`, scope start and close, per-file
-`metadata.files[].patch`), `session.hook prompt`, and `event.subscribe()` for `session.step.started` and
-`session.text/reasoning.ended`. Still unused:
+`metadata.files[].patch`), `session.hook prompt`, and `event.subscribe()` for the content events and the observation events of §8a. Still unused:
 
-- `event.subscribe()` for `session.step.ended` (per-step tokens, `files`), `session.usage.updated`,
-  `session.model.selected`, `session.compaction.*`, `session.execution.*` (turn end, interrupt),
-  `permission.asked/replied`, `session.tool.failed` (`error.type` distinguishes permission vs execution vs plugin
-  denial), `shell.exited` (exit code), `session.created.parentID` (subagent parent link).
+- `event.subscribe()` for `session.step.ended.files`, `session.model.selected`, `permission.asked/replied`,
+  `session.tool.failed` (`error.type` distinguishes permission vs execution vs plugin denial), `shell.exited`
+  (exit code), and `session.created.parentID` as a stored subagent parent link.
 - `OPENCODE_SESSION_ID`, `AGENT=1`, `OPENCODE=1` in shell env ([E25](fixtures/opencode/OC-E25/)) for git-hook-side attribution.
 - Post-hoc: `opencode.db` (`session_v2` totals, `session_part` tool data with timings) or `/api/event` SSE.
 - Doctor: detect an installed OpenCode major version below 2, or a plugin that never ran (for example, a
@@ -258,7 +267,7 @@ The port uses `tool.hook execute.before/after` (bash policy on tool `shell`, sco
 
 ## 10. References
 
-- Fixtures: [`fixtures/opencode/`](fixtures/opencode/) (OC-E01…OC-E30, OC-E30P, OC-E30L, [ENVIRONMENT.md](fixtures/opencode/ENVIRONMENT.md)).
+- Fixtures: [`fixtures/opencode/`](fixtures/opencode/) (OC-E01…OC-E30, OC-E30P, OC-E30L, OC-E33…OC-E39, [ENVIRONMENT.md](fixtures/opencode/ENVIRONMENT.md)).
 - Tooling: [`tooling/opencode-v2-capture-plugin.ts`](tooling/opencode-v2-capture-plugin.ts), [`tooling/opencode-run-experiment.sh`](tooling/opencode-run-experiment.sh).
 - Upstream (installed): `@opencode/cli` 2.5.1 binary — plugin loader message `Plugin must export a default definition…`,
   hook names from bundled built-in plugins; `opencode serve` → `/openapi.json` (paths `/api/event`,

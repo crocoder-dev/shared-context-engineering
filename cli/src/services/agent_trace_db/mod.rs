@@ -155,6 +155,7 @@ const CLAUDE_MODEL_INVOCATION_TIME_OBSERVATION_ID_PREFIX: &str = "claude-invocat
 const CLAUDE_HARNESS: &str = "claude";
 const CODEX_HARNESS: &str = "codex";
 const PI_HARNESS: &str = "pi";
+const OPENCODE_HARNESS: &str = "opencode";
 pub(crate) const EXECUTION_OBSERVATION_ID_PREFIX: &str = "exec-";
 const LIFECYCLE_OBSERVATION_ID_PREFIX: &str = "life-";
 
@@ -416,7 +417,16 @@ pub enum AgentObservationPayload {
         model_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         trigger: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<RequestOutcome>,
         usage: RequestUsage,
+    },
+    SessionUsageReported {
+        snapshot: UsageSnapshotKey,
+        source: UsageSnapshotSource,
+        tokens: TokenCounters,
     },
     SessionStarted {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -532,6 +542,7 @@ impl AgentObservationPayload {
             | Self::TurnEnded { turn, .. }
             | Self::InputObserved { turn, .. } => Some(turn.harness()),
             Self::SessionConsumptionObserved { consumption, .. } => Some(consumption.harness()),
+            Self::SessionUsageReported { snapshot, .. } => Some(snapshot.harness()),
             Self::RequestStarted { request, .. }
             | Self::RequestEnded { request, .. }
             | Self::RequestTurnLinked { request, .. } => Some(request.harness()),
@@ -594,12 +605,17 @@ impl AgentObservationPayload {
                 identifiers
             }
             Self::SessionConsumptionObserved {
-                consumption, kind, ..
+                consumption,
+                kind,
+                input_id,
+                ..
             } => {
                 let mut identifiers = consumption.identifiers();
                 identifiers.push(kind);
+                identifiers.extend(input_id.as_deref());
                 identifiers
             }
+            Self::SessionUsageReported { snapshot, .. } => snapshot.identifiers(),
             _ => return None,
         };
         Some(identifiers)
@@ -622,6 +638,12 @@ pub enum RequestKey {
         session_id: String,
         entry_id: String,
     },
+    #[serde(rename = "opencode")]
+    OpenCode {
+        session_id: String,
+        source: OpenCodeRequestSource,
+        native_id: String,
+    },
 }
 
 /// Which Claude record supplies a request's `native_id`: an API message's
@@ -634,12 +656,22 @@ pub enum ClaudeRequestSource {
     ModelCall,
 }
 
+/// Which native `OpenCode` ID supplies a request's `native_id`: a model step's
+/// `assistantMessageID` or a manual compaction's `inputID`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenCodeRequestSource {
+    AssistantMessage,
+    CompactionInput,
+}
+
 impl RequestKey {
     pub fn harness(&self) -> &'static str {
         match self {
             Self::Codex { .. } => CODEX_HARNESS,
             Self::Claude { .. } => CLAUDE_HARNESS,
             Self::Pi { .. } => PI_HARNESS,
+            Self::OpenCode { .. } => OPENCODE_HARNESS,
         }
     }
 
@@ -655,6 +687,11 @@ impl RequestKey {
                 session_id,
                 entry_id,
             } => vec![session_id, entry_id],
+            Self::OpenCode {
+                session_id,
+                native_id,
+                ..
+            } => vec![session_id, native_id],
         }
     }
 }
@@ -673,6 +710,11 @@ pub enum TurnKey {
         session_id: String,
         entry_id: String,
     },
+    #[serde(rename = "opencode")]
+    OpenCode {
+        session_id: String,
+        first_user_message_id: String,
+    },
 }
 
 impl TurnKey {
@@ -681,6 +723,7 @@ impl TurnKey {
             Self::Codex { .. } => CODEX_HARNESS,
             Self::Claude { .. } => CLAUDE_HARNESS,
             Self::Pi { .. } => PI_HARNESS,
+            Self::OpenCode { .. } => OPENCODE_HARNESS,
         }
     }
 
@@ -692,13 +735,17 @@ impl TurnKey {
                 session_id,
                 entry_id,
             } => vec![session_id, entry_id],
+            Self::OpenCode {
+                session_id,
+                first_user_message_id,
+            } => vec![session_id, first_user_message_id],
         }
     }
 
     fn thread_id(&self) -> Option<&str> {
         match self {
             Self::Codex { thread_id, .. } => Some(thread_id),
-            Self::Claude { .. } | Self::Pi { .. } => None,
+            Self::Claude { .. } | Self::Pi { .. } | Self::OpenCode { .. } => None,
         }
     }
 }
@@ -712,12 +759,18 @@ pub enum ConsumptionKey {
         session_id: String,
         entry_id: String,
     },
+    #[serde(rename = "opencode")]
+    OpenCode {
+        session_id: String,
+        event_id: String,
+    },
 }
 
 impl ConsumptionKey {
     pub fn harness(&self) -> &'static str {
         match self {
             Self::Pi { .. } => PI_HARNESS,
+            Self::OpenCode { .. } => OPENCODE_HARNESS,
         }
     }
 
@@ -727,8 +780,47 @@ impl ConsumptionKey {
                 session_id,
                 entry_id,
             } => vec![session_id, entry_id],
+            Self::OpenCode {
+                session_id,
+                event_id,
+            } => vec![session_id, event_id],
         }
     }
+}
+
+/// Identifies one report of a session's cumulative token totals. The totals
+/// already include request and compaction usage, so a snapshot is never additive.
+#[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(tag = "harness", rename_all = "snake_case")]
+pub enum UsageSnapshotKey {
+    #[serde(rename = "opencode")]
+    OpenCode {
+        session_id: String,
+        event_id: String,
+    },
+}
+
+impl UsageSnapshotKey {
+    pub fn harness(&self) -> &'static str {
+        match self {
+            Self::OpenCode { .. } => OPENCODE_HARNESS,
+        }
+    }
+
+    fn identifiers(&self) -> Vec<&str> {
+        match self {
+            Self::OpenCode {
+                session_id,
+                event_id,
+            } => vec![session_id, event_id],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum UsageSnapshotSource {
+    #[serde(rename = "session.usage.updated")]
+    SessionUsageUpdated,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

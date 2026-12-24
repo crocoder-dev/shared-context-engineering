@@ -1497,7 +1497,8 @@ mod contract_tests {
     };
     use crate::services::auth::TokenResponse;
     use crate::services::hooks::{
-        DIFF_TRACE_CODEX_SESSION_ID_PREFIX, DIFF_TRACE_PI_SESSION_ID_PREFIX,
+        DIFF_TRACE_CODEX_SESSION_ID_PREFIX, DIFF_TRACE_OPENCODE_SESSION_ID_PREFIX,
+        DIFF_TRACE_PI_SESSION_ID_PREFIX,
     };
     use crate::services::observability::traits::NoopLogger;
     use crate::services::sync::progress::NoopProgressReporter;
@@ -2040,7 +2041,7 @@ mod contract_tests {
         }
     }
 
-    const EXECUTION_OBSERVATION_TYPES: [&str; 7] = [
+    const EXECUTION_OBSERVATION_TYPES: [&str; 8] = [
         "turn_started",
         "turn_ended",
         "request_started",
@@ -2048,6 +2049,7 @@ mod contract_tests {
         "request_turn_linked",
         "input_observed",
         "session_consumption_observed",
+        "session_usage_reported",
     ];
 
     fn observation_violations(observation: &Value) -> Vec<Violation> {
@@ -2062,6 +2064,7 @@ mod contract_tests {
         let unvendored_session_prefix = match observation["harness"].as_str() {
             Some("codex") if is_execution => Some(DIFF_TRACE_CODEX_SESSION_ID_PREFIX),
             Some("pi") if is_execution => Some(DIFF_TRACE_PI_SESSION_ID_PREFIX),
+            Some("opencode") if is_execution => Some(DIFF_TRACE_OPENCODE_SESSION_ID_PREFIX),
             _ => None,
         };
         let has_unvendored_session_id = unvendored_session_prefix.is_some_and(|prefix| {
@@ -2126,11 +2129,16 @@ mod contract_tests {
         let pi_rows = fixture_rows(include_str!(
             "../agent_trace_export/fixtures/execution_observations/pi.jsonl"
         ));
+        let opencode_rows = fixture_rows(include_str!(
+            "../agent_trace_export/fixtures/execution_observations/opencode.jsonl"
+        ));
         assert!(!captured_claude_rows.is_empty() && !codex_rows.is_empty() && !pi_rows.is_empty());
+        assert!(!opencode_rows.is_empty());
         for row in captured_claude_rows
             .iter()
             .chain(&codex_rows)
             .chain(&pi_rows)
+            .chain(&opencode_rows)
         {
             assert_eq!(observation_violations(row), [], "{row}");
         }
@@ -2229,12 +2237,15 @@ mod contract_tests {
     }
 
     #[test]
-    fn execution_session_id_gaps_admit_only_valid_cx_and_pi_identities() {
+    fn execution_session_id_gaps_admit_only_valid_cx_pi_and_oc_identities() {
         let codex_row = &fixture_rows(include_str!(
             "../agent_trace_export/fixtures/execution_observations/codex.jsonl"
         ))[0];
         let pi_row = &fixture_rows(include_str!(
             "../agent_trace_export/fixtures/execution_observations/pi.jsonl"
+        ))[0];
+        let opencode_row = &fixture_rows(include_str!(
+            "../agent_trace_export/fixtures/execution_observations/opencode.jsonl"
         ))[0];
         for (row, malformed_ids) in [
             (
@@ -2253,6 +2264,15 @@ mod contract_tests {
                     "pi_",
                     "",
                     "xpi_01a27a07",
+                ],
+            ),
+            (
+                opencode_row,
+                [
+                    "ses_d8ef80bd6ffeQM1E4MBv7Fe7bZ",
+                    "oc_",
+                    "",
+                    "pi_ses_d8ef80bd6ffeQM1E4MBv7Fe7bZ",
                 ],
             ),
         ] {
