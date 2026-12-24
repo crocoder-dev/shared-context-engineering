@@ -3,6 +3,7 @@ use std::sync::Mutex;
 use serde_json::{json, Value};
 
 use crate::services::agent_trace_db::repository::RepositoryAgentTraceDb;
+use crate::services::agent_trace_export::AgentTraceExportReader;
 use crate::services::error::CliError;
 use crate::services::hooks::{
     parse_conversation_trace_request, persist_conversation_trace_request,
@@ -18,6 +19,7 @@ const ROOT_STEP: &str = "msg_27107f587001tEg2OxfcyAwLa7";
 const CHILD: &str = "ses_d8ef8002dffexERRuE2b6CdcDz";
 const CHILD_STEP: &str = "msg_271081391001HO7JIIF3y8lBkb";
 const COMPACTED: &str = "ses_d8eef9d63ffeDHpBrz3NL7olXe";
+const AUTO_COMPACTED: &str = "ses_d5b16ac4cffeBakSz4LlyXf05U";
 const INTERRUPTED: &str = "ses_d8ef43764ffeBY3L3e702TSQND";
 const INTERRUPTED_USER: &str = "msg_2710bc8b4001RNKlhr7Hp1Vr3j";
 const INTERRUPTED_STEP: &str = "msg_2710bca0d0010ojsZgZQ7OUUD5";
@@ -80,33 +82,27 @@ impl Fixture {
         self.logger.0.lock().expect("log lock").clone()
     }
 
-    async fn observations(&self) -> Vec<Value> {
-        self.db
-            .query_map(
-                "SELECT observation_id, session_id, agent_id, harness, payload \
-                 FROM agent_observations ORDER BY id ASC",
-                (),
-                |row| {
-                    Ok(json!({
-                        "observationId": row.get::<String>(0)?,
-                        "sessionId": row.get::<String>(1)?,
-                        "agentId": row.get::<Option<String>>(2)?,
-                        "harness": row.get::<String>(3)?,
-                        "payload": row.get::<String>(4)?,
-                    }))
-                },
-            )
+    async fn exported_rows(&self) -> Vec<Value> {
+        AgentTraceExportReader::new(&self.db, &self.logger)
+            .read_agent_observations_after(0, 100)
             .await
-            .expect("agent_observations rows")
+            .expect("exported observations")
+            .into_iter()
+            .map(|row| without_capture_columns(serde_json::to_value(row).expect("row JSON")))
+            .collect()
     }
 
     async fn payloads(&self) -> Vec<Value> {
-        self.observations()
+        self.db
+            .query_map(
+                "SELECT payload FROM agent_observations ORDER BY id ASC",
+                (),
+                |row| row.get::<String>(0).map_err(Into::into),
+            )
             .await
+            .expect("agent_observations rows")
             .iter()
-            .map(|row| {
-                serde_json::from_str(row["payload"].as_str().expect("payload")).expect("JSON")
-            })
+            .map(|payload| serde_json::from_str(payload).expect("JSON"))
             .collect()
     }
 
@@ -146,8 +142,9 @@ fn tokens(input: u64, output: u64, reasoning: u64, cache_read: u64) -> Value {
     })
 }
 
-/// The facts of the native OC-E18, OC-E20, and OC-E21 events that `opencode.jsonl`
+/// The facts of the native OC-E18, OC-E20, OC-E21, and OC-E39 events that `opencode.jsonl`
 /// describes, in row order.
+#[allow(clippy::too_many_lines)]
 fn fixture_facts() -> Vec<Value> {
     let flash =
         json!({"id": "deepseek-v4.1-flash-free", "providerID": "opencode", "variant": "default"});
@@ -216,7 +213,8 @@ fn fixture_facts() -> Vec<Value> {
             COMPACTED,
             "compaction",
             &json!({
-                "event_id": "evt_271108eae002Re1iscpjw9pahX", "reason": "manual",
+                "event_id": "evt_271108eae002Re1iscpjw9pahX",
+                "input_id": "msg_2711085cb0010274HZULdS6Cfp", "reason": "manual",
                 "model": pickle, "tokens": tokens(5017, 200, 0, 768),
             }),
         ),
@@ -244,24 +242,33 @@ fn fixture_facts() -> Vec<Value> {
             "turn_ended",
             &json!({"turn": interrupted_turn, "outcome": "interrupted"}),
         ),
+        fact(
+            AUTO_COMPACTED,
+            "compaction",
+            &json!({
+                "event_id": "evt_2a4e96eb30013bSrTPEgQsTSzn", "reason": "auto",
+                "model": flash, "tokens": tokens(4792, 233, 278, 2560),
+            }),
+        ),
     ]
+}
+
+fn without_capture_columns(mut row: Value) -> Value {
+    let columns = row.as_object_mut().expect("row columns");
+    columns.remove("sourceRowId");
+    columns.remove("observedAtMs");
+    row
 }
 
 fn fixture_rows() -> Vec<Value> {
     OPENCODE_FIXTURE
         .lines()
-        .map(|line| {
-            let mut row: Value = serde_json::from_str(line).expect("fixture row");
-            let columns = row.as_object_mut().expect("fixture columns");
-            columns.remove("sourceRowId");
-            columns.remove("observedAtMs");
-            row
-        })
+        .map(|line| without_capture_columns(serde_json::from_str(line).expect("fixture row")))
         .collect()
 }
 
 #[tokio::test]
-async fn native_facts_store_the_contract_rows_next_to_conversation_rows_once() {
+async fn native_facts_export_the_contract_rows_next_to_conversation_rows_once() {
     let mut fixture = Fixture::new().await;
     let mut payloads = fixture_facts();
     payloads.insert(3, message(ROOT_STEP));
@@ -270,14 +277,14 @@ async fn native_facts_store_the_contract_rows_next_to_conversation_rows_once() {
     let replay = fixture.send("opencode", &payloads).await;
 
     assert!(
-        first.contains("attempted=17, persisted_messages=1, persisted_parts=0, skipped=0, persisted_executions=16"),
+        first.contains("attempted=18, persisted_messages=1, persisted_parts=0, skipped=0, persisted_executions=17"),
         "{first}"
     );
     assert!(
         replay.contains("skipped=0, persisted_executions=0"),
         "{replay}"
     );
-    assert_eq!(fixture.observations().await, fixture_rows());
+    assert_eq!(fixture.exported_rows().await, fixture_rows());
     assert_eq!(fixture.message_ids().await, [ROOT_STEP]);
     assert_eq!(fixture.log(), Vec::<String>::new());
 }
@@ -321,6 +328,65 @@ async fn missing_usage_is_unreported_and_reported_zero_stays_zero() {
             "state": "final", "input_tokens": 0, "output_tokens": 0,
             "cache_read_tokens": 0, "cache_write_tokens": 0, "reasoning_tokens": 0,
         })
+    );
+}
+
+#[tokio::test]
+async fn each_compaction_stores_one_consumption_row_with_its_input_and_outcome() {
+    let mut fixture = Fixture::new().await;
+    let compaction = |event_id: &str, extra: &Value| {
+        let mut item = fact(
+            COMPACTED,
+            "compaction",
+            &json!({"event_id": event_id, "reason": "manual", "tokens": {"input": 7}}),
+        );
+        for (key, value) in extra.as_object().expect("fields") {
+            item[key] = value.clone();
+        }
+        item
+    };
+    fixture
+        .send(
+            "opencode",
+            &[
+                compaction("evt_ended", &json!({"input_id": "msg_1"})),
+                compaction(
+                    "evt_aborted",
+                    &json!({"input_id": "msg_2", "error": {"type": "aborted"}}),
+                ),
+                compaction(
+                    "evt_failed",
+                    &json!({"error": {"type": "provider.auth", "message": "denied"}}),
+                ),
+            ],
+        )
+        .await;
+
+    let stored = |event_id: &str, extra: &Value| {
+        let mut payload = json!({
+            "type": "session_consumption_observed",
+            "consumption": {"harness": "opencode", "session_id": COMPACTED, "event_id": event_id},
+            "kind": "compaction", "trigger": "manual",
+            "usage": {"state": "final", "input_tokens": 7},
+        });
+        for (key, value) in extra.as_object().expect("fields") {
+            payload[key] = value.clone();
+        }
+        payload
+    };
+    assert_eq!(
+        fixture.payloads().await,
+        [
+            stored(
+                "evt_ended",
+                &json!({"input_id": "msg_1", "outcome": "completed"})
+            ),
+            stored(
+                "evt_aborted",
+                &json!({"input_id": "msg_2", "outcome": "cancelled"})
+            ),
+            stored("evt_failed", &json!({"outcome": "failed"})),
+        ]
     );
 }
 
@@ -384,6 +450,16 @@ async fn each_malformed_fact_is_skipped_without_its_siblings() {
         ),
         fact(
             ROOT,
+            "compaction",
+            &json!({"event_id": "evt_1", "input_id": "", "tokens": tokens(1, 1, 1, 1)}),
+        ),
+        fact(
+            ROOT,
+            "compaction",
+            &json!({"event_id": "evt_1", "tokens": tokens(1, 1, 1, 1), "error": {}}),
+        ),
+        fact(
+            ROOT,
             "usage_snapshot",
             &json!({"event_id": "evt_1", "tokens": null}),
         ),
@@ -419,7 +495,7 @@ async fn each_malformed_fact_is_skipped_without_its_siblings() {
 
     assert!(
         output.contains(
-            "persisted_messages=1, persisted_parts=0, skipped=13, persisted_executions=2"
+            "persisted_messages=1, persisted_parts=0, skipped=15, persisted_executions=2"
         ),
         "{output}"
     );
@@ -427,14 +503,14 @@ async fn each_malformed_fact_is_skipped_without_its_siblings() {
         .payloads()
         .await
         .iter()
-        .map(|payload| payload["request"]["assistant_message_id"].clone())
+        .map(|payload| payload["request"]["native_id"].clone())
         .collect();
     assert_eq!(stored, ["first", "last"]);
     let expected_log: Vec<String> = (1..=malformed.len())
         .map(|index| {
             let session_id = match index {
                 2 => "-",
-                12 | 13 => CHILD,
+                14 | 15 => CHILD,
                 _ => ROOT,
             };
             format!("payload_skipped execution {index} {session_id}")

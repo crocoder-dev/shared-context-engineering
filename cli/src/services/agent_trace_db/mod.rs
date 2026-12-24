@@ -417,9 +417,13 @@ pub enum AgentObservationPayload {
         model_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         trigger: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<RequestOutcome>,
         usage: RequestUsage,
     },
-    SessionUsageSnapshot {
+    SessionUsageReported {
         snapshot: UsageSnapshotKey,
         source: UsageSnapshotSource,
         tokens: TokenCounters,
@@ -538,7 +542,7 @@ impl AgentObservationPayload {
             | Self::TurnEnded { turn, .. }
             | Self::InputObserved { turn, .. } => Some(turn.harness()),
             Self::SessionConsumptionObserved { consumption, .. } => Some(consumption.harness()),
-            Self::SessionUsageSnapshot { snapshot, .. } => Some(snapshot.harness()),
+            Self::SessionUsageReported { snapshot, .. } => Some(snapshot.harness()),
             Self::RequestStarted { request, .. }
             | Self::RequestEnded { request, .. }
             | Self::RequestTurnLinked { request, .. } => Some(request.harness()),
@@ -601,13 +605,17 @@ impl AgentObservationPayload {
                 identifiers
             }
             Self::SessionConsumptionObserved {
-                consumption, kind, ..
+                consumption,
+                kind,
+                input_id,
+                ..
             } => {
                 let mut identifiers = consumption.identifiers();
                 identifiers.push(kind);
+                identifiers.extend(input_id.as_deref());
                 identifiers
             }
-            Self::SessionUsageSnapshot { snapshot, .. } => snapshot.identifiers(),
+            Self::SessionUsageReported { snapshot, .. } => snapshot.identifiers(),
             _ => return None,
         };
         Some(identifiers)
@@ -633,7 +641,8 @@ pub enum RequestKey {
     #[serde(rename = "opencode")]
     OpenCode {
         session_id: String,
-        assistant_message_id: String,
+        source: OpenCodeRequestSource,
+        native_id: String,
     },
 }
 
@@ -645,6 +654,15 @@ pub enum RequestKey {
 pub enum ClaudeRequestSource {
     ApiMessage,
     ModelCall,
+}
+
+/// Which native `OpenCode` ID supplies a request's `native_id`: a model step's
+/// `assistantMessageID` or a manual compaction's `inputID`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenCodeRequestSource {
+    AssistantMessage,
+    CompactionInput,
 }
 
 impl RequestKey {
@@ -671,8 +689,9 @@ impl RequestKey {
             } => vec![session_id, entry_id],
             Self::OpenCode {
                 session_id,
-                assistant_message_id,
-            } => vec![session_id, assistant_message_id],
+                native_id,
+                ..
+            } => vec![session_id, native_id],
         }
     }
 }

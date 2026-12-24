@@ -1337,6 +1337,8 @@ async fn pi_execution_observations_store_pi_harness_rows_and_reject_empty_native
             kind: kind.to_owned(),
             model_id: None,
             trigger: None,
+            input_id: None,
+            outcome: None,
             usage: RequestUsage::Unreported,
         }
     };
@@ -1399,7 +1401,7 @@ async fn equal_opencode_usage_totals_stay_separate_per_session_and_event() {
         session_id: format!("oc_{session_id}"),
         agent_id: None,
         observed_at_ms: 10,
-        payload: AgentObservationPayload::SessionUsageSnapshot {
+        payload: AgentObservationPayload::SessionUsageReported {
             snapshot: UsageSnapshotKey::OpenCode {
                 session_id: session_id.to_owned(),
                 event_id: event_id.to_owned(),

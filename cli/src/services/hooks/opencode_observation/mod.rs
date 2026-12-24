@@ -2,9 +2,9 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::services::agent_trace_db::{
-    AgentObservationPayload, ConsumptionKey, ExecutionObservationInsert, RequestKey,
-    RequestOutcome, RequestUsage, TokenCounters, TurnKey, TurnOutcome, UsageSnapshotKey,
-    UsageSnapshotSource,
+    AgentObservationPayload, ConsumptionKey, ExecutionObservationInsert, OpenCodeRequestSource,
+    RequestKey, RequestOutcome, RequestUsage, TokenCounters, TurnKey, TurnOutcome,
+    UsageSnapshotKey, UsageSnapshotSource,
 };
 
 use super::{prefixed_conversation_trace_session_id, OPENCODE_TOOL_NAME};
@@ -59,11 +59,15 @@ enum OpenCodeFact {
     Compaction {
         event_id: String,
         #[serde(default)]
+        input_id: Option<String>,
+        #[serde(default)]
         reason: Option<String>,
         #[serde(default)]
         model: Option<OpenCodeModel>,
         #[serde(default)]
         tokens: Option<OpenCodeTokens>,
+        #[serde(default)]
+        error: Option<OpenCodeError>,
     },
     UsageSnapshot {
         event_id: String,
@@ -218,20 +222,21 @@ fn observation_payload(
             request_ended(session_id, step, RequestOutcome::Completed, None)?
         }
         OpenCodeFact::StepFailed { step, error } => {
-            let outcome = if error.error_type == ABORTED_ERROR_TYPE {
-                RequestOutcome::Cancelled
-            } else {
-                RequestOutcome::Failed
-            };
+            let outcome = failure_outcome(&error);
             request_ended(session_id, step, outcome, Some(error_text(error)))?
         }
         OpenCodeFact::Compaction {
             event_id,
+            input_id,
             reason,
             model,
             tokens,
+            error,
         } => {
             let event_id = required(event_id, "event_id")?;
+            let input_id = input_id
+                .map(|input_id| required(input_id, "input_id"))
+                .transpose()?;
             let Some(tokens) = tokens else {
                 return Ok(None);
             };
@@ -243,11 +248,17 @@ fn observation_payload(
                 kind: COMPACTION_KIND.to_string(),
                 model_id: model_id(model),
                 trigger: non_blank(reason),
+                input_id,
+                outcome: Some(
+                    error
+                        .as_ref()
+                        .map_or(RequestOutcome::Completed, failure_outcome),
+                ),
                 usage: RequestUsage::Final(token_counters(tokens)),
             }
         }
         OpenCodeFact::UsageSnapshot { event_id, tokens } => {
-            AgentObservationPayload::SessionUsageSnapshot {
+            AgentObservationPayload::SessionUsageReported {
                 snapshot: UsageSnapshotKey::OpenCode {
                     session_id,
                     event_id: required(event_id, "event_id")?,
@@ -288,7 +299,8 @@ fn request_key(
 ) -> Result<RequestKey, OpenCodeObservationError> {
     Ok(RequestKey::OpenCode {
         session_id,
-        assistant_message_id: required(assistant_message_id, "assistant_message_id")?,
+        source: OpenCodeRequestSource::AssistantMessage,
+        native_id: required(assistant_message_id, "assistant_message_id")?,
     })
 }
 
@@ -329,6 +341,14 @@ fn model_id(model: Option<OpenCodeModel>) -> Option<String> {
         non_blank(model.provider_id)?,
         non_blank(model.id)?
     ))
+}
+
+fn failure_outcome(error: &OpenCodeError) -> RequestOutcome {
+    if error.error_type == ABORTED_ERROR_TYPE {
+        RequestOutcome::Cancelled
+    } else {
+        RequestOutcome::Failed
+    }
 }
 
 fn error_text(error: OpenCodeError) -> String {

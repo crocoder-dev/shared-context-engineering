@@ -75,9 +75,11 @@ type ExecutionFact =
 	| {
 			kind: "compaction";
 			event_id: string;
+			input_id?: string;
 			reason?: string;
 			model?: NativeModel;
 			tokens: unknown;
+			error?: NativeError;
 	  }
 	| { kind: "usage_snapshot"; event_id: string; tokens: unknown };
 
@@ -156,10 +158,12 @@ type ToolCallData = {
 	metadata?: unknown;
 };
 
-type SessionUsageData = {
+type CompactionData = {
+	inputID?: unknown;
 	reason?: string;
 	model?: NativeModel;
 	tokens?: unknown;
+	error?: NativeError;
 };
 
 type ContentEndedData = {
@@ -486,6 +490,7 @@ type TrackedSession = {
 	pendingInbox: Map<string, InboxItem>;
 	unreportedInputs: InboxItem[];
 	execution?: TrackedExecution;
+	compactionInputId?: string;
 };
 
 type TrackedCall = {
@@ -969,19 +974,62 @@ function createExecutionTracker(
 		}
 	};
 
-	const observeUsage = (
-		kind: "compaction" | "usage",
+	const takeCompactionInputId = (sessionId: string): string | undefined => {
+		const session = sessions.get(sessionId);
+		const inputId = session?.compactionInputId;
+		if (session !== undefined) {
+			session.compactionInputId = undefined;
+		}
+		return inputId;
+	};
+
+	const startCompaction = (sessionId: string, inputId: unknown) => {
+		if (nonEmpty(inputId)) {
+			trackSession(sessionId).compactionInputId = inputId;
+		} else {
+			takeCompactionInputId(sessionId);
+		}
+	};
+
+	const endCompaction = (
+		isFailed: boolean,
 		sessionId: string,
 		eventId: unknown,
-		{ reason, model, tokens }: SessionUsageData,
+		{ inputID, reason, model, tokens, error }: CompactionData,
+	) => {
+		const startedInputId = takeCompactionInputId(sessionId);
+		if (!nonEmpty(eventId) || asRecord(tokens) === undefined) {
+			return;
+		}
+		// Only a failed compaction names its input. An ended one relies on its start,
+		// which can belong to an earlier compaction when the reason is not manual.
+		const endedInputId = reason === "manual" ? startedInputId : undefined;
+		const inputId = isFailed ? inputID : endedInputId;
+		persist("compaction", sessionId, [
+			{
+				kind: "compaction",
+				event_id: eventId,
+				input_id: nonEmpty(inputId) ? inputId : undefined,
+				reason,
+				model,
+				tokens,
+				error: isFailed
+					? { type: error?.type, message: error?.message }
+					: undefined,
+			},
+		]);
+	};
+
+	const observeUsage = (
+		sessionId: string,
+		eventId: unknown,
+		tokens: unknown,
 	) => {
 		if (!nonEmpty(eventId) || asRecord(tokens) === undefined) {
 			return;
 		}
-		persist(kind, sessionId, [
-			kind === "compaction"
-				? { kind, event_id: eventId, reason, model, tokens }
-				: { kind: "usage_snapshot", event_id: eventId, tokens },
+		persist("usage", sessionId, [
+			{ kind: "usage_snapshot", event_id: eventId, tokens },
 		]);
 	};
 
@@ -1028,12 +1076,17 @@ function createExecutionTracker(
 			case "session.tool.failed":
 				observeCall(event.type, sessionId, data);
 				break;
+			case "session.compaction.started":
+				startCompaction(sessionId, data.inputID);
+				break;
 			case "session.compaction.ended":
+				endCompaction(false, sessionId, event.id, data);
+				break;
 			case "session.compaction.failed":
-				observeUsage("compaction", sessionId, event.id, data);
+				endCompaction(true, sessionId, event.id, data);
 				break;
 			case "session.usage.updated":
-				observeUsage("usage", sessionId, event.id, data);
+				observeUsage(sessionId, event.id, data.tokens);
 				break;
 		}
 	};
