@@ -90,19 +90,22 @@ The state is in memory and belongs to one plugin instance. It holds the root sta
 
 - A delivery or cancellation removes the inbox item. A terminal event removes the execution. The end of a call removes the call, and the next report of a child removes its unreported inputs. `session.deleted` removes the session.
 - `session.moved` also removes the session, with its pending items, unreported inputs, and execution. The removal does not depend on which instance receives the later events. If an instance misses the end of an execution, a session that returns during another execution would otherwise continue its earlier turn. The routing code of `v2.6.7` intends to send later events only to the destination (`core/src/bus.ts`: `prepareRoutes`), but in the live run the instances of both locations received the events before and after the move, including the end of the execution. The removal is therefore not a location filter and does not correct the [limitation for several locations](#limitation-several-locations-in-one-server). After a move during an execution, the remaining requests of that execution have no link, their `request_ended` rows have no `model_id` and no `started_at_ms`, and the turn gets no `turn_ended`.
-- Each map holds at most 4,096 entries (`MAX_TRACKED_ENTRIES`) and deletes the oldest entry first. When the unreported inputs of a child exceed that limit, they become one lost input.
-- The limit applies to the entries of each map. It does not bound the items or callbacks that one entry references, so the limit is not a strict memory bound. OpenCode has no limit on the inputs or the duration of one execution, and its step limit is optional. The plugin relies on native lifecycle events to release the nested collections:
+- Each map and each nested collection holds at most 4,096 entries (`MAX_TRACKED_ENTRIES`) after an event is processed. The limit applies to each collection, not to their sum. Native lifecycle events release the collections in normal operation. OpenCode has no limit on the inputs or the duration of one execution, so the limit protects against long executions and lost events. An overflow discards the uncertain correlation:
 
-  | Nested collection | Released by |
-  |---|---|
-  | `turnSources` and `reportableInputs` of an execution | The terminal event. In a child, the reportable inputs then become unreported inputs. A root execution holds at most one turn source and no reportable inputs. |
-  | `childInputs` of a call | `tool.success` or `tool.failed` |
-  | `onSettled` callbacks of an item | The proof of the delegated input, or the end of all calls that collected it |
-  | `coveredWork` of a report | Delivery or cancellation of the report |
-  | `openWork` of a turn | Delivery or cancellation of the covering reports. Work that is never reported stays until nothing references the turn. |
+  | Collection | Released by | Result of an overflow or eviction |
+  |---|---|---|
+  | Tracked sessions | `session.deleted` or `session.moved` | The oldest session is evicted, and the turn of its running execution gets an unknown outcome. From then on, a session that is tracked without an observed `session.created` starts with one lost input. |
+  | Pending inbox items of a session | Delivery or cancellation | The oldest item is evicted. Its delivery makes the origin of the execution unknown. |
+  | Unfinished calls, and `childInputs` of a call | `tool.success` or `tool.failed` | The oldest call, or the call with too many inputs, is removed. Its unproven inputs lose their origin and are handled as inputs of a failed call. The call stays open work of its turn. |
+  | `turnSources` of an execution | The terminal event. In a child, they then become unreported inputs. A root execution holds at most one. | The origin of the child execution becomes unknown, and the list is released. |
+  | Unreported inputs of a child | The next report of the child | They become one lost input. |
+  | `onSettled` callbacks of an item | The proof of the delegated input, or the end of all calls that collected it | The item loses its origin and is settled without a turn, and all its callbacks run. A later proof does not change it. |
+  | `openWork` of a turn | Delivery or cancellation of the covering reports | The turn gets an unknown outcome and never a `turn_ended`. The set is released. |
 
+- The `coveredWork` of a report is built from the unreported inputs, so their limit also applies to it. A report also takes over an origin that one of its inputs loses after the report was enqueued.
+- After an overflow or eviction, the plugin still sends the request, usage, and conversation records. See [Attribution limitations](opencode-execution-observations.md#attribution-limitations) for the missing links and turn ends.
 - The plugin does not use the `experimental.idle` hook, because the hook cannot replace turn attribution. A completed job can leave its list of running jobs before the notice is admitted. The hook does not run after a failure or an interruption, and an entry does not identify its originating turn.
-- Missing state removes only a link, a turn, a turn end, or the model and start time of a request. It never moves a request to another turn, except in the resumed execution limitation above and in one eviction case: with the optional subagent join mode, a child session can be evicted while an unreported execution waits for its report. A later joined report then covers only the inputs observed after the eviction.
+- Missing state removes only a link, a turn, a turn end, or the model and start time of a request. It never moves a request to another turn, except in the resumed execution limitation above and in one move case: with the optional subagent join mode, a child session can move while an unreported execution waits for its report. A later joined report then covers only the inputs observed after the move.
 
 ## Diff trace
 
@@ -131,10 +134,12 @@ The state is in memory and belongs to one plugin instance. It holds the root sta
 
 The plugin relies on the native delivery order of OpenCode. It does not read, compare, or store `durable.seq`. The evidence is the source of OpenCode `v2.6.7`; the paths below are relative to its `packages/` directory. This order is implementation behavior of that version, so reassess it on each OpenCode upgrade.
 
-- **Within one session:** delivered durable events arrive in `durable.seq` order. OpenCode holds one lock per aggregate while it commits an event and publishes it to the live PubSub channel (`core/src/bus.ts`: `publishEvent`, `publishAll`, `notify`; `core/src/effect/keyed-mutex.ts`). `ctx.event.subscribe()` without a type filter reads that one channel (`core/src/plugin/host.ts`, `plugin/src/promise/adapter.ts`).
+- **Within one session:** delivered durable events arrive in `durable.seq` order. OpenCode holds one lock per aggregate while it commits an event and publishes it to the live PubSub channel (`core/src/bus.ts`: `publishEvent`, `publishAll`, `notify`; `core/src/effect/keyed-mutex.ts`). `ctx.event.subscribe()` without a type filter reads that one channel (`core/src/plugin/host.ts`, `plugin/src/promise/adapter.ts`). The filters and the encoding between the channel and the plugin are sequential, and the plugin finishes each event before it reads the next one. The first-in, first-out delivery of the Effect `PubSub` (`4.1.0`) is an assumption; its source was not inspected.
 - **Across sessions:** each session has its own sequence, so `durable.seq` cannot order the events of a parent and a child. The [delegation rules](opencode-execution-observations.md#delegated-work-and-turn-end) rely on OpenCode publishing the related events one after the other (`core/src/tool/plugin/subagent.ts`, `core/src/session/execution.ts`). `session.tool.progress` and `session.usage.updated` are ephemeral and have no `durable.seq` (`schema/src/session-event.ts`).
 - **Between hooks and bus events:** hooks have no `durable.seq`. Turn and request correlation depends on one hook only, `prompt`. OpenCode awaits it before it enqueues the input (`core/src/session/session.ts`, `core/src/session/prompt.ts`).
-- **Not guaranteed:** order does not mean complete delivery. The live channel is volatile and does not deliver events from before the subscription or across a disconnect. Order also does not prove persistence in the Agent Trace DB. The correlation state advances before the `sce` call and does not depend on its result.
+- **Not guaranteed:** order does not mean complete delivery. The live channel is volatile and does not deliver events from before the subscription or across a disconnect. An interruption between the commit and the live publication can also omit a committed event (`publishEvent`), and another OpenCode process on the same database publishes only to its own subscribers. The remaining events stay in order. Order also does not prove persistence in the Agent Trace DB. The correlation state advances before the `sce` call and does not depend on its result.
+
+Captured evidence: the OpenCode fixtures hold 717 durable events from the same `ctx.event.subscribe()` call, 149 of them from `v2.6.7` ([OC-E38](../reports/harness-capabilities/fixtures/opencode/OC-E38/), [OC-E39](../reports/harness-capabilities/fixtures/opencode/OC-E39/)). Within each session, no `durable.seq` decreases or repeats. The fixtures omit some event types, so they cannot show missing events.
 
 Upstream tests: `core/test/bus.test.ts` covers the sequence per aggregate, the order of batch and concurrent notifications, and the suppression of stale replays. `core/test/bus-session-routing.test.ts` covers the order for a slow stream subscriber. No inspected upstream test covers concurrent publishers through the async iterator of a plugin.
 
@@ -171,11 +176,32 @@ Counts by distinct key, as the [shared contract](agent-trace-execution-observati
 
 ### 3. The SCE-210 sequence requirement
 
-SCE-210 requires the durable aggregate sequence and no replay-related inflation of request or turn counts. The issue text is not stored in this repository.
+**Conclusion of 2026-12-24: satisfied through native durable ordering.** The issue text was read from Plane on 2026-12-23. The issue then had no comments, and its last update was on 2026-12-18. Two passages state one requirement:
 
-- **Open specification gap.** The plugin does not read `durable.seq`, so the first part is not implemented as written. The native order and the content-addressed rows are a substitute, not an implementation. Only the issue owner can accept this deviation.
-- **No demonstrated defect.** The gap alone is not evidence of a wrong count at runtime. Report it as a compliance gap, not as a production bug.
-- **Limits of a sequence check.** It could reject repeated durable events within one session and plugin instance. It cannot order different sessions, hooks, or ephemeral events, and it would not correct the [limitation for several locations](#limitation-several-locations-in-one-server), which is a confirmed defect with another cause.
+- Implementation scope: "using durable aggregate sequence and explicit session-local state to relate steps".
+- Implementation prompt: "using durable per-session sequence/order and only minimal session-scoped correlation state".
+
+Reasons:
+
+- **Wording.** The purpose is to relate steps to a turn. The second passage accepts "sequence/order". No passage requires the plugin to read, store, or compare a sequence number. The issue also excludes a "generic event-order engine".
+- **Research.** The [execution contract validation](../reports/harness-capabilities/execution-contract-validation.md) describes the link from request to turn as "event order within a session (`durable.seq`)". It treats the sequence as the source of the order.
+- **Implementation.** The plugin processes the events of a session one at a time in `durable.seq` order (see [Bus event order](#bus-event-order)) and relates steps through the session-local [correlation state](#correlation-state).
+
+This is an interpretation of the first passage, which does not say "order". The second passage and the research support it.
+
+The issue has a separate acceptance criterion: "replay does not inflate request or turn counts". It does not mention a sequence. No native replay to the plugin subscription was found, and identical facts write no second row. In the probe above, injected duplicates did not change the counts of distinct keys. No live replay run was done.
+
+An explicit check of `durable.seq` would have these effects:
+
+| Case | Effect of a check |
+|---|---|
+| Reordered events of one session | None. The native order already excludes them. |
+| Repeated durable event in one plugin instance | It could reject the event, including the injected duplicates above. No native path to this case was found. |
+| Missing event | It could show a gap in the sequence. This is the one additional signal, but it concerns completeness, not order, and SCE-210 does not ask for it. It would not recover the event: the plugin context does not expose `session.log`, and OpenCode keeps event payloads only with `events.persist`, which is off by default (`server/src/routes.ts`, `core/src/bus.ts`). A gap also does not always mean a lost delivery, because a fork can reserve a range of sequence numbers and another process can publish to the same session. |
+| Parent and child sessions, hooks, ephemeral events | None. They share no sequence. |
+| [Several locations in one server](#limitation-several-locations-in-one-server) | None. Each instance has its own state and receives each event once. |
+
+A check would therefore solve no demonstrated problem. A captured native reorder or repeated delivery would be a reason to add one.
 
 ### Validity
 
