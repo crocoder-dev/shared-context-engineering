@@ -37,7 +37,7 @@ In all files, `observedAtMs` values are illustrative capture times.
 | `RequestKey` (`pi`) | `harness`, `session_id`, `entry_id` | One Pi request. `entry_id` is the `turn_end.messageEntryId` of the assistant entry. Pi retries are invisible, so the key has no attempt. |
 | `TurnKey` (`pi`) | `harness`, `session_id`, `entry_id` | One Pi execution, from the first `input` to `agent_settled`. `entry_id` is the first persisted `user` or `custom_message` entry of the execution. |
 | `ConsumptionKey` (`pi`) | `harness`, `session_id`, `entry_id` | Token consumption that has no request, such as a compaction. `entry_id` is the `compaction` entry ID. |
-| `RequestKey` (`opencode`) | `harness`, `session_id`, `source`, `native_id` | One OpenCode model step. Provider attempts that reuse one assistant message are one request, so the key has no attempt. |
+| `RequestKey` (`opencode`) | `harness`, `session_id`, `source`, `native_id` | One OpenCode model step, or one exported [manual compaction](#opencode-compactions). Provider attempts that reuse one assistant message are one request, so the key has no attempt. |
 | `TurnKey` (`opencode`) | `harness`, `session_id`, `first_user_message_id` | One OpenCode turn. `first_user_message_id` is the user message that opened the turn. |
 | `ConsumptionKey` (`opencode`) | `harness`, `session_id`, `event_id` | One compaction event. `event_id` is the native ID of `session.compaction.ended` or `session.compaction.failed`. |
 | `UsageSnapshotKey` (`opencode`) | `harness`, `session_id`, `event_id` | One report of cumulative session totals. `event_id` is the native ID of the usage event. |

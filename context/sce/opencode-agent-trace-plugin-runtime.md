@@ -107,6 +107,24 @@ The state is in memory and belongs to one plugin instance. It holds the root sta
 - The plugin does not use the `experimental.idle` hook, because the hook cannot replace turn attribution. A completed job can leave its list of running jobs before the notice is admitted. The hook does not run after a failure or an interruption, and an entry does not identify its originating turn.
 - Missing state removes only a link, a turn, a turn end, or the model and start time of a request. It never moves a request to another turn, except in the resumed execution limitation above and in one move case: with the optional subagent join mode, a child session can move while an unreported execution waits for its report. A later joined report then covers only the inputs observed after the move.
 
+### Why the child-session correlation is necessary
+
+A review of the tracker on 2026-12-24 compared it with SCE-210 and the source of OpenCode `v2.6.7`. It found no simplification that is worth a change. SCE-210 requires a link only from a verified `parentID` and parent tool-call evidence, and otherwise no attribution. OpenCode does not publish that link directly, so the plugin must correlate several events across sessions.
+
+| Mechanism | Native behavior that requires it | Effect of its removal |
+|---|---|---|
+| Child inputs of a call interval | The enqueued child input holds no call ID, and another client can prompt the child during the call. | The delegated input cannot be proven. |
+| Deferred settlement (`whenSettled`, `onSettled`) | A running child is woken when its input is enqueued, and `execute.after` hooks run before `tool.success`. A child request can therefore start before the proof. | Requests before the proof lose their link, and a turn can end too early or get no end. |
+| `pendingCalls` | Tool calls of one step run concurrently, and several calls can prompt one child. | An ambiguous or failed call discards an input that an overlapping call still proves. |
+| `unreportedInputs` and `coveredWork` | A report holds only `childID`, and one report can cover several inputs or executions. | A continuation has no reliable turn, and covered work cannot be closed. |
+| Input without a turn for an observed child execution without turn sources | A synthetic item, such as an image notice, can start a child execution that then reports. | The report counts as lost, and a later root prompt in the same execution opens no turn. |
+| `openWork`, with nested reports and cancelled reports | Children continue after the root execution ends, and a client can cancel a pending report. | A turn can end while nested work remains, or stays open after a cancellation. |
+
+- **Bounded copies.** `deliverInput` adds the delivered item to a copy of the turn sources only when the sources do not already contain it. The item is usually already the last source, so an unconditional append would retain an array of 4,097 references at the limit of 4,096. The emitted facts would not change, so a comparison of facts does not detect this regression.
+- **Evidence.** The mechanisms were removed or changed one at a time in a scratch copy, and the copy was compared with the current source by the runtime tests or by generated event sequences. The child inputs of a call, `unreportedInputs`, and `coveredWork` as a whole were assessed by source inspection only. The generated sequences model the native order and are not live traffic.
+- **Not captured natively.** The fixtures show the order progress, child input, success. They contain no child request before `tool.success` and no overlapping calls to one child. The source of `v2.6.7` permits both.
+- **Test coverage.** The runtime tests do not detect the removal of `pendingCalls`, the replacement of the input without a turn by a lost input, or an unconditional append in `deliverInput`. A change of these parts needs its own check.
+
 ## Diff trace
 
 - Patch source, in order: `result.metadata.files[].patch` (present for `edit`; unified `Index:` format), else a before/after fallback for `write`: `execute.before` reads the target file (`input.path`, resolved against the location directory), `execute.after` reads it again and runs `git diff --no-index` over temp copies, relabelling paths to the repo-relative path (`--- /dev/null` on create) — the same approach as the Pi extension.
