@@ -1350,9 +1350,14 @@ describe("SCE OpenCode agent-trace plugin execution facts", () => {
 		});
 	}
 
+	const shellNotice = (sessionID: string, inboxID: string) =>
+		notice(sessionID, inboxID, {
+			source: "shell",
+			shellID: "sh_1",
+			jobID: "sh_1",
+		});
+
 	test("a shell notice gives no turn to the work that it starts and keeps no turn open", async () => {
-		const shellNotice = (sessionID: string, inboxID: string) =>
-			notice(sessionID, inboxID, { source: "shell", shellID: "sh_1" });
 		const facts = await observe([
 			...sessions,
 			...openTurn("msg_shell"),
@@ -1406,6 +1411,127 @@ describe("SCE OpenCode agent-trace plugin execution facts", () => {
 			["msg_joined", "completed"],
 		]);
 	});
+
+	// Each case lists the events after the delegating root execution ended.
+	const noticesDuringDelegation: Array<[string, unknown[], string[][]]> = [
+		[
+			"joins the delegated child execution",
+			[
+				started("child"),
+				delivered("child", "msg_child"),
+				stepStarted("child", "step_child"),
+				shellNotice("child", "notice_shell"),
+				delivered("child", "notice_shell"),
+				stepStarted("child", "step_after_notice"),
+				succeeded("child"),
+				report("root", "report_child", "child"),
+				...run("root", "report_child", "step_report"),
+			],
+			[["step_child", "msg_u"]],
+		],
+		[
+			"starts the root execution that receives the child report",
+			[
+				shellNotice("root", "notice_shell"),
+				started("root"),
+				delivered("root", "notice_shell"),
+				stepStarted("root", "step_after_notice"),
+				...run("child", "msg_child", "step_child"),
+				report("root", "report_child", "child"),
+				delivered("root", "report_child"),
+				stepStarted("root", "step_report"),
+				succeeded("root"),
+			],
+			[["step_child", "msg_u"]],
+		],
+	];
+	for (const [label, events, links] of noticesDuringDelegation) {
+		test(`a shell notice that ${label} leaves the turn without an end`, async () => {
+			const facts = await observe([
+				...sessions,
+				...openTurn("msg_u"),
+				...delegate("root", "call_1", "child", "msg_child"),
+				succeeded("root"),
+				...events,
+			]);
+
+			expect(
+				ofKind(facts, "step_started")
+					.map((fact) => fact.assistant_message_id)
+					.sort(),
+			).toEqual(["step_after_notice", "step_child", "step_report"]);
+			expect(linksOf(facts)).toEqual(links);
+			expect(ofKind(facts, "turn_started")).toHaveLength(1);
+			expect(endsOf(facts)).toEqual([]);
+		});
+	}
+
+	const promptAfterNotice = [
+		enqueued("root", "msg_u"),
+		started("root"),
+		delivered("root", "notice_shell"),
+	];
+	// A skill or a resume starts an execution without an inbox item.
+	const promptAfterForcedStart = [
+		started("root"),
+		delivered("root", "notice_shell"),
+		stepStarted("root", "step_forced"),
+		enqueued("root", "msg_u"),
+	];
+	const userShell = { shellID: "sh_1", state: "completed" };
+	const noticesBeforePrompt: Array<
+		[string, Record<string, unknown>, unknown[], string[]]
+	> = [
+		["a user-run shell", userShell, promptAfterNotice, ["msg_u"]],
+		[
+			"a killed user-run shell",
+			{ ...userShell, state: "cancelled" },
+			promptAfterNotice,
+			["msg_u"],
+		],
+		[
+			"a user-run shell that failed to start",
+			{ state: "error" },
+			promptAfterNotice,
+			["msg_u"],
+		],
+		[
+			"a background shell",
+			{ ...userShell, jobID: "sh_1" },
+			promptAfterNotice,
+			[],
+		],
+		[
+			"a user-run shell in a forced execution",
+			userShell,
+			promptAfterForcedStart,
+			[],
+		],
+	];
+	for (const [label, metadata, events, turns] of noticesBeforePrompt) {
+		test(`after the notice of ${label}, a prompt opens ${JSON.stringify(turns)}`, async () => {
+			const facts = await observe([
+				...sessions,
+				notice("root", "notice_shell", { source: "shell", ...metadata }),
+				...events,
+				delivered("root", "msg_u"),
+				stepStarted("root", "step_prompt"),
+				succeeded("root"),
+			]);
+
+			expect(ofKind(facts, "step_started").at(-1)?.assistant_message_id).toBe(
+				"step_prompt",
+			);
+			expect(ofKind(facts, "turn_started")).toHaveLength(turns.length);
+			expect(ofKind(facts, "input").map((fact) => fact.entry_id)).toEqual(
+				turns,
+			);
+			expect(linksOf(facts)).toEqual(
+				turns.map((turn) => ["step_prompt", turn]),
+			);
+			expect(endsOf(facts)).toEqual(turns.map((turn) => [turn, "completed"]));
+		});
+	}
 
 	test("a cancelled report no longer holds its turn open", async () => {
 		const facts = await observe([
@@ -1599,6 +1725,35 @@ describe("SCE OpenCode agent-trace plugin execution facts", () => {
 			).toEqual(["msg_a", "msg_b", "msg_c"]);
 		});
 	}
+
+	test("a session that moves away and returns during another execution does not continue its earlier turn", async () => {
+		const moved = bus("moved", { sessionID: "ses_1" });
+		const facts = await observe([
+			bus("created", { sessionID: "ses_1" }),
+			enqueued("ses_1", "msg_first"),
+			started("ses_1"),
+			delivered("ses_1", "msg_first"),
+			stepStarted("ses_1", "msg_a"),
+			moved,
+			moved,
+			enqueued("ses_1", "msg_second"),
+			delivered("ses_1", "msg_second"),
+			stepStarted("ses_1", "msg_b"),
+			succeeded("ses_1"),
+		]);
+
+		expect(
+			ofKind(facts, "step_started").map((fact) => fact.assistant_message_id),
+		).toEqual(["msg_a", "msg_b"]);
+		expect(ofKind(facts, "step_linked")).toMatchObject([
+			{
+				assistant_message_id: "msg_a",
+				turn: { first_user_message_id: "msg_first" },
+			},
+		]);
+		expect(ofKind(facts, "input")).toMatchObject([{ entry_id: "msg_first" }]);
+		expect(ofKind(facts, "turn_ended")).toEqual([]);
+	});
 
 	// Values from OC-E21. The response body is synthetic.
 	test("a step end keeps native model, start, tokens, and error without the response body", async () => {

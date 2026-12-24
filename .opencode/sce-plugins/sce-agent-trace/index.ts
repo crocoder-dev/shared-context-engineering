@@ -470,6 +470,7 @@ type InboxItem = {
 	pendingCalls: number;
 	coveredWork?: string[];
 	isOriginLost?: boolean;
+	isPassive?: boolean;
 };
 
 type TrackedExecution = {
@@ -656,8 +657,10 @@ function createExecutionTracker(
 				const child = sessions.get(metadata.childID);
 				trackReport(session, item, child?.unreportedInputs.splice(0) ?? []);
 			} else if (metadata?.source === "shell") {
-				// A shell notice names no turn, so its continuation has no known origin.
-				item.isOriginLost = true;
+				// A background shell notice names no turn, so its continuation has no known
+				// origin. A user-run shell notice has no job ID and starts no execution.
+				item.isOriginLost = nonEmpty(metadata.jobID);
+				item.isPassive = !item.isOriginLost;
 			}
 		}
 		setBounded(session.pendingInbox, inboxId, item);
@@ -680,7 +683,7 @@ function createExecutionTracker(
 		const item = session?.pendingInbox.get(inboxId);
 		session?.pendingInbox.delete(inboxId);
 		const execution = session?.execution;
-		if (session === undefined || execution === undefined) {
+		if (session === undefined || execution === undefined || item?.isPassive) {
 			return;
 		}
 		if (
@@ -993,6 +996,7 @@ function createExecutionTracker(
 				setParent(sessionId, data.parentID);
 				break;
 			case "session.deleted":
+			case "session.moved":
 				sessions.delete(sessionId);
 				break;
 			case "session.inbox.enqueued":

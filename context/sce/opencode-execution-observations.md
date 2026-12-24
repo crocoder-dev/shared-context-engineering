@@ -116,10 +116,20 @@ flowchart LR
 - **Report.** A `synthetic` item with `metadata.source: "subagent"` covers the
   inputs of all child executions that ended after the previous report of that
   `childID`. It carries a turn only when all covered inputs have the same turn.
-- **Shell notice.** A `synthetic` item with `metadata.source: "shell"` opens no
-  turn and carries no turn. The plugin does not correlate it with the shell call.
-  It only makes the origin of its execution unknown. A root execution that already
-  serves a turn keeps that turn.
+- **Background shell notice.** A `synthetic` item with `metadata.source: "shell"`
+  and a `jobID` opens no turn and carries no turn. The plugin does not correlate
+  it with the shell call. It only makes the origin of its execution unknown. A
+  root execution that already serves a turn keeps that turn.
+- **User-run shell notice.** OpenCode sends the notice of a shell command that the
+  user runs without a `jobID`, and it starts no execution. The notice waits for the
+  next execution. The plugin ignores its delivery, so it neither establishes nor
+  loses the origin. A prompt that is delivered with it opens its own turn.
+- **Native evidence.** In the sources of OpenCode `v2.5.1` and `v2.6.7`, every
+  background shell notice has a `jobID`, also after a restart, and no user-run
+  shell notice has one (`core/src/tool/plugin/shell.ts`: `notify`;
+  `core/src/session/execution/restart.ts`: `restartMessage`;
+  `core/src/session/session.ts`: `shell`). This holds only for the notices of
+  OpenCode itself. A plugin or an API client can send other metadata.
 - **Lost origin.** A report without observed inputs also makes the origin of its
   execution unknown.
 
@@ -152,16 +162,38 @@ requests. In both cases, the older turn gets no `turn_ended`.
 - A turn can store `completed` while a Code Mode, image, or video job still runs.
   The later continuation has no turn.
 - **Background shell continuation.** SCE does not attribute the work that follows
-  a background shell. When a shell notice starts a root execution, its requests
+  a background shell. When its notice starts a root execution, its requests
   have no link, and a user input that joins this execution opens no turn. The
   requests and the conversation rows are still stored.
 - **Background shell and turn end.** A turn can store `completed` or
   `interrupted` while its background shell still runs. The later continuation has
   no turn and writes no second `turn_ended`.
-- When a shell notice joins a child execution, the report of that execution
-  carries no turn. If the execution serves delegated input, the turn of that input
-  gets no `turn_ended`.
+- **Background shell notice before a prompt.** A background shell notice can wait
+  in the inbox without starting an execution, for example after a restart. The next
+  prompt is delivered with it and opens no turn. The event does not state whether
+  the notice started the execution. A user-run shell notice that waits during a
+  restart has the same effect, because the new plugin instance did not observe its
+  enqueue.
+- **Background shell notice during delegated work.** A turn gets no `turn_ended`
+  when the notice makes the origin unknown for an execution that must prove or
+  receive a report of that turn:
+  - The notice joins a child execution that serves delegated input. The report of
+    that execution carries no turn.
+  - The notice starts an execution, and a subagent report joins it. In a root
+    execution, the report carries the turn, but the execution cannot serve it, so
+    its requests have no link and the delegated input stays open work. In a child
+    execution that receives a nested report, the next report of that child carries
+    no turn.
+  - In the optional subagent join mode of OpenCode, the notice starts another
+    child execution before the single report of the child. That report also covers
+    the execution of unknown origin, so it carries no turn.
 - A cancelled delegated input stays open work, so the turn gets no `turn_ended`.
+- A session that moves to another directory during an execution loses its
+  correlation state. Later requests of that execution have no link, and the turn
+  gets no `turn_ended`.
+- When one OpenCode server hosts several directories, facts can be stored twice or
+  in the DB of another repository. See
+  [Limitation: several locations in one server](opencode-agent-trace-plugin-runtime.md#limitation-several-locations-in-one-server).
 
 ## Skips, replay, and failure
 
