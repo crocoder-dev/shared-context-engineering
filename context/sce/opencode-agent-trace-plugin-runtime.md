@@ -138,6 +138,49 @@ The plugin relies on the native delivery order of OpenCode. It does not read, co
 
 Upstream tests: `core/test/bus.test.ts` covers the sequence per aggregate, the order of batch and concurrent notifications, and the suppression of stale replays. `core/test/bus-session-routing.test.ts` covers the order for a slow stream subscriber. No inspected upstream test covers concurrent publishers through the async iterator of a plugin.
 
+## Replay assumptions
+
+This section separates three statements that reviews must not mix. The evidence is the source of OpenCode `v2.6.7` (commit `e78283a2`): [`plugin/host.ts`](https://github.com/anomalyco/opencode/blob/v2.6.7/packages/core/src/plugin/host.ts), [`bus.ts`](https://github.com/anomalyco/opencode/blob/v2.6.7/packages/core/src/bus.ts), and the plugin adapter. It is source inspection; no live reconnect or replay run was done.
+
+### 1. Native subscriber behavior
+
+- **Live only.** `ctx.event.subscribe()` without types calls `bus.subscribe()`, which streams the in-memory `pubsub.live` channel. The `Subscribe` contract in `bus.ts` says: "every event published from now on, nothing before or across a disconnect".
+- **No replay at start.** Plugin initialization, a restart, or a new subscription gets a new live stream and no earlier events. The promise adapter does not reconnect a closed stream (`plugin/src/promise/adapter.ts`: `makeStreams`), and the SCE plugin subscribes once. The effect of a gap is missing events, not repeated ones.
+- **The event log is separate.** `bus.log({ aggregateID, after, follow })` reads stored events of one aggregate. It does not publish them to the live channel, and the SCE plugin does not use it.
+- **`bus.replay` is a third path.** It commits an external event at a supplied sequence.
+  - A sequence gap is an error. A sequence at or below the cursor is not committed and not published. With event persistence on, a stored event that differs is also an error; with it off, a stale event is dropped without a comparison.
+  - It publishes to live subscribers only a newly committed event, and only with `publish: true`. `bus.remove` deletes the cursor, so this protection does not extend across a removal.
+  - No caller of `bus.replay` was found in the TypeScript production source of `v2.6.7`, only in tests and models.
+
+### 2. Injected test events
+
+A test can push any sequence into a fake `subscribe()`. This shows how the plugin reacts to an input. It does not show that OpenCode produces that input.
+
+The common example is a `session.step.started` of an earlier turn that arrives again during a later turn. It is **not an established production failure** in `v2.6.7`: no inspected path delivers a committed event a second time to the same live subscription, and a new plugin instance receives no history.
+
+If the event is injected anyway, the plugin links the old request to the later turn as well. In a scratch probe of the current plugin source, one injected duplicate had these effects:
+
+| Duplicate during the next turn | Extra row content | Distinct request keys / turn keys |
+|---|---|---|
+| `step.started` | a second `request_turn_linked`, to the later turn | unchanged |
+| `step.ended` | a second `request_ended` without model and start time | unchanged |
+| `inbox.delivered` | none | unchanged |
+| `inbox.enqueued` and `inbox.delivered` | a second `input_observed`, in the later turn | unchanged |
+
+Counts by distinct key, as the [shared contract](agent-trace-execution-observations.md) requires, did not grow. Counts of rows or links would grow. The probe covers only these cases.
+
+### 3. The SCE-210 sequence requirement
+
+SCE-210 requires the durable aggregate sequence and no replay-related inflation of request or turn counts. The issue text is not stored in this repository.
+
+- **Open specification gap.** The plugin does not read `durable.seq`, so the first part is not implemented as written. The native order and the content-addressed rows are a substitute, not an implementation. Only the issue owner can accept this deviation.
+- **No demonstrated defect.** The gap alone is not evidence of a wrong count at runtime. Report it as a compliance gap, not as a production bug.
+- **Limits of a sequence check.** It could reject repeated durable events within one session and plugin instance. It cannot order different sessions, hooks, or ephemeral events, and it would not correct the [limitation for several locations](#limitation-several-locations-in-one-server), which is a confirmed defect with another cause.
+
+### Validity
+
+These findings do not prove exactly-once delivery or absolute replay safety. They apply to `v2.6.7` only. Check them again on an OpenCode upgrade, or when the plugin uses another subscription mechanism, for example `bus.log`, a server event stream, or its own reconnect. A report of a replay defect needs a native path or a captured event trace, not only an injected event.
+
 ## Bus replay deduplication
 
 The plugin skips a repeated `session.text.ended` or `session.reasoning.ended` delivery for a part that it already persisted. It does not deduplicate step records, hook records, or execution facts. The content-addressed row IDs of the intake make an identical execution fact write no new row.
