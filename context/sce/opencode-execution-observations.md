@@ -9,7 +9,9 @@ hook command exists. The mapping lives in
 
 The generated OpenCode plugin produces the facts. See
 [Execution facts](opencode-agent-trace-plugin-runtime.md#execution-facts) for the
-source events, the turn rules, and the limitations.
+source events, the turn opening rules, and the correlation state.
+[Delegated work and turn end](#delegated-work-and-turn-end) states how the plugin
+attributes background work.
 
 The intake keeps no state between deliveries. The producer decides which turn a
 fact belongs to and when a turn ends. The intake maps each fact and never infers
@@ -72,6 +74,94 @@ Each fact stores at most one row. A field marked `?` can be absent or `null`.
 
 A `step_linked` fact is separate from `step_started`, so a producer can store a
 request at once and send its link later.
+
+## Delegated work and turn end
+
+The plugin applies these rules before it sends `step_linked` and `turn_ended`.
+Ambiguous or lost evidence removes a link or a turn end. It never moves a request
+to another turn.
+
+```mermaid
+flowchart LR
+  C["subagent call"] -->|"only child input before tool.success"| I["delegated input"]
+  I --> E["child execution"]
+  E -->|terminal| R["report in the parent session"]
+  R --> P["next execution of the parent session"]
+  P -->|"root terminal, no open work"| T["turn_ended"]
+```
+
+### Which turn background work belongs to
+
+- **Call.** The plugin records a `subagent` call at
+  `session.tool.input.started`, with the turn of its execution. The key is the
+  session, `assistantMessageID`, and call `id`. A `tool.progress` event
+  establishes a delegation only when it matches a recorded `subagent` call.
+- **Delegated input.** The plugin collects the `user` items that are enqueued in
+  the child from that `tool.progress` to the `tool.success` of the call. Exactly
+  one item is the delegated input, and it carries the turn. With no item, several
+  items, or `tool.failed`, no item carries the turn.
+- **Overlapping calls.** OpenCode enqueues the delegated input before
+  `tool.success`, so the only item of a call interval is always the input of that
+  call. This also holds when two calls prompt one child at the same time. An item
+  of an interval with several items has no turn, unless another call proves it.
+- **Requests before the proof.** A child request that starts before
+  `tool.success` is stored at once. Its `step_linked` fact follows when the proof
+  arrives.
+- **Child execution.** Its requests link to a turn only when all its inputs have
+  that turn. Its inputs are the delivered `user` items and reports of nested
+  children. After an input of another turn, or an input without a turn, joins the
+  execution, later requests have no link. The delivery order does not
+  matter. A report that waits for the proof of a delegated input delays the link.
+  A child execution of unknown origin links no request.
+- **Report.** A `synthetic` item with `metadata.source: "subagent"` covers the
+  inputs of all child executions that ended after the previous report of that
+  `childID`. It carries a turn only when all covered inputs have the same turn.
+- **Shell notice.** A `synthetic` item with `metadata.source: "shell"` opens no
+  turn and carries no turn. The plugin does not correlate it with the shell call.
+  It only makes the origin of its execution unknown. A root execution that already
+  serves a turn keeps that turn.
+- **Lost origin.** A report without observed inputs also makes the origin of its
+  execution unknown.
+
+### When a turn ends
+
+A turn holds the IDs of its open work. A root terminal event writes `turn_ended`
+only when no open work remains and all root executions that served the turn have
+the same known outcome.
+
+| Open work | Added | Removed |
+|---|---|---|
+| `subagent` call | `session.tool.input.started` | The proof of the delegated input, or `tool.failed` when no `user` item was enqueued in the child during the call |
+| Delegated input | The proof | Delivery or cancellation of the report that covers it |
+| Report in a child session | Its enqueue | Delivery or cancellation of the child report that covers it, or its own cancellation |
+
+A shell is never open work.
+
+A delivery removes open work only when the execution serves the same turn. A late
+report that is delivered into a root execution of a newer turn does not change
+that turn. In a child execution, the late report removes the link of later
+requests. In both cases, the older turn gets no `turn_ended`.
+
+### Attribution limitations
+
+- When another user prompt is enqueued in the child during the call, the child
+  requests have no link and the turn gets no `turn_ended`.
+- When a `subagent` call fails after a `user` item was enqueued in its child, the
+  turn gets no `turn_ended`, because the child can still run. An item of another
+  client or of an overlapping call has the same effect.
+- A turn can store `completed` while a Code Mode, image, or video job still runs.
+  The later continuation has no turn.
+- **Background shell continuation.** SCE does not attribute the work that follows
+  a background shell. When a shell notice starts a root execution, its requests
+  have no link, and a user input that joins this execution opens no turn. The
+  requests and the conversation rows are still stored.
+- **Background shell and turn end.** A turn can store `completed` or
+  `interrupted` while its background shell still runs. The later continuation has
+  no turn and writes no second `turn_ended`.
+- When a shell notice joins a child execution, the report of that execution
+  carries no turn. If the execution serves delegated input, the turn of that input
+  gets no `turn_ended`.
+- A cancelled delegated input stays open work, so the turn gets no `turn_ended`.
 
 ## Skips, replay, and failure
 

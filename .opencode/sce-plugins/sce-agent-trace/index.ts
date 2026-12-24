@@ -8,6 +8,7 @@ const SCE_INSTALL_URL =
 const TOOL_NAME = "opencode" as const;
 const TITLE_AGENT = "title";
 const QUESTION_TOOL = "question";
+const SUBAGENT_TOOL = "subagent";
 const FILE_MUTATION_TOOLS = new Set(["write", "edit", "apply_patch"]);
 const QUESTION_TOOL_ANSWER_SEPARATOR = ", ";
 const SCE_SYNC_HOOK_TIMEOUT_MS = 2_000;
@@ -145,7 +146,14 @@ type StepEndedData = {
 type InboxData = {
 	inboxID?: string;
 	delivery?: string;
-	item?: { type?: string; delivery?: string };
+	item?: { type?: string; delivery?: string; payload?: unknown };
+};
+
+type ToolCallData = {
+	assistantMessageID?: string;
+	id?: string;
+	name?: string;
+	metadata?: unknown;
 };
 
 type SessionUsageData = {
@@ -442,18 +450,48 @@ type TrackedStep = {
 	startedAtMs?: number;
 };
 
-type TrackedTurn = { key: TurnKey; hasBackgroundWork: boolean };
+type TurnOutcome = "completed" | "interrupted";
+
+type TrackedTurn = {
+	key: TurnKey;
+	openWork: Set<string>;
+	outcomes: Set<TurnOutcome | "unknown">;
+};
+
+// The turn of an item is final only when the item is settled. Delegated input
+// waits for the end of its call, and a report waits for the inputs it covers.
+type InboxItem = {
+	type?: string;
+	delivery?: string;
+	workId: string;
+	isSettled: boolean;
+	turn?: TrackedTurn;
+	onSettled: Array<() => void>;
+	pendingCalls: number;
+	coveredWork?: string[];
+	isOriginLost?: boolean;
+};
 
 type TrackedExecution = {
 	origin?: "observed" | "unknown";
-	turn?: TrackedTurn;
+	// The items that decide the turn of the next request.
+	turnSources: InboxItem[];
+	reportableInputs: InboxItem[];
 	openStep?: TrackedStep;
 };
 
 type TrackedSession = {
 	isRoot?: boolean;
-	pendingInbox: Map<string, { type?: string; delivery?: string }>;
+	pendingInbox: Map<string, InboxItem>;
+	unreportedInputs: InboxItem[];
 	execution?: TrackedExecution;
+};
+
+type TrackedCall = {
+	workId: string;
+	turnSources: InboxItem[];
+	childSessionId?: string;
+	childInputs: InboxItem[];
 };
 
 function setBounded<Value>(
@@ -477,18 +515,70 @@ function executionItem(
 	return { type: "execution", session_id: sessionId, ...fact };
 }
 
-function startsBackgroundWork(metadata: unknown): boolean {
-	const fields = asRecord(metadata);
-	return (
-		fields?.status === "running" &&
-		(nonEmpty(fields.sessionID) || nonEmpty(fields.shellID))
-	);
+function inboxItem(
+	inboxId: string,
+	type?: string,
+	delivery?: string,
+): InboxItem {
+	return {
+		type,
+		delivery,
+		workId: `inbox:${inboxId}`,
+		isSettled: true,
+		onSettled: [],
+		pendingCalls: 0,
+	};
+}
+
+function lostInput(): InboxItem {
+	return { ...inboxItem(""), isOriginLost: true };
+}
+
+function sharedTurn(items: InboxItem[]): TrackedTurn | undefined {
+	const turn = items[0]?.turn;
+	return items.every((item) => item.turn === turn) ? turn : undefined;
+}
+
+function whenSettled(
+	items: InboxItem[],
+	apply: (turn: TrackedTurn | undefined) => void,
+): void {
+	const waiting = items.find((item) => !item.isSettled);
+	if (waiting === undefined) {
+		apply(sharedTurn(items));
+	} else {
+		waiting.onSettled.push(() => whenSettled(items, apply));
+	}
+}
+
+function settle(item: InboxItem, turn: TrackedTurn | undefined): void {
+	item.isSettled = true;
+	item.turn = turn;
+	for (const apply of item.onSettled.splice(0)) {
+		apply();
+	}
+}
+
+function closeWork(turn: TrackedTurn | undefined, workIds: string[]): void {
+	for (const workId of workIds) {
+		turn?.openWork.delete(workId);
+	}
+}
+
+function currentTurnSources(session: TrackedSession | undefined): InboxItem[] {
+	const execution = session?.execution;
+	// A child execution of unknown origin can do work of several turns. A root
+	// opens or carries no turn after its origin is unknown.
+	return execution === undefined ||
+		(session?.isRoot !== true && execution.origin === "unknown")
+		? []
+		: execution.turnSources;
 }
 
 function turnOutcome(
 	terminalType: string,
 	reason: unknown,
-): "completed" | "interrupted" | undefined {
+): TurnOutcome | undefined {
 	if (terminalType === "session.execution.succeeded") {
 		return "completed";
 	}
@@ -508,13 +598,17 @@ function createExecutionTracker(
 	) => void,
 ) {
 	const sessions: Map<string, TrackedSession> = new Map();
+	const calls: Map<string, TrackedCall> = new Map();
 
 	const trackSession = (sessionId: string): TrackedSession => {
 		const known = sessions.get(sessionId);
 		if (known !== undefined) {
 			return known;
 		}
-		const session: TrackedSession = { pendingInbox: new Map() };
+		const session: TrackedSession = {
+			pendingInbox: new Map(),
+			unreportedInputs: [],
+		};
 		setBounded(sessions, sessionId, session);
 		return session;
 	};
@@ -523,41 +617,211 @@ function createExecutionTracker(
 		trackSession(sessionId).isRoot = !nonEmpty(parentId);
 	};
 
+	const trackReport = (
+		session: TrackedSession,
+		item: InboxItem,
+		inputs: InboxItem[],
+	) => {
+		item.coveredWork = inputs.map((input) => input.workId);
+		item.isOriginLost =
+			inputs.length === 0 || inputs.some((input) => input.isOriginLost);
+		item.isSettled = false;
+		whenSettled(inputs, (turn) => {
+			// A child reports this continuation again, so it is open work itself.
+			if (session.isRoot !== true) {
+				turn?.openWork.add(item.workId);
+			}
+			settle(item, turn);
+		});
+	};
+
+	const enqueueInput = (
+		sessionId: string,
+		inboxId: string,
+		data: InboxData["item"],
+	) => {
+		const session = trackSession(sessionId);
+		const item = inboxItem(inboxId, data?.type, data?.delivery);
+		if (item.type === "user") {
+			for (const call of calls.values()) {
+				if (call.childSessionId === sessionId) {
+					call.childInputs.push(item);
+					item.pendingCalls += 1;
+					item.isSettled = false;
+				}
+			}
+		} else if (item.type === "synthetic") {
+			const metadata = asRecord(asRecord(data?.payload)?.metadata);
+			if (metadata?.source === "subagent" && nonEmpty(metadata.childID)) {
+				const child = sessions.get(metadata.childID);
+				trackReport(session, item, child?.unreportedInputs.splice(0) ?? []);
+			} else if (metadata?.source === "shell") {
+				// A shell notice names no turn, so its continuation has no known origin.
+				item.isOriginLost = true;
+			}
+		}
+		setBounded(session.pendingInbox, inboxId, item);
+	};
+
+	const cancelInput = (sessionId: string, inboxId: string) => {
+		const session = sessions.get(sessionId);
+		const item = session?.pendingInbox.get(inboxId);
+		session?.pendingInbox.delete(inboxId);
+		const coveredWork = item?.coveredWork;
+		if (item !== undefined && coveredWork !== undefined) {
+			whenSettled([item], (turn) =>
+				closeWork(turn, [...coveredWork, item.workId]),
+			);
+		}
+	};
+
 	const deliverInput = (sessionId: string, inboxId: string) => {
 		const session = sessions.get(sessionId);
 		const item = session?.pendingInbox.get(inboxId);
 		session?.pendingInbox.delete(inboxId);
 		const execution = session?.execution;
-		if (execution === undefined) {
+		if (session === undefined || execution === undefined) {
 			return;
 		}
 		if (
 			item?.type === undefined ||
-			(item.type === "user" && session?.isRoot === undefined)
+			item.isOriginLost ||
+			(item.type === "user" && session.isRoot === undefined) ||
+			(session.isRoot === true && !item.isSettled)
 		) {
 			execution.origin = "unknown";
 		} else {
 			execution.origin ??= "observed";
 		}
-		if (item?.type !== "user") {
+		if (item === undefined) {
+			return;
+		}
+		const { coveredWork } = item;
+		if (item.type !== "user" && coveredWork === undefined) {
+			return;
+		}
+		if (session.isRoot !== true) {
+			execution.reportableInputs.push(item);
+			execution.turnSources.push(item);
+		}
+		if (coveredWork !== undefined) {
+			if (
+				session.isRoot === true &&
+				execution.turnSources.length === 0 &&
+				execution.origin === "observed" &&
+				item.turn !== undefined
+			) {
+				execution.turnSources.push(item);
+			}
+			const sources = currentTurnSources(session);
+			if (sources.length > 0) {
+				whenSettled([...sources, item], (turn) => closeWork(turn, coveredWork));
+			}
+			return;
+		}
+		if (session.isRoot !== true) {
 			return;
 		}
 		const facts: ExecutionFact[] = [];
-		if (execution.turn === undefined) {
-			if (session?.isRoot !== true || execution.origin === "unknown") {
+		if (execution.turnSources.length === 0) {
+			if (execution.origin === "unknown") {
 				return;
 			}
 			const key = { session_id: sessionId, first_user_message_id: inboxId };
-			execution.turn = { key, hasBackgroundWork: false };
+			item.turn = { key, openWork: new Set(), outcomes: new Set() };
+			execution.turnSources.push(item);
 			facts.push({ kind: "turn_started", turn: key });
 		}
-		facts.push({
-			kind: "input",
-			turn: execution.turn.key,
-			entry_id: inboxId,
-			delivery: item.delivery,
-		});
-		persist("turn", sessionId, facts);
+		const turn = sharedTurn(execution.turnSources);
+		if (turn !== undefined) {
+			facts.push({
+				kind: "input",
+				turn: turn.key,
+				entry_id: inboxId,
+				delivery: item.delivery,
+			});
+			persist("turn", sessionId, facts);
+		}
+	};
+
+	const startCall = (
+		sessionId: string,
+		callKey: string,
+		tool: string | undefined,
+	) => {
+		if (tool !== SUBAGENT_TOOL) {
+			return;
+		}
+		const call: TrackedCall = {
+			workId: `call:${callKey}`,
+			turnSources: [...currentTurnSources(sessions.get(sessionId))],
+			childInputs: [],
+		};
+		setBounded(calls, callKey, call);
+		whenSettled(call.turnSources, (turn) => turn?.openWork.add(call.workId));
+	};
+
+	const delegateCall = (callKey: string, metadata: unknown) => {
+		const call = calls.get(callKey);
+		const childId = asRecord(metadata)?.sessionID;
+		if (call !== undefined && nonEmpty(childId)) {
+			call.childSessionId ??= childId;
+			trackSession(childId).isRoot ??= false;
+		}
+	};
+
+	const settleDelegation = (call: TrackedCall, isSuccess: boolean) => {
+		const [delegated, ...others] = call.childInputs;
+		// OpenCode enqueues the delegated input before the call succeeds, so the
+		// only input of the call interval is the delegated one.
+		if (isSuccess && delegated !== undefined && others.length === 0) {
+			whenSettled(call.turnSources, (turn) => {
+				if (!delegated.isSettled) {
+					closeWork(turn, [call.workId]);
+					turn?.openWork.add(delegated.workId);
+					settle(delegated, turn);
+				}
+			});
+			return;
+		}
+		for (const input of call.childInputs) {
+			input.pendingCalls -= 1;
+			if (input.pendingCalls === 0 && !input.isSettled) {
+				settle(input, undefined);
+			}
+		}
+	};
+
+	const endCall = (callKey: string, isSuccess: boolean) => {
+		const call = calls.get(callKey);
+		if (call === undefined) {
+			return;
+		}
+		calls.delete(callKey);
+		settleDelegation(call, isSuccess);
+		// Only a failed call without child inputs is known to have started no
+		// child work.
+		if (!isSuccess && call.childInputs.length === 0) {
+			whenSettled(call.turnSources, (turn) => closeWork(turn, [call.workId]));
+		}
+	};
+
+	const observeCall = (type: string, sessionId: string, data: ToolCallData) => {
+		if (!nonEmpty(data.assistantMessageID) || !nonEmpty(data.id)) {
+			return;
+		}
+		const callKey = JSON.stringify([
+			sessionId,
+			data.assistantMessageID,
+			data.id,
+		]);
+		if (type === "session.tool.input.started") {
+			startCall(sessionId, callKey, data.name);
+		} else if (type === "session.tool.progress") {
+			delegateCall(callKey, data.metadata);
+		} else {
+			endCall(callKey, type === "session.tool.success");
+		}
 	};
 
 	const startStep = (
@@ -565,7 +829,8 @@ function createExecutionTracker(
 		assistantMessageId: string,
 		data: StepStartedData,
 	): ExecutionFact[] => {
-		const execution = sessions.get(sessionId)?.execution;
+		const session = sessions.get(sessionId);
+		const execution = session?.execution;
 		if (execution !== undefined) {
 			execution.origin ??= "unknown";
 			execution.openStep = {
@@ -583,13 +848,23 @@ function createExecutionTracker(
 				model: data.model,
 			},
 		];
-		if (execution?.turn !== undefined) {
-			facts.push({
+		let isStored = false;
+		whenSettled([...currentTurnSources(session)], (turn) => {
+			if (turn === undefined) {
+				return;
+			}
+			const link: ExecutionFact = {
 				kind: "step_linked",
 				assistant_message_id: assistantMessageId,
-				turn: execution.turn.key,
-			});
-		}
+				turn: turn.key,
+			};
+			if (isStored) {
+				persist("request", sessionId, [link]);
+			} else {
+				facts.push(link);
+			}
+		});
+		isStored = true;
 		return facts;
 	};
 
@@ -624,21 +899,48 @@ function createExecutionTracker(
 		]);
 	};
 
+	const recordUnreportedInputs = (
+		session: TrackedSession,
+		sessionId: string,
+		execution: TrackedExecution | undefined,
+	) => {
+		const inputs = session.unreportedInputs;
+		if (execution === undefined || execution.origin === "unknown") {
+			inputs.push(lostInput());
+		} else if (execution.reportableInputs.length === 0) {
+			inputs.push(inboxItem(sessionId));
+		}
+		inputs.push(...(execution?.reportableInputs ?? []));
+		if (inputs.length > MAX_TRACKED_ENTRIES) {
+			session.unreportedInputs = [lostInput()];
+		}
+	};
+
 	const endExecution = (
 		sessionId: string,
 		terminalType: string,
 		reason: unknown,
 	) => {
 		const session = sessions.get(sessionId);
-		const turn = session?.execution?.turn;
-		if (session !== undefined) {
-			session.execution = undefined;
+		if (session === undefined) {
+			return;
 		}
-		const outcome = turnOutcome(terminalType, reason);
+		const { execution } = session;
+		session.execution = undefined;
+		if (session.isRoot !== true) {
+			recordUnreportedInputs(session, sessionId, execution);
+			return;
+		}
+		const turn = sharedTurn(execution?.turnSources ?? []);
+		if (turn === undefined) {
+			return;
+		}
+		turn.outcomes.add(turnOutcome(terminalType, reason) ?? "unknown");
+		const [outcome, ...others] = turn.outcomes;
 		if (
-			turn !== undefined &&
-			!turn.hasBackgroundWork &&
-			outcome !== undefined
+			turn.openWork.size === 0 &&
+			others.length === 0 &&
+			outcome !== "unknown"
 		) {
 			persist("turn", sessionId, [
 				{ kind: "turn_ended", turn: turn.key, outcome },
@@ -651,14 +953,11 @@ function createExecutionTracker(
 			return;
 		}
 		if (type === "session.inbox.enqueued") {
-			setBounded(trackSession(sessionId).pendingInbox, data.inboxID, {
-				type: data.item?.type,
-				delivery: data.item?.delivery,
-			});
+			enqueueInput(sessionId, data.inboxID, data.item);
 		} else if (type === "session.inbox.delivered") {
 			deliverInput(sessionId, data.inboxID);
 		} else if (type === "session.inbox.cancelled") {
-			sessions.get(sessionId)?.pendingInbox.delete(data.inboxID);
+			cancelInput(sessionId, data.inboxID);
 		} else if (type === "session.inbox.delivery.changed") {
 			const item = sessions.get(sessionId)?.pendingInbox.get(data.inboxID);
 			if (item !== undefined) {
@@ -703,7 +1002,10 @@ function createExecutionTracker(
 				observeInbox(event.type, sessionId, data);
 				break;
 			case "session.execution.started":
-				trackSession(sessionId).execution = {};
+				trackSession(sessionId).execution = {
+					turnSources: [],
+					reportableInputs: [],
+				};
 				break;
 			case "session.execution.succeeded":
 			case "session.execution.failed":
@@ -716,13 +1018,12 @@ function createExecutionTracker(
 			case "session.step.failed":
 				endStep("step_failed", sessionId, data);
 				break;
-			case "session.tool.success": {
-				const turn = sessions.get(sessionId)?.execution?.turn;
-				if (turn !== undefined && startsBackgroundWork(data.metadata)) {
-					turn.hasBackgroundWork = true;
-				}
+			case "session.tool.input.started":
+			case "session.tool.progress":
+			case "session.tool.success":
+			case "session.tool.failed":
+				observeCall(event.type, sessionId, data);
 				break;
-			}
 			case "session.compaction.ended":
 			case "session.compaction.failed":
 				observeUsage("compaction", sessionId, event.id, data);

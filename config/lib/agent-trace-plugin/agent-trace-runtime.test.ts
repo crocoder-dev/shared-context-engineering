@@ -777,8 +777,53 @@ describe("SCE OpenCode agent-trace plugin execution facts", () => {
 			agent: "build",
 			model: MODEL,
 		});
-	const toolSuccess = (sessionID: string, metadata: Record<string, unknown>) =>
-		bus("tool.success", { sessionID, metadata });
+	const tool = (
+		event: string,
+		sessionID: string,
+		id: string,
+		data: Record<string, unknown> = {},
+	) =>
+		bus(`tool.${event}`, {
+			sessionID,
+			assistantMessageID: `msg_step_of_${id}`,
+			id,
+			...data,
+		});
+	const runningIn = (sessionID: string) => ({
+		metadata: { sessionID, status: "running" },
+	});
+	const callStarted = (sessionID: string, id: string, name = "subagent") =>
+		tool("input.started", sessionID, id, { name });
+	// The native order of one delegation in OC-E38.
+	const delegate = (
+		parent: string,
+		id: string,
+		child: string,
+		inboxID: string,
+	) => [
+		callStarted(parent, id),
+		tool("progress", parent, id, runningIn(child)),
+		enqueued(child, inboxID),
+		tool("success", parent, id, runningIn(child)),
+	];
+	const notice = (
+		sessionID: string,
+		inboxID: string,
+		metadata: Record<string, unknown>,
+	) =>
+		bus("inbox.enqueued", {
+			sessionID,
+			inboxID,
+			item: { type: "synthetic", delivery: "steer", payload: { metadata } },
+		});
+	const report = (parent: string, inboxID: string, childID: string) =>
+		notice(parent, inboxID, { source: "subagent", childID });
+	const run = (sessionID: string, inboxID: string, step: string) => [
+		started(sessionID),
+		delivered(sessionID, inboxID),
+		stepStarted(sessionID, step),
+		succeeded(sessionID),
+	];
 
 	async function observe(events: unknown[], get?: SessionGet) {
 		const { emit } = await setupPlugin(repo, get);
@@ -820,7 +865,9 @@ describe("SCE OpenCode agent-trace plugin execution facts", () => {
 			stepStarted(session, "msg_2a3e32f55001GR5NIRiiPckpEA"),
 			enqueued(session, queued, "queue"),
 			enqueued(session, steered),
-			toolSuccess(session, { status: "completed", exit: 0 }),
+			tool("success", session, "call_shell", {
+				metadata: { status: "completed", exit: 0 },
+			}),
 			delivered(session, steered),
 			stepStarted(session, "msg_2a3e34f65001G1Us9qUjaMixnW"),
 			delivered(session, queued),
@@ -846,7 +893,7 @@ describe("SCE OpenCode agent-trace plugin execution facts", () => {
 		const child = "ses_d5c1cc9ecffejfemGzlQv8NoE3";
 		const delegating = "msg_2a3e34252001uuyPg0brzpLs2H";
 		const newer = "msg_2a3e351e0001PRzigphxDlExU3";
-		const report = "msg_2a3e34b51001KozfwdBdzZ6PR1";
+		const lateReport = "msg_2a3e34b51001KozfwdBdzZ6PR1";
 
 		const facts = await observe([
 			bus("created", { sessionID: root }),
@@ -854,8 +901,12 @@ describe("SCE OpenCode agent-trace plugin execution facts", () => {
 			enqueued(root, delegating),
 			started(root),
 			delivered(root, delegating),
-			enqueued(child, "msg_2a3e34b4e002T2WRe2LdZhuRQk"),
-			toolSuccess(root, { sessionID: child, status: "running" }),
+			...delegate(
+				root,
+				"call_3378d906082d4cf3ab9c7c31",
+				child,
+				"msg_2a3e34b4e002T2WRe2LdZhuRQk",
+			),
 			started(child),
 			delivered(child, "msg_2a3e34b4e002T2WRe2LdZhuRQk"),
 			succeeded(root),
@@ -864,8 +915,8 @@ describe("SCE OpenCode agent-trace plugin execution facts", () => {
 			delivered(root, newer),
 			stepStarted(child, "msg_2a3e37320001w76WnuU6WRnrpn"),
 			succeeded(child),
-			enqueued(root, report, "steer", "synthetic"),
-			delivered(root, report),
+			report(root, lateReport, child),
+			delivered(root, lateReport),
 			stepStarted(root, "msg_2a3e3900d001wqZ3t3usm2ESrS"),
 			succeeded(root),
 		]);
@@ -885,24 +936,510 @@ describe("SCE OpenCode agent-trace plugin execution facts", () => {
 		]);
 		expect(ofKind(facts, "step_linked")).toMatchObject([
 			{
+				session_id: child,
+				assistant_message_id: "msg_2a3e37320001w76WnuU6WRnrpn",
+				turn: turnOf(delegating),
+			},
+			{
 				assistant_message_id: "msg_2a3e3900d001wqZ3t3usm2ESrS",
 				turn: turnOf(newer),
 			},
 		]);
 	});
 
-	test("a shell moved to the background keeps its turn open", async () => {
+	const linksOf = (facts: Array<Record<string, unknown>>) =>
+		ofKind(facts, "step_linked").map((fact) => [
+			fact.assistant_message_id,
+			(fact.turn as Record<string, unknown>).first_user_message_id,
+		]);
+	const endsOf = (facts: Array<Record<string, unknown>>) =>
+		ofKind(facts, "turn_ended").map((fact) => [
+			(fact.turn as Record<string, unknown>).first_user_message_id,
+			fact.outcome,
+		]);
+	const openTurn = (inboxID: string) => [
+		enqueued("root", inboxID),
+		started("root"),
+		delivered("root", inboxID),
+	];
+	const sessions = [
+		bus("created", { sessionID: "root" }),
+		bus("created", { sessionID: "child", parentID: "root" }),
+		bus("created", { sessionID: "sibling", parentID: "root" }),
+		bus("created", { sessionID: "nested", parentID: "child" }),
+	];
+
+	test("parallel and nested children link to the root turn, which ends after the last continuation", async () => {
+		const { emit } = await setupPlugin(repo);
+		const emitAll = async (events: unknown[]) => {
+			for (const event of events) {
+				await emit(event);
+			}
+		};
+
+		await emitAll([
+			...sessions,
+			...openTurn("msg_u"),
+			callStarted("root", "call_1"),
+			callStarted("root", "call_2"),
+			tool("progress", "root", "call_2", runningIn("sibling")),
+			tool("progress", "root", "call_1", runningIn("child")),
+			enqueued("child", "msg_child"),
+			enqueued("sibling", "msg_sibling"),
+			tool("success", "root", "call_1", runningIn("child")),
+			tool("success", "root", "call_2", runningIn("sibling")),
+			started("sibling"),
+			delivered("sibling", "msg_sibling"),
+			started("child"),
+			delivered("child", "msg_child"),
+			stepStarted("child", "step_child"),
+			...delegate("child", "call_3", "nested", "msg_nested"),
+			started("nested"),
+			delivered("nested", "msg_nested"),
+			succeeded("child"),
+			report("root", "report_child", "child"),
+			delivered("root", "report_child"),
+			succeeded("root"),
+			stepStarted("nested", "step_nested"),
+			succeeded("nested"),
+			report("child", "report_nested", "nested"),
+			started("child"),
+			delivered("child", "report_nested"),
+			succeeded("sibling"),
+			report("root", "report_sibling", "sibling"),
+			...run("root", "report_sibling", "step_root_2"),
+		]);
+		expect(endsOf(executionFacts())).toEqual([]);
+
+		await emitAll([
+			stepStarted("child", "step_child_2"),
+			succeeded("child"),
+			report("root", "report_child_2", "child"),
+			...run("root", "report_child_2", "step_root_3"),
+		]);
+		const facts = executionFacts();
+		expect(linksOf(facts)).toEqual([
+			["step_child", "msg_u"],
+			["step_nested", "msg_u"],
+			["step_root_2", "msg_u"],
+			["step_child_2", "msg_u"],
+			["step_root_3", "msg_u"],
+		]);
+		expect(ofKind(facts, "turn_started")).toHaveLength(1);
+		expect(endsOf(facts)).toEqual([["msg_u", "completed"]]);
+	});
+
+	test("a child reused in a second turn keeps the requests of each delegation in its own turn", async () => {
+		const turn = (n: number) => [
+			...openTurn(`msg_u${n}`),
+			...delegate("root", `call_${n}`, "child", `msg_child_${n}`),
+			succeeded("root"),
+			...run("child", `msg_child_${n}`, `step_child_${n}`),
+			report("root", `report_${n}`, "child"),
+			...run("root", `report_${n}`, `step_root_${n}`),
+		];
+		const facts = await observe([...sessions, ...turn(1), ...turn(2)]);
+
+		expect(linksOf(facts)).toEqual([
+			["step_child_1", "msg_u1"],
+			["step_root_1", "msg_u1"],
+			["step_child_2", "msg_u2"],
+			["step_root_2", "msg_u2"],
+		]);
+		expect(endsOf(facts)).toEqual([
+			["msg_u1", "completed"],
+			["msg_u2", "completed"],
+		]);
+	});
+
+	const followUps: Array<[string, unknown[], string[][], string[][]]> = [
+		["the same turn", [], [["step_joined", "msg_u"]], [["msg_u", "completed"]]],
+		["a newer turn", [succeeded("root"), ...openTurn("msg_newer")], [], []],
+	];
+	for (const [label, between, joinedLinks, ends] of followUps) {
+		test(`a follow-up of ${label} that joins a running child is covered by one report`, async () => {
+			const facts = await observe([
+				...sessions,
+				...openTurn("msg_u"),
+				...delegate("root", "call_1", "child", "msg_child"),
+				started("child"),
+				delivered("child", "msg_child"),
+				stepStarted("child", "step_child"),
+				...between,
+				...delegate("root", "call_2", "child", "msg_follow_up"),
+				succeeded("root"),
+				delivered("child", "msg_follow_up"),
+				stepStarted("child", "step_joined"),
+				succeeded("child"),
+				report("root", "report_child", "child"),
+				started("root"),
+				delivered("root", "report_child"),
+				succeeded("root"),
+			]);
+
+			expect(linksOf(facts)).toEqual([["step_child", "msg_u"], ...joinedLinks]);
+			expect(endsOf(facts)).toEqual(ends);
+		});
+	}
+
+	const nestedReport = [
+		report("child", "report_nested", "nested"),
+		delivered("child", "report_nested"),
+	];
+	const newerTurn = [
+		succeeded("child"),
+		succeeded("root"),
+		...openTurn("msg_newer"),
+		...delegate("root", "call_2", "child", "msg_child_2"),
+		started("child"),
+	];
+	const directInput = [
+		enqueued("nested", "msg_direct"),
+		delivered("nested", "msg_direct"),
+	];
+	// Each case lists the events between the nested delegation of the first turn
+	// and the last child request.
+	const childReports: Array<[string, unknown[], string[][]]> = [
+		[
+			"the same turn after the child input",
+			[succeeded("nested"), ...nestedReport],
+			[["step_child", "msg_u"]],
+		],
+		[
+			"an older turn after the child input",
+			[
+				...newerTurn,
+				delivered("child", "msg_child_2"),
+				succeeded("nested"),
+				...nestedReport,
+			],
+			[],
+		],
+		[
+			"an older turn before the child input",
+			[
+				...newerTurn,
+				succeeded("nested"),
+				...nestedReport,
+				delivered("child", "msg_child_2"),
+			],
+			[],
+		],
+		[
+			"no single turn after the child input",
+			[...directInput, succeeded("nested"), ...nestedReport],
+			[],
+		],
+		[
+			"no single turn before the child input",
+			[
+				...directInput,
+				...newerTurn,
+				succeeded("nested"),
+				...nestedReport,
+				delivered("child", "msg_child_2"),
+			],
+			[],
+		],
+	];
+	for (const [label, events, links] of childReports) {
+		test(`a child execution with a report of ${label} gives later requests the links ${JSON.stringify(links)}`, async () => {
+			const facts = await observe([
+				...sessions,
+				...openTurn("msg_u"),
+				...delegate("root", "call_1", "child", "msg_child"),
+				started("child"),
+				delivered("child", "msg_child"),
+				stepStarted("child", "step_before"),
+				...delegate("child", "call_nested", "nested", "msg_nested"),
+				started("nested"),
+				delivered("nested", "msg_nested"),
+				...events,
+				stepStarted("child", "step_child"),
+			]);
+
+			expect(linksOf(facts)).toEqual([["step_before", "msg_u"], ...links]);
+			expect(ofKind(facts, "step_started")).toHaveLength(2);
+		});
+	}
+
+	test("a report that waits for proof delays the link of later child requests", async () => {
+		const { emit } = await setupPlugin(repo);
+		for (const event of [
+			...sessions,
+			...openTurn("msg_u"),
+			...delegate("root", "call_1", "child", "msg_child"),
+			started("child"),
+			delivered("child", "msg_child"),
+			callStarted("child", "call_nested"),
+			tool("progress", "child", "call_nested", runningIn("nested")),
+			enqueued("nested", "msg_nested"),
+			started("nested"),
+			delivered("nested", "msg_nested"),
+			succeeded("nested"),
+			...nestedReport,
+			stepStarted("child", "step_child"),
+		]) {
+			await emit(event);
+		}
+		expect(ofKind(executionFacts(), "step_started")).toHaveLength(1);
+		expect(linksOf(executionFacts())).toEqual([]);
+
+		await emit(tool("success", "child", "call_nested", runningIn("nested")));
+		expect(linksOf(executionFacts())).toEqual([["step_child", "msg_u"]]);
+	});
+
+	for (const [terminal, ends] of [
+		["succeeded", []],
+		["interrupted", [["msg_u", "interrupted"]]],
+	] as const) {
+		test(`an interrupted parent whose child report wakes a ${terminal} execution ends with ${JSON.stringify(ends)}`, async () => {
+			const interrupted = bus("execution.interrupted", {
+				sessionID: "root",
+				reason: "user",
+			});
+			const { emit } = await setupPlugin(repo);
+			for (const event of [
+				...sessions,
+				...openTurn("msg_u"),
+				...delegate("root", "call_1", "child", "msg_child"),
+				started("child"),
+				delivered("child", "msg_child"),
+				interrupted,
+				stepStarted("child", "step_child"),
+				succeeded("child"),
+			]) {
+				await emit(event);
+			}
+			expect(endsOf(executionFacts())).toEqual([]);
+
+			for (const event of [
+				report("root", "report_child", "child"),
+				started("root"),
+				delivered("root", "report_child"),
+				terminal === "succeeded" ? succeeded("root") : interrupted,
+			]) {
+				await emit(event);
+			}
+			expect(linksOf(executionFacts())).toEqual([["step_child", "msg_u"]]);
+			expect(endsOf(executionFacts())).toEqual(ends.map((end) => [...end]));
+		});
+	}
+
+	// Each case lists the events between the call start and the child execution.
+	const delegations: Array<[string, unknown[], string[][], string[][]]> = [
+		[
+			"progress of another tool with a session ID",
+			[
+				callStarted("root", "call_1", "execute"),
+				tool("progress", "root", "call_1", runningIn("child")),
+				enqueued("child", "msg_child"),
+				tool("success", "root", "call_1", runningIn("child")),
+			],
+			[],
+			[["msg_u", "completed"]],
+		],
+		[
+			"progress of a subagent call in another assistant message",
+			[
+				callStarted("root", "call_1"),
+				tool("progress", "root", "call_1", {
+					...runningIn("child"),
+					assistantMessageID: "msg_other",
+				}),
+				enqueued("child", "msg_child"),
+				tool("success", "root", "call_1", runningIn("child")),
+			],
+			[],
+			[],
+		],
+		[
+			"an unrelated child prompt during the call",
+			[
+				callStarted("root", "call_1"),
+				tool("progress", "root", "call_1", runningIn("child")),
+				enqueued("child", "msg_child"),
+				enqueued("child", "msg_unrelated"),
+				tool("success", "root", "call_1", runningIn("child")),
+			],
+			[],
+			[],
+		],
+		[
+			"an unrelated child prompt after the call",
+			[
+				...delegate("root", "call_1", "child", "msg_child"),
+				enqueued("child", "msg_unrelated"),
+			],
+			[["step_child", "msg_u"]],
+			[],
+		],
+		[
+			"a call that fails after a child input",
+			[
+				callStarted("root", "call_1"),
+				tool("progress", "root", "call_1", runningIn("child")),
+				enqueued("child", "msg_child"),
+				tool("failed", "root", "call_1"),
+			],
+			[],
+			[],
+		],
+		[
+			"a call that fails before any child input",
+			[
+				callStarted("root", "call_1"),
+				tool("progress", "root", "call_1", runningIn("child")),
+				tool("failed", "root", "call_1"),
+				enqueued("child", "msg_child"),
+			],
+			[],
+			[["msg_u", "completed"]],
+		],
+	];
+	for (const [label, call, links, ends] of delegations) {
+		test(`${label} gives the links ${JSON.stringify(links)} and the ends ${JSON.stringify(ends)}`, async () => {
+			const facts = await observe([
+				...sessions,
+				...openTurn("msg_u"),
+				...call,
+				succeeded("root"),
+				...run("child", "msg_child", "step_child"),
+			]);
+
+			expect(linksOf(facts)).toEqual(links);
+			expect(endsOf(facts)).toEqual(ends);
+			expect(ofKind(facts, "step_started")).toHaveLength(1);
+			expect(ofKind(facts, "turn_started")).toHaveLength(1);
+		});
+	}
+
+	for (const [result, links] of [
+		[
+			"success",
+			[
+				["step_child", "msg_u"],
+				["step_nested", "msg_u"],
+			],
+		],
+		["failed", []],
+	] as const) {
+		test(`requests before tool.${result} are stored at once and then get the links ${JSON.stringify(links)}`, async () => {
+			const { emit } = await setupPlugin(repo);
+			for (const event of [
+				...sessions,
+				...openTurn("msg_u"),
+				callStarted("root", "call_1"),
+				tool("progress", "root", "call_1", runningIn("child")),
+				enqueued("child", "msg_child"),
+				started("child"),
+				delivered("child", "msg_child"),
+				stepStarted("child", "step_child"),
+				...delegate("child", "call_2", "nested", "msg_nested"),
+				...run("nested", "msg_nested", "step_nested"),
+			]) {
+				await emit(event);
+			}
+			expect(ofKind(executionFacts(), "step_started")).toHaveLength(2);
+			expect(linksOf(executionFacts())).toEqual([]);
+
+			await emit(tool(result, "root", "call_1", runningIn("child")));
+			const facts = executionFacts();
+			expect(ofKind(facts, "step_started")).toHaveLength(2);
+			expect(linksOf(facts).sort()).toEqual(links.map((link) => [...link]));
+		});
+	}
+
+	test("a shell notice gives no turn to the work that it starts and keeps no turn open", async () => {
+		const shellNotice = (sessionID: string, inboxID: string) =>
+			notice(sessionID, inboxID, { source: "shell", shellID: "sh_1" });
 		const facts = await observe([
-			bus("created", { sessionID: "ses_1" }),
-			enqueued("ses_1", "msg_u"),
-			started("ses_1"),
-			delivered("ses_1", "msg_u"),
-			toolSuccess("ses_1", { shellID: "sh_1", status: "running" }),
-			succeeded("ses_1"),
+			...sessions,
+			...openTurn("msg_shell"),
+			callStarted("root", "call_shell", "shell"),
+			tool("success", "root", "call_shell", {
+				metadata: { shellID: "sh_1", status: "running" },
+			}),
+			succeeded("root"),
+
+			shellNotice("root", "notice_starts"),
+			started("root"),
+			delivered("root", "notice_starts"),
+			stepStarted("root", "step_notice"),
+			enqueued("root", "msg_steer"),
+			delivered("root", "msg_steer"),
+			stepStarted("root", "step_steer"),
+			succeeded("root"),
+
+			...openTurn("msg_joined"),
+			shellNotice("root", "notice_joins"),
+			delivered("root", "notice_joins"),
+			stepStarted("root", "step_joined"),
+			succeeded("root"),
+
+			...openTurn("msg_child"),
+			...delegate("root", "call_child", "child", "msg_delegated"),
+			started("child"),
+			delivered("child", "msg_delegated"),
+			stepStarted("child", "step_child"),
+			shellNotice("child", "notice_child"),
+			delivered("child", "notice_child"),
+			stepStarted("child", "step_child_notice"),
 		]);
 
-		expect(ofKind(facts, "turn_started")).toHaveLength(1);
-		expect(ofKind(facts, "turn_ended")).toEqual([]);
+		expect(
+			ofKind(facts, "step_started").map((fact) => fact.assistant_message_id),
+		).toEqual([
+			"step_notice",
+			"step_steer",
+			"step_joined",
+			"step_child",
+			"step_child_notice",
+		]);
+		expect(linksOf(facts)).toEqual([
+			["step_joined", "msg_joined"],
+			["step_child", "msg_child"],
+		]);
+		expect(ofKind(facts, "turn_started")).toHaveLength(3);
+		expect(endsOf(facts)).toEqual([
+			["msg_shell", "completed"],
+			["msg_joined", "completed"],
+		]);
+	});
+
+	test("a cancelled report no longer holds its turn open", async () => {
+		const facts = await observe([
+			...sessions,
+			...openTurn("msg_u"),
+			...delegate("root", "call_1", "child", "msg_child"),
+			...delegate("root", "call_2", "sibling", "msg_sibling"),
+			succeeded("root"),
+			...run("child", "msg_child", "step_child"),
+			report("root", "report_child", "child"),
+			bus("inbox.cancelled", { sessionID: "root", inboxID: "report_child" }),
+			...run("sibling", "msg_sibling", "step_sibling"),
+			report("root", "report_sibling", "sibling"),
+			...run("root", "report_sibling", "step_root"),
+		]);
+
+		expect(endsOf(facts)).toEqual([["msg_u", "completed"]]);
+	});
+
+	test("a report without observed child inputs opens no turn for a later steer", async () => {
+		const facts = await observe([
+			...sessions,
+			report("root", "report_child", "child"),
+			started("root"),
+			delivered("root", "report_child"),
+			enqueued("root", "msg_steer"),
+			delivered("root", "msg_steer"),
+			stepStarted("root", "step_root"),
+			succeeded("root"),
+		]);
+
+		expect(facts).toMatchObject([
+			{ kind: "step_started", assistant_message_id: "step_root" },
+		]);
 	});
 
 	const terminals: Array<[string, Record<string, unknown>, string[]]> = [
