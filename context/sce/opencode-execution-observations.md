@@ -201,6 +201,10 @@ requests. In both cases, the older turn gets no `turn_ended`.
 - A session that moves to another directory during an execution loses its
   correlation state. Later requests of that execution have no link, and the turn
   gets no `turn_ended`.
+- When a child session moves during an execution, or before the report of an
+  earlier execution, its next report carries no turn. The requests that follow
+  the report have no link, and the turns of the covered inputs get no
+  `turn_ended`.
 - When a correlation collection exceeds its limit of 4,096 entries, the affected
   requests have no link, or the affected turn gets no `turn_ended`. This applies to
   the inputs of one child execution or one `subagent` call, the requests and calls
