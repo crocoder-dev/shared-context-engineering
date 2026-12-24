@@ -134,6 +134,16 @@ This defect is confirmed, pre-existing, unresolved, and deferred to a separate t
 
 The Validation Report records the failed check. The result stays failed until the separate task corrects the defect and repeats the check.
 
+### Replay and ordering assumptions
+
+Added on 2026-12-24 as documentation only. [Replay assumptions](../sce/opencode-agent-trace-plugin-runtime.md#replay-assumptions) holds the evidence from the source of OpenCode `v2.6.7` ([`plugin/host.ts`](https://github.com/anomalyco/opencode/blob/v2.6.7/packages/core/src/plugin/host.ts), [`bus.ts`](https://github.com/anomalyco/opencode/blob/v2.6.7/packages/core/src/bus.ts)).
+
+1. **Native behavior.** `ctx.event.subscribe()` is a volatile live subscription. Initialization, a restart, or a new subscription replays no earlier events. The event log and `bus.replay` are separate mechanisms, and `bus.replay` does not republish an event that is already committed.
+2. **Injected events.** A test that delivers an already processed request event during a later turn shows a plugin reaction, not a production failure. No native path to that delivery was found in `v2.6.7`.
+3. **Requirement.** SCE-210 requires the durable aggregate sequence and no replay-related inflation of request or turn counts. The plugin does not read `durable.seq`, so a **specification gap** remains until the issue owner accepts the deviation or a separate task closes it. No acceptance criterion of this plan covers it, and the validation did not check it. The gap is not a demonstrated runtime defect.
+
+This does not claim exactly-once delivery or absolute replay safety. Check it again on an OpenCode upgrade or a change of the subscription mechanism. The [cross-directory defect](#deferred-issue-cross-directory-event-isolation) is separate and stays confirmed.
+
 ### Correlation state
 
 | State | Why it is necessary | Removed | When missing |
@@ -448,5 +458,6 @@ The multi-directory check is outside the approved scope and keeps its **failed**
 - SCE-212 must be deployed before an SCE release ships this capture, because the sync cursor moves past exported rows. Remote acceptance of OpenCode rows was not tested.
 - The T05 runs used the plugin before T06 to T10. An earlier live run used the current plugin source (equal SHA-256 `0d048ac6…`), but with a scripted local model. The hosted model refused all 22 requests with HTTP 429, so no successful hosted response is recorded for the current plugin.
 - After a move during an execution, later `request_ended` rows have no `model_id` and no `started_at_ms`.
+- Added after the validation: the plugin does not use `durable.seq`, which SCE-210 requires. This is a specification gap, not a demonstrated defect. See [Replay and ordering assumptions](#replay-and-ordering-assumptions).
 - A child that outlives the standalone process was not tested.
 - `nix flake check` did not cover aarch64-darwin, aarch64-linux, or x86_64-darwin.
