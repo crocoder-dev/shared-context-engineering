@@ -10,6 +10,8 @@ The revision of 2026-12-23 adds T06 to T08 after a review of T04 against the nat
 
 The second revision of 2026-12-24 adds T11. A review found that SCE-210 requires bounded state, but the limit of 4,096 does not apply to the collections that a map entry references. T11 applies the existing limit to them. It discards uncertain correlation instead of keeping it. See [Bounded state correction](#bounded-state-correction).
 
+[`opencode-control-plane-contract-alignment`](opencode-control-plane-contract-alignment.md) supersedes the request key, the cumulative usage type, and the export of compactions in this plan. The rule that a compaction is never a request now applies only to local storage.
+
 Evidence: Plane SCE-210; `context/reports/harness-capabilities/execution-contract-validation.md`; fixtures OC-E18, OC-E20, OC-E21, OC-E23, OC-E27, OC-E33, OC-E35, OC-E36; OpenCode source tags `v2.5.1` and `v2.6.7`. OpenCode paths below are relative to `packages/` at `v2.5.1`.
 
 ### Native evidence
@@ -187,7 +189,7 @@ The limit applies to each collection. It is not a limit for the sum of all colle
 - Provider attempts that reuse one `assistantMessageID` are one request.
 - OpenCode converts unreported counters to `0` before it publishes `tokens`. SCE cannot detect this.
 - When another user prompt is enqueued in a child during the delegation call, the affected child requests have no link. When two calls prompt one child at the same time, a call with exactly one input in its interval still proves that input. The inputs of an interval with several inputs have no link, unless another call proves them.
-- The limit of 4,096 applies to the entries of each map, not to the items or callbacks that one entry references. Lifecycle events release those references. The limit is not a strict memory bound.
+- The limit of 4,096 applies to each map and to each nested collection that an entry references, such as inputs, callbacks, and open work. It does not apply to the sum of all collections, so it is not a limit for the total memory. See [Bounded state correction](#bounded-state-correction).
 - A turn gets no `turn_ended` when a `subagent` call fails after an input was enqueued in its child.
 - **Background shell continuation.** SCE does not attribute the work that follows a background shell. When its notice starts a root execution, its requests have no link, and a user input that joins this execution opens no turn. The requests and the conversation rows are still stored.
 - **Background shell and turn end.** A turn can store `completed` or `interrupted` while its background shell still runs. The later continuation has no turn and writes no second `turn_ended`.

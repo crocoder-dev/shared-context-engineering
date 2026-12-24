@@ -64,6 +64,13 @@ The compaction projection gives the warehouse the usage of a manual compaction
 under a native identity. The local row keeps the event identity, which every
 compaction has.
 
+SCE-210 requires a separate label for consumption that has no step record, and it
+forbids requests that are synthesized from differences between totals. The
+projection meets both rules. `kind` and `source` label the row, the `inputID` is
+native, and the tokens come from the compaction event. In OC-E20, these tokens
+equal the increase of the cumulative totals, so they overlap no model step.
+SCE-210 does not name this request form. The Control Plane contract defines it.
+
 ## Alternatives considered
 
 - **Store the totals as `session_consumption_observed`** — A consumer adds
@@ -86,6 +93,8 @@ compaction has.
   release ships OpenCode capture.
 - The warehouse keeps only the type of an automatic compaction row. The tokens of
   that compaction reach it only inside the cumulative session totals.
+- In OpenCode `v2.6.7`, a cancelled manual compaction reports no tokens, so it has
+  no row. Its billed model calls appear only in the cumulative session totals.
 - The serialized payload is hashed into `observation_id`. A change to field
   names, field order, or tagging changes identity and needs a new decision.
 
@@ -112,6 +121,11 @@ compaction has.
 
 - The OpenCode intake and plugin that write these rows are later tasks of the
   plan.
+- SCE-213 owns the request counts, the token normalization, and the accounting of
+  session consumption. It must apply the guardrails of this record.
+- The warehouse can keep the tokens of an automatic compaction only after the
+  Control Plane ingestion accepts an OpenCode consumption key. That is ingestion
+  work, not accounting, and no task owns it yet.
 
 ## References
 
