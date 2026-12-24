@@ -1755,6 +1755,238 @@ describe("SCE OpenCode agent-trace plugin execution facts", () => {
 		expect(ofKind(facts, "turn_ended")).toEqual([]);
 	});
 
+	const LIMIT = 4_096;
+	const times = <Value>(count: number, make: (index: number) => Value) =>
+		Array.from({ length: count }, (_, index) => make(index));
+
+	async function observeAll(events: unknown[]) {
+		const { emit } = await setupPlugin(repo);
+		await Promise.all(events.map(emit));
+		return executionFacts();
+	}
+
+	for (const [count, links, ends] of [
+		[
+			LIMIT,
+			[
+				["step_child", "msg_u"],
+				["step_root", "msg_u"],
+			],
+			[["msg_u", "completed"]],
+		],
+		[LIMIT + 1, [], []],
+	] as const) {
+		test(`a child execution with ${count} inputs of one turn gives the links ${JSON.stringify(links)} and still stores its facts`, async () => {
+			const facts = await observeAll([
+				...sessions,
+				...openTurn("msg_u"),
+				started("child"),
+				...times(count, (index) => [
+					...delegate("root", `call_${index}`, "child", `msg_${index}`),
+					delivered("child", `msg_${index}`),
+				]).flat(),
+				succeeded("root"),
+				stepStarted("child", "step_child"),
+				bus("text.ended", {
+					sessionID: "child",
+					assistantMessageID: "step_child",
+					ordinal: 0,
+					text: "done",
+				}),
+				bus("step.ended", {
+					sessionID: "child",
+					assistantMessageID: "step_child",
+					tokens: { input: 7 },
+				}),
+				bus(
+					"usage.updated",
+					{ sessionID: "child", tokens: { input: 9 } },
+					"evt",
+				),
+				succeeded("child"),
+				report("root", "report_child", "child"),
+				...run("root", "report_child", "step_root"),
+			]);
+
+			expect(linksOf(facts)).toEqual(links.map((link) => [...link]));
+			expect(endsOf(facts)).toEqual(ends.map((end) => [...end]));
+			expect(ofKind(facts, "step_started")).toHaveLength(2);
+			expect(ofKind(facts, "step_ended", "usage_snapshot")).toMatchObject([
+				{
+					assistant_message_id: "step_child",
+					model: MODEL,
+					tokens: { input: 7 },
+				},
+				{ event_id: "evt", tokens: { input: 9 } },
+			]);
+			expect(
+				hookCalls.flatMap(items).filter((item) => item.text === "done"),
+			).toHaveLength(1);
+		});
+	}
+
+	// Each nested input and its undelivered report are open work, next to the
+	// input of the child.
+	for (const [count, openWork, ends] of [
+		[LIMIT / 2 - 1, LIMIT - 1, [["msg_u", "completed"]]],
+		[LIMIT / 2, LIMIT + 1, []],
+	] as const) {
+		test(`a turn that had ${openWork} pieces of open work ends with ${JSON.stringify(ends)} after all reports`, async () => {
+			const facts = await observeAll([
+				...sessions,
+				...openTurn("msg_u"),
+				...delegate("root", "call_1", "child", "msg_child"),
+				succeeded("root"),
+				started("child"),
+				delivered("child", "msg_child"),
+				...times(count, (index) => [
+					...delegate("child", `call_n${index}`, "nested", `msg_${index}`),
+					...run("nested", `msg_${index}`, `step_${index}`),
+					report("child", `report_${index}`, "nested"),
+				]).flat(),
+				...times(count, (index) => delivered("child", `report_${index}`)),
+				succeeded("child"),
+				report("root", "report_child", "child"),
+				...run("root", "report_child", "step_root"),
+			]);
+
+			expect(linksOf(facts)).toHaveLength(count + 1);
+			expect(linksOf(facts).at(-1)).toEqual(["step_root", "msg_u"]);
+			expect(endsOf(facts)).toEqual(ends.map((end) => [...end]));
+		});
+	}
+
+	for (const [count, linkCount] of [
+		[LIMIT, LIMIT],
+		[LIMIT + 1, 0],
+	]) {
+		test(`${count} requests that wait for one proof are stored and get ${linkCount} links`, async () => {
+			const facts = await observeAll([
+				...sessions,
+				...openTurn("msg_u"),
+				callStarted("root", "call_1"),
+				tool("progress", "root", "call_1", runningIn("child")),
+				enqueued("child", "msg_child"),
+				started("child"),
+				delivered("child", "msg_child"),
+				...times(count, (index) => stepStarted("child", `step_${index}`)),
+				tool("success", "root", "call_1", runningIn("child")),
+			]);
+
+			expect(ofKind(facts, "step_started")).toHaveLength(count);
+			expect(linksOf(facts)).toHaveLength(linkCount);
+		});
+	}
+
+	test("a turn does not end while a nested child runs whose call exceeded the callbacks of one proof", async () => {
+		const facts = await observeAll([
+			...sessions,
+			...openTurn("msg_u"),
+			callStarted("root", "call_1"),
+			tool("progress", "root", "call_1", runningIn("child")),
+			enqueued("child", "msg_child"),
+			started("child"),
+			delivered("child", "msg_child"),
+			...times(LIMIT, (index) => stepStarted("child", `step_${index}`)),
+			...delegate("child", "call_nested", "nested", "msg_nested"),
+			started("nested"),
+			delivered("nested", "msg_nested"),
+			tool("success", "root", "call_1", runningIn("child")),
+			succeeded("root"),
+			succeeded("child"),
+			report("root", "report_child", "child"),
+			...run("root", "report_child", "step_root"),
+		]);
+
+		expect(endsOf(facts)).toEqual([]);
+	});
+
+	test("a call evicted before its proof gives its child and the continuation no turn", async () => {
+		const facts = await observeAll([
+			...sessions,
+			...openTurn("msg_u"),
+			callStarted("root", "call_1"),
+			tool("progress", "root", "call_1", runningIn("child")),
+			enqueued("child", "msg_child"),
+			...run("child", "msg_child", "step_child"),
+			report("root", "report_child", "child"),
+			...times(LIMIT, (index) => callStarted("other", `call_other_${index}`)),
+			tool("success", "root", "call_1", runningIn("child")),
+			succeeded("root"),
+			started("root"),
+			delivered("root", "report_child"),
+			enqueued("root", "msg_steer"),
+			delivered("root", "msg_steer"),
+			stepStarted("root", "step_root"),
+			succeeded("root"),
+		]);
+
+		expect(ofKind(facts, "step_started")).toHaveLength(2);
+		expect(linksOf(facts)).toEqual([]);
+		expect(ofKind(facts, "turn_started")).toHaveLength(1);
+		expect(endsOf(facts)).toEqual([]);
+	});
+
+	// The oldest session is evicted first.
+	const otherSessions = times(LIMIT - 1, (index) =>
+		bus("created", { sessionID: `other_${index}` }),
+	);
+
+	test("a joint report gives no turn after its child was evicted between two executions", async () => {
+		const facts = await observeAll([
+			bus("created", { sessionID: "child", parentID: "root" }),
+			bus("created", { sessionID: "root" }),
+			...openTurn("msg_u"),
+			...delegate("root", "call_1", "child", "msg_child_1"),
+			...run("child", "msg_child_1", "step_child_1"),
+			succeeded("root"),
+			...otherSessions,
+			...openTurn("msg_v"),
+			...delegate("root", "call_2", "child", "msg_child_2"),
+			...run("child", "msg_child_2", "step_child_2"),
+			succeeded("root"),
+			report("root", "report_child", "child"),
+			...run("root", "report_child", "step_root"),
+		]);
+
+		expect(ofKind(facts, "step_started")).toHaveLength(3);
+		expect(linksOf(facts)).toEqual([
+			["step_child_1", "msg_u"],
+			["step_child_2", "msg_v"],
+		]);
+		expect(endsOf(facts)).toEqual([]);
+	});
+
+	test("a turn gets no end when its root was evicted during an execution with an unobserved outcome", async () => {
+		const { emit, prompt } = await setupPlugin(repo, async () => ({}));
+		await Promise.all(
+			[
+				bus("created", { sessionID: "root" }),
+				// The next lookup of the root evicts this session and not the child.
+				bus("created", { sessionID: "spare" }),
+				bus("created", { sessionID: "child", parentID: "root" }),
+				...openTurn("msg_u"),
+				...delegate("root", "call_1", "child", "msg_child"),
+				...otherSessions.slice(1),
+				bus("execution.failed", { sessionID: "root" }),
+			].map(emit),
+		);
+		await prompt({ sessionID: "root", messageID: "msg_v" });
+		await Promise.all(
+			[
+				...run("child", "msg_child", "step_child"),
+				report("root", "report_child", "child"),
+				...run("root", "report_child", "step_root"),
+			].map(emit),
+		);
+
+		expect(linksOf(executionFacts())).toEqual([
+			["step_child", "msg_u"],
+			["step_root", "msg_u"],
+		]);
+		expect(endsOf(executionFacts())).toEqual([]);
+	});
+
 	// Values from OC-E21. The response body is synthetic.
 	test("a step end keeps native model, start, tokens, and error without the response body", async () => {
 		const sessionID = "ses_d8ef43764ffeBY3L3e702TSQND";

@@ -201,6 +201,13 @@ requests. In both cases, the older turn gets no `turn_ended`.
 - A session that moves to another directory during an execution loses its
   correlation state. Later requests of that execution have no link, and the turn
   gets no `turn_ended`.
+- When a correlation collection exceeds its limit of 4,096 entries, the affected
+  requests have no link, or the affected turn gets no `turn_ended`. This applies to
+  the inputs of one child execution or one `subagent` call, the requests and calls
+  that wait for one proof, and the open work of one turn. It also applies when the
+  plugin evicts an unfinished call, a pending input, or a session. The facts are
+  still stored. See
+  [Correlation state](opencode-agent-trace-plugin-runtime.md#correlation-state).
 - When one OpenCode server hosts several directories, facts can be stored twice or
   in the DB of another repository. See
   [Limitation: several locations in one server](opencode-agent-trace-plugin-runtime.md#limitation-several-locations-in-one-server).

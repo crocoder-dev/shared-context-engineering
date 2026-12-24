@@ -479,9 +479,9 @@ type InboxItem = {
 
 type TrackedExecution = {
 	origin?: "observed" | "unknown";
-	// The items that decide the turn of the next request.
+	// The items that decide the turn of the next request. The report of a child
+	// covers the same items.
 	turnSources: InboxItem[];
-	reportableInputs: InboxItem[];
 	openStep?: TrackedStep;
 };
 
@@ -504,14 +504,14 @@ function setBounded<Value>(
 	map: Map<string, Value>,
 	key: string,
 	value: Value,
-): void {
+): Value | undefined {
 	map.set(key, value);
-	if (map.size > MAX_TRACKED_ENTRIES) {
-		const oldest = map.keys().next();
-		if (!oldest.done) {
-			map.delete(oldest.value);
-		}
+	if (map.size <= MAX_TRACKED_ENTRIES) {
+		return undefined;
 	}
+	const [[oldestKey, evicted]] = map;
+	map.delete(oldestKey);
+	return evicted;
 }
 
 function executionItem(
@@ -554,14 +554,33 @@ function whenSettled(
 		apply(sharedTurn(items));
 	} else {
 		waiting.onSettled.push(() => whenSettled(items, apply));
+		if (waiting.onSettled.length > MAX_TRACKED_ENTRIES) {
+			waiting.isOriginLost = true;
+			settle(waiting, undefined);
+		}
 	}
 }
 
 function settle(item: InboxItem, turn: TrackedTurn | undefined): void {
+	// An item that lost its callbacks is settled before its proof arrives.
+	if (item.isSettled) {
+		return;
+	}
 	item.isSettled = true;
 	item.turn = turn;
 	for (const apply of item.onSettled.splice(0)) {
 		apply();
+	}
+}
+
+function openWork(turn: TrackedTurn | undefined, workId: string): void {
+	if (turn === undefined) {
+		return;
+	}
+	turn.openWork.add(workId);
+	if (turn.openWork.size > MAX_TRACKED_ENTRIES) {
+		turn.outcomes.add("unknown");
+		turn.openWork.clear();
 	}
 }
 
@@ -605,17 +624,27 @@ function createExecutionTracker(
 ) {
 	const sessions: Map<string, TrackedSession> = new Map();
 	const calls: Map<string, TrackedCall> = new Map();
+	let hasEvictedSession = false;
 
-	const trackSession = (sessionId: string): TrackedSession => {
+	const trackSession = (
+		sessionId: string,
+		isCreated = false,
+	): TrackedSession => {
 		const known = sessions.get(sessionId);
 		if (known !== undefined) {
 			return known;
 		}
 		const session: TrackedSession = {
 			pendingInbox: new Map(),
-			unreportedInputs: [],
+			// An evicted session can have unreported inputs that are now unknown.
+			unreportedInputs: hasEvictedSession && !isCreated ? [lostInput()] : [],
 		};
-		setBounded(sessions, sessionId, session);
+		const evicted = setBounded(sessions, sessionId, session);
+		if (evicted !== undefined) {
+			hasEvictedSession = true;
+			// The outcome of the running execution will not be observed.
+			sharedTurn(evicted.execution?.turnSources ?? [])?.outcomes.add("unknown");
+		}
 		return session;
 	};
 
@@ -633,9 +662,11 @@ function createExecutionTracker(
 			inputs.length === 0 || inputs.some((input) => input.isOriginLost);
 		item.isSettled = false;
 		whenSettled(inputs, (turn) => {
+			// An input can lose its origin while the report waits for it.
+			item.isOriginLost ||= inputs.some((input) => input.isOriginLost);
 			// A child reports this continuation again, so it is open work itself.
 			if (session.isRoot !== true) {
-				turn?.openWork.add(item.workId);
+				openWork(turn, item.workId);
 			}
 			settle(item, turn);
 		});
@@ -649,11 +680,15 @@ function createExecutionTracker(
 		const session = trackSession(sessionId);
 		const item = inboxItem(inboxId, data?.type, data?.delivery);
 		if (item.type === "user") {
-			for (const call of calls.values()) {
+			for (const [callKey, call] of calls) {
 				if (call.childSessionId === sessionId) {
 					call.childInputs.push(item);
 					item.pendingCalls += 1;
 					item.isSettled = false;
+					if (call.childInputs.length > MAX_TRACKED_ENTRIES) {
+						calls.delete(callKey);
+						abandonDelegation(call);
+					}
 				}
 			}
 		} else if (item.type === "synthetic") {
@@ -709,8 +744,11 @@ function createExecutionTracker(
 			return;
 		}
 		if (session.isRoot !== true) {
-			execution.reportableInputs.push(item);
 			execution.turnSources.push(item);
+			if (execution.turnSources.length > MAX_TRACKED_ENTRIES) {
+				execution.origin = "unknown";
+				execution.turnSources = [];
+			}
 		}
 		if (coveredWork !== undefined) {
 			if (
@@ -723,7 +761,10 @@ function createExecutionTracker(
 			}
 			const sources = currentTurnSources(session);
 			if (sources.length > 0) {
-				whenSettled([...sources, item], (turn) => closeWork(turn, coveredWork));
+				whenSettled(
+					sources.includes(item) ? [...sources] : [...sources, item],
+					(turn) => closeWork(turn, coveredWork),
+				);
 			}
 			return;
 		}
@@ -765,8 +806,11 @@ function createExecutionTracker(
 			turnSources: [...currentTurnSources(sessions.get(sessionId))],
 			childInputs: [],
 		};
-		setBounded(calls, callKey, call);
-		whenSettled(call.turnSources, (turn) => turn?.openWork.add(call.workId));
+		const evicted = setBounded(calls, callKey, call);
+		if (evicted !== undefined) {
+			abandonDelegation(evicted);
+		}
+		whenSettled(call.turnSources, (turn) => openWork(turn, call.workId));
 	};
 
 	const delegateCall = (callKey: string, metadata: unknown) => {
@@ -786,7 +830,7 @@ function createExecutionTracker(
 			whenSettled(call.turnSources, (turn) => {
 				if (!delegated.isSettled) {
 					closeWork(turn, [call.workId]);
-					turn?.openWork.add(delegated.workId);
+					openWork(turn, delegated.workId);
 					settle(delegated, turn);
 				}
 			});
@@ -798,6 +842,16 @@ function createExecutionTracker(
 				settle(input, undefined);
 			}
 		}
+	};
+
+	// The call stays open work of its turn, because its child work is unknown.
+	const abandonDelegation = (call: TrackedCall) => {
+		for (const input of call.childInputs) {
+			if (!input.isSettled) {
+				input.isOriginLost = true;
+			}
+		}
+		settleDelegation(call, false);
 	};
 
 	const endCall = (callKey: string, isSuccess: boolean) => {
@@ -915,10 +969,10 @@ function createExecutionTracker(
 		const inputs = session.unreportedInputs;
 		if (execution === undefined || execution.origin === "unknown") {
 			inputs.push(lostInput());
-		} else if (execution.reportableInputs.length === 0) {
+		} else if (execution.turnSources.length === 0) {
 			inputs.push(inboxItem(sessionId));
 		}
-		inputs.push(...(execution?.reportableInputs ?? []));
+		inputs.push(...(execution?.turnSources ?? []));
 		if (inputs.length > MAX_TRACKED_ENTRIES) {
 			session.unreportedInputs = [lostInput()];
 		}
@@ -1041,6 +1095,7 @@ function createExecutionTracker(
 		}
 		switch (event.type) {
 			case "session.created":
+				trackSession(sessionId, true);
 				setParent(sessionId, data.parentID);
 				break;
 			case "session.deleted":
@@ -1054,10 +1109,7 @@ function createExecutionTracker(
 				observeInbox(event.type, sessionId, data);
 				break;
 			case "session.execution.started":
-				trackSession(sessionId).execution = {
-					turnSources: [],
-					reportableInputs: [],
-				};
+				trackSession(sessionId).execution = { turnSources: [] };
 				break;
 			case "session.execution.succeeded":
 			case "session.execution.failed":
