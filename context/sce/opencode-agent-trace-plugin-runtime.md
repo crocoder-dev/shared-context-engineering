@@ -13,7 +13,7 @@ Current TypeScript runtime source: `config/lib/agent-trace-plugin/opencode-sce-a
 | `patch` parts + diff trace | `execute.after` for `edit` / `write` / `apply_patch` with `status: "completed"` |
 
 - The title agent's steps (`agent: "title"`) are ignored.
-- Bus events are read from `ctx.event.subscribe()` (an async iterable over all bus events) in one background loop that processes events sequentially.
+- Bus events are read from `ctx.event.subscribe()` (an async iterable) in one background loop that processes events sequentially. The plugin does not filter events by location. In OpenCode `v2.6.7`, it also receives the session events of other locations of the same server. See [Limitation: several locations in one server](#limitation-several-locations-in-one-server).
 - The loop persists each assistant step, text, and reasoning record with a synchronous `sce` child and does not `await` persistence. An awaited child stops the iterator from pulling later events, and a `--standalone` OpenCode process can exit before it consumes the last step's records.
 - Turns, requests, compactions, and usage totals come from other bus events. See [Execution facts](#execution-facts).
 - The 1.x surfaces (`message.updated`, `message.part.updated`, `summary.diffs`, and version tracking from `session.created/updated`) are not used.
@@ -42,8 +42,9 @@ A `step_failed` fact holds only the error `type` and `message`, never the provid
 ### Turn rules
 
 - One execution serves at most one turn. A delivered `user` item opens a turn only when the execution has no turn, the plugin observed `session.execution.started`, the session is a confirmed root, and the origin of the execution is not unknown.
-- The origin of an execution is unknown when a delivered item has no observed enqueue, when a `user` item is delivered while the root status is unknown, when a request starts before any delivery, or when a shell notice or a report without observed inputs is delivered. The execution then opens no turn, and its requests are stored without a link. A root execution that already serves a turn keeps it. The next execution starts with a new origin.
+- The origin of an execution is unknown when a delivered item has no observed enqueue, when a `user` item is delivered while the root status is unknown, when a request starts before any delivery, or when a background shell notice or a report without observed inputs is delivered. The execution then opens no turn, and its requests are stored without a link. A root execution that already serves a turn keeps it. The next execution starts with a new origin.
 - A known compaction item, or a known synthetic item without a lost origin, does not make the origin unknown. A later `user` item can open the turn.
+- The notice of a user-run shell has no `jobID` and does not change the origin. An execution that only delivered this notice before its first request has an unknown origin.
 - Every later `user` item of that execution, `steer` or `queue`, is stored as an input of the same turn with its current delivery mode.
 - A session is a confirmed root when `session.created` or `ctx.session.get` shows no `parentID`. The plugin does the lookup in the awaited `prompt` hook. OpenCode enqueues the input after that hook, so the result is known before delivery. After a failed lookup, the plugin logs nothing and opens no turn.
 - `succeeded` has the outcome `completed`. `interrupted` has the outcome `interrupted`, unless the reason is absent or `shutdown`. `failed` has no known outcome.
@@ -64,15 +65,36 @@ After a restart, OpenCode can resume earlier work in a new execution. The plugin
 - If a known item is delivered before that first request, the origin counts as observed. A `user` item of that execution can then open a turn, and requests that continue the earlier work link to it.
 - SCE has no restart recovery. It does not read the pending inbox or the earlier turn from OpenCode.
 
+### Limitation: several locations in one server
+
+One OpenCode server can host several directories. OpenCode loads one plugin instance for each location, and each instance runs `sce` in its own directory. In the live validation of OpenCode `v2.6.7`, every running instance received the session events of all locations. The plugin does not compare the location of an event or session with its own location.
+
+- **Wrong repository.** An instance stores assistant messages, text, reasoning, and execution facts of sessions from other directories in the Agent Trace DB of its own repository, also when the repositories are unrelated.
+- **Duplicates.** Two directories of one repository share one DB, and each instance has its own deduplication state. Text and reasoning parts are stored twice. Identical execution facts write no second row. An instance that starts during a step did not observe the step start, so it stores a second `request_ended` row without `model_id` and `started_at_ms`.
+- **Native filter.** The source of `v2.6.7` contains a location filter (`core/src/bus.ts`: `local`), which passes all events when no location service is available. The observed delivery shows that the plugin subscription is not filtered. The cause was not established, so do not rely on this filter.
+- **Status.** The defect is confirmed and open. It existed before the execution facts, and its correction is separate work. The correction must track the location of each session, because some session events, such as `session.execution.started`, `session.execution.succeeded`, and `session.usage.updated`, arrive without an event location.
+
+A server with one location is not affected. The reproduction and the location of the evidence are in the [plan](../plans/opencode-turn-request-capture.md#deferred-issue-cross-directory-event-isolation).
+
 ### Correlation state
 
 The state is in memory and belongs to one plugin instance. It holds the root status, the pending inbox items, the unreported inputs, and the current execution of each session. The execution holds its origin, the items that decide its turn, and its open step. One more map holds the unfinished `subagent` calls with their collected child inputs. The plugin keeps no state for shells. The open work belongs to the turn.
 
 - A delivery or cancellation removes the inbox item. A terminal event removes the execution. The end of a call removes the call, and the next report of a child removes its unreported inputs. `session.deleted` removes the session.
+- `session.moved` also removes the session, with its pending items, unreported inputs, and execution. The removal does not depend on which instance receives the later events. If an instance misses the end of an execution, a session that returns during another execution would otherwise continue its earlier turn. The routing code of `v2.6.7` intends to send later events only to the destination (`core/src/bus.ts`: `prepareRoutes`), but in the live run the instances of both locations received the events before and after the move, including the end of the execution. The removal is therefore not a location filter and does not correct the [limitation for several locations](#limitation-several-locations-in-one-server). After a move during an execution, the remaining requests of that execution have no link, their `request_ended` rows have no `model_id` and no `started_at_ms`, and the turn gets no `turn_ended`.
 - Each map holds at most 4,096 entries (`MAX_TRACKED_ENTRIES`) and deletes the oldest entry first. When the unreported inputs of a child exceed that limit, they become one lost input.
-- The limit applies to the entries of each map. It does not bound the items or callbacks that one entry references. Lifecycle events release those references, so the limit is not a strict memory bound.
+- The limit applies to the entries of each map. It does not bound the items or callbacks that one entry references, so the limit is not a strict memory bound. OpenCode has no limit on the inputs or the duration of one execution, and its step limit is optional. The plugin relies on native lifecycle events to release the nested collections:
+
+  | Nested collection | Released by |
+  |---|---|
+  | `turnSources` and `reportableInputs` of an execution | The terminal event. In a child, the reportable inputs then become unreported inputs. A root execution holds at most one turn source and no reportable inputs. |
+  | `childInputs` of a call | `tool.success` or `tool.failed` |
+  | `onSettled` callbacks of an item | The proof of the delegated input, or the end of all calls that collected it |
+  | `coveredWork` of a report | Delivery or cancellation of the report |
+  | `openWork` of a turn | Delivery or cancellation of the covering reports. Work that is never reported stays until nothing references the turn. |
+
 - The plugin does not use the `experimental.idle` hook, because the hook cannot replace turn attribution. A completed job can leave its list of running jobs before the notice is admitted. The hook does not run after a failure or an interruption, and an entry does not identify its originating turn.
-- Missing state removes only a link, a turn, a turn end, or the model and start time of a request. It never moves a request to another turn, except in the resumed execution limitation above.
+- Missing state removes only a link, a turn, a turn end, or the model and start time of a request. It never moves a request to another turn, except in the resumed execution limitation above and in one eviction case: with the optional subagent join mode, a child session can be evicted while an unreported execution waits for its report. A later joined report then covers only the inputs observed after the eviction.
 
 ## Diff trace
 
@@ -97,9 +119,20 @@ The state is in memory and belongs to one plugin instance. It holds the root sta
 - A failure of the bus-event loop itself (the iterator or a handler) is logged with `console.warn` and ends the loop.
 - `sce` runs with `cwd` = `ctx.location.directory`, never the OpenCode service process cwd.
 
+## Bus event order
+
+The plugin relies on the native delivery order of OpenCode. It does not read, compare, or store `durable.seq`. The evidence is the source of OpenCode `v2.6.7`; the paths below are relative to its `packages/` directory. This order is implementation behavior of that version, so reassess it on each OpenCode upgrade.
+
+- **Within one session:** delivered durable events arrive in `durable.seq` order. OpenCode holds one lock per aggregate while it commits an event and publishes it to the live PubSub channel (`core/src/bus.ts`: `publishEvent`, `publishAll`, `notify`; `core/src/effect/keyed-mutex.ts`). `ctx.event.subscribe()` without a type filter reads that one channel (`core/src/plugin/host.ts`, `plugin/src/promise/adapter.ts`).
+- **Across sessions:** each session has its own sequence, so `durable.seq` cannot order the events of a parent and a child. The [delegation rules](opencode-execution-observations.md#delegated-work-and-turn-end) rely on OpenCode publishing the related events one after the other (`core/src/tool/plugin/subagent.ts`, `core/src/session/execution.ts`). `session.tool.progress` and `session.usage.updated` are ephemeral and have no `durable.seq` (`schema/src/session-event.ts`).
+- **Between hooks and bus events:** hooks have no `durable.seq`. Turn and request correlation depends on one hook only, `prompt`. OpenCode awaits it before it enqueues the input (`core/src/session/session.ts`, `core/src/session/prompt.ts`).
+- **Not guaranteed:** order does not mean complete delivery. The live channel is volatile and does not deliver events from before the subscription or across a disconnect. Order also does not prove persistence in the Agent Trace DB. The correlation state advances before the `sce` call and does not depend on its result.
+
+Upstream tests: `core/test/bus.test.ts` covers the sequence per aggregate, the order of batch and concurrent notifications, and the suppression of stale replays. `core/test/bus-session-routing.test.ts` covers the order for a slow stream subscriber. No inspected upstream test covers concurrent publishers through the async iterator of a plugin.
+
 ## Bus replay deduplication
 
-The plugin skips a repeated `session.text.ended` or `session.reasoning.ended` delivery for a part that it already persisted. It does not deduplicate step records, hook records, or execution facts. The content-addressed row IDs of the intake make a repeated execution fact write no new row.
+The plugin skips a repeated `session.text.ended` or `session.reasoning.ended` delivery for a part that it already persisted. It does not deduplicate step records, hook records, or execution facts. The content-addressed row IDs of the intake make an identical execution fact write no new row.
 
 - The part identity is `JSON.stringify([sessionID, assistantMessageID, partType, ordinal])`. `partType` is `text` or `reasoning`. JSON encoding keeps identifiers that contain a delimiter distinct.
 - The identity includes `partType` because the bus `ordinal` is a per-kind index. One assistant message can deliver a reasoning part and a text part that both have `ordinal: 0`. The bus `ordinal` is not the native `session_part.ordinal`, which numbers all parts of a message together.
@@ -107,7 +140,9 @@ The plugin skips a repeated `session.text.ended` or `session.reasoning.ended` de
 - The plugin checks the identity before the `sce` call. It records the identity only after a call that returns no spawn error, no signal, and exit status 0. After any failure in [Failure behavior](#failure-behavior), a later delivery of the same part starts a new call. The plugin itself never retries a call.
 - Exit status 0 includes Rust fail-open intake, which stores no row. A redelivery after a fail-open intake is skipped. A timeout counts as a failure, although the child can commit the row before it is killed, so a redelivery after a timeout can store a duplicate row.
 - The identity set is a FIFO cache of at most 4096 identities (`MAX_PERSISTED_BUS_PART_IDENTITIES`). After the plugin adds an identity and the set size exceeds 4096, the plugin deletes the oldest identity in insertion order. A skipped redelivery does not refresh the position of its identity. A redelivery of a part whose identity was evicted starts a new call and can store a duplicate row.
-- The identity set lives in the `setup` closure. It holds no message or reasoning text and lasts for one plugin instance. A plugin reload, an OpenCode restart, or a second OpenCode process starts with an empty set, so deduplication is not durable and not cross-process. The Agent Trace DB has no unique constraint on `parts`.
+- The identity set lives in the `setup` closure. It holds no message or reasoning text and lasts for one plugin instance. A plugin reload, an OpenCode restart, a second OpenCode process, or the plugin instance of another location starts with an empty set, so deduplication is not durable, not cross-process, and not shared between locations. The Agent Trace DB has no unique constraint on `parts`.
+
+A redelivered event does not always produce an identical fact. The first `session.step.ended` or `session.step.failed` clears the open step of the execution. A hypothetical redelivery then sends a fact without the model and `started_at_ms`. If the first fact held either value, the payloads differ, and the intake can store a second `request_ended` row for the same request key. No native redelivery to one plugin subscriber was found in the inspected OpenCode version. Delivery of one event to the instances of several locations is confirmed and can store such a second row. See [Limitation: several locations in one server](#limitation-several-locations-in-one-server).
 
 ## Shutdown limitations
 

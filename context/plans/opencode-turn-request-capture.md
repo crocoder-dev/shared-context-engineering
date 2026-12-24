@@ -6,7 +6,7 @@ SCE-210 makes OpenCode the fourth producer of the typed execution observations i
 
 The plan adds no table, migration, hook command, queue, or service. The existing definitions in `context/sce/agent-trace-execution-observations.md` stay unchanged. `TurnOutcome` stays `completed` or `interrupted`.
 
-The revision of 2026-12-23 adds T06 to T08 after a review of T04 against the native source. T06 corrects the attribution of late reports in child sessions. T07 corrects the turn end after a failed `subagent` call. T08 removes the background shell correlation of T04, because SCE-210 does not require it. The delegation proof and the lifecycles of the remaining state stay unchanged.
+The revision of 2026-12-23 adds T06 to T08 after a review of T04 against the native source. T06 corrects the attribution of late reports in child sessions. T07 corrects the turn end after a failed `subagent` call. T08 removes the background shell correlation of T04, because SCE-210 does not require it. The delegation proof and the lifecycles of the remaining state stay unchanged. The revision of 2026-12-24 adds T09, which keeps the turn of a prompt that follows a user-run shell command, and T10, which records the state invalidation at `session.moved`. It also defers the cross-directory event isolation defect. See [Deferred issue](#deferred-issue-cross-directory-event-isolation).
 
 Evidence: Plane SCE-210; `context/reports/harness-capabilities/execution-contract-validation.md`; fixtures OC-E18, OC-E20, OC-E21, OC-E23, OC-E27, OC-E33, OC-E35, OC-E36; OpenCode source tags `v2.5.1` and `v2.6.7`. OpenCode paths below are relative to `packages/` at `v2.5.1`.
 
@@ -24,7 +24,7 @@ Evidence: Plane SCE-210; `context/reports/harness-capabilities/execution-contrac
 | A report holds `childID`, but no call ID. A follow-up to a running child joins its job, so one report covers both. | `core/src/session/subagent-completion.ts:84-93`; `core/src/job.ts:388-393` |
 | A user interruption of a parent does not stop its children. Their reports can still wake the parent. | `execution.ts` `settled` cancels only the job of the same session |
 | A `shutdown` interruption keeps the native claim. The next server start resumes the same work. | `execution.ts` `settled`; `core/src/session/execution/restart.ts:1393` |
-| A background shell notice is a `synthetic` item with `source: "shell"` and the `shellID`. It holds no turn and no call ID. | `core/src/shell/result.ts:79-100` |
+| A shell notice is a `synthetic` item with `source: "shell"`. It holds no turn and no call ID. A background shell notice has a `jobID`, also after a restart. The notice of a user-run shell has none, and it is admitted with `resume: false`, so it starts no execution. `v2.5.1` and `v2.6.7` agree. | `core/src/shell/result.ts` `notification`, `userNotification`; `core/src/tool/plugin/shell.ts` `notify`; `core/src/session/execution/restart.ts` `restartMessage`; `core/src/session/session.ts` `shell` |
 | A report is admitted as `steer`. The runner delivers a `steer` item between two steps of a running execution, so a child execution can receive the report of a nested child during work of another turn. | `core/src/session/execution/subagent-report.ts:113`; `core/src/session/runner/llm.ts:219-222` |
 | The admission of a prompt cannot be interrupted. An interruption after it publishes `tool.failed`, although the child input is enqueued and the child can run. | `core/src/session/session.ts:171-207`; `core/src/session/runner/step.ts:119-130`, `:369` |
 | `experimental.idle` lists running background jobs, but it cannot replace turn attribution. A completed job can leave the list before its notice is admitted, the hook does not run after a failure or an interruption, and an entry does not identify its originating turn. | `core/src/session/background.ts:35-84`; `core/src/session/runner/llm.ts:201-214` |
@@ -37,7 +37,7 @@ Evidence: Plane SCE-210; `context/reports/harness-capabilities/execution-contrac
 ### Turn rules
 
 - **One execution serves at most one turn.** The first delivered item that opens or carries a turn decides it. This matches the Pi definition, where one execution is one turn and `followUp` inputs are absorbed.
-- **Open.** A delivered `user` item opens a turn when the execution has no turn, the session is a confirmed root, and the origin of the execution is not unknown. The origin is unknown when a delivered item has no observed enqueue, when a `user` item is delivered while the root status is unknown, or when a request starts before any delivery. A delivered shell notice also makes it unknown. A known compaction item or another known synthetic item does not.
+- **Open.** A delivered `user` item opens a turn when the execution has no turn, the session is a confirmed root, and the origin of the execution is not unknown. The origin is unknown when a delivered item has no observed enqueue, when a `user` item is delivered while the root status is unknown, or when a request starts before any delivery. A delivered background shell notice also makes it unknown. The notice of a user-run shell does not change it. A known compaction item or another known synthetic item does not.
 - **Absorb.** Every later `user` item in that execution, `steer` or `queue`, stores `input_observed` with its current delivery mode. The opening input also stores `input_observed`.
 - **Carry.** An inbox item carries a turn when it is delegated child input or a subagent report. A shell notice never carries or opens a turn.
 - **Open work.** A turn holds the set of native IDs of its unfinished background work: `subagent` calls by call `id` until their input is proven, and delegated child inputs and reports by `inboxID`. A shell is never open work. A failed `subagent` call leaves the set only when no input was enqueued in its child during the call. An `inboxID` leaves the set only when the report that covers it is delivered or cancelled.
@@ -74,7 +74,7 @@ The runtime context document must state this limitation.
 - **Reused child.** The turn belongs to the input item, not to the child session. A later delegation cannot change earlier requests. If input of another turn, or input without a turn, joins a running child execution, later requests of that execution are stored without a link. A report in a child session is such an input, in any delivery order.
 - **Report.** A child terminal event moves the inputs of that execution to the unreported list of the child. The next report with that `childID` covers exactly that list. It carries a turn only when all covered inputs have the same turn.
 - **Late report.** A report delivered into a root execution that already serves another turn does not change that turn. The older turn gets no `turn_ended`.
-- **Shell notice.** The plugin does not correlate a notice with the shell call or its turn. The notice makes the origin of its execution unknown. The requests of the execution are still stored. In a child execution, later requests have no link. A root execution that already serves a turn keeps that turn.
+- **Shell notice.** The plugin does not correlate a notice with the shell call or its turn. The delivery of a user-run shell notice, which has no `jobID`, is ignored. A background shell notice makes the origin of its execution unknown. The requests of the execution are still stored. In a child execution, later requests have no link. A root execution that already serves a turn keeps that turn.
 - **Root identity.** A session is a root only when `session.created` was observed without `parentID`, or `ctx.session.get` returned it without `parentID`. When the lookup fails, the session is unknown: requests are stored, and no turn is opened.
 - **Unknown origin.** Automation runs, subagent commands, Code Mode agents, other background jobs, direct user input in a child session, and work resumed after a restart have no turn. Their requests are stored without a link.
 
@@ -117,6 +117,23 @@ SCE exports valid rows immediately, and the sync cursor moves past them. Before 
 
 The `opencode.jsonl` export fixture is the contract input for that work.
 
+The alignment of the Control Plane contract is a separate follow-up. Its deployment is a requirement for remote activation, not an acceptance criterion of this plan. This plan holds no evidence that SCE-212 is deployed, and no run of this plan sent an OpenCode row to the Control Plane.
+
+### Deferred issue: cross-directory event isolation
+
+This defect is confirmed, pre-existing, unresolved, and deferred to a separate task. SCE-210 neither introduces nor corrects it.
+
+**Scope decision of 2026-12-24, approved by the user:** multi-directory event isolation is excluded from the acceptance and validation scope of SCE-210. The multi-directory check ran and failed. The exclusion does not change that result.
+
+- **Defect.** When one OpenCode server hosts several directories, each plugin instance receives the session events of all of them. The plugin does not filter these events, so each instance stores them in the DB of its own repository.
+- **Pre-existing.** The plugin on `origin/main` (`ca01a509`) reads the same unfiltered subscription. It already stores assistant text and reasoning in the wrong DB, and stores such parts twice.
+- **Effect on SCE-210.** The new execution facts use the same event loop, so the defect also affects them: an unrelated repository can store turns, requests, and usage, and one request can have two `request_ended` rows. A server with one directory is not affected.
+- **Required correction, as separate work.** Process only the events of sessions that belong to the location of the plugin, and add a test with two locations. Some session events arrive without an event location, so the filter must track the location of each session, including a move.
+- **Reproduction.** Start one OpenCode v2.6.7 server with three directories. Two of them share a Git remote, and the third has another remote. Start a session with a long shell command in the first directory. During that step, start sessions in the other two. Compare the events that each plugin instance receives with the rows in each Agent Trace DB.
+- **Evidence.** `~/.local/share/sce-validation-evidence/sce-210-cross-directory-2026-12-24/`, on the machine that ran the validation. It is local, outside the repository, and not shared. `README.md` holds the full reproduction steps, observed behavior, and risks. The directory also holds sanitized events and rows, the scripts, the tested plugin diff, and checksums. It holds no conversation text and no credentials.
+
+The Validation Report records the failed check. The result stays failed until the separate task corrects the defect and repeats the check.
+
 ### Correlation state
 
 | State | Why it is necessary | Removed | When missing |
@@ -126,7 +143,7 @@ The `opencode.jsonl` export fixture is the contract input for that work.
 | Recorded `subagent` calls, with the collected child inputs | Only `tool.input.started` names the tool. Only the call interval proves the delegated input. | `tool.success` or `tool.failed` | No delegation |
 | Unreported inputs for each child | A report holds only `childID` | Next report of that child | Continuation has no turn |
 
-Open work belongs to the turn object and needs no map. Lifecycle events remove all state in normal operation. `session.deleted` removes the session entry. Each map also has the existing limit of 4,096 entries, as protection against lost events. Lost state can only remove a link or a `turn_ended`. It never moves a request to another turn and never ends a turn early, except in the resumed execution limitation below.
+Open work belongs to the turn object and needs no map. Lifecycle events remove all state in normal operation. `session.deleted` and `session.moved` remove the session entry. Each map also has the existing limit of 4,096 entries, as protection against lost events. Lost state can only remove a link or a `turn_ended`. It never moves a request to another turn and never ends a turn early, except in the resumed execution limitation below.
 
 ### Other limitations
 
@@ -139,9 +156,16 @@ Open work belongs to the turn object and needs no map. Lifecycle events remove a
 - When another user prompt is enqueued in a child during the delegation call, the affected child requests have no link. When two calls prompt one child at the same time, a call with exactly one input in its interval still proves that input. The inputs of an interval with several inputs have no link, unless another call proves them.
 - The limit of 4,096 applies to the entries of each map, not to the items or callbacks that one entry references. Lifecycle events release those references. The limit is not a strict memory bound.
 - A turn gets no `turn_ended` when a `subagent` call fails after an input was enqueued in its child.
-- **Background shell continuation.** SCE does not attribute the work that follows a background shell. When a shell notice starts a root execution, its requests have no link, and a user input that joins this execution opens no turn. The requests and the conversation rows are still stored.
+- **Background shell continuation.** SCE does not attribute the work that follows a background shell. When its notice starts a root execution, its requests have no link, and a user input that joins this execution opens no turn. The requests and the conversation rows are still stored.
 - **Background shell and turn end.** A turn can store `completed` or `interrupted` while its background shell still runs. The later continuation has no turn and writes no second `turn_ended`.
-- **Shell notice in a child execution.** When a shell notice joins a child execution during delegated work, the origin of that execution becomes unknown. The report of that child then carries no turn. The requests that follow the report have no link, and the root turn gets no `turn_ended`.
+- **Background shell notice before a prompt.** A background shell notice can wait in the inbox without starting an execution, for example after a restart. The next prompt is delivered with it and opens no turn, because the event does not state whether the notice started the execution. A user-run shell notice that waits during a restart has the same effect, because the new plugin instance did not observe its enqueue.
+- **Shell notice metadata.** The `jobID` distinction holds for the notices of OpenCode itself. A plugin or an API client can send a notice with other metadata.
+- **Shell notice and turn end during delegated work.** A shell is never open work, but a turn gets no `turn_ended` when a background shell notice makes the origin unknown for an execution that must prove or receive a report of that turn. This occurs in three cases:
+  - **A.** The notice joins a child execution that serves delegated input. The report of that child then carries no turn. The requests after the notice, and the requests that follow the report, have no link.
+  - **B.** The notice starts an execution, and a subagent report joins it. In a root execution, the report carries the turn, but the execution cannot serve it, so the requests of that execution have no link. In a child execution that receives a nested report, the next report of that child carries no turn.
+  - **C.** In the optional subagent join mode, the notice starts another child execution before the single report of the child. That report also covers the execution of unknown origin, so it carries no turn.
+- **Move during an execution.** After `session.moved`, the remaining requests of the running execution have no link, and their `request_ended` rows have no `model_id` and no `started_at_ms`. The turn gets no `turn_ended`.
+- **Several directories in one server.** Rows can be duplicated or stored in the DB of another repository. See [Deferred issue](#deferred-issue-cross-directory-event-isolation).
 - Fail-open intake returns exit status 0 without proof of persistence.
 
 ## Acceptance criteria
@@ -164,8 +188,8 @@ Open work belongs to the turn object and needs no map. Lifecycle events remove a
   - Validate: `nix run nixpkgs#bun -- test config/lib/agent-trace-plugin`
 - [x] AC9: A turn gets no `turn_ended` when a `subagent` call fails after an input was enqueued in its child. A call that fails before any child input does not prevent `turn_ended`.
   - Validate: `nix run nixpkgs#bun -- test config/lib/agent-trace-plugin`
-- [x] AC10: A shell notice opens no turn, carries no turn, and adds no open work. All requests of an execution that it starts are stored without a link. A background shell does not prevent `turn_ended`, except when its notice joins a child execution (see Other limitations). The plugin contains no shell-specific correlation state.
-  - Validate: `nix run nixpkgs#bun -- test config/lib/agent-trace-plugin`; inspect the plugin source: the only remaining shell reference is the check of the notice source
+- [x] AC10: A shell notice opens no turn, carries no turn, and adds no open work. All requests of an execution that a background shell notice starts are stored without a link. The notice of a user-run shell, which has no `jobID`, does not change the origin of an execution, so a prompt that is delivered with it opens a turn. A running background shell does not prevent `turn_ended`. Its notice prevents it only in the three cases of delegated work in Other limitations, and never causes a wrong `turn_ended` or link. The plugin contains no shell-specific correlation state.
+  - Validate: `nix run nixpkgs#bun -- test config/lib/agent-trace-plugin`; inspect the plugin source: the only remaining shell reference is the check of the notice source and its `jobID`
 - [x] AC11: The installed plugin copy equals the plugin source.
   - Validate: `cmp config/lib/agent-trace-plugin/opencode-sce-agent-trace-plugin.ts .opencode/sce-plugins/sce-agent-trace/index.ts`
 
@@ -188,6 +212,7 @@ Open work belongs to the turn object and needs no map. Lifecycle events remove a
 - T08 — `context/sce/opencode-execution-observations.md`: removal of the shell rules, and the two background shell limitations.
 - T08 — `context/sce/opencode-agent-trace-plugin-runtime.md`: the remaining correlation state, including what the 4,096 limit does and does not bound, and the reason that `experimental.idle` is not used.
 - T08 — `context/glossary.md` (`OpenCode open work`) and the `context/context-map.md` entry of `opencode-execution-observations.md`: removal of shell work.
+- T10 — `context/sce/opencode-agent-trace-plugin-runtime.md`: the state removal at `session.moved`, the observed event delivery in place of the native location filter, and the limitation for several locations in one server. `context/sce/opencode-execution-observations.md`: a reference to that limitation.
 
 ## Task context synchronization lifecycle
 
@@ -203,7 +228,7 @@ Persist this field in every plan; this is durable plan state, not chat state:
 ## Constraints and non-goals
 
 - **In scope:** `cli/src/services/agent_trace_db/`; `cli/src/services/agent_trace_export/`; test-only gaps in `cli/src/services/sync/sync.rs`; `cli/src/services/hooks/conversation_trace.rs` and one OpenCode mapping module; `config/lib/agent-trace-plugin/`; one research fixture.
-- **Out of scope:** SCE-215 lifecycle mapping; tool and agent metadata; normalization, accounting, and pricing; Control Plane changes; a failed turn outcome.
+- **Out of scope:** SCE-215 lifecycle mapping; tool and agent metadata; normalization, accounting, and pricing; Control Plane changes; a failed turn outcome; the correction of the pre-existing cross-directory event isolation defect.
 - **Constraints:** Implementation starts after user approval, on the new branch `feat/sce-210-turn-request-opencode-capture` from `origin/main`. The pull request title is "Implement OpenCode turn and request capture". Bus events keep synchronous persistence and the 2,000 ms timeout. Rust uses typed errors and no `dyn Trait`.
 - **Sources:** The implementation uses only `main`, SCE-210, the research evidence, and native OpenCode source code.
 - **T06 to T08:** These tasks change only `config/lib/agent-trace-plugin/` and the regenerated `.opencode/sce-plugins/sce-agent-trace/index.ts`. They keep `settleDelegation()`, `pendingCalls`, `recordUnreportedInputs()`, and the limit of 4,096 unchanged. They add no replacement correlation mechanism, no `experimental.idle` hook, no background flag, no new abstraction, and no unrelated refactoring. The fact kinds, the shared contract, the consumption facts, conversation capture, and synchronous persistence stay unchanged.
@@ -215,9 +240,9 @@ Persist this field in every plan; this is durable plan state, not chat state:
 - SCE-207, SCE-208, and SCE-215 are Done in Plane, and their code is on `origin/main` at `ca01a509`.
 - Rows of child sessions keep `agent_id` null. Agent metadata belongs to the SCE-215 follow-up.
 - `error` holds the native error `type` and `message`, never the provider response body.
-- The Validation Report below covers T01 to T05. `/validate` must run again after T08.
+- The Validation Report below covers T01 to T09 and the implementation of T10, which was in the tested diff before the plan recorded it.
 - T08 supersedes the shell parts of the completed T04. The T04 record stays unchanged as evidence.
-- A shell notice keeps the existing lost origin rule of T04 for an unobserved shell. This is the only shell check that remains. Without it, a later user input could open a turn for a continuation that it did not start.
+- A background shell notice keeps the existing lost origin rule of T04 for an unobserved shell. Without it, a later user input could open a turn for a continuation that it did not start. T09 limits this rule to notices with a `jobID`.
 
 ## Task stack
 
@@ -341,6 +366,36 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Notes: The four shell tests are removed. The cancelled notice test also covered the release of cancelled work, so a cancelled `subagent` report test replaces it. The helper that tracks reports lost its shell parameters and is now `trackReport()`. A shell notice that joins a child execution during delegated work also makes the origin of that execution unknown. The report of that child then carries no turn, and the root turn gets no `turn_ended`. This follows from the origin rule and the unchanged `recordUnreportedInputs()`. It is an exception to the general statement in AC10 that a background shell does not prevent `turn_ended`.
   - Context synchronization: synced
 
+- [x] T09: `Keep the turn of a prompt that follows a user-run shell command` (status:done)
+  - Task ID: T09
+  - Scope: In — the `jobID` check of a shell notice, the `isPassive` flag of an inbox item, one table-driven test, and the regenerated installed copy. Out — background shell attribution, restart recovery, and new correlation state.
+  - Dependencies: T08
+  - Done when: a prompt that follows a user-run shell command opens and ends its turn; a background shell notice and a forced execution keep the unknown origin.
+  - Verify: the AC10 command; the AC11 command; `nix run .#pkl-check-generated`
+  - Completed: 2026-12-24
+  - Files changed: `config/lib/agent-trace-plugin/opencode-sce-agent-trace-plugin.ts`, `config/lib/agent-trace-plugin/agent-trace-runtime.test.ts`, `.opencode/sce-plugins/sce-agent-trace/index.ts`, `context/sce/opencode-execution-observations.md`, `context/sce/opencode-agent-trace-plugin-runtime.md`, `context/plans/opencode-turn-request-capture.md`
+  - Result: A shell notice with a `jobID` keeps the unknown origin rule. The delivery of a shell notice without a `jobID` is ignored. This task also corrects the AC10 limitation to cases A, B, and C, and adds a test of cases A and B.
+  - Verify outcome: The AC10 command passed (88 tests). The AC11 `cmp` command passed against the generated copy. `nix run .#pkl-check-generated` passed (181 files). `nix flake check` passed on x86_64-linux. No live run was done.
+  - Done-check evidence: In scratch copies, three separate faults each made the matching cases fail: the old rule for all shell notices, a user-run notice that counts as an observed origin, and a background notice that is ignored.
+  - Context impact: domain — changed turn opening after a user-run shell command.
+  - Notes: The notice must not count as an observed origin. A skill or a resume can start an execution without an inbox item, and a later prompt could then open a turn for work that it did not start.
+  - Context synchronization: synced
+
+- [x] T10: `Remove the correlation state of a session that moves` (status:done)
+  - Task ID: T10
+  - Scope: In — `session.moved` removes the tracked session, as `session.deleted` does; one test; the regenerated installed copy. Out — a location filter, the transfer of state between plugin instances, and the deferred cross-directory defect.
+  - Dependencies: T04
+  - Done when: a session that moves away and returns during another execution does not continue its earlier turn.
+  - Verify: the AC3 command; the AC11 command; `nix run .#pkl-check-generated`
+  - Completed: 2026-12-24
+  - Files changed: `config/lib/agent-trace-plugin/opencode-sce-agent-trace-plugin.ts`, `config/lib/agent-trace-plugin/agent-trace-runtime.test.ts`, `.opencode/sce-plugins/sce-agent-trace/index.ts`, `context/sce/opencode-agent-trace-plugin-runtime.md`, `context/sce/opencode-execution-observations.md`, `context/context-map.md`, `context/plans/opencode-turn-request-capture.md`
+  - Result: `session.moved` removes the session entry with its root status, pending items, unreported inputs, and execution. Later requests of the running execution are stored without a link, and its turn gets no `turn_ended`.
+  - Verify outcome: The three commands passed in the final validation run (88 plugin tests, equal copies, 181 generated files).
+  - Done-check evidence: The test `a session that moves away and returns during another execution does not continue its earlier turn` passes. In a scratch copy without the `session.moved` case, only this test failed (87 passed, 1 failed). One live run on OpenCode v2.6.7 moved a session away and back, each time during an execution.
+  - Context impact: domain — a new removal rule for the correlation state, and corrected statements about event delivery.
+  - Notes: This record was added after the implementation, because the final validation found the change without a task. No acceptance criterion names it. The change does not isolate locations: in the live run, both plugin instances received the events of the session before and after each move.
+  - Context synchronization: synced
+
 ## Open questions
 
 - None.
@@ -350,39 +405,48 @@ Persist this field in every plan; this is durable plan state, not chat state:
 **Status:** validated  
 **Date:** 2026-12-24
 
+Tested: `a1dde982` plus the staged diff; `origin/main` at `ca01a509`, not fetched again. This run replaces the earlier report of the same date. It made no live run; statements about live runs name their source.
+
 ### Commands run
 
-- `nix run .#pkl-check-generated` -> exit 0 (181 generated files passed)
-- `nix flake check` -> exit 0 (all checks passed on x86_64-linux, from cached builds of the same inputs; three other systems omitted)
-- `git diff origin/main -- cli/migrations` -> exit 0 (empty; local `origin/main` at `ca01a509`, not fetched again)
+- `nix run .#pkl-check-generated` -> exit 0 (181 generated files)
+- `nix flake check` -> exit 0 (x86_64-linux only; all check results were already in the Nix store, so no check was built again)
+- `git diff origin/main -- cli/migrations` -> exit 0 (empty)
 - `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml agent_trace` -> exit 0 (247 passed)
 - `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml outbound_contract` -> exit 0 (2 passed)
 - `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml services::hooks` -> exit 0 (346 passed)
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml` -> exit 0 (1,206 passed, 1 ignored)
 - `git diff origin/main -- cli/src/services/agent_trace_export/fixtures/execution_observations/{codex,claude,pi}.jsonl` -> exit 0 (empty)
-- `nix run nixpkgs#bun -- test config/lib/agent-trace-plugin` -> exit 0 (80 passed)
+- `nix run nixpkgs#bun -- test config/lib/agent-trace-plugin` -> exit 0 (88 passed)
 - `cmp config/lib/agent-trace-plugin/opencode-sce-agent-trace-plugin.ts .opencode/sce-plugins/sce-agent-trace/index.ts` -> exit 0 (equal)
+
+The search of the added code found no debug output, focused or skipped test, or untracked file. The working tree was the same before and after the commands.
 
 ### Success-criteria verification
 
-- [x] AC1: OpenCode rows use the shared contract, and existing fixtures, IDs, and definitions are unchanged. -> `agent_trace` and `outbound_contract` passed; the fixture diff is empty
-- [x] AC2: The intake stores conversation and execution facts together, keeps null usage `unreported`, stores no duplicate execution row on replay, and skips one malformed fact without losing its siblings. -> `services::hooks` passed
-- [x] AC3: Each turn has at most one `turn_ended`, and only as the outcome table permits. Queued inputs of one execution share one turn and keep their input rows. -> plugin tests passed
-- [x] AC4: Parallel, nested, reused, and background child requests link to the originating turn or have no link. They never link to a newer turn and never add a turn. -> plugin tests passed
-- [x] AC5: Compaction is stored once as consumption and never as a request. Equal cumulative totals of two sessions stay two rows with their own session and event IDs. -> `services::hooks` and plugin tests passed
-- [x] AC6: Conversation capture, part deduplication, timeout, and warnings are unchanged. -> plugin tests passed; the test diff removes no assertion and changes only the `setupPlugin` signature and the `items` helper, which now filters out execution facts
-- [x] AC7: Real standalone and `serve` sessions keep the final turn, request, and conversation rows. -> inspected the T05 record in OC-E39; the runs were not repeated and used the plugin of T04, before T06 to T08. Conversation rows are confirmed only by the OC-E39 README
-- [x] AC8: After an input or a report of another turn or without a turn joins a child execution, in any order, later requests of that execution have no link. A report of the same turn keeps the link. Root executions keep the late report rule. -> plugin tests passed, including five report cases, the report that waits for proof, and the late report in a root execution
-- [x] AC9: A turn gets no `turn_ended` when a `subagent` call fails after an input was enqueued in its child. A call that fails before any child input does not prevent `turn_ended`. -> plugin tests passed, including a call that fails after a child input and one that fails before any child input
-- [x] AC10: A shell notice opens no turn, carries no turn, and adds no open work. All requests of an execution that it starts are stored without a link. A background shell does not prevent `turn_ended`, except when its notice joins a child execution (see Other limitations). The plugin contains no shell-specific correlation state. -> plugin tests passed; the only shell reference in the source is the check of the notice source and its comment. A probe in a scratch copy confirmed the stated exception
+- [x] AC1: OpenCode rows use the shared contract, and existing fixtures, IDs, and definitions are unchanged. -> `agent_trace` (247) and `outbound_contract` (2) passed; the `codex`, `claude`, and `pi` fixture diff is empty
+- [x] AC2: The intake stores conversation and execution facts together, keeps null usage `unreported`, stores no duplicate execution row on replay, and skips one malformed fact without losing its siblings. -> `services::hooks` passed (346)
+- [x] AC3: Each turn has at most one `turn_ended`, and only as the outcome table permits. Queued inputs of one execution share one turn and keep their input rows. -> plugin tests passed (88), including the outcome table and the shared turn of steered and queued prompts
+- [x] AC4: Parallel, nested, reused, and background child requests link to the originating turn or have no link. They never link to a newer turn and never add a turn. -> plugin tests passed (88), including parallel, nested, reused, and background children and a late report
+- [x] AC5: Compaction is stored once as consumption and never as a request. Equal cumulative totals of two sessions stay two rows with their own session and event IDs. -> the AC2 and AC3 commands passed; in OC-E39, one manual and one automatic compaction each have one consumption row with the native tokens. Equal totals were tested only by automated tests
+- [x] AC6: Conversation capture, part deduplication, timeout, and warnings are unchanged. -> the existing plugin tests passed; the test diff against `origin/main` removes only two helper lines and no assertion. `items()` now returns only conversation items
+- [x] AC7: Real standalone and `serve` sessions keep the final turn, request, and conversation rows. -> inspected the T05 runs (OC-E39) and recomputed the comparison: 15 of 15 step ends and 19 of 19 usage events have one row with equal tokens, and the 5 root turns have one `turn_ended` each. OC-E39 omits conversation rows, so their match (15 of 15 parts) comes from the T05 record
+- [x] AC8: After an input or a report of another turn or without a turn joins a child execution, in any order, later requests of that execution have no link. A report of the same turn keeps the link. Root executions keep the late report rule. -> plugin tests passed (88), including reports of another turn, of no single turn, and of the same turn, in both orders
+- [x] AC9: A turn gets no `turn_ended` when a `subagent` call fails after an input was enqueued in its child. A call that fails before any child input does not prevent `turn_ended`. -> plugin tests passed (88), including a call that fails before and one that fails after a child input
+- [x] AC10: A shell notice opens no turn, carries no turn, and adds no open work. All requests of an execution that a background shell notice starts are stored without a link. The notice of a user-run shell, which has no `jobID`, does not change the origin of an execution, so a prompt that is delivered with it opens a turn. A running background shell does not prevent `turn_ended`. Its notice prevents it only in the three cases of delegated work in Other limitations, and never causes a wrong `turn_ended` or link. The plugin contains no shell-specific correlation state. -> plugin tests passed (88); inspected the plugin source: the only shell reference is the check of the notice source and its `jobID`, with its comment. Case C and case B in a child execution have no committed test
 - [x] AC11: The installed plugin copy equals the plugin source. -> `cmp` found no difference
 
 ### Failed checks and follow-ups
 
 - None.
 
+The multi-directory check is outside the approved scope and keeps its **failed** result from the earlier run. See Residual risks.
+
 ### Residual risks
 
-- SCE-212 must be deployed before an SCE release ships this capture, because the sync cursor moves past exported rows.
-- The changes of T06 to T08 have no live run. Each live scenario of T05 ran once, and a child that outlives the standalone process was not tested.
-- No committed test covers the AC10 exception for a shell notice in a child execution. Only the scratch probe confirmed it.
+- **Failed, excluded from the scope, deferred.** With several directories in one server, each plugin instance stores the session events of all of them. In the earlier run, six requests had two `request_ended` rows, and the DB of an unrelated repository stored turns, requests, and usage. Until a separate task corrects this, sync can export such rows under the wrong repository. The defect has no task ID in this plan. See [Deferred issue](#deferred-issue-cross-directory-event-isolation).
+- SCE-212 must be deployed before an SCE release ships this capture, because the sync cursor moves past exported rows. Remote acceptance of OpenCode rows was not tested.
+- The T05 runs used the plugin before T06 to T10. An earlier live run used the current plugin source (equal SHA-256 `0d048ac6…`), but with a scripted local model. The hosted model refused all 22 requests with HTTP 429, so no successful hosted response is recorded for the current plugin.
+- After a move during an execution, later `request_ended` rows have no `model_id` and no `started_at_ms`.
+- A child that outlives the standalone process was not tested.
 - `nix flake check` did not cover aarch64-darwin, aarch64-linux, or x86_64-darwin.
