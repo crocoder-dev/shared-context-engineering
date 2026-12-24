@@ -1099,9 +1099,20 @@ function createExecutionTracker(
 				setParent(sessionId, data.parentID);
 				break;
 			case "session.deleted":
-			case "session.moved":
 				sessions.delete(sessionId);
 				break;
+			case "session.moved": {
+				const known = sessions.get(sessionId);
+				sessions.delete(sessionId);
+				// A later report can still cover the inputs that the move discards.
+				if (
+					known !== undefined &&
+					(known.execution !== undefined || known.unreportedInputs.length > 0)
+				) {
+					trackSession(sessionId).unreportedInputs = [lostInput()];
+				}
+				break;
+			}
 			case "session.inbox.enqueued":
 			case "session.inbox.delivered":
 			case "session.inbox.cancelled":

@@ -1755,6 +1755,73 @@ describe("SCE OpenCode agent-trace plugin execution facts", () => {
 		expect(ofKind(facts, "turn_ended")).toEqual([]);
 	});
 
+	const childMoved = bus("moved", { sessionID: "child" });
+	const unlinkedReport = [
+		["step_child_u", "msg_u"],
+		["step_child_v", "msg_v"],
+	];
+	// Each case lists the events between the two root turns. Without a report
+	// there, the later report covers both child executions (subagent join mode).
+	const childMoves: Array<[string, unknown[], string[][], string[][]]> = [
+		[
+			"between two unreported executions",
+			[...run("child", "msg_child_u", "step_child_u"), childMoved],
+			unlinkedReport,
+			[],
+		],
+		[
+			"during an unreported execution",
+			[
+				started("child"),
+				delivered("child", "msg_child_u"),
+				stepStarted("child", "step_child_u"),
+				childMoved,
+				succeeded("child"),
+			],
+			unlinkedReport,
+			[],
+		],
+		[
+			"after its report was delivered",
+			[
+				...run("child", "msg_child_u", "step_child_u"),
+				report("root", "report_u", "child"),
+				...run("root", "report_u", "step_root_u"),
+				childMoved,
+			],
+			[
+				["step_child_u", "msg_u"],
+				["step_root_u", "msg_u"],
+				["step_child_v", "msg_v"],
+				["step_root_v", "msg_v"],
+			],
+			[
+				["msg_u", "completed"],
+				["msg_v", "completed"],
+			],
+		],
+	];
+	for (const [label, firstExecution, links, ends] of childMoves) {
+		test(`a child that moves ${label} gives the links ${JSON.stringify(links)}`, async () => {
+			const facts = await observe([
+				...sessions,
+				...openTurn("msg_u"),
+				...delegate("root", "call_u", "child", "msg_child_u"),
+				succeeded("root"),
+				...firstExecution,
+				...openTurn("msg_v"),
+				...delegate("root", "call_v", "child", "msg_child_v"),
+				succeeded("root"),
+				...run("child", "msg_child_v", "step_child_v"),
+				report("root", "report_v", "child"),
+				...run("root", "report_v", "step_root_v"),
+			]);
+
+			expect(linksOf(facts)).toEqual(links);
+			expect(endsOf(facts)).toEqual(ends);
+		});
+	}
+
 	const LIMIT = 4_096;
 	const times = <Value>(count: number, make: (index: number) => Value) =>
 		Array.from({ length: count }, (_, index) => make(index));

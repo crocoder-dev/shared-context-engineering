@@ -10,6 +10,8 @@ The revision of 2026-12-23 adds T06 to T08 after a review of T04 against the nat
 
 The second revision of 2026-12-24 adds T11. A review found that SCE-210 requires bounded state, but the limit of 4,096 does not apply to the collections that a map entry references. T11 applies the existing limit to them. It discards uncertain correlation instead of keeping it. See [Bounded state correction](#bounded-state-correction).
 
+The third revision of 2026-12-24 adds T12. It resolves the open question about a wrong link after a child session moves.
+
 [`opencode-control-plane-contract-alignment`](opencode-control-plane-contract-alignment.md) supersedes the request key, the cumulative usage type, and the export of compactions in this plan. The rule that a compaction is never a request now applies only to local storage.
 
 Evidence: Plane SCE-210; `context/reports/harness-capabilities/execution-contract-validation.md`; fixtures OC-E18, OC-E20, OC-E21, OC-E23, OC-E27, OC-E33, OC-E35, OC-E36; OpenCode source tags `v2.5.1` and `v2.6.7`. OpenCode paths below are relative to `packages/` at `v2.5.1`.
@@ -158,7 +160,7 @@ This does not claim exactly-once delivery or absolute replay safety. Check it ag
 | Recorded `subagent` calls, with the collected child inputs | Only `tool.input.started` names the tool. Only the call interval proves the delegated input. | `tool.success` or `tool.failed` | No delegation |
 | Unreported inputs for each child | A report holds only `childID` | Next report of that child | Continuation has no turn |
 
-Open work belongs to the turn object and needs no map. Lifecycle events remove all state in normal operation. `session.deleted` and `session.moved` remove the session entry. Each map also has the existing limit of 4,096 entries, as protection against lost events. Lost state can only remove a link or a `turn_ended`. It never moves a request to another turn and never ends a turn early, except in the resumed execution limitation below.
+Open work belongs to the turn object and needs no map. Lifecycle events remove all state in normal operation. `session.deleted` and `session.moved` remove the session entry. After a move that discards an execution or unreported inputs, the new entry starts with one lost input. Each map also has the existing limit of 4,096 entries, as protection against lost events. Lost state can only remove a link or a `turn_ended`. It never moves a request to another turn and never ends a turn early, except in the resumed execution limitation below.
 
 ### Bounded state correction
 
@@ -199,7 +201,7 @@ The limit applies to each collection. It is not a limit for the sum of all colle
   - **A.** The notice joins a child execution that serves delegated input. The report of that child then carries no turn. The requests after the notice, and the requests that follow the report, have no link.
   - **B.** The notice starts an execution, and a subagent report joins it. In a root execution, the report carries the turn, but the execution cannot serve it, so the requests of that execution have no link. In a child execution that receives a nested report, the next report of that child carries no turn.
   - **C.** In the optional subagent join mode, the notice starts another child execution before the single report of the child. That report also covers the execution of unknown origin, so it carries no turn.
-- **Move during an execution.** After `session.moved`, the remaining requests of the running execution have no link, and their `request_ended` rows have no `model_id` and no `started_at_ms`. The turn gets no `turn_ended`.
+- **Move during an execution.** After `session.moved`, the remaining requests of the running execution have no link, and their `request_ended` rows have no `model_id` and no `started_at_ms`. The turn gets no `turn_ended`. When a child moves during an execution, or before the report of an earlier execution, its next report carries no turn.
 - **Several directories in one server.** Rows can be duplicated or stored in the DB of another repository. See [Deferred issue](#deferred-issue-cross-directory-event-isolation).
 - Fail-open intake returns exit status 0 without proof of persistence.
 
@@ -258,6 +260,7 @@ The limit applies to each collection. It is not a limit for the sum of all colle
 - T10 — `context/sce/opencode-agent-trace-plugin-runtime.md`: the state removal at `session.moved`, the observed event delivery in place of the native location filter, and the limitation for several locations in one server. `context/sce/opencode-execution-observations.md`: a reference to that limitation.
 - T11 — `context/sce/opencode-agent-trace-plugin-runtime.md`: the limit of each nested collection, the result of each overflow and eviction, and the removal of the statements that the limit is not a memory bound for nested collections and that an evicted child can cause a wrong link.
 - T11 — `context/sce/opencode-execution-observations.md`: the overflow and eviction cases in which a request has no link or a turn has no `turn_ended`.
+- T12 — `context/sce/opencode-agent-trace-plugin-runtime.md` and `context/sce/opencode-execution-observations.md`: the lost input after a move, and the remaining case of an instance that did not observe an earlier child execution.
 
 ## Task context synchronization lifecycle
 
@@ -467,9 +470,24 @@ Persist this field in every plan; this is durable plan state, not chat state:
   - Notes: Two rules are more exact than the plan text. The lost input rule applies only after the plugin evicted a session, because AC14 requires unchanged results below the limit. When a session is evicted during an execution, the turn of that execution gets the outcome `unknown`; before, a root that failed after its eviction could store `completed`. The overflow of `childInputs` has no committed test, because it changes no link; the scratch comparison covers it. A call that is evicted before its child input is enqueued has no input to mark. Its child then has no turn, as for direct user input in a child. The randomized comparison did not model the subagent join mode or a move. T11 supersedes the statement in Other limitations that the limit does not apply to nested collections.
   - Context synchronization: synced
 
+- [x] T12: `Keep the evidence of a lost child input after a session moves` (status:done)
+  - Task ID: T12
+  - Scope: In — the `session.moved` case of the plugin; three regression tests; the regenerated installed copy. Out — a location filter, restart recovery, a transfer of state between plugin instances, and an ambiguous report that a steering input follows, which a review classified as correct behavior.
+  - Dependencies: T10, T11
+  - Done when: a joint report gives no link and no `turn_ended` after its child moved during or after an unreported execution, and a child that moves after its report was delivered keeps the attribution of its next delegation.
+  - Verify: the commands of T11; `nix flake check`
+  - Completed: 2026-12-24
+  - Files changed: `config/lib/agent-trace-plugin/opencode-sce-agent-trace-plugin.ts`, `config/lib/agent-trace-plugin/agent-trace-runtime.test.ts`, `.opencode/sce-plugins/sce-agent-trace/index.ts`, `context/sce/opencode-agent-trace-plugin-runtime.md`, `context/sce/opencode-execution-observations.md`, `context/plans/opencode-turn-request-capture.md`
+  - Result: When `session.moved` discards an execution or unreported inputs, the new state of the session starts with `lostInput()`, as after an eviction. The next report of that child then has a lost origin.
+  - Verify outcome: See [T12 validation](#t12-validation).
+  - Done-check evidence: Against the plugin of `dee32b17`, the two tests of a discarded execution fail. The test of a child that moves after its report also passes there and is a safety guard.
+  - Context impact: domain — a changed removal rule for the correlation state in the OpenCode agent-trace plugin.
+  - Notes: A plugin instance that did not observe the earlier child execution, for example because it started later, can still link a joined report to the newer turn. Its correction needs state recovery, which is out of scope.
+  - Context synchronization: synced
+
 ## Open questions
 
-- Should a separate task correct the same wrong link after `session.moved`? In a scratch probe with injected events in the order of the subagent join mode, a child that moved between two unreported executions gave a report that was linked to the newer turn, and that turn got `completed`. No limit was exceeded, so T11 excludes this case. The smaller alternative is to record it as a limitation.
+- None. T12 resolved the question about a wrong link after `session.moved`.
 
 ## Validation Report
 
@@ -518,7 +536,7 @@ The multi-directory check is outside the approved scope and keeps its **failed**
 
 ### Residual risks
 
-- **Open decision: wrong link after a child moves.** Reproduced in this run with injected events in the order of the subagent join mode, not in a live session. A child moves between two unreported executions of different turns. Its joint report links the continuation request of the root to the newer turn, and that turn gets `completed`. The child requests keep their correct links, so no criterion states this case, but it contradicts the rule that lost state never moves a request to another turn. See [Open questions](#open-questions).
+- **Resolved by T12: wrong link after a child moves.** One case remains: an instance that did not observe the earlier child execution. See [T12 validation](#t12-validation).
 - **Failed, excluded from the scope, deferred.** With several directories in one server, each plugin instance stores the session events of all of them. Sync can export such rows under the wrong repository. The defect has no task ID in this plan. See [Deferred issue](#deferred-issue-cross-directory-event-isolation).
 - SCE-212 must be deployed before an SCE release ships this capture, because the sync cursor moves past exported rows. Remote acceptance of OpenCode rows was not tested.
 - The T05 live runs used the plugin before T06 to T11. No live run used the current plugin source.
@@ -527,3 +545,21 @@ The multi-directory check is outside the approved scope and keeps its **failed**
 - A child that outlives the standalone process was not tested.
 - `nix flake check` did not cover aarch64-darwin, aarch64-linux, or x86_64-darwin.
 - Two statements in this plan are outdated: Other limitations still says that the limit does not apply to nested collections, and Assumptions still says that the Validation Report does not cover T11.
+
+### T12 validation
+
+Date: 2026-12-24. Tested: `dee32b17` plus the uncommitted T12 change.
+
+- `nix run nixpkgs#bun -- test config/lib/agent-trace-plugin` -> exit 0 (116 passed, 3 of them new)
+- `nix develop -c tsc -p config/lib/tsconfig.json` -> exit 1 (no error in `agent-trace-plugin`; the same 36 errors in `pi-plugin`)
+- `nix develop -c biome check config/lib/agent-trace-plugin` -> exit 0
+- `nix develop -c ./scripts/run-cli-cargo.sh test --manifest-path cli/Cargo.toml` with `agent_trace`, `services::hooks`, and `outbound_contract` -> exit 0 (249, 347, and 2 passed)
+- `nix run .#pkl-check-generated` -> exit 0 (181 files); the AC11 `cmp` command -> exit 0
+- `nix flake check` -> exit 0 (x86_64-linux only)
+
+Live runs used OpenCode `v2.6.7` with a freshly built `sce`, isolated `HOME` and `XDG_*` directories, and disabled authentication and synchronization. The free model returned `provider.free-limit`, so a scripted model server on localhost gave the model responses. The events are native, but no real model was used.
+
+- **`serve` with `subagent_join`, child moved while its report was held.** The plugin of `dee32b17` linked the continuation to the newer turn and stored `completed`. The T12 plugin stored the continuation without a link and no `turn_ended`.
+- **`serve`, child moved after its report.** Both plugins stored the correct links and two `completed` turns.
+- **`--standalone` with a background child.** One turn, four linked requests, and one `completed`.
+- Every step had one `request_started` and one `request_ended` row, and every assistant text part was stored.
