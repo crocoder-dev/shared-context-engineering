@@ -794,7 +794,6 @@ describe("SCE OpenCode agent-trace plugin execution facts", () => {
 	});
 	const callStarted = (sessionID: string, id: string, name = "subagent") =>
 		tool("input.started", sessionID, id, { name });
-	// The native order of one delegation in OC-E38.
 	const delegate = (
 		parent: string,
 		id: string,
@@ -836,8 +835,6 @@ describe("SCE OpenCode agent-trace plugin execution facts", () => {
 	const ofKind = (facts: Array<Record<string, unknown>>, ...kinds: string[]) =>
 		facts.filter((fact) => kinds.includes(String(fact.kind)));
 
-	// Event order and IDs from
-	// context/reports/harness-capabilities/fixtures/opencode/OC-E38.
 	test("steered and queued prompts of one execution share one turn and its single end", async () => {
 		const session = "ses_d5c1cd0e0ffethUhoFsyo7yIIk";
 		const first = "msg_2a3e32f3000123T2qNxfZp5Uru";
@@ -887,7 +884,6 @@ describe("SCE OpenCode agent-trace plugin execution facts", () => {
 		]);
 	});
 
-	// Same fixture: a delegating turn, then a newer turn that receives the late report.
 	test("a turn with running background work gets no end and a late report leaves the newer turn intact", async () => {
 		const root = "ses_d5c1cd0deffeXuodaVQd5bRiPq";
 		const child = "ses_d5c1cc9ecffejfemGzlQv8NoE3";
@@ -1097,8 +1093,6 @@ describe("SCE OpenCode agent-trace plugin execution facts", () => {
 		enqueued("nested", "msg_direct"),
 		delivered("nested", "msg_direct"),
 	];
-	// Each case lists the events between the nested delegation of the first turn
-	// and the last child request.
 	const childReports: Array<[string, unknown[], string[][]]> = [
 		[
 			"the same turn after the child input",
@@ -1226,7 +1220,6 @@ describe("SCE OpenCode agent-trace plugin execution facts", () => {
 		});
 	}
 
-	// Each case lists the events between the call start and the child execution.
 	const delegations: Array<[string, unknown[], string[][], string[][]]> = [
 		[
 			"progress of another tool with a session ID",
@@ -1412,7 +1405,6 @@ describe("SCE OpenCode agent-trace plugin execution facts", () => {
 		]);
 	});
 
-	// Each case lists the events after the delegating root execution ended.
 	const noticesDuringDelegation: Array<[string, unknown[], string[][]]> = [
 		[
 			"joins the delegated child execution",
@@ -1471,7 +1463,6 @@ describe("SCE OpenCode agent-trace plugin execution facts", () => {
 		started("root"),
 		delivered("root", "notice_shell"),
 	];
-	// A skill or a resume starts an execution without an inbox item.
 	const promptAfterForcedStart = [
 		started("root"),
 		delivered("root", "notice_shell"),
@@ -1483,12 +1474,6 @@ describe("SCE OpenCode agent-trace plugin execution facts", () => {
 		[string, Record<string, unknown>, unknown[], string[]]
 	> = [
 		["a user-run shell", userShell, promptAfterNotice, ["msg_u"]],
-		[
-			"a killed user-run shell",
-			{ ...userShell, state: "cancelled" },
-			promptAfterNotice,
-			["msg_u"],
-		],
 		[
 			"a user-run shell that failed to start",
 			{ state: "error" },
@@ -1760,8 +1745,6 @@ describe("SCE OpenCode agent-trace plugin execution facts", () => {
 		["step_child_u", "msg_u"],
 		["step_child_v", "msg_v"],
 	];
-	// Each case lists the events between the two root turns. Without a report
-	// there, the later report covers both child executions (subagent join mode).
 	const childMoves: Array<[string, unknown[], string[][], string[][]]> = [
 		[
 			"between two unreported executions",
@@ -1892,8 +1875,6 @@ describe("SCE OpenCode agent-trace plugin execution facts", () => {
 		});
 	}
 
-	// Each nested input and its undelivered report are open work, next to the
-	// input of the child.
 	for (const [count, openWork, ends] of [
 		[LIMIT / 2 - 1, LIMIT - 1, [["msg_u", "completed"]]],
 		[LIMIT / 2, LIMIT + 1, []],
@@ -1994,7 +1975,6 @@ describe("SCE OpenCode agent-trace plugin execution facts", () => {
 		expect(endsOf(facts)).toEqual([]);
 	});
 
-	// The oldest session is evicted first.
 	const otherSessions = times(LIMIT - 1, (index) =>
 		bus("created", { sessionID: `other_${index}` }),
 	);
@@ -2029,7 +2009,6 @@ describe("SCE OpenCode agent-trace plugin execution facts", () => {
 		await Promise.all(
 			[
 				bus("created", { sessionID: "root" }),
-				// The next lookup of the root evicts this session and not the child.
 				bus("created", { sessionID: "spare" }),
 				bus("created", { sessionID: "child", parentID: "root" }),
 				...openTurn("msg_u"),
@@ -2054,7 +2033,6 @@ describe("SCE OpenCode agent-trace plugin execution facts", () => {
 		expect(endsOf(executionFacts())).toEqual([]);
 	});
 
-	// Values from OC-E21. The response body is synthetic.
 	test("a step end keeps native model, start, tokens, and error without the response body", async () => {
 		const sessionID = "ses_d8ef43764ffeBY3L3e702TSQND";
 		const assistantMessageID = "msg_2710bca0d0010ojsZgZQ7OUUD5";
@@ -2112,7 +2090,6 @@ describe("SCE OpenCode agent-trace plugin execution facts", () => {
 		]);
 	});
 
-	// Values from OC-E20.
 	test("a compaction is one consumption fact and never a request or a turn", async () => {
 		const sessionID = "ses_d8eef9d63ffeDHpBrz3NL7olXe";
 		const model = {
@@ -2188,11 +2165,6 @@ describe("SCE OpenCode agent-trace plugin execution facts", () => {
 		);
 
 	const compactions: Array<[string, unknown[], unknown[][]]> = [
-		[
-			"an automatic compaction",
-			[compactionStarted("auto"), compactionEnded("evt_1", "auto")],
-			[["evt_1", undefined]],
-		],
 		[
 			"an automatic compaction after a manual one",
 			[

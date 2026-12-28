@@ -16,8 +16,6 @@ const REQUEST_KIND: &str = "assistant_message";
 const COMPACTION_KIND: &str = "compaction";
 const ABORTED_ERROR_TYPE: &str = "aborted";
 
-/// One execution fact of one `OpenCode` session. The plugin decides which turn a fact
-/// belongs to; `tokens`, `model`, and `error` keep their native `OpenCode` shape.
 #[derive(Debug, Deserialize)]
 struct OpenCodeExecutionItem {
     session_id: String,
@@ -75,8 +73,6 @@ enum OpenCodeFact {
     },
 }
 
-/// A child session's fact can name a turn of its root session, so the turn carries its
-/// own session ID.
 #[derive(Debug, Deserialize)]
 struct OpenCodeTurn {
     session_id: String,
@@ -161,8 +157,6 @@ impl std::error::Error for OpenCodeObservationError {
     }
 }
 
-/// Maps one execution item to its observation. A valid fact that states nothing to store,
-/// such as a compaction without `tokens`, maps to `None`.
 pub(super) fn parse_opencode_execution_item(
     item: &Map<String, Value>,
     observed_at_ms: i64,
@@ -304,8 +298,6 @@ fn request_key(
     })
 }
 
-/// The observation ID covers only the payload, so a turn boundary stored under another
-/// session would block the correct row.
 fn own_turn_key(session_id: &str, turn: OpenCodeTurn) -> Result<TurnKey, OpenCodeObservationError> {
     if turn.session_id != session_id {
         return Err(OpenCodeObservationError::TurnSessionMismatch);

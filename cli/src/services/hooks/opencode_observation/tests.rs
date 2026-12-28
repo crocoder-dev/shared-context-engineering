@@ -142,8 +142,6 @@ fn tokens(input: u64, output: u64, reasoning: u64, cache_read: u64) -> Value {
     })
 }
 
-/// The facts of the native OC-E18, OC-E20, OC-E21, and OC-E39 events that `opencode.jsonl`
-/// describes, in row order.
 #[allow(clippy::too_many_lines)]
 fn fixture_facts() -> Vec<Value> {
     let flash =

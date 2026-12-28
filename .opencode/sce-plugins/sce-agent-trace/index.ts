@@ -462,8 +462,6 @@ type TrackedTurn = {
 	outcomes: Set<TurnOutcome | "unknown">;
 };
 
-// The turn of an item is final only when the item is settled. Delegated input
-// waits for the end of its call, and a report waits for the inputs it covers.
 type InboxItem = {
 	type?: string;
 	delivery?: string;
@@ -479,8 +477,6 @@ type InboxItem = {
 
 type TrackedExecution = {
 	origin?: "observed" | "unknown";
-	// The items that decide the turn of the next request. The report of a child
-	// covers the same items.
 	turnSources: InboxItem[];
 	openStep?: TrackedStep;
 };
@@ -562,7 +558,6 @@ function whenSettled(
 }
 
 function settle(item: InboxItem, turn: TrackedTurn | undefined): void {
-	// An item that lost its callbacks is settled before its proof arrives.
 	if (item.isSettled) {
 		return;
 	}
@@ -592,8 +587,6 @@ function closeWork(turn: TrackedTurn | undefined, workIds: string[]): void {
 
 function currentTurnSources(session: TrackedSession | undefined): InboxItem[] {
 	const execution = session?.execution;
-	// A child execution of unknown origin can do work of several turns. A root
-	// opens or carries no turn after its origin is unknown.
 	return execution === undefined ||
 		(session?.isRoot !== true && execution.origin === "unknown")
 		? []
@@ -607,7 +600,6 @@ function turnOutcome(
 	if (terminalType === "session.execution.succeeded") {
 		return "completed";
 	}
-	// A shutdown keeps the native claim, so a restarted server resumes the work.
 	return terminalType === "session.execution.interrupted" &&
 		nonEmpty(reason) &&
 		reason !== "shutdown"
@@ -636,13 +628,11 @@ function createExecutionTracker(
 		}
 		const session: TrackedSession = {
 			pendingInbox: new Map(),
-			// An evicted session can have unreported inputs that are now unknown.
 			unreportedInputs: hasEvictedSession && !isCreated ? [lostInput()] : [],
 		};
 		const evicted = setBounded(sessions, sessionId, session);
 		if (evicted !== undefined) {
 			hasEvictedSession = true;
-			// The outcome of the running execution will not be observed.
 			sharedTurn(evicted.execution?.turnSources ?? [])?.outcomes.add("unknown");
 		}
 		return session;
@@ -662,9 +652,7 @@ function createExecutionTracker(
 			inputs.length === 0 || inputs.some((input) => input.isOriginLost);
 		item.isSettled = false;
 		whenSettled(inputs, (turn) => {
-			// An input can lose its origin while the report waits for it.
 			item.isOriginLost ||= inputs.some((input) => input.isOriginLost);
-			// A child reports this continuation again, so it is open work itself.
 			if (session.isRoot !== true) {
 				openWork(turn, item.workId);
 			}
@@ -697,8 +685,6 @@ function createExecutionTracker(
 				const child = sessions.get(metadata.childID);
 				trackReport(session, item, child?.unreportedInputs.splice(0) ?? []);
 			} else if (metadata?.source === "shell") {
-				// A background shell notice names no turn, so its continuation has no known
-				// origin. A user-run shell notice has no job ID and starts no execution.
 				item.isOriginLost = nonEmpty(metadata.jobID);
 				item.isPassive = !item.isOriginLost;
 			}
@@ -824,8 +810,6 @@ function createExecutionTracker(
 
 	const settleDelegation = (call: TrackedCall, isSuccess: boolean) => {
 		const [delegated, ...others] = call.childInputs;
-		// OpenCode enqueues the delegated input before the call succeeds, so the
-		// only input of the call interval is the delegated one.
 		if (isSuccess && delegated !== undefined && others.length === 0) {
 			whenSettled(call.turnSources, (turn) => {
 				if (!delegated.isSettled) {
@@ -844,7 +828,6 @@ function createExecutionTracker(
 		}
 	};
 
-	// The call stays open work of its turn, because its child work is unknown.
 	const abandonDelegation = (call: TrackedCall) => {
 		for (const input of call.childInputs) {
 			if (!input.isSettled) {
@@ -861,8 +844,6 @@ function createExecutionTracker(
 		}
 		calls.delete(callKey);
 		settleDelegation(call, isSuccess);
-		// Only a failed call without child inputs is known to have started no
-		// child work.
 		if (!isSuccess && call.childInputs.length === 0) {
 			whenSettled(call.turnSources, (turn) => closeWork(turn, [call.workId]));
 		}
@@ -952,7 +933,6 @@ function createExecutionTracker(
 				model: step?.model,
 				started_at_ms: step?.startedAtMs,
 				tokens: data.tokens,
-				// The native error can also hold the provider response body.
 				error:
 					kind === "step_failed"
 						? { type: data.error?.type, message: data.error?.message }
@@ -1055,8 +1035,6 @@ function createExecutionTracker(
 		if (!nonEmpty(eventId) || asRecord(tokens) === undefined) {
 			return;
 		}
-		// Only a failed compaction names its input. An ended one relies on its start,
-		// which can belong to an earlier compaction when the reason is not manual.
 		const endedInputId = reason === "manual" ? startedInputId : undefined;
 		const inputId = isFailed ? inputID : endedInputId;
 		persist("compaction", sessionId, [
@@ -1104,7 +1082,6 @@ function createExecutionTracker(
 			case "session.moved": {
 				const known = sessions.get(sessionId);
 				sessions.delete(sessionId);
-				// A later report can still cover the inputs that the move discards.
 				if (
 					known !== undefined &&
 					(known.execution !== undefined || known.unreportedInputs.length > 0)
@@ -1186,9 +1163,7 @@ export default {
 			try {
 				const session = await ctx.session.get({ sessionID: sessionId });
 				tracker.setParent(sessionId, session.parentID);
-			} catch {
-				// An unconfirmed session opens no turn.
-			}
+			} catch {}
 		};
 
 		const recordAssistantStep = (data: StepStartedData | undefined) => {
@@ -1299,8 +1274,6 @@ export default {
 			const parts = nonEmpty(text)
 				? [partItem(event.sessionID, event.messageID, "text", text)]
 				: [];
-			// OpenCode enqueues the prompt after this hook, so the root is confirmed
-			// before the bus delivers the input.
 			await Promise.all([
 				confirmRootSession(event.sessionID),
 				runSceHook(
