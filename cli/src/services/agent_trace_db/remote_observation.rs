@@ -58,8 +58,6 @@ impl AgentObservationPayload {
         Some(remote.project_compaction_request())
     }
 
-    /// The remote contract has no consumption key for `OpenCode`, so a compaction that
-    /// names its native input is exported as a request.
     fn project_compaction_request(self) -> Self {
         match self {
             Self::SessionConsumptionObserved {

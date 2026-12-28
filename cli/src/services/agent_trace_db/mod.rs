@@ -656,8 +656,6 @@ pub enum ClaudeRequestSource {
     ModelCall,
 }
 
-/// Which native `OpenCode` ID supplies a request's `native_id`: a model step's
-/// `assistantMessageID` or a manual compaction's `inputID`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OpenCodeRequestSource {
@@ -788,8 +786,6 @@ impl ConsumptionKey {
     }
 }
 
-/// Identifies one report of a session's cumulative token totals. The totals
-/// already include request and compaction usage, so a snapshot is never additive.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(tag = "harness", rename_all = "snake_case")]
 pub enum UsageSnapshotKey {
