@@ -66,7 +66,7 @@ SCE writes a local, per-repo audit trail conforming to the [Agent Trace](https:/
 
 AI sped up code generation, not team alignment. Without shared, durable context, every agent session starts cold and every reviewer re-derives the *why* from scratch, what we call **cognitive debt**. SCE is the infrastructure to pay it down.
 
-Read the full argument → [Motivation](https://sce.crocoder.dev/docs/motivation)
+Read the full argument → [Motivation](https://sce.crocoder.dev/docs/introduction)
 
 ## Documentation
 
