@@ -34,27 +34,17 @@ fn lower(node: Node<'_>, source: &str, depth: usize) -> Option<Vec<Statement>> {
         let body = lower(node.child_by_field_name("body")?, source, depth + 1)?;
         return Some(vec![Define(name, Rc::new(body))]);
     }
+    if kind == "if_statement" {
+        return lower_if(node, source, depth);
+    }
     let mut out = Vec::new();
-    let mut yes = Vec::new();
-    let mut no = Vec::new();
     let mut cursor = node.walk();
-    for (index, child) in node.children(&mut cursor).enumerate() {
-        if !child.is_named() {
-            continue;
-        }
+    for child in node.named_children(&mut cursor) {
         let statements = lower(child, source, depth + 1)?;
         if statements.is_empty() {
             continue;
         }
-        if kind == "if_statement"
-            && node.field_name_for_child(u32::try_from(index).ok()?) != Some("condition")
-        {
-            if matches!(child.kind(), "else_clause" | "elif_clause") {
-                no.extend(statements);
-            } else {
-                yes.extend(statements);
-            }
-        } else if kind == "list"
+        if kind == "list"
             && child
                 .prev_sibling()
                 .is_some_and(|s| matches!(s.kind(), "&&" | "||"))
@@ -71,15 +61,53 @@ fn lower(node: Node<'_>, source: &str, depth: usize) -> Option<Vec<Statement>> {
         "subshell" | "command_substitution" | "process_substitution" => {
             return Some(vec![Local(out)])
         }
-        "if_statement" => out.push(Branch(yes, no)),
-        "case_statement"
-        | "while_statement"
-        | "for_statement"
-        | "c_style_for_statement"
-        | "elif_clause" => return Some(vec![Uncertain, Branch(out, vec![])]),
+        "case_statement" | "while_statement" | "for_statement" | "c_style_for_statement" => {
+            return Some(vec![Uncertain, Branch(out, vec![])])
+        }
         _ => {}
     }
     Some(out)
+}
+
+fn lower_if(node: Node<'_>, source: &str, depth: usize) -> Option<Vec<Statement>> {
+    let mut clauses = vec![node];
+    let mut fallback = Vec::new();
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        match child.kind() {
+            "elif_clause" => clauses.push(child),
+            "else_clause" => fallback = lower(child, source, depth + 1)?,
+            _ => {}
+        }
+    }
+
+    for clause in clauses.into_iter().rev() {
+        let mut condition = Vec::new();
+        let mut body = Vec::new();
+        let mut after_then = false;
+        let mut cursor = clause.walk();
+        for child in clause.children(&mut cursor) {
+            match child.kind() {
+                "then" => after_then = true,
+                "elif_clause" | "else_clause" => break,
+                _ if child.is_named() => {
+                    let statements = lower(child, source, depth + 1)?;
+                    if after_then {
+                        body.extend(statements);
+                    } else {
+                        condition.extend(statements);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !after_then {
+            return None;
+        }
+        condition.push(Statement::Branch(body, fallback));
+        fallback = condition;
+    }
+    Some(fallback)
 }
 
 fn argv(command: Node<'_>, source: &str) -> Option<Vec<String>> {
