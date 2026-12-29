@@ -375,6 +375,21 @@ fn commit_transitions_scope_to_closed_on_an_accepted_observing_close() {
     );
 }
 
+fn assert_prepared_attempt_rejected(state: &ProtocolState, attempt: &AttemptId) {
+    let mut expected = state.clone();
+    let entry = expected.attempts.get_mut(attempt).unwrap();
+    assert_eq!(entry.status, AttemptStatus::Prepared);
+    entry.status = AttemptStatus::Rejected;
+
+    let outcome = commit(state, attempt);
+
+    assert!(!outcome.evaluation.accepted);
+    assert!(!outcome.evaluation.observed_change);
+    assert!(!outcome.evaluation.changed);
+    assert!(!outcome.evaluation.advances_revision);
+    assert_eq!(outcome.state, expected);
+}
+
 #[test]
 fn commit_rejects_a_stale_revision_attempt_without_mutating_state() {
     let mut state = ProtocolState::default();
@@ -395,25 +410,7 @@ fn commit_rejects_a_stale_revision_attempt_without_mutating_state() {
             after_tree: tree("tree1"),
         },
     );
-    let before = state.clone();
-
-    let outcome = commit(&state, &attempt_id("attempt0"));
-
-    assert!(!outcome.evaluation.accepted);
-    assert!(!outcome.evaluation.observed_change);
-    assert!(!outcome.evaluation.advances_revision);
-    assert_eq!(outcome.state.worktrees, before.worktrees);
-    assert_eq!(outcome.state.scopes, before.scopes);
-    assert_eq!(outcome.state.processed_events, before.processed_events);
-    assert_eq!(
-        outcome
-            .state
-            .attempts
-            .get(&attempt_id("attempt0"))
-            .unwrap()
-            .status,
-        AttemptStatus::Rejected
-    );
+    assert_prepared_attempt_rejected(&state, &attempt_id("attempt0"));
 }
 
 #[test]
@@ -436,22 +433,7 @@ fn commit_rejects_a_stale_before_tree_attempt_without_mutating_state() {
             after_tree: tree("tree1"),
         },
     );
-    let before = state.clone();
-
-    let outcome = commit(&state, &attempt_id("attempt0"));
-
-    assert!(!outcome.evaluation.accepted);
-    assert_eq!(outcome.state.worktrees, before.worktrees);
-    assert_eq!(outcome.state.scopes, before.scopes);
-    assert_eq!(
-        outcome
-            .state
-            .attempts
-            .get(&attempt_id("attempt0"))
-            .unwrap()
-            .status,
-        AttemptStatus::Rejected
-    );
+    assert_prepared_attempt_rejected(&state, &attempt_id("attempt0"));
 }
 
 #[test]
@@ -478,22 +460,7 @@ fn commit_rejects_a_replayed_event_key_without_mutating_state() {
             after_tree: tree("tree1"),
         },
     );
-    let before = state.clone();
-
-    let outcome = commit(&state, &attempt_id("attempt0"));
-
-    assert!(!outcome.evaluation.accepted);
-    assert_eq!(outcome.state.worktrees, before.worktrees);
-    assert_eq!(outcome.state.scopes, before.scopes);
-    assert_eq!(
-        outcome
-            .state
-            .attempts
-            .get(&attempt_id("attempt0"))
-            .unwrap()
-            .status,
-        AttemptStatus::Rejected
-    );
+    assert_prepared_attempt_rejected(&state, &attempt_id("attempt0"));
 }
 
 #[test]
@@ -518,22 +485,7 @@ fn commit_rejects_an_externally_tainted_worktree_even_with_a_fresh_revision_and_
         },
     );
 
-    let outcome = commit(&state, &attempt_id("attempt0"));
-
-    assert!(!outcome.evaluation.accepted);
-    assert_eq!(
-        outcome
-            .state
-            .worktrees
-            .get(&worktree("wt0"))
-            .unwrap()
-            .revision,
-        0
-    );
-    assert_eq!(
-        outcome.state.scopes.get(&scope("scope0")).unwrap().status,
-        ScopeStatus::NeverSeen
-    );
+    assert_prepared_attempt_rejected(&state, &attempt_id("attempt0"));
 }
 
 #[test]
