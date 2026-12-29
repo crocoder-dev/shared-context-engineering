@@ -333,42 +333,10 @@ fn prepare_then_commit_accepts_a_fresh_start_and_activates_the_scope() {
         scope_id: scope("scope0"),
         event_id: event("event0"),
     }));
-}
-
-#[test]
-fn commit_transitions_scope_to_closed_on_an_accepted_observing_close() {
-    let mut state = ProtocolState::default();
-    state
-        .worktrees
-        .insert(worktree("wt0"), healthy_worktree(tree("tree0"), 0));
-    state.scopes.insert(
-        scope("scope0"),
-        scope_with_status(ScopeStatus::Active, worktree("wt0")),
-    );
-
-    let prepared = prepare(
-        &state,
-        attempt_id("attempt0"),
-        close_boundary(),
-        tree("tree1"),
-    );
-    let outcome = commit(&prepared, &attempt_id("attempt0"));
-
-    assert!(outcome.evaluation.accepted);
-    assert!(outcome.evaluation.observes);
-    assert_eq!(
-        outcome.state.scopes.get(&scope("scope0")).unwrap().status,
-        ScopeStatus::Closed
-    );
-    assert_eq!(
-        outcome
-            .state
-            .worktrees
-            .get(&worktree("wt0"))
-            .unwrap()
-            .cursor_tree,
-        tree("tree1")
-    );
+    assert_eq!(outcome.state.mutation_events.len(), 1);
+    let event = outcome.state.mutation_events.iter().next().unwrap();
+    assert_eq!(event.attribution, Attribution::IneligibleUnscoped);
+    assert!(event.active_scopes.is_empty());
 }
 
 fn assert_prepared_attempt_rejected(state: &ProtocolState, attempt: &AttemptId) {
@@ -798,37 +766,6 @@ fn commit_emits_exactly_one_mutation_event_with_correct_attribution_boundary_and
 }
 
 #[test]
-fn commit_start_on_a_never_seen_scope_that_also_observes_a_change_excludes_the_newly_activated_scope_from_attribution(
-) {
-    let mut state = ProtocolState::default();
-    state
-        .worktrees
-        .insert(worktree("wt0"), healthy_worktree(tree("tree0"), 0));
-    state.scopes.insert(
-        scope("scope0"),
-        scope_with_status(ScopeStatus::NeverSeen, worktree("wt0")),
-    );
-
-    let prepared = prepare(
-        &state,
-        attempt_id("attempt0"),
-        start_boundary(),
-        tree("tree1"),
-    );
-    let outcome = commit(&prepared, &attempt_id("attempt0"));
-
-    assert!(outcome.evaluation.changed);
-    assert_eq!(
-        outcome.state.scopes.get(&scope("scope0")).unwrap().status,
-        ScopeStatus::Active
-    );
-    assert_eq!(outcome.state.mutation_events.len(), 1);
-    let event = outcome.state.mutation_events.iter().next().unwrap();
-    assert_eq!(event.attribution, Attribution::IneligibleUnscoped);
-    assert!(event.active_scopes.is_empty());
-}
-
-#[test]
 fn commit_close_on_the_sole_live_scope_that_also_observes_a_change_still_counts_it_as_live_in_attribution(
 ) {
     let mut state = ProtocolState::default();
@@ -848,6 +785,10 @@ fn commit_close_on_the_sole_live_scope_that_also_observes_a_change_still_counts_
     );
     let outcome = commit(&prepared, &attempt_id("attempt0"));
 
+    assert!(outcome.evaluation.accepted);
+    assert!(outcome.evaluation.observes);
+    let committed_worktree = outcome.state.worktrees.get(&worktree("wt0")).unwrap();
+    assert_eq!(committed_worktree.cursor_tree, tree("tree1"));
     assert!(outcome.evaluation.changed);
     assert_eq!(
         outcome.state.scopes.get(&scope("scope0")).unwrap().status,
@@ -936,28 +877,6 @@ fn a_close_from_a_lone_never_seen_scope_over_a_tree_change_is_ineligible() {
 
     assert!(event.active_scopes.is_empty());
     assert_eq!(event.attribution, Attribution::IneligibleUnscoped);
-}
-
-#[test]
-fn a_close_from_an_active_scope_over_a_tree_change_keeps_exclusive_attribution() {
-    let state = state_with_scopes(&[(
-        "claude-a",
-        scope_with_status(ScopeStatus::Active, worktree("wt0")),
-    )]);
-
-    let event = commit_boundary(
-        &state,
-        Boundary::Close {
-            scope: scope("claude-a"),
-            event: event("event0"),
-        },
-        tree("tree1"),
-    );
-
-    assert_eq!(
-        event.attribution,
-        Attribution::AiExclusive(scope("claude-a"))
-    );
 }
 
 #[test]
@@ -1262,29 +1181,6 @@ fn abandon_transitions_a_live_scope_without_moving_the_cursor_or_changing_identi
     assert_eq!(next.processed_events, state.processed_events);
     assert_eq!(next.attempts, state.attempts);
     assert_eq!(next.mutation_events, state.mutation_events);
-}
-
-#[test]
-fn abandon_preserves_other_live_scopes_on_the_same_worktree() {
-    let mut state = ProtocolState::default();
-    state
-        .worktrees
-        .insert(worktree("wt0"), healthy_worktree(tree("tree0"), 0));
-    state.scopes.insert(
-        scope("scope0"),
-        scope_with_status(ScopeStatus::Active, worktree("wt0")),
-    );
-    state.scopes.insert(
-        scope("scope1"),
-        scope_with_status(ScopeStatus::Active, worktree("wt0")),
-    );
-
-    let next = abandon(&state, &scope("scope0"));
-
-    assert_eq!(
-        next.scopes.get(&scope("scope1")),
-        state.scopes.get(&scope("scope1"))
-    );
 }
 
 #[test]
@@ -1826,8 +1722,8 @@ fn abandon_then_needs_rebaseline_only_recovery_preserves_a_second_live_scope() {
     assert!(abandoned_worktree.needs_rebaseline);
     assert!(!abandoned_worktree.tainted);
     assert_eq!(
-        abandoned.scopes.get(&scope("scope1")).unwrap().status,
-        ScopeStatus::Active
+        abandoned.scopes.get(&scope("scope1")),
+        state.scopes.get(&scope("scope1"))
     );
 
     let recovered = recover(&abandoned, &worktree("wt0"), tree("tree1"));

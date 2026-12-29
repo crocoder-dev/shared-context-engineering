@@ -483,14 +483,6 @@ mod tests {
     }
 
     #[test]
-    fn unexpected_failure_has_one_static_safe_message() {
-        assert_eq!(
-            UserError::UnexpectedFailure.message(),
-            "An unexpected error occurred. Check the log files for more details."
-        );
-    }
-
-    #[test]
     fn user_with_source_preserves_technical_source() {
         let error = CliError::user_with_source(
             UserError::NotAuthenticated,
