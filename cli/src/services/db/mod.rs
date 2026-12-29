@@ -1571,6 +1571,81 @@ mod write_contention_eligibility_tests {
         WriteContentionPolicy,
     };
 
+    #[tokio::test]
+    async fn write_contention_retries_only_with_attempts_and_time_remaining() {
+        use std::future::ready;
+
+        use super::{run_with_write_contention_retry_using, WriteAttemptFailure};
+
+        let policy = WriteContentionPolicy {
+            db_name: "agent_trace_db",
+            max_attempts: 2,
+            backoff_cap: Duration::from_millis(100),
+            busy_timeout: Duration::from_secs(1),
+            contention_deadline: Duration::from_millis(2250),
+        };
+        let backoff = Duration::from_millis(50);
+
+        #[derive(Clone, Copy, Debug)]
+        enum Case {
+            Success,
+            RetryOnce,
+            Invalid,
+            Exhausted,
+            AtDeadline,
+            Oversleep,
+        }
+        use Case::{AtDeadline, Exhausted, Invalid, Oversleep, RetryOnce, Success};
+
+        for (case, before_ms, after_ms, expected_attempts, expected_sleeps) in [
+            (Success, 0, 0, 1, 0),
+            (RetryOnce, 0, 50, 2, 1),
+            (Invalid, 0, 0, 1, 0),
+            (Exhausted, 0, 50, 2, 1),
+            (AtDeadline, 2200, 2250, 1, 0),
+            (Oversleep, 2100, 2250, 1, 1),
+        ] {
+            let mut attempts = Vec::new();
+            let mut sleeps = Vec::new();
+            let elapsed = std::cell::Cell::new(Duration::from_millis(before_ms));
+            let result = run_with_write_contention_retry_using(
+                policy,
+                &mut || backoff,
+                &mut |delay| {
+                    sleeps.push(delay);
+                    elapsed.set(Duration::from_millis(after_ms));
+                    ready(())
+                },
+                &mut || elapsed.get(),
+                "test_write",
+                "retry",
+                |attempt| {
+                    attempts.push(attempt);
+                    ready(match (case, attempt) {
+                        (Success, 1) | (RetryOnce, 2) => Ok(42),
+                        (Invalid, _) => {
+                            Err(WriteAttemptFailure::Deterministic(anyhow::anyhow!("invalid")))
+                        }
+                        _ => Err(WriteAttemptFailure::Retryable(anyhow::anyhow!("busy"))),
+                    })
+                },
+            )
+            .await;
+
+            let expected = (1..=expected_attempts).collect::<Vec<_>>();
+            assert_eq!(attempts, expected, "{case:?}");
+            assert_eq!(sleeps, vec![backoff; expected_sleeps], "{case:?}");
+            match case {
+                Success | RetryOnce => assert_eq!(result.unwrap(), 42, "{case:?}"),
+                Invalid => assert_eq!(result.unwrap_err().to_string(), "invalid"),
+                Exhausted | AtDeadline | Oversleep => {
+                    let error = result.unwrap_err().to_string();
+                    assert!(error.contains("under write contention"), "{case:?}: {error}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn retry_eligibility_depends_only_on_backoff_ending_before_deadline() {
         let policy = WriteContentionPolicy {
