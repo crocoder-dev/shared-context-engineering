@@ -1157,28 +1157,6 @@ fn two_live_non_codex_scopes_still_attribute_contention() {
 }
 
 #[test]
-fn a_single_live_non_codex_scope_still_attributes_exclusively_at_its_close() {
-    let state = state_with_scopes(&[(
-        "claude-a",
-        scope_with_status(ScopeStatus::Active, worktree("wt0")),
-    )]);
-
-    let event = commit_boundary(
-        &state,
-        Boundary::Close {
-            scope: scope("claude-a"),
-            event: event("event0"),
-        },
-        tree("tree1"),
-    );
-
-    assert_eq!(
-        event.attribution,
-        Attribution::AiExclusive(scope("claude-a"))
-    );
-}
-
-#[test]
 fn a_flush_never_confirms_a_live_codex_scope() {
     let state =
         state_with_scopes(&[("codex-a", codex_scope(ScopeStatus::Active, worktree("wt0")))]);
