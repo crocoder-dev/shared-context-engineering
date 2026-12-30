@@ -1103,6 +1103,27 @@ mod tests {
     }
 
     #[test]
+    fn json_log_redacts_auth_field_before_writing_to_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut logger = text_logger(dir.path());
+        logger.config.format = LogFormat::Json;
+
+        logger.error(
+            "sce.test.redaction",
+            "request failed",
+            &[("access_token", "before\"private-tail")],
+            None,
+        );
+
+        let lines = read_all_log_lines(dir.path());
+        assert_eq!(lines.len(), 1);
+        assert!(!lines[0].contains("private-tail"), "{}", lines[0]);
+        let record: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(record["fields"]["access_token"], "[REDACTED]");
+        assert_eq!(record["message"], "request failed");
+    }
+
+    #[test]
     fn observability_fields_for_internal_error_carry_surface_and_full_source_chain() {
         let source = anyhow::anyhow!("root cause").context("failed to do the thing");
         let error = CliError::internal(FailureClass::Dependency, source);
