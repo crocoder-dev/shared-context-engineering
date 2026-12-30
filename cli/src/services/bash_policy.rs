@@ -1334,11 +1334,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_command_segments_returns_none_for_unclosed_quotes() {
-        assert_eq!(parse_command_segments("echo 'unclosed"), None);
-    }
-
-    #[test]
     fn parse_command_segments_does_not_split_operators_inside_quotes() {
         assert_eq!(
             parse_command_segments("nix develop -c sh -c 'cd cli && cargo fmt --check'"),

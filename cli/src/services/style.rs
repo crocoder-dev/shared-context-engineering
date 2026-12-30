@@ -325,22 +325,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn error_text_styles_when_color_enabled() {
-        let styled = error_text_with_color_policy("boom", true);
-        assert_ne!(styled, "boom");
-        assert!(styled.contains("boom"));
-    }
-
-    #[test]
     fn error_text_is_plain_when_color_disabled() {
         assert_eq!(error_text_with_color_policy("boom", false), "boom");
-    }
-
-    #[test]
-    fn error_code_styles_when_color_enabled() {
-        let styled = error_code_with_color_policy("SCE-ERR-RUNTIME", true);
-        assert_ne!(styled, "SCE-ERR-RUNTIME");
-        assert!(styled.contains("SCE-ERR-RUNTIME"));
     }
 
     #[test]

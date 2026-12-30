@@ -44,10 +44,6 @@ fn codex_scope(status: ScopeStatus, worktree_id: WorktreeId) -> ScopeState {
     scope_with_actor(status, ActorKind::Codex, worktree_id)
 }
 
-fn opencode_scope(status: ScopeStatus, worktree_id: WorktreeId) -> ScopeState {
-    scope_with_actor(status, ActorKind::OpenCode, worktree_id)
-}
-
 fn pi_scope(status: ScopeStatus, worktree_id: WorktreeId) -> ScopeState {
     scope_with_actor(status, ActorKind::Pi, worktree_id)
 }
@@ -337,42 +333,25 @@ fn prepare_then_commit_accepts_a_fresh_start_and_activates_the_scope() {
         scope_id: scope("scope0"),
         event_id: event("event0"),
     }));
+    assert_eq!(outcome.state.mutation_events.len(), 1);
+    let event = outcome.state.mutation_events.iter().next().unwrap();
+    assert_eq!(event.attribution, Attribution::IneligibleUnscoped);
+    assert!(event.active_scopes.is_empty());
 }
 
-#[test]
-fn commit_transitions_scope_to_closed_on_an_accepted_observing_close() {
-    let mut state = ProtocolState::default();
-    state
-        .worktrees
-        .insert(worktree("wt0"), healthy_worktree(tree("tree0"), 0));
-    state.scopes.insert(
-        scope("scope0"),
-        scope_with_status(ScopeStatus::Active, worktree("wt0")),
-    );
+fn assert_prepared_attempt_rejected(state: &ProtocolState, attempt: &AttemptId) {
+    let mut expected = state.clone();
+    let entry = expected.attempts.get_mut(attempt).unwrap();
+    assert_eq!(entry.status, AttemptStatus::Prepared);
+    entry.status = AttemptStatus::Rejected;
 
-    let prepared = prepare(
-        &state,
-        attempt_id("attempt0"),
-        close_boundary(),
-        tree("tree1"),
-    );
-    let outcome = commit(&prepared, &attempt_id("attempt0"));
+    let outcome = commit(state, attempt);
 
-    assert!(outcome.evaluation.accepted);
-    assert!(outcome.evaluation.observes);
-    assert_eq!(
-        outcome.state.scopes.get(&scope("scope0")).unwrap().status,
-        ScopeStatus::Closed
-    );
-    assert_eq!(
-        outcome
-            .state
-            .worktrees
-            .get(&worktree("wt0"))
-            .unwrap()
-            .cursor_tree,
-        tree("tree1")
-    );
+    assert!(!outcome.evaluation.accepted);
+    assert!(!outcome.evaluation.observed_change);
+    assert!(!outcome.evaluation.changed);
+    assert!(!outcome.evaluation.advances_revision);
+    assert_eq!(outcome.state, expected);
 }
 
 #[test]
@@ -395,25 +374,7 @@ fn commit_rejects_a_stale_revision_attempt_without_mutating_state() {
             after_tree: tree("tree1"),
         },
     );
-    let before = state.clone();
-
-    let outcome = commit(&state, &attempt_id("attempt0"));
-
-    assert!(!outcome.evaluation.accepted);
-    assert!(!outcome.evaluation.observed_change);
-    assert!(!outcome.evaluation.advances_revision);
-    assert_eq!(outcome.state.worktrees, before.worktrees);
-    assert_eq!(outcome.state.scopes, before.scopes);
-    assert_eq!(outcome.state.processed_events, before.processed_events);
-    assert_eq!(
-        outcome
-            .state
-            .attempts
-            .get(&attempt_id("attempt0"))
-            .unwrap()
-            .status,
-        AttemptStatus::Rejected
-    );
+    assert_prepared_attempt_rejected(&state, &attempt_id("attempt0"));
 }
 
 #[test]
@@ -436,22 +397,7 @@ fn commit_rejects_a_stale_before_tree_attempt_without_mutating_state() {
             after_tree: tree("tree1"),
         },
     );
-    let before = state.clone();
-
-    let outcome = commit(&state, &attempt_id("attempt0"));
-
-    assert!(!outcome.evaluation.accepted);
-    assert_eq!(outcome.state.worktrees, before.worktrees);
-    assert_eq!(outcome.state.scopes, before.scopes);
-    assert_eq!(
-        outcome
-            .state
-            .attempts
-            .get(&attempt_id("attempt0"))
-            .unwrap()
-            .status,
-        AttemptStatus::Rejected
-    );
+    assert_prepared_attempt_rejected(&state, &attempt_id("attempt0"));
 }
 
 #[test]
@@ -478,22 +424,7 @@ fn commit_rejects_a_replayed_event_key_without_mutating_state() {
             after_tree: tree("tree1"),
         },
     );
-    let before = state.clone();
-
-    let outcome = commit(&state, &attempt_id("attempt0"));
-
-    assert!(!outcome.evaluation.accepted);
-    assert_eq!(outcome.state.worktrees, before.worktrees);
-    assert_eq!(outcome.state.scopes, before.scopes);
-    assert_eq!(
-        outcome
-            .state
-            .attempts
-            .get(&attempt_id("attempt0"))
-            .unwrap()
-            .status,
-        AttemptStatus::Rejected
-    );
+    assert_prepared_attempt_rejected(&state, &attempt_id("attempt0"));
 }
 
 #[test]
@@ -518,22 +449,7 @@ fn commit_rejects_an_externally_tainted_worktree_even_with_a_fresh_revision_and_
         },
     );
 
-    let outcome = commit(&state, &attempt_id("attempt0"));
-
-    assert!(!outcome.evaluation.accepted);
-    assert_eq!(
-        outcome
-            .state
-            .worktrees
-            .get(&worktree("wt0"))
-            .unwrap()
-            .revision,
-        0
-    );
-    assert_eq!(
-        outcome.state.scopes.get(&scope("scope0")).unwrap().status,
-        ScopeStatus::NeverSeen
-    );
+    assert_prepared_attempt_rejected(&state, &attempt_id("attempt0"));
 }
 
 #[test]
@@ -850,37 +766,6 @@ fn commit_emits_exactly_one_mutation_event_with_correct_attribution_boundary_and
 }
 
 #[test]
-fn commit_start_on_a_never_seen_scope_that_also_observes_a_change_excludes_the_newly_activated_scope_from_attribution(
-) {
-    let mut state = ProtocolState::default();
-    state
-        .worktrees
-        .insert(worktree("wt0"), healthy_worktree(tree("tree0"), 0));
-    state.scopes.insert(
-        scope("scope0"),
-        scope_with_status(ScopeStatus::NeverSeen, worktree("wt0")),
-    );
-
-    let prepared = prepare(
-        &state,
-        attempt_id("attempt0"),
-        start_boundary(),
-        tree("tree1"),
-    );
-    let outcome = commit(&prepared, &attempt_id("attempt0"));
-
-    assert!(outcome.evaluation.changed);
-    assert_eq!(
-        outcome.state.scopes.get(&scope("scope0")).unwrap().status,
-        ScopeStatus::Active
-    );
-    assert_eq!(outcome.state.mutation_events.len(), 1);
-    let event = outcome.state.mutation_events.iter().next().unwrap();
-    assert_eq!(event.attribution, Attribution::IneligibleUnscoped);
-    assert!(event.active_scopes.is_empty());
-}
-
-#[test]
 fn commit_close_on_the_sole_live_scope_that_also_observes_a_change_still_counts_it_as_live_in_attribution(
 ) {
     let mut state = ProtocolState::default();
@@ -900,6 +785,10 @@ fn commit_close_on_the_sole_live_scope_that_also_observes_a_change_still_counts_
     );
     let outcome = commit(&prepared, &attempt_id("attempt0"));
 
+    assert!(outcome.evaluation.accepted);
+    assert!(outcome.evaluation.observes);
+    let committed_worktree = outcome.state.worktrees.get(&worktree("wt0")).unwrap();
+    assert_eq!(committed_worktree.cursor_tree, tree("tree1"));
     assert!(outcome.evaluation.changed);
     assert_eq!(
         outcome.state.scopes.get(&scope("scope0")).unwrap().status,
@@ -991,28 +880,6 @@ fn a_close_from_a_lone_never_seen_scope_over_a_tree_change_is_ineligible() {
 }
 
 #[test]
-fn a_close_from_an_active_scope_over_a_tree_change_keeps_exclusive_attribution() {
-    let state = state_with_scopes(&[(
-        "claude-a",
-        scope_with_status(ScopeStatus::Active, worktree("wt0")),
-    )]);
-
-    let event = commit_boundary(
-        &state,
-        Boundary::Close {
-            scope: scope("claude-a"),
-            event: event("event0"),
-        },
-        tree("tree1"),
-    );
-
-    assert_eq!(
-        event.attribution,
-        Attribution::AiExclusive(scope("claude-a"))
-    );
-}
-
-#[test]
 fn a_close_from_a_never_seen_scope_without_a_tree_change_emits_no_mutation_event() {
     let state = state_with_scopes(&[(
         "codex-b",
@@ -1034,355 +901,145 @@ fn a_close_from_a_never_seen_scope_without_a_tree_change_emits_no_mutation_event
     );
 }
 
-#[test]
-fn an_unconfirmed_codex_scope_makes_another_harness_boundary_ineligible_instead_of_contended() {
-    let state = state_with_scopes(&[
-        ("codex-a", codex_scope(ScopeStatus::Active, worktree("wt0"))),
-        (
-            "claude-c",
-            scope_with_status(ScopeStatus::Active, worktree("wt0")),
-        ),
-    ]);
+const REQUIRED_ACTORS: [ActorKind; 3] = [ActorKind::Codex, ActorKind::OpenCode, ActorKind::Pi];
 
-    let event = commit_boundary(
-        &state,
-        Boundary::Advance {
-            scope: scope("claude-c"),
-            event: event("event0"),
-        },
-        tree("tree1"),
-    );
-
-    assert_eq!(
-        event.active_scopes,
-        BTreeSet::from([scope("codex-a"), scope("claude-c")])
-    );
-    assert_eq!(event.attribution, Attribution::IneligibleUnscoped);
-    assert_ne!(event.attribution, Attribution::AiContended);
+fn active_actor(actor: ActorKind) -> ScopeState {
+    scope_with_actor(ScopeStatus::Active, actor, worktree("wt0"))
 }
 
 #[test]
-fn a_codex_close_confirms_its_own_scope_and_still_attributes_exclusively() {
-    let state =
-        state_with_scopes(&[("codex-a", codex_scope(ScopeStatus::Active, worktree("wt0")))]);
+fn closing_the_only_live_required_scope_confirms_exclusive_attribution() {
+    for actor in REQUIRED_ACTORS {
+        let state = state_with_scopes(&[("scope0", active_actor(actor))]);
+        let event = commit_boundary(&state, close_boundary(), tree("tree1"));
 
-    let event = commit_boundary(
-        &state,
-        Boundary::Close {
-            scope: scope("codex-a"),
-            event: event("event0"),
-        },
-        tree("tree1"),
-    );
-
-    assert_eq!(event.active_scopes, BTreeSet::from([scope("codex-a")]));
-    assert_eq!(
-        event.attribution,
-        Attribution::AiExclusive(scope("codex-a"))
-    );
-}
-
-#[test]
-fn a_codex_close_overlapping_a_live_non_codex_scope_still_attributes_contention() {
-    let state = state_with_scopes(&[
-        ("codex-a", codex_scope(ScopeStatus::Active, worktree("wt0"))),
-        (
-            "claude-c",
-            scope_with_status(ScopeStatus::Active, worktree("wt0")),
-        ),
-    ]);
-
-    let event = commit_boundary(
-        &state,
-        Boundary::Close {
-            scope: scope("codex-a"),
-            event: event("event0"),
-        },
-        tree("tree1"),
-    );
-
-    assert_eq!(
-        event.active_scopes,
-        BTreeSet::from([scope("codex-a"), scope("claude-c")])
-    );
-    assert_eq!(event.attribution, Attribution::AiContended);
-}
-
-#[test]
-fn a_second_live_codex_scope_suppresses_attribution_at_a_confirming_codex_close() {
-    let state = state_with_scopes(&[
-        ("codex-a", codex_scope(ScopeStatus::Active, worktree("wt0"))),
-        ("codex-b", codex_scope(ScopeStatus::Active, worktree("wt0"))),
-    ]);
-
-    let event = commit_boundary(
-        &state,
-        Boundary::Close {
-            scope: scope("codex-a"),
-            event: event("event0"),
-        },
-        tree("tree1"),
-    );
-
-    assert_eq!(
-        event.active_scopes,
-        BTreeSet::from([scope("codex-a"), scope("codex-b")])
-    );
-    assert_eq!(event.attribution, Attribution::IneligibleUnscoped);
-}
-
-#[test]
-fn two_live_non_codex_scopes_still_attribute_contention() {
-    let state = state_with_scopes(&[
-        (
-            "claude-a",
-            scope_with_actor(ScopeStatus::Active, ActorKind::ClaudeCode, worktree("wt0")),
-        ),
-        (
-            "pi-b",
-            scope_with_actor(ScopeStatus::Active, ActorKind::Pi, worktree("wt0")),
-        ),
-    ]);
-
-    let event = commit_boundary(
-        &state,
-        Boundary::Close {
-            scope: scope("pi-b"),
-            event: event("event0"),
-        },
-        tree("tree1"),
-    );
-
-    assert_eq!(event.attribution, Attribution::AiContended);
-}
-
-#[test]
-fn a_single_live_non_codex_scope_still_attributes_exclusively_at_its_close() {
-    let state = state_with_scopes(&[(
-        "claude-a",
-        scope_with_status(ScopeStatus::Active, worktree("wt0")),
-    )]);
-
-    let event = commit_boundary(
-        &state,
-        Boundary::Close {
-            scope: scope("claude-a"),
-            event: event("event0"),
-        },
-        tree("tree1"),
-    );
-
-    assert_eq!(
-        event.attribution,
-        Attribution::AiExclusive(scope("claude-a"))
-    );
-}
-
-#[test]
-fn a_flush_never_confirms_a_live_codex_scope() {
-    let state =
-        state_with_scopes(&[("codex-a", codex_scope(ScopeStatus::Active, worktree("wt0")))]);
-
-    let event = commit_boundary(
-        &state,
-        Boundary::Flush {
-            worktree: worktree("wt0"),
-        },
-        tree("tree1"),
-    );
-
-    assert_eq!(event.active_scopes, BTreeSet::from([scope("codex-a")]));
-    assert_eq!(event.attribution, Attribution::IneligibleUnscoped);
-}
-
-#[test]
-fn a_terminal_codex_scope_does_not_suppress_later_attribution() {
-    for terminal in [ScopeStatus::Closed, ScopeStatus::Abandoned] {
-        let state = state_with_scopes(&[
-            ("codex-a", codex_scope(terminal, worktree("wt0"))),
-            (
-                "claude-c",
-                scope_with_status(ScopeStatus::Active, worktree("wt0")),
-            ),
-        ]);
-
-        let event = commit_boundary(
-            &state,
-            Boundary::Advance {
-                scope: scope("claude-c"),
-                event: event("event0"),
-            },
-            tree("tree1"),
+        assert_eq!(
+            event.active_scopes,
+            BTreeSet::from([scope("scope0")]),
+            "{actor:?}"
         );
-
-        assert_eq!(event.active_scopes, BTreeSet::from([scope("claude-c")]));
         assert_eq!(
             event.attribution,
-            Attribution::AiExclusive(scope("claude-c")),
-            "a {terminal:?} Codex scope is not live and must not suppress attribution"
+            Attribution::AiExclusive(scope("scope0")),
+            "{actor:?}"
         );
     }
 }
 
 #[test]
-fn an_unconfirmed_opencode_scope_makes_another_harness_boundary_ineligible_instead_of_contended() {
-    let state = state_with_scopes(&[
-        (
-            "opencode-a",
-            opencode_scope(ScopeStatus::Active, worktree("wt0")),
-        ),
-        (
-            "claude-c",
-            scope_with_status(ScopeStatus::Active, worktree("wt0")),
-        ),
-    ]);
-
-    let event = commit_boundary(
-        &state,
-        Boundary::Advance {
-            scope: scope("claude-c"),
-            event: event("event0"),
-        },
-        tree("tree1"),
-    );
-
-    assert_eq!(
-        event.active_scopes,
-        BTreeSet::from([scope("opencode-a"), scope("claude-c")])
-    );
-    assert_eq!(event.attribution, Attribution::IneligibleUnscoped);
-    assert_ne!(event.attribution, Attribution::AiContended);
-}
-
-#[test]
-fn an_opencode_close_confirms_its_own_scope_and_still_attributes_exclusively() {
-    let state = state_with_scopes(&[(
-        "opencode-a",
-        opencode_scope(ScopeStatus::Active, worktree("wt0")),
-    )]);
-
-    let event = commit_boundary(
-        &state,
-        Boundary::Close {
-            scope: scope("opencode-a"),
-            event: event("event0"),
-        },
-        tree("tree1"),
-    );
-
-    assert_eq!(event.active_scopes, BTreeSet::from([scope("opencode-a")]));
-    assert_eq!(
-        event.attribution,
-        Attribution::AiExclusive(scope("opencode-a"))
-    );
-}
-
-#[test]
-fn an_opencode_close_overlapping_a_live_non_required_scope_still_attributes_contention() {
-    let state = state_with_scopes(&[
-        (
-            "opencode-a",
-            opencode_scope(ScopeStatus::Active, worktree("wt0")),
-        ),
-        (
-            "claude-c",
-            scope_with_status(ScopeStatus::Active, worktree("wt0")),
-        ),
-    ]);
-
-    let event = commit_boundary(
-        &state,
-        Boundary::Close {
-            scope: scope("opencode-a"),
-            event: event("event0"),
-        },
-        tree("tree1"),
-    );
-
-    assert_eq!(
-        event.active_scopes,
-        BTreeSet::from([scope("opencode-a"), scope("claude-c")])
-    );
-    assert_eq!(event.attribution, Attribution::AiContended);
-}
-
-#[test]
-fn a_live_opencode_scope_and_a_live_codex_scope_stay_mutually_unconfirmed_at_either_close() {
-    for closing in ["opencode-a", "codex-b"] {
+fn closing_a_required_scope_alongside_claude_confirms_contention() {
+    for actor in REQUIRED_ACTORS {
         let state = state_with_scopes(&[
-            (
-                "opencode-a",
-                opencode_scope(ScopeStatus::Active, worktree("wt0")),
-            ),
-            ("codex-b", codex_scope(ScopeStatus::Active, worktree("wt0"))),
+            ("scope0", active_actor(actor)),
+            ("claude", active_actor(ActorKind::ClaudeCode)),
         ]);
-
-        let event = commit_boundary(
-            &state,
-            Boundary::Close {
-                scope: scope(closing),
-                event: event("event0"),
-            },
-            tree("tree1"),
-        );
+        let event = commit_boundary(&state, close_boundary(), tree("tree1"));
 
         assert_eq!(
             event.active_scopes,
-            BTreeSet::from([scope("opencode-a"), scope("codex-b")])
+            BTreeSet::from([scope("scope0"), scope("claude")]),
+            "{actor:?}"
+        );
+        assert_eq!(event.attribution, Attribution::AiContended, "{actor:?}");
+    }
+}
+
+#[test]
+fn claude_cannot_confirm_another_harness_scope() {
+    for actor in REQUIRED_ACTORS {
+        let state = state_with_scopes(&[
+            ("scope0", active_actor(ActorKind::ClaudeCode)),
+            ("other", active_actor(actor)),
+        ]);
+        for boundary in [advance_boundary(), close_boundary()] {
+            let event = commit_boundary(&state, boundary.clone(), tree("tree1"));
+
+            assert_eq!(
+                event.active_scopes,
+                BTreeSet::from([scope("scope0"), scope("other")]),
+                "{actor:?} {boundary:?}"
+            );
+            assert_eq!(
+                event.attribution,
+                Attribution::IneligibleUnscoped,
+                "{actor:?} {boundary:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn flush_never_confirms_a_required_scope() {
+    for actor in REQUIRED_ACTORS {
+        let state = state_with_scopes(&[("scope0", active_actor(actor))]);
+        let event = commit_boundary(&state, flush_boundary(), tree("tree1"));
+
+        assert_eq!(
+            event.active_scopes,
+            BTreeSet::from([scope("scope0")]),
+            "{actor:?}"
         );
         assert_eq!(
             event.attribution,
             Attribution::IneligibleUnscoped,
-            "closing {closing} confirms only itself; the other confirmation-required scope stays unconfirmed"
+            "{actor:?}"
         );
     }
 }
 
 #[test]
-fn a_flush_never_confirms_a_live_opencode_scope() {
-    let state = state_with_scopes(&[(
-        "opencode-a",
-        opencode_scope(ScopeStatus::Active, worktree("wt0")),
-    )]);
+fn terminal_scopes_do_not_suppress_claude_attribution() {
+    for actor in REQUIRED_ACTORS {
+        for terminal in [ScopeStatus::Closed, ScopeStatus::Abandoned] {
+            let state = state_with_scopes(&[
+                ("scope0", active_actor(ActorKind::ClaudeCode)),
+                ("other", scope_with_actor(terminal, actor, worktree("wt0"))),
+            ]);
+            for boundary in [advance_boundary(), close_boundary()] {
+                let event = commit_boundary(&state, boundary.clone(), tree("tree1"));
 
-    let event = commit_boundary(
-        &state,
-        Boundary::Flush {
-            worktree: worktree("wt0"),
-        },
-        tree("tree1"),
-    );
-
-    assert_eq!(event.active_scopes, BTreeSet::from([scope("opencode-a")]));
-    assert_eq!(event.attribution, Attribution::IneligibleUnscoped);
+                assert_eq!(
+                    event.active_scopes,
+                    BTreeSet::from([scope("scope0")]),
+                    "{actor:?} {terminal:?} {boundary:?}"
+                );
+                assert_eq!(
+                    event.attribution,
+                    Attribution::AiExclusive(scope("scope0")),
+                    "{actor:?} {terminal:?} {boundary:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
-fn a_terminal_opencode_scope_does_not_suppress_later_attribution() {
-    for terminal in [ScopeStatus::Closed, ScopeStatus::Abandoned] {
-        let state = state_with_scopes(&[
-            ("opencode-a", opencode_scope(terminal, worktree("wt0"))),
-            (
-                "claude-c",
-                scope_with_status(ScopeStatus::Active, worktree("wt0")),
-            ),
-        ]);
+fn closing_one_of_two_required_scopes_leaves_the_other_unconfirmed() {
+    for first in REQUIRED_ACTORS {
+        for second in REQUIRED_ACTORS {
+            let state = state_with_scopes(&[
+                ("first", active_actor(first)),
+                ("second", active_actor(second)),
+            ]);
+            for closing in ["first", "second"] {
+                let boundary = Boundary::Close {
+                    scope: scope(closing),
+                    event: event("event0"),
+                };
+                let event = commit_boundary(&state, boundary, tree("tree1"));
 
-        let event = commit_boundary(
-            &state,
-            Boundary::Advance {
-                scope: scope("claude-c"),
-                event: event("event0"),
-            },
-            tree("tree1"),
-        );
-
-        assert_eq!(event.active_scopes, BTreeSet::from([scope("claude-c")]));
-        assert_eq!(
-            event.attribution,
-            Attribution::AiExclusive(scope("claude-c")),
-            "a {terminal:?} OpenCode scope is not live and must not suppress attribution"
-        );
+                assert_eq!(
+                    event.active_scopes,
+                    BTreeSet::from([scope("first"), scope("second")]),
+                    "{first:?} {second:?} closing {closing}"
+                );
+                assert_eq!(
+                    event.attribution,
+                    Attribution::IneligibleUnscoped,
+                    "{first:?} {second:?} closing {closing}"
+                );
+            }
+        }
     }
 }
 
@@ -1524,29 +1181,6 @@ fn abandon_transitions_a_live_scope_without_moving_the_cursor_or_changing_identi
     assert_eq!(next.processed_events, state.processed_events);
     assert_eq!(next.attempts, state.attempts);
     assert_eq!(next.mutation_events, state.mutation_events);
-}
-
-#[test]
-fn abandon_preserves_other_live_scopes_on_the_same_worktree() {
-    let mut state = ProtocolState::default();
-    state
-        .worktrees
-        .insert(worktree("wt0"), healthy_worktree(tree("tree0"), 0));
-    state.scopes.insert(
-        scope("scope0"),
-        scope_with_status(ScopeStatus::Active, worktree("wt0")),
-    );
-    state.scopes.insert(
-        scope("scope1"),
-        scope_with_status(ScopeStatus::Active, worktree("wt0")),
-    );
-
-    let next = abandon(&state, &scope("scope0"));
-
-    assert_eq!(
-        next.scopes.get(&scope("scope1")),
-        state.scopes.get(&scope("scope1"))
-    );
 }
 
 #[test]
@@ -2088,8 +1722,8 @@ fn abandon_then_needs_rebaseline_only_recovery_preserves_a_second_live_scope() {
     assert!(abandoned_worktree.needs_rebaseline);
     assert!(!abandoned_worktree.tainted);
     assert_eq!(
-        abandoned.scopes.get(&scope("scope1")).unwrap().status,
-        ScopeStatus::Active
+        abandoned.scopes.get(&scope("scope1")),
+        state.scopes.get(&scope("scope1"))
     );
 
     let recovered = recover(&abandoned, &worktree("wt0"), tree("tree1"));

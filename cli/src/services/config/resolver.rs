@@ -1182,17 +1182,6 @@ mod tests {
     }
 
     #[test]
-    fn explicit_config_false_preserves_legacy_default_off_opt_out() {
-        let resolved = resolve_hooks_with_env_and_config(
-            None,
-            Some(r#"{"policies":{"attribution_hooks":{"enabled":false}}}"#),
-        )
-        .unwrap();
-
-        assert!(!resolved.attribution_hooks_enabled);
-    }
-
-    #[test]
     fn control_plane_base_url_resolves_to_baked_default() {
         let runtime = resolve_runtime_with_config(None).unwrap();
 

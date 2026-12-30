@@ -47,7 +47,7 @@ pub(crate) async fn open(path: &Path) -> RepositoryAgentTraceDb {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn write_contention_retries_whole_transaction_once_and_persists_one_pair() {
+async fn write_contention_eventually_persists_exactly_one_pair() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("agent-trace.db");
     let mut writer = open(&path).await;
