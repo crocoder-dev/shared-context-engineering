@@ -1,7 +1,17 @@
 use anyhow::Result;
 
 const REDACTED: &str = "[REDACTED]";
-const SENSITIVE_KEYS: &[&str] = &["password", "passwd", "secret", "token", "api_key", "apikey"];
+const SENSITIVE_KEYS: &[&str] = &[
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "api_key",
+    "apikey",
+    "access_token",
+    "refresh_token",
+    "device_code",
+];
 
 pub fn redact_sensitive_text(input: &str) -> String {
     let mut output = input.to_string();
@@ -30,7 +40,7 @@ fn redact_bearer_token(input: &str) -> String {
     let mut search_start = 0usize;
 
     loop {
-        let lower = output.to_lowercase();
+        let lower = output.to_ascii_lowercase();
         let Some(relative_start) = lower[search_start..].find("bearer ") else {
             break;
         };
@@ -50,19 +60,41 @@ fn redact_bearer_token(input: &str) -> String {
 fn redact_json_value(input: &str, key: &str) -> String {
     let mut output = input.to_string();
     let mut search_start = 0usize;
-    let needle = format!("\"{key}\":\"");
-    let needle_len = needle.len();
+    let needle = format!("\"{key}\":");
 
     loop {
-        let lower = output.to_lowercase();
+        let lower = output.to_ascii_lowercase();
         let Some(relative_start) = lower[search_start..].find(&needle) else {
             break;
         };
-        let value_start = search_start + relative_start + needle_len;
-        let Some(relative_end) = output[value_start..].find('"') else {
-            break;
+        let after_key = search_start + relative_start + needle.len();
+        let value_start = output.len() - output[after_key..].trim_start().len();
+        if !output[value_start..].starts_with('"') {
+            search_start = after_key;
+            continue;
+        }
+        let value_start = value_start + 1;
+        let mut escaped = false;
+        let value_end = output[value_start..]
+            .bytes()
+            .enumerate()
+            .find_map(|(offset, byte)| {
+                if escaped {
+                    escaped = false;
+                    None
+                } else if byte == b'\\' {
+                    escaped = true;
+                    None
+                } else if byte == b'"' {
+                    Some(value_start + offset)
+                } else {
+                    None
+                }
+            });
+        let Some(value_end) = value_end else {
+            search_start = after_key;
+            continue;
         };
-        let value_end = value_start + relative_end;
         output.replace_range(value_start..value_end, REDACTED);
         search_start = value_start + REDACTED.len();
     }
@@ -76,7 +108,7 @@ fn redact_assignment_value(input: &str, key: &str, separator: char) -> String {
     let needle = format!("{key}{separator}");
 
     loop {
-        let lower = output.to_lowercase();
+        let lower = output.to_ascii_lowercase();
         let Some(relative_start) = lower[search_start..].find(&needle) else {
             break;
         };
@@ -103,7 +135,9 @@ fn redact_assignment_value(input: &str, key: &str, separator: char) -> String {
             let quoted_value_end = quoted_value_start + relative_end;
             (quoted_value_start, quoted_value_end)
         } else if key.eq_ignore_ascii_case("authorization")
-            && output[value_start..].to_lowercase().starts_with("bearer ")
+            && output[value_start..]
+                .to_ascii_lowercase()
+                .starts_with("bearer ")
         {
             let bearer_token_start = value_start + "bearer ".len();
             let bearer_token_end = find_token_end(&output, bearer_token_start);
@@ -179,4 +213,106 @@ pub fn ensure_directory_is_writable(path: &std::path::Path, context: &str) -> Re
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use hegel::{generators as gs, TestCase};
+    use serde_json::json;
+
+    use super::redact_sensitive_text;
+
+    #[hegel::test(test_cases = 64, derandomize = true, database = None)]
+    fn unicode_before_assignment_does_not_shift_redaction(tc: TestCase) {
+        let prefix = tc.draw(gs::text().alphabet("abé012").max_size(8));
+        let suffix = tc.draw(gs::text().alphabet("abé012").max_size(8));
+        let secret = tc.draw(gs::text().alphabet("abc012").min_size(1).max_size(12));
+        let input = format!("{prefix}İ{suffix} token={secret}");
+
+        assert_eq!(
+            redact_sensitive_text(&input),
+            format!("{prefix}İ{suffix} token=[REDACTED]")
+        );
+    }
+
+    #[test]
+    fn redacts_supported_formats_without_changing_other_text() {
+        for (input, expected) in [
+            (
+                "message=ok password=hunter2 end",
+                "message=ok password=[REDACTED] end",
+            ),
+            (
+                "API_KEY: private; status=ok",
+                "API_KEY: [REDACTED]; status=ok",
+            ),
+            ("Bearer private end", "Bearer [REDACTED] end"),
+            (
+                "Authorization: Bearer private",
+                "Authorization: Bearer [REDACTED]",
+            ),
+            (
+                r#"{"token":"private","status":"ok"}"#,
+                r#"{"token":"[REDACTED]","status":"ok"}"#,
+            ),
+            (
+                "secret=one token=two end",
+                "secret=[REDACTED] token=[REDACTED] end",
+            ),
+            ("message=ok status=ready", "message=ok status=ready"),
+            ("İ bearer private end", "İ bearer [REDACTED] end"),
+            ("İ{\"token\":\"private\"}", "İ{\"token\":\"[REDACTED]\"}"),
+        ] {
+            assert_eq!(redact_sensitive_text(input), expected, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn redacts_auth_credentials_without_changing_other_json_fields() {
+        let input = json!({
+            "access_token": "access-private",
+            "refresh_token": "refresh-private",
+            "device_code": "device-private",
+            "token_type": "opaque"
+        })
+        .to_string();
+
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&redact_sensitive_text(&input)).unwrap(),
+            json!({
+                "access_token": "[REDACTED]",
+                "refresh_token": "[REDACTED]",
+                "device_code": "[REDACTED]",
+                "token_type": "opaque"
+            })
+        );
+        assert_eq!(
+            redact_sensitive_text("device_code=device-private status=ok"),
+            "device_code=[REDACTED] status=ok"
+        );
+    }
+
+    #[test]
+    fn redacts_json_values_with_escaped_quotes() {
+        let input = json!({"token": "before\"private-tail"}).to_string();
+        let redacted = redact_sensitive_text(&input);
+
+        assert!(!redacted.contains("private-tail"), "{redacted}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&redacted).unwrap()["token"],
+            "[REDACTED]"
+        );
+    }
+
+    #[test]
+    fn redacts_pretty_printed_json_values() {
+        let input = serde_json::to_string_pretty(&json!({"token": "private-tail"})).unwrap();
+        let redacted = redact_sensitive_text(&input);
+
+        assert!(!redacted.contains("private-tail"), "{redacted}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&redacted).unwrap()["token"],
+            "[REDACTED]"
+        );
+    }
 }
