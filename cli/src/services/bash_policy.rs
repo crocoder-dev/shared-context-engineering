@@ -1,9 +1,7 @@
-use std::cmp::Reverse;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use ascent::{aggregators::min, ascent};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -13,9 +11,8 @@ use crate::services::config::policy::{
 };
 use crate::services::error::CliError;
 
-mod scripts;
-mod syntax;
-mod wrappers;
+pub(crate) use crate::edict::PolicyEvaluation;
+use crate::edict::{self, PolicyMatch, PolicySource, Report};
 
 pub mod command {
     use crate::services::bash_policy;
@@ -33,35 +30,6 @@ pub mod command {
 }
 
 pub const NAME: &str = "policy";
-
-const SHELL_BINARIES: &[&str] = &["sh", "bash"];
-
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub(crate) enum PolicySource {
-    Custom,
-    Preset,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct PolicyMatch {
-    pub(crate) id: String,
-    pub(crate) message: String,
-    pub(crate) argv_prefix: Vec<String>,
-    pub(crate) satisfied_by: Vec<Vec<String>>,
-    pub(crate) source: PolicySource,
-    pub(crate) order: usize,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum PolicyEvaluation {
-    Allowed {
-        normalized_argv: Option<Vec<String>>,
-    },
-    Blocked {
-        normalized_argv: Vec<String>,
-        policy: PolicyMatch,
-    },
-}
 
 #[cfg(test)]
 fn evaluate_bash_command_policy(
@@ -82,11 +50,6 @@ pub(crate) fn evaluate_in_directory(
     report.decision
 }
 
-struct Report {
-    decision: PolicyEvaluation,
-    unresolved: Vec<&'static str>,
-}
-
 impl Report {
     fn warn(&self) {
         if !self.unresolved.is_empty() {
@@ -105,48 +68,20 @@ fn analyze(
     cwd: &Path,
 ) -> Report {
     let policies = config.map(build_active_policies).unwrap_or_default();
-    let mut rules = BashPolicyRules::default();
-    let mut scanner = scripts::Scanner::new(root.filter(|_| !policies.is_empty()));
-    scanner.collect(command, cwd, &mut rules);
-    let unresolved = if policies.is_empty() {
-        vec![]
-    } else {
-        scanner.unresolved
+    let options = edict::Options {
+        strict: std::env::var("SCE_BASH_STRICT").as_deref() == Ok("1"),
+        max_depth: usize::try_from(limit("SCE_BASH_MAX_DEPTH", 16)).unwrap_or(16),
+        max_file_bytes: limit("SCE_BASH_MAX_FILE_BYTES", 262_144),
     };
-    let matched = if policies.is_empty() {
-        None
-    } else {
-        select_matching_policy(&policies, &mut rules)
-    };
-    let decision = if let Some((origin, policy)) = matched {
-        PolicyEvaluation::Blocked {
-            normalized_argv: scanner.origins[origin].clone(),
-            policy,
-        }
-    } else if !policies.is_empty()
-        && !unresolved.is_empty()
-        && std::env::var("SCE_BASH_STRICT").as_deref() == Ok("1")
-    {
-        PolicyEvaluation::Blocked {
-            normalized_argv: scanner.origins.into_iter().next().unwrap_or_default(),
-            policy: PolicyMatch {
-                id: "incomplete-analysis".into(),
-                message: unresolved.join(", "),
-                argv_prefix: vec![],
-                satisfied_by: vec![],
-                source: PolicySource::Custom,
-                order: 0,
-            },
-        }
-    } else {
-        PolicyEvaluation::Allowed {
-            normalized_argv: scanner.origins.into_iter().next(),
-        }
-    };
-    Report {
-        decision,
-        unresolved,
-    }
+    edict::analyze(command, &policies, root, cwd, options)
+}
+
+fn limit(key: &str, maximum: u64) -> u64 {
+    std::env::var(key)
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(maximum)
+        .min(maximum)
 }
 
 pub(crate) fn bash_policy_block_reason(
@@ -167,39 +102,6 @@ pub(crate) fn format_policy_block_message(policy: &PolicyMatch) -> String {
         "Blocked by SCE bash-tool policy '{}': {}",
         policy.id, policy.message
     )
-}
-
-#[cfg(test)]
-fn parse_command_segments(command: &str) -> Option<Vec<Vec<String>>> {
-    fn append(body: Vec<syntax::Statement>, out: &mut Vec<Vec<String>>) {
-        for stmt in body {
-            match stmt {
-                syntax::Statement::Command(argv) => out.push(argv),
-                syntax::Statement::Local(nested) => append(nested, out),
-                syntax::Statement::Branch(yes, no) => {
-                    append(yes, out);
-                    append(no, out);
-                }
-                _ => {}
-            }
-        }
-    }
-    if command.trim().is_empty() {
-        return None;
-    }
-    let mut out = Vec::new();
-    append(syntax::program(command)?, &mut out);
-    Some(out)
-}
-
-fn extract_nix_command_argv(segment: &[String]) -> Option<Vec<String>> {
-    for (index, token) in segment.iter().enumerate().skip(1) {
-        if token == "-c" || token == "--command" {
-            let nested_argv = segment[index + 1..].to_vec();
-            return (!nested_argv.is_empty()).then_some(nested_argv);
-        }
-    }
-    None
 }
 
 fn build_active_policies(policy_config: &BashPolicyConfig) -> Vec<PolicyMatch> {
@@ -259,71 +161,6 @@ fn custom_policy_match(policy: &CustomBashPolicyEntry, order: usize) -> Option<P
         source: PolicySource::Custom,
         order,
     })
-}
-
-/// Field order determines which denial wins.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-struct PolicyPriority {
-    command: usize,
-    specificity: Reverse<usize>,
-    source: PolicySource,
-    order: usize,
-    policy: usize,
-}
-
-ascent! {
-    struct BashPolicyRules;
-
-    relation command(usize, Vec<String>);
-    relation wrapper(usize, Vec<String>);
-    relation invokes(usize, usize);
-    relation entry(usize, usize);
-    relation active_policy(usize, Vec<String>, PolicySource, usize);
-    relation satisfying_prefix(usize, Vec<String>);
-
-    relation satisfied(usize, usize);
-    satisfied(id, index) <-- satisfying_prefix(index, prefix), wrapper(id, argv),
-        if argv.starts_with(prefix);
-    satisfied(child, index) <-- invokes(parent, child), satisfied(parent, index);
-
-    relation denied(usize, PolicyPriority);
-    denied(id, PolicyPriority {
-        command: *id, specificity: Reverse(prefix.len()), source: *source,
-        order: *order, policy: *index,
-    }) <--
-        active_policy(index, prefix, source, order), command(id, argv),
-        if argv.starts_with(prefix), !satisfied(id, index);
-    denied(parent, priority) <-- invokes(parent, child), denied(child, priority);
-
-    relation selected((PolicyPriority, usize));
-    relation ranked((PolicyPriority, usize));
-    ranked((*priority, *origin)) <-- entry(id, origin), denied(id, priority);
-    selected(best) <-- agg best = min(rank) in ranked(rank);
-}
-
-fn select_matching_policy(
-    active_policies: &[PolicyMatch],
-    rules: &mut BashPolicyRules,
-) -> Option<(usize, PolicyMatch)> {
-    for (index, policy) in active_policies.iter().enumerate() {
-        rules.active_policy.push((
-            index,
-            policy.argv_prefix.clone(),
-            policy.source,
-            policy.order,
-        ));
-        rules.satisfying_prefix.extend(
-            policy
-                .satisfied_by
-                .iter()
-                .cloned()
-                .map(|prefix| (index, prefix)),
-        );
-    }
-    rules.run();
-
-    let ((priority, origin),) = rules.selected.first()?;
-    Some((*origin, active_policies[priority.policy].clone()))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -859,14 +696,6 @@ mod tests {
     }
 
     #[test]
-    fn extracts_quoted_words_and_excludes_redirect_targets() {
-        assert_eq!(
-            parse_command_segments(r#"FOO=x g"it" >log 'push' "" "#).unwrap(),
-            vec![vec!["git", "push", ""]]
-        );
-    }
-
-    #[test]
     fn script_input_checks_called_function_bodies() {
         let script = "#!/bin/bash\npublish() { git push; }\npublish";
         let payload = json!({"command": script}).to_string();
@@ -876,7 +705,6 @@ mod tests {
             evaluate_bash_command_policy(&source, Some(&config)),
             PolicyEvaluation::Blocked { normalized_argv, .. } if normalized_argv == ["publish"]
         ));
-        assert_eq!(syntax::program("echo 'unclosed"), None);
     }
 
     #[test]
@@ -903,20 +731,6 @@ mod tests {
             PolicyEvaluation::Blocked { normalized_argv, .. }
                 if normalized_argv == ["git", "commit"]
         ));
-    }
-
-    #[test]
-    fn bash_policy_splits_shell_operator_segments() {
-        assert_eq!(
-            parse_command_segments("cat abc | git diff && npm run build; ls &"),
-            Some(vec![
-                vec!["cat".into(), "abc".into()],
-                vec!["git".into(), "diff".into()],
-                vec!["npm".into(), "run".into(), "build".into()],
-                vec!["ls".into()],
-            ])
-        );
-        assert_eq!(parse_command_segments("echo 'unclosed"), None);
     }
 
     #[test]
@@ -1284,19 +1098,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_command_segments_returns_none_for_empty_string() {
-        assert_eq!(parse_command_segments(""), None);
-    }
-
-    #[test]
-    fn parse_command_segments_handles_single_token() {
-        assert_eq!(
-            parse_command_segments("ls"),
-            Some(vec![vec!["ls".to_string()]])
-        );
-    }
-
-    #[test]
     fn malformed_input_is_reported_without_guessing_commands() {
         let config = config(&["forbid-git-all"], vec![]);
         for command in ["| | |", "git status |", "cat abc || || git diff"] {
@@ -1309,48 +1110,6 @@ mod tests {
                 }
             ));
         }
-    }
-
-    #[test]
-    fn parse_command_segments_preserves_single_quoted_arguments() {
-        assert_eq!(
-            parse_command_segments("echo 'hello world' | wc -l"),
-            Some(vec![
-                vec!["echo".to_string(), "hello world".to_string()],
-                vec!["wc".to_string(), "-l".to_string()],
-            ])
-        );
-    }
-
-    #[test]
-    fn parse_command_segments_preserves_double_quoted_arguments() {
-        assert_eq!(
-            parse_command_segments("echo \"hello world\" | wc -l"),
-            Some(vec![
-                vec!["echo".to_string(), "hello world".to_string()],
-                vec!["wc".to_string(), "-l".to_string()],
-            ])
-        );
-    }
-
-    #[test]
-    fn parse_command_segments_returns_none_for_unclosed_quotes() {
-        assert_eq!(parse_command_segments("echo 'unclosed"), None);
-    }
-
-    #[test]
-    fn parse_command_segments_does_not_split_operators_inside_quotes() {
-        assert_eq!(
-            parse_command_segments("nix develop -c sh -c 'cd cli && cargo fmt --check'"),
-            Some(vec![vec![
-                "nix".to_string(),
-                "develop".to_string(),
-                "-c".to_string(),
-                "sh".to_string(),
-                "-c".to_string(),
-                "cd cli && cargo fmt --check".to_string(),
-            ]])
-        );
     }
 
     #[test]

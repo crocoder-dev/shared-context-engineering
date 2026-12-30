@@ -115,16 +115,8 @@ pub(super) struct Scanner {
     remaining_commands: usize,
 }
 
-fn limit(key: &str, maximum: u64) -> u64 {
-    std::env::var(key)
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(maximum)
-        .min(maximum)
-}
-
 impl Scanner {
-    pub(super) fn new(root: Option<&Path>) -> Self {
+    pub(super) fn new(root: Option<&Path>, options: super::Options) -> Self {
         Self {
             origins: Vec::new(),
             #[cfg(unix)]
@@ -136,8 +128,8 @@ impl Scanner {
             root: root.and_then(|p| p.canonicalize().ok()),
             cache: HashMap::new(),
             visiting: HashSet::new(),
-            depth: usize::try_from(limit("SCE_BASH_MAX_DEPTH", 16)).unwrap_or(16),
-            file_bytes: limit("SCE_BASH_MAX_FILE_BYTES", 262_144),
+            depth: options.max_depth.min(16),
+            file_bytes: options.max_file_bytes.min(262_144),
             remaining_bytes: 1_048_576,
             attempts: 128,
             remaining_commands: 4096,
@@ -545,7 +537,7 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         let path = root.join("run.sh");
         std::fs::write(&path, "echo ok").unwrap();
-        let scanner = Scanner::new(Some(&root));
+        let scanner = Scanner::new(Some(&root), super::super::Options::default());
         let resolved = scanner.resolve(&root, "run.sh").unwrap();
         std::fs::remove_file(&path).unwrap();
         std::fs::write(temp.path().join("outside"), "echo other").unwrap();
@@ -559,7 +551,7 @@ mod tests {
         let root = temp.path();
         let path = root.join("run.sh");
         std::fs::write(&path, "git push").unwrap();
-        let mut scanner = Scanner::new(Some(root));
+        let mut scanner = Scanner::new(Some(root), super::super::Options::default());
         scanner.file_bytes = 4;
         assert!(scanner.load(&path).is_none());
         scanner.file_bytes = 8;
@@ -568,6 +560,6 @@ mod tests {
         scanner.depth = 0;
         let mut rules = BashPolicyRules::default();
         scanner.collect("sh run.sh", root, &mut rules);
-        assert!(rules.invokes.is_empty());
+        assert_eq!(rules.invokes, []);
     }
 }

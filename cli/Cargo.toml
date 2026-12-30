@@ -95,3 +95,8 @@ incremental = true
 
 [profile.dev.package."*"]
 debug = false
+
+[workspace]
+members = ["edict"]
+default-members = ["."]
+resolver = "2"
