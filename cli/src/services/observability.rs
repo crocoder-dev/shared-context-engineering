@@ -1124,6 +1124,29 @@ mod tests {
     }
 
     #[test]
+    fn json_log_redacts_bearer_in_message_and_ordinary_field_before_writing_to_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut logger = text_logger(dir.path());
+        logger.config.format = LogFormat::Json;
+
+        logger.error(
+            "sce.test.redaction",
+            "request Bearer message-private",
+            &[("detail", "Bearer field-private\" after"), ("status", "ok")],
+            None,
+        );
+
+        let lines = read_all_log_lines(dir.path());
+        assert_eq!(lines.len(), 1);
+        assert!(!lines[0].contains("message-private"));
+        assert!(!lines[0].contains("field-private"));
+        let record: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(record["message"], "request Bearer [REDACTED]");
+        assert_eq!(record["fields"]["detail"], "Bearer [REDACTED]\" after");
+        assert_eq!(record["fields"]["status"], "ok");
+    }
+
+    #[test]
     fn observability_fields_for_internal_error_carry_surface_and_full_source_chain() {
         let source = anyhow::anyhow!("root cause").context("failed to do the thing");
         let error = CliError::internal(FailureClass::Dependency, source);

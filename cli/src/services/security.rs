@@ -160,7 +160,7 @@ fn redact_assignment_value(input: &str, key: &str, separator: char) -> String {
 
 fn find_token_end(input: &str, start: usize) -> usize {
     for (offset, ch) in input[start..].char_indices() {
-        if ch.is_whitespace() || matches!(ch, ',' | ';' | ')') {
+        if ch.is_whitespace() || matches!(ch, ',' | ';' | ')' | '"' | '\\') {
             return start + offset;
         }
     }
@@ -314,5 +314,36 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&redacted).unwrap()["token"],
             "[REDACTED]"
         );
+    }
+
+    #[test]
+    fn redacts_bearer_tokens_in_json_strings_without_changing_other_content() {
+        for (input, expected) in [
+            (
+                r#"{"message":"Bearer first-private","status":"ok"}"#,
+                r#"{"message":"Bearer [REDACTED]","status":"ok"}"#,
+            ),
+            (
+                r#"{"message":"before Bearer first-private, after Bearer second-private; done"}"#,
+                r#"{"message":"before Bearer [REDACTED], after Bearer [REDACTED]; done"}"#,
+            ),
+            (
+                r#"{"message":"Bearer first-private\" quoted and Bearer second-private\\ tail"}"#,
+                r#"{"message":"Bearer [REDACTED]\" quoted and Bearer [REDACTED]\\ tail"}"#,
+            ),
+            (
+                r#"{"message":"Bearer first-private","token":"Bearer second-private"}"#,
+                r#"{"message":"Bearer [REDACTED]","token":"[REDACTED]"}"#,
+            ),
+        ] {
+            let redacted = redact_sensitive_text(input);
+            assert_eq!(redacted, expected, "{input}");
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&redacted).unwrap(),
+                serde_json::from_str::<serde_json::Value>(expected).unwrap()
+            );
+            assert!(!redacted.contains("first-private"));
+            assert!(!redacted.contains("second-private"));
+        }
     }
 }
