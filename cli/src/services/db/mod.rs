@@ -1623,9 +1623,9 @@ mod write_contention_eligibility_tests {
                     attempts.push(attempt);
                     ready(match (case, attempt) {
                         (Success, 1) | (RetryOnce, 2) => Ok(42),
-                        (Invalid, _) => {
-                            Err(WriteAttemptFailure::Deterministic(anyhow::anyhow!("invalid")))
-                        }
+                        (Invalid, _) => Err(WriteAttemptFailure::Deterministic(anyhow::anyhow!(
+                            "invalid"
+                        ))),
                         _ => Err(WriteAttemptFailure::Retryable(anyhow::anyhow!("busy"))),
                     })
                 },
@@ -1640,7 +1640,10 @@ mod write_contention_eligibility_tests {
                 Invalid => assert_eq!(result.unwrap_err().to_string(), "invalid"),
                 Exhausted | AtDeadline | Oversleep => {
                     let error = result.unwrap_err().to_string();
-                    assert!(error.contains("under write contention"), "{case:?}: {error}");
+                    assert!(
+                        error.contains("under write contention"),
+                        "{case:?}: {error}"
+                    );
                 }
             }
         }
