@@ -560,6 +560,7 @@ fn serialize_json<T: ?Sized + Serialize>(value: &T) -> Result<String, CliError> 
 mod tests {
     use super::*;
 
+    use hegel::{generators as gs, TestCase};
     use serde_json::Value;
 
     fn config(presets: &[&str], custom: Vec<CustomBashPolicyEntry>) -> BashPolicyConfig {
@@ -928,6 +929,36 @@ mod tests {
             Some("forbid-git-commit")
         );
         assert_eq!(blocked_policy_id("cat file | ls", &config), None);
+    }
+
+    #[hegel::test(test_cases = 64, derandomize = true, database = None)]
+    fn denial_survives_shell_composition(tc: TestCase) {
+        let config = config(
+            &[],
+            vec![custom("no-git-commit", &["git", "commit"], "No commit.")],
+        );
+        let argument = tc.draw(gs::text().alphabet("abc012").min_size(1).max_size(12));
+        let separator = tc.draw(gs::text().alphabet("01234").min_size(1).max_size(1));
+        let separator = match separator.as_str() {
+            "0" => ";",
+            "1" => "\n",
+            "2" => "&&",
+            "3" => "||",
+            _ => "|",
+        };
+        let order = tc.draw(gs::text().alphabet("01").min_size(1).max_size(1));
+        let echo = format!("echo {argument}");
+        let command = if order == "0" {
+            format!("{echo} {separator} git commit")
+        } else {
+            format!("git commit {separator} {echo}")
+        };
+
+        assert_eq!(
+            blocked_policy_id(&command, &config).as_deref(),
+            Some("no-git-commit"),
+            "{command:?}"
+        );
     }
 
     #[test]
